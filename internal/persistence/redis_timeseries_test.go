@@ -313,6 +313,9 @@ func tsCrafted(encver uint64, uncompressed bool) []byte {
 		}
 		w.uint(tsAggType(agg))
 		w.uint(30)
+		if encver >= tsEncNaN {
+			w.uint(1) // validSamplesInBucket
+		}
 		switch agg {
 		case "max":
 			w.double(-4)
@@ -356,7 +359,7 @@ func tsCrafted(encver uint64, uncompressed bool) []byte {
 // TestRedisTimeSeriesOlderEncodings reads every encoding version
 // RedisTimeSeries 8.2 loads.
 func TestRedisTimeSeriesOlderEncodings(t *testing.T) {
-	for encver := uint64(0); encver <= tsEncVer; encver++ {
+	for encver := uint64(0); encver <= tsEncNaN; encver++ {
 		for _, uncompressed := range []bool{false, true} {
 			v, err := DecodeDump(tsCrafted(encver, uncompressed))
 			if err != nil {
@@ -378,8 +381,8 @@ func TestRedisTimeSeriesOlderEncodings(t *testing.T) {
 			}
 		}
 	}
-	if _, err := DecodeDump(tsCrafted(9, false)); err == nil {
-		t.Fatal("encoding version 9 must be refused")
+	if _, err := DecodeDump(tsCrafted(10, false)); err == nil {
+		t.Fatal("encoding version 10 must be refused")
 	}
 }
 
@@ -480,5 +483,31 @@ func TestTimeSeriesSnapshotKeepsRules(t *testing.T) {
 	back, err := DecodeDump(encodeTimeSeriesRestore("s", src))
 	if err != nil || !reflect.DeepEqual(back.(*store.TimeSeriesValue).Rules, src.Rules) {
 		t.Fatalf("RESTORE payload: %v", err)
+	}
+}
+
+// RedisTimeSeries 8.10 (encoding version 9) saves each rule's
+// validSamplesInBucket and keeps NaN samples; Redis 8.10.3's DUMP of a
+// series with a rule and a NaN sample loads (the samples after the rule
+// read right only when the new field is read; RESTORE leaves the rule out,
+// as Redis does).
+func TestDecodeTimeSeriesEncver9(t *testing.T) {
+	payload, err := hex.DecodeString("07814d20c1f9360f10090503737263020002500002020240960400000000000014400203020102000200040000000000000000020105016c05c00102000201025000020302404402813ff0000000000000020a024096024082028140140000000000000202023205c33e500009a9c31280c35b2cfb0f00e0ff00e0ff00e0ff00e0ff00e0ff00e0ff00e0ff00e0ff00e0ff00e0ff00e0ff00e0ff00e0ff00e0ff00e0ff00e07300010000000f00b27ee86fb10dc8db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := DecodeDump(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, ok := v.(*store.TimeSeriesValue)
+	if !ok {
+		t.Fatalf("decoded %T", v)
+	}
+	ts.RLock()
+	defer ts.RUnlock()
+	samples := ts.Range(math.MinInt64, math.MaxInt64)
+	if len(samples) != 3 || samples[0].Value != 1 || !math.IsNaN(samples[1].Value) || samples[2].Value != 5 {
+		t.Fatalf("samples %+v", samples)
 	}
 }

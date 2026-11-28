@@ -409,6 +409,7 @@ func appendRDBString(dst []byte, s string) []byte {
 // type JSON documents were saved as before.
 var (
 	rdbModuleJSON2      = rdbModuleID("ReJSON-RL", 2)
+	rdbModuleJSON4      = rdbModuleID("ReJSON-RL", 4) // RedisJSON 8.10: CBOR
 	rdbModuleJSONLegacy = rdbModuleID("CStorm-JS", 1)
 )
 
@@ -449,6 +450,9 @@ func (d *dumpDecoder) moduleValue() store.Value {
 		}
 		return v
 	}
+	if id == rdbModuleJSON4 {
+		return d.cborJSONValue()
+	}
 	if id == rdbModuleJSON || id == rdbModuleJSON2 || id == rdbModuleJSONLegacy {
 		kind = dumpTypeJSON
 	}
@@ -480,6 +484,34 @@ func (d *dumpDecoder) moduleValue() store.Value {
 		return nil
 	}
 	return value
+}
+
+// cborJSONValue reads a RedisJSON 8.10 document: one string holding its
+// CBOR, then the module EOF.
+func (d *dumpDecoder) cborJSONValue() store.Value {
+	if op, _ := d.length(); op != rdbModuleOpcodeStr {
+		d.err = ErrDumpFormat
+		return nil
+	}
+	data := d.str()
+	if d.err != nil {
+		return nil
+	}
+	text, err := cborJSON([]byte(data))
+	if err != nil {
+		d.err = ErrDumpFormat
+		return nil
+	}
+	v, err := store.ParseJSONValue(text)
+	if err != nil {
+		d.err = ErrDumpFormat
+		return nil
+	}
+	if op, _ := d.length(); op != rdbModuleOpcodeEOF {
+		d.err = ErrDumpFormat
+		return nil
+	}
+	return v
 }
 
 // skipModuleData skips a module's data up to its EOF opcode: each item is an

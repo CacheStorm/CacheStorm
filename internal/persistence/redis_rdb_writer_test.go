@@ -130,12 +130,12 @@ func TestRedisRDBRefusesOtherModules(t *testing.T) {
 		t.Fatal(err)
 	}
 	i := bytes.Index(out, []byte{rdbTypeModule2, 1, 'j'}) + 3
-	copy(out[i:], appendDumpLength(nil, rdbModuleID("TSDB-TYPE", 9)))
+	copy(out[i:], appendDumpLength(nil, rdbModuleID("TSDB-TYPE", 10)))
 	if err := SealRDBChecksum(out); err != nil {
 		t.Fatal(err)
 	}
 	r := NewRDBReaderForDatabases(store.NewDatabases(store.NewStore(), 16))
-	if err := r.LoadBytes(out); err == nil || !strings.Contains(err.Error(), "module values of type TSDB-TYPE (encoding version 9) are not supported") {
+	if err := r.LoadBytes(out); err == nil || !strings.Contains(err.Error(), "module values of type TSDB-TYPE (encoding version 10) are not supported") {
 		t.Fatalf("LoadBytes = %v", err)
 	}
 }

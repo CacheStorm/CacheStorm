@@ -15,13 +15,17 @@ var rdbModuleTimeSeries = rdbModuleID("TSDB-TYPE", tsEncVer)
 // The encoding versions that changed the layout, as RedisTimeSeries names
 // them.
 const (
-	tsEncUncompressed  = 1 // options saved
-	tsEncSize          = 2 // chunks saved whole, chunk size in bytes
-	tsEncResetDupPol   = 3 // duplicate policy, first's isResetted
-	tsEncOverflow      = 4 // avg's overflow flag
-	tsEncAlignment     = 6 // rule alignment
-	tsEncLastAggEmpty  = 7 // single-value contexts lose isResetted
-	tsEncVer           = 8 // ignore settings
+	tsEncUncompressed = 1 // options saved
+	tsEncSize         = 2 // chunks saved whole, chunk size in bytes
+	tsEncResetDupPol  = 3 // duplicate policy, first's isResetted
+	tsEncOverflow     = 4 // avg's overflow flag
+	tsEncAlignment    = 6 // rule alignment
+	tsEncLastAggEmpty = 7 // single-value contexts lose isResetted
+	tsEncVer          = 8 // ignore settings
+	// tsEncNaN is RedisTimeSeries 8.10's: each rule saves whether its open
+	// bucket has had a sample that is not NaN. CacheStorm reads it and
+	// still saves at tsEncVer, which Redis 8.10 loads with the field true.
+	tsEncNaN           = 9
 	tsOptUncompressed  = 1
 	tsOptCompressedGor = 2
 )
@@ -326,6 +330,9 @@ func (d *dumpDecoder) timeSeries(encver uint64) store.Value {
 		}
 		agg := d.moduleUint()
 		start := d.moduleUint()
+		if encver >= tsEncNaN {
+			d.moduleUint() // validSamplesInBucket
+		}
 		if d.err != nil || bucket == 0 || bucket > math.MaxInt64 || agg == 0 || agg >= uint64(len(tsAggTypes)) {
 			d.err = ErrDumpFormat
 			return nil

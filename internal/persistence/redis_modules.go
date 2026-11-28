@@ -467,7 +467,7 @@ func (d *dumpDecoder) redisBloomValue(id uint64) (value store.Value, handled boo
 		}
 		return d.tDigest(), true
 	case rdbModuleTimeSeries >> 10:
-		if encver > tsEncVer {
+		if encver > tsEncNaN {
 			return nil, false
 		}
 		return d.timeSeries(encver), true
