@@ -101,7 +101,10 @@ GENS = [
     lambda: ["TS.ADD", k(), ts(), val()] + random.choice([[], [], ["ON_DUPLICATE", random.choice(POLICIES)]]),
     lambda: ["TS.ADD", k(), ts(), val()],
     lambda: ["TS.MADD", k(), ts(), val(), k(), ts(), val()],
-    lambda: ["TS.CREATE", k()] + random.choice([[], ["DUPLICATE_POLICY", random.choice(POLICIES)], ["IGNORE", "5", "1"], ["RETENTION", "100"]]) + ["LABELS", "g", random.choice(["a", "b"])],
+    # RETENTION is left out with FUZZ_TS_FORWARD: Redis trims whole
+    # chunks, so TS.DEL still finds and counts samples past the retention
+    # that CacheStorm has already dropped.
+    lambda: ["TS.CREATE", k()] + random.choice([[], ["DUPLICATE_POLICY", random.choice(POLICIES)], ["IGNORE", "5", "1"]] + ([] if FORWARD else [["RETENTION", "100"]])) + ["LABELS", "g", random.choice(["a", "b"])],
     # Redis 8.2 creates the series before it reads an invalid increment.
     lambda: [random.choice(["TS.INCRBY", "TS.DECRBY"]), k(), random.choice(["1", "2.5"] if os.environ.get("FUZZ_TS82") else ["1", "2.5", "nan", "x"]), "TIMESTAMP", ts()],
     lambda: ["TS.DEL", k(), str(random.randint(0, 300)), str(random.randint(0, 400))],

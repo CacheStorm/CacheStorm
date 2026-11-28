@@ -337,6 +337,11 @@ func (v *TimeSeriesValue) UpsertSample(ts int64, value float64) {
 		v.Upsert(ts, value, "LAST") //nolint:errcheck // LAST never fails
 		return
 	}
+	if v.Retention > 0 && ts < last.Timestamp-v.Retention.Milliseconds() {
+		// Older than the destination keeps: RedisTimeSeries never shows
+		// nor counts it.
+		return
+	}
 	v.layout.valid = false
 	i := v.search(ts)
 	if i < len(v.Samples) && v.Samples[i].Timestamp == ts {
@@ -353,6 +358,32 @@ func (v *TimeSeriesValue) UpsertSample(ts int64, value float64) {
 	if ts == last.Timestamp {
 		v.last.Value = value
 	}
+}
+
+// DeleteSampleBefore is RedisTimeSeries' delete_sample_before: it deletes
+// the last sample of the last chunk whose first timestamp is below ts and
+// returns that sample's timestamp. (RedisTimeSeries keys a new series'
+// first chunk by 0 until its first timestamp changes; that only matters
+// when a compaction's destination was written to directly past its
+// source's newest sample.) The caller holds the lock.
+func (v *TimeSeriesValue) DeleteSampleBefore(ts int64) (int64, bool) {
+	counts, _ := v.ChunkLayout()
+	end, idx := -1, 0
+	for _, n := range counts {
+		if n <= 0 || idx >= len(v.Samples) {
+			break
+		}
+		if v.Samples[idx].Timestamp < ts {
+			end = idx + int(n) - 1
+		}
+		idx += int(n)
+	}
+	if end < 0 || end >= len(v.Samples) {
+		return 0, false
+	}
+	at := v.Samples[end].Timestamp
+	v.DeleteRange(at, at)
+	return at, true
 }
 
 // trimLocked drops the samples the retention period no longer covers.

@@ -79,3 +79,41 @@ func TestTimeSeriesNaN(t *testing.T) {
 		}
 	}
 }
+
+// Compaction recomputes as RedisTimeSeries makes them: a recomputed bucket
+// older than the destination's retention is not kept, and when TS.DEL
+// empties the open bucket the destination's newest bucket is deleted and
+// reopened. Redis 8.2.11 and 8.10.3 reply alike.
+func TestTimeSeriesCompactionRecompute(t *testing.T) {
+	c := dialRepl(t, startReplServer(t, nil))
+	steps := [][]string{
+		{"OK", "TS.CREATE", "s"},
+		{"OK", "TS.CREATE", "d", "RETENTION", "100"},
+		{"OK", "TS.CREATERULE", "s", "d", "AGGREGATION", "count", "50"},
+		{"176", "TS.ADD", "s", "176", "1"},
+		{"200", "TS.ADD", "s", "200", "1"},
+		{"[[150 1]]", "TS.RANGE", "d", "-", "+"},
+		{"399", "TS.ADD", "d", "399", "5"},
+		{"180", "TS.ADD", "s", "180", "1"},
+		{"[[399 5]]", "TS.RANGE", "d", "-", "+"},
+
+		{"OK", "TS.CREATE", "s2"},
+		{"OK", "TS.CREATE", "d2"},
+		{"OK", "TS.CREATERULE", "s2", "d2", "AGGREGATION", "max", "10"},
+		{"5", "TS.ADD", "s2", "5", "1"},
+		{"15", "TS.ADD", "s2", "15", "2"},
+		{"25", "TS.ADD", "s2", "25", "3"},
+		{"[[0 1] [10 2]]", "TS.RANGE", "d2", "-", "+"},
+		{"1", "TS.DEL", "s2", "20", "30"},
+		{"[[0 1]]", "TS.RANGE", "d2", "-", "+"},
+		{"35", "TS.ADD", "s2", "35", "4"},
+		{"[[0 1] [10 2]]", "TS.RANGE", "d2", "-", "+"},
+		{"3", "TS.DEL", "s2", "0", "40"},
+		{"[]", "TS.RANGE", "d2", "-", "+"},
+	}
+	for _, s := range steps {
+		if got := c.str(s[1:]...); got != s[0] {
+			t.Fatalf("%v = %q, want %q", s[1:], got, s[0])
+		}
+	}
+}

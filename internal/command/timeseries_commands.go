@@ -544,9 +544,8 @@ func deleteSamples(ctx *Context, key string, ts *store.TimeSeriesValue, from, to
 		}
 		reopened := int64(0)
 		dest.Lock()
-		if n := len(dest.Samples); n > 0 && dest.Samples[0].Timestamp < last.Timestamp {
-			reopened = dest.Samples[n-1].Timestamp
-			dest.DeleteRange(reopened, reopened)
+		if t, ok := dest.DeleteSampleBefore(last.Timestamp); ok {
+			reopened = t
 		}
 		dest.Unlock()
 		valueWritten(ctx, r.Dest)
