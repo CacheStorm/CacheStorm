@@ -153,9 +153,8 @@ func splitSetTags(args [][]byte) (rest [][]byte, tags []string, err error) {
 // setGeneric is Redis' setGenericCommand: with GET the old value (which must
 // be a string) is the reply whether or not the write happens, and an NX/XX
 // abort otherwise replies nil. An expire instant that already passed stores
-// the key as expired, as Redis does: it counts in DBSIZE until a read or the
-// active expiry cycle removes it, which then announces "expired" and
-// propagates the DEL.
+// nothing, as in Redis 8.8: a key that was there is deleted ("del", DEL
+// propagated) and the expiry is counted as if the key was set and expired.
 func setGeneric(ctx *Context, key string, value []byte, flags int, hasExpire bool, whenMs int64) error {
 	return setGenericIf(ctx, key, value, flags, hasExpire, whenMs, nil)
 }
@@ -213,6 +212,21 @@ func setGenericIf(ctx *Context, key string, value []byte, flags int, hasExpire b
 				return abort()
 			}
 		}
+	}
+
+	if hasExpire && whenMs <= ctx.nowMS() && !ctx.Replaying {
+		found := ctx.Store.Exists(key)
+		if (flags&strOptNX != 0 && found) || (flags&strOptXX != 0 && !found) {
+			return abort()
+		}
+		if found && ctx.Store.Delete(key) {
+			ctx.notify(store.NotifyGeneric, "del", key)
+			ctx.propagateDelete(key)
+		} else {
+			ctx.PropagateAs()
+		}
+		store.GlobalMetrics.RecordExpiration()
+		return reply()
 	}
 
 	opts := store.SetOptions{

@@ -279,7 +279,13 @@ func (s *Store) ApplyHashSetEx(key string, args [][]byte, o HashSetExOptions) (b
 		}
 		applied = true
 		return ValuePlan{Size: size, Apply: func() Value {
-			for field, i := range seen {
+			// In argument order, as Redis sets them: the order decides
+			// where each field lands in the listpack.
+			for i := 0; i < len(args); i += 2 {
+				field := string(args[i])
+				if seen[field] != i {
+					continue
+				}
 				if o.KeepTTL {
 					hash.dropExpiredTTL(field, now)
 					hash.SetFieldKeepTTL(field, args[i+1])

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/cachestorm/cachestorm/internal/persistence"
+	"github.com/cachestorm/cachestorm/internal/sparsearray"
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
@@ -43,6 +44,7 @@ const (
 	objHash
 	objModule
 	objStream
+	objArray
 )
 
 // objectDigest is Redis' xorObjectDigest: the value's type, its contents
@@ -67,6 +69,8 @@ func objectDigest(d *digest, e *store.Entry) {
 			typ = objHash
 		case *store.StreamValue:
 			typ = objStream
+		case *store.ArrayValue:
+			typ = objArray
 		}
 	}
 	binary.BigEndian.PutUint32(aux[:], typ)
@@ -116,6 +120,10 @@ func objectDigest(d *digest, e *store.Entry) {
 			}
 		}
 		val.RUnlock()
+	case *store.ArrayValue:
+		val.RLock()
+		arrayDigest(d, val.Array())
+		val.RUnlock()
 	case *store.VectorSetValue:
 		d.xorBytes(vectorSetDigest(val))
 	default:
@@ -136,6 +144,26 @@ func objectDigest(d *digest, e *store.Entry) {
 	if e.ExpiresAt.Load() > 0 {
 		d.xorBytes([]byte("!!expire!!"))
 	}
+}
+
+// arrayDigest mixes every index below the array's length into d in order:
+// an empty slot as "(null)", a set one as its value (Redis 8.10's
+// xorObjectDigest). Like Redis it walks the gaps one index at a time.
+func arrayDigest(d *digest, ar *sparsearray.Array) {
+	n := ar.Len()
+	if n == 0 {
+		return
+	}
+	null := []byte("(null)")
+	next := uint64(0)
+	ar.Scan(0, n-1, func(idx uint64, v string) bool {
+		for ; next < idx; next++ {
+			d.mix(null)
+		}
+		d.mixString(v)
+		next = idx + 1
+		return true
+	})
 }
 
 // keyDigest is DEBUG DIGEST-VALUE for one key: the value's digest without

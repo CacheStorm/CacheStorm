@@ -82,6 +82,9 @@ func (v *HashValue) SetFieldExpireAt(field string, at int64) {
 	v.UseFieldTTLs()
 	old, had := v.ttl.at[field]
 	if had && old == at {
+		// Redis reinserts the field all the same, ahead of the fields
+		// that expire at the same time.
+		v.orderPlaceLocked(field, at)
 		return
 	}
 	if !had {

@@ -118,7 +118,8 @@ because the time is already past. HTTL/HPTTL/HEXPIRETIME/HPEXPIRETIME reply
 `-2`, `-1` or `1`. An expired field is never returned; it is removed on access
 or by the background expiry, and the key goes away with its last field. HSET,
 HMSET and HSETEX without KEEPTTL clear a field's expiry; HINCRBY,
-HINCRBYFLOAT and HSETNX keep it. HGETEX and HSETEX follow Redis 8.
+HINCRBYFLOAT and HSETNX keep it. HGETEX and HSETEX follow Redis 8.6: their
+options may also come after the FIELDS block.
 
 ### List Commands
 
@@ -191,11 +192,11 @@ ZRANK key member [WITHSCORE]
 ZREVRANK key member [WITHSCORE]
 ZDIFF numkeys key [key ...] [WITHSCORES]
 ZDIFFSTORE destination numkeys key [key ...]
-ZINTER numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE SUM|MIN|MAX] [WITHSCORES]
-ZINTERSTORE destination numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE SUM|MIN|MAX]
+ZINTER numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE SUM|MIN|MAX|COUNT] [WITHSCORES]
+ZINTERSTORE destination numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE SUM|MIN|MAX|COUNT]
 ZINTERCARD numkeys key [key ...] [LIMIT limit]
-ZUNION numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE SUM|MIN|MAX] [WITHSCORES]
-ZUNIONSTORE destination numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE SUM|MIN|MAX]
+ZUNION numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE SUM|MIN|MAX|COUNT] [WITHSCORES]
+ZUNIONSTORE destination numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE SUM|MIN|MAX|COUNT]
 ZRANDMEMBER key [count [WITHSCORES]]
 ZSCAN key cursor [MATCH pattern] [COUNT count]
 ```

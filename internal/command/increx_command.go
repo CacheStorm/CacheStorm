@@ -237,7 +237,8 @@ func cmdINCREX(ctx *Context) error {
 
 	hadTTL := false
 	if exists {
-		_, hadTTL = ctx.Store.ExpiryDeadline(key)
+		deadline, _ := ctx.Store.ExpiryDeadline(key)
+		hadTTL = deadline > 0
 	}
 	setExpire := a.expireMs != 0 && (a.flags&increxENX == 0 || !hadTTL)
 	if setExpire && a.expireMs <= ctx.nowMS() && !ctx.Replaying {

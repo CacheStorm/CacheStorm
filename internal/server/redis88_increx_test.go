@@ -49,6 +49,13 @@ func TestINCREX(t *testing.T) {
 	}
 	expect("[4 1]", "INCREX", "e", "PERSIST")
 	expect("-1", "TTL", "e")
+	// ENX sets the expiry of an existing key that has none.
+	expect("[5 1]", "INCREX", "e", "EX", "100", "ENX")
+	if ttl, _ := strconv.Atoi(c.str("TTL", "e")); ttl <= 0 || ttl > 100 {
+		t.Fatalf("ENX on a key without a TTL left TTL %d", ttl)
+	}
+	c.do("PERSIST", "e")
+	c.do("SET", "e", "4")
 	expect("[5 1]", "INCREX", "e", "PXAT", strconv.FormatInt(time.Now().Add(-time.Second).UnixMilli(), 10))
 	expect("0", "EXISTS", "e")
 

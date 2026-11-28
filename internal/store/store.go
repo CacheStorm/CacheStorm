@@ -280,12 +280,14 @@ func (s *Store) DeleteIfExpired(key string) bool {
 	s.tagIndex.RemoveKey(key, entry.TagList())
 	s.TouchKey(key)
 	s.fireExpire(key, entry.Value)
+	GlobalMetrics.RecordExpiration()
 	return true
 }
 
 // reapExpired removes entry from shard if it is still the entry stored under
-// key, announcing the expiry under the shard lock. It reports false when the
-// key was replaced or removed in the meantime.
+// key, announcing the expiry under the shard lock and counting it in
+// expired_keys. It reports false when the key was replaced or removed in the
+// meantime.
 func (s *Store) reapExpired(shard *Shard, key string, entry *Entry) (int64, bool) {
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
@@ -298,6 +300,7 @@ func (s *Store) reapExpired(shard *Shard, key string, entry *Entry) (int64, bool
 	}
 	mem := shard.deleteLocked(key, cur)
 	s.fireExpireLocked(key)
+	GlobalMetrics.RecordExpiration()
 	return mem, true
 }
 
@@ -584,10 +587,9 @@ func (s *Store) get(key string, write, touch bool) (*Entry, bool) {
 		s.DeleteVersion(key) // Clean up version to prevent memory leak
 		s.tagIndex.RemoveKey(key, entry.TagList())
 		s.fireExpire(key, entry.Value)
-		// A lookup of an expired key counts as both a miss and an expiration
-		// (lazy expiry here is the only expiry path that observes reads).
+		// A lookup of an expired key counts as a miss too (reapExpired
+		// counted the expiration).
 		GlobalMetrics.RecordMiss()
-		GlobalMetrics.RecordExpiration()
 		return nil, false
 	}
 

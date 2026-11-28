@@ -403,10 +403,10 @@ func touchWrittenKeys(ctx *Context, before []bool, failed bool) {
 	if len(before) == len(keys) {
 		touched := keys[:0:0]
 		for i, k := range keys {
-			// A key the command stored already past its expiry (SET with
-			// an EXAT in the past) was written: look at what is stored
-			// rather than with Exists, which would expire it on the spot
-			// and announce "expired" that Redis leaves to a later read.
+			// A key the command stored already past its expiry was
+			// written: look at what is stored rather than with Exists,
+			// which would expire it on the spot and announce "expired"
+			// that Redis leaves to a later read.
 			if before[i] || ctx.Store.Stored(k) {
 				touched = append(touched, k)
 			}

@@ -1332,7 +1332,7 @@ func zsetOpGeneric(ctx *Context, op int, hasDst, cardOnly bool) error {
 			}
 		case op != zsetOpDiff && !cardOnly && remaining >= 2 && opt == "AGGREGATE":
 			aggregate = strings.ToUpper(ctx.ArgString(j + 1))
-			if aggregate != "SUM" && aggregate != "MIN" && aggregate != "MAX" {
+			if aggregate != "SUM" && aggregate != "MIN" && aggregate != "MAX" && aggregate != "COUNT" {
 				return ctx.WriteError(ErrSyntaxError)
 			}
 			j += 2
@@ -1351,19 +1351,27 @@ func zsetOpGeneric(ctx *Context, op int, hasDst, cardOnly bool) error {
 		}
 	}
 
+	// Redis' zuiWeightedScore and zunionInterAggregate: COUNT adds each
+	// set's weight instead of its score; MIN and MAX compare as C does, so
+	// a NaN never replaces the value it is compared with.
 	weighted := func(src zsetOpSource, score float64) float64 {
-		v := score * src.weight
-		if math.IsNaN(v) {
-			return 0
+		if aggregate == "COUNT" {
+			return src.weight
 		}
-		return v
+		return score * src.weight
 	}
 	combine := func(acc, v float64) float64 {
 		switch aggregate {
 		case "MIN":
-			return math.Min(acc, v)
+			if v < acc {
+				return v
+			}
+			return acc
 		case "MAX":
-			return math.Max(acc, v)
+			if v > acc {
+				return v
+			}
+			return acc
 		}
 		s := acc + v
 		if math.IsNaN(s) {
@@ -1371,13 +1379,26 @@ func zsetOpGeneric(ctx *Context, op int, hasDst, cardOnly bool) error {
 		}
 		return s
 	}
+	firstScore := func(src zsetOpSource, score float64) float64 {
+		v := weighted(src, score)
+		if math.IsNaN(v) {
+			return 0
+		}
+		return v
+	}
+	if op != zsetOpDiff {
+		// Redis visits the inputs from the smallest to the largest, which
+		// decides the order scores are summed in and which input's NaN
+		// product becomes 0.
+		sort.SliceStable(srcs, func(a, b int) bool { return len(srcs[a].members) < len(srcs[b].members) })
+	}
 
 	result := make(map[string]float64)
 	switch op {
 	case zsetOpUnion:
 		for _, src := range srcs {
 			for m, s := range src.members {
-				v := weighted(src, s)
+				v := firstScore(src, s)
 				if acc, ok := result[m]; ok {
 					result[m] = combine(acc, v)
 				} else {
@@ -1386,26 +1407,16 @@ func zsetOpGeneric(ctx *Context, op int, hasDst, cardOnly bool) error {
 			}
 		}
 	case zsetOpInter:
-		smallest := 0
-		for i, src := range srcs {
-			if len(src.members) < len(srcs[smallest].members) {
-				smallest = i
-			}
-		}
-		if len(srcs[smallest].members) > 0 {
+		if len(srcs[0].members) > 0 {
 		members:
-			for m := range srcs[smallest].members {
-				var acc float64
-				for i, src := range srcs {
+			for m, s := range srcs[0].members {
+				acc := firstScore(srcs[0], s)
+				for _, src := range srcs[1:] {
 					s, ok := src.members[m]
 					if !ok {
 						continue members
 					}
-					if i == 0 {
-						acc = weighted(src, s)
-					} else {
-						acc = combine(acc, weighted(src, s))
-					}
+					acc = combine(acc, weighted(src, s))
 				}
 				result[m] = acc
 				if cardOnly && limit > 0 && int64(len(result)) >= limit {

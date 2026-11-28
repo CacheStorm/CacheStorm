@@ -124,11 +124,9 @@ func (a *activeExpiry) sample(shard *Shard, keys []string, now int64) ([]string,
 
 func (a *activeExpiry) expireKey(key string) {
 	// DeleteIfExpired checks and removes under the shard lock, so a key
-	// rewritten or persisted since it was sampled stays. Active expirations
-	// count as expirations, not client misses.
+	// rewritten or persisted since it was sampled stays; it counts the
+	// expiration (not a client miss).
 	release := a.store.expiryGuard(key)
 	defer release()
-	if a.store.DeleteIfExpired(key) {
-		GlobalMetrics.RecordExpiration()
-	}
+	a.store.DeleteIfExpired(key)
 }

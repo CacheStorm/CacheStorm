@@ -176,20 +176,22 @@ func registeredCommandNames(ctx *Context) []string {
 }
 
 // cmdCommandList implements COMMAND LIST [FILTERBY MODULE name | ACLCAT
-// category | PATTERN pattern].
+// category | PATTERN pattern]. As in Redis, each container command is
+// followed by its subcommands ("acl|cat"), which the filter judges on their
+// own.
 func cmdCommandList(ctx *Context) error {
-	var filter func(string) bool
+	var filter func(name, module string, categories []string) bool
 	switch {
 	case ctx.ArgCount() == 1:
 	case ctx.ArgCount() == 4 && strings.EqualFold(ctx.ArgString(1), "FILTERBY"):
 		arg := ctx.ArgString(3)
 		switch strings.ToUpper(ctx.ArgString(2)) {
 		case "MODULE":
-			filter = func(name string) bool { m := moduleCommand(name); return m != nil && m.module == arg }
+			filter = func(_, module string, _ []string) bool { return module != "" && module == arg }
 		case "ACLCAT":
 			cat := strings.ToLower(strings.TrimPrefix(arg, "@"))
-			filter = func(name string) bool {
-				for _, c := range commandCategories(name, "") {
+			filter = func(_, _ string, categories []string) bool {
+				for _, c := range categories {
 					if c == cat {
 						return true
 					}
@@ -198,7 +200,7 @@ func cmdCommandList(ctx *Context) error {
 			}
 		case "PATTERN":
 			pattern := strings.ToLower(arg)
-			filter = func(name string) bool { return store.MatchPattern(strings.ToLower(name), pattern) }
+			filter = func(name, _ string, _ []string) bool { return store.MatchPattern(strings.ToLower(name), pattern) }
 		default:
 			return ctx.WriteError(ErrSyntaxError)
 		}
@@ -207,11 +209,53 @@ func cmdCommandList(ctx *Context) error {
 	}
 	out := []*resp.Value{}
 	for _, name := range registeredCommandNames(ctx) {
-		if filter == nil || filter(name) {
-			out = append(out, resp.BulkString(commandDisplayName(name)))
+		module := ""
+		if m := moduleCommand(name); m != nil {
+			module = m.module
+		}
+		display := commandDisplayName(name)
+		if filter == nil || filter(display, module, commandCategories(name, "")) {
+			out = append(out, resp.BulkString(display))
+		}
+		for _, sub := range commandSubcommands(name) {
+			if filter == nil || filter(sub.name, module, sub.categories) {
+				out = append(out, resp.BulkString(sub.name))
+			}
 		}
 	}
 	return ctx.WriteArray(out)
+}
+
+type subcommandEntry struct {
+	name       string
+	categories []string
+}
+
+// commandSubcommands returns the subcommands of a container command as its
+// COMMAND INFO lists them: full name ("acl|cat") and ACL categories.
+func commandSubcommands(name string) []subcommandEntry {
+	var info *resp.Value
+	if m := redisCommandMeta(name); m != nil {
+		info = m.info
+	} else if m := moduleCommand(name); m != nil {
+		info = m.info
+	}
+	if info == nil || len(info.Array) < 10 || len(info.Array[9].Array) == 0 {
+		return nil
+	}
+	out := make([]subcommandEntry, 0, len(info.Array[9].Array))
+	for _, s := range info.Array[9].Array {
+		if len(s.Array) < 7 {
+			continue
+		}
+		e := subcommandEntry{name: string(s.Array[0].Bulk)}
+		for _, c := range s.Array[6].Array {
+			e.categories = append(e.categories, strings.ToLower(strings.TrimPrefix(c.Str, "@")))
+		}
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	return out
 }
 
 // cmdCommandInfo implements COMMAND INFO [name ...]; without names it

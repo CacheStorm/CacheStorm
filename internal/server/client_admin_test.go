@@ -419,6 +419,24 @@ func TestACLCategoriesAndCommandIntrospection(t *testing.T) {
 	if got := admin.do("COMMAND", "LIST", "FILTERBY", "ACLCAT", "hyperloglog"); len(got.Array) < 3 {
 		t.Fatalf("COMMAND LIST FILTERBY ACLCAT hyperloglog = %+v", got)
 	}
+	// As in Redis 7+, a container is followed by its subcommands, which a
+	// filter judges by their own name and categories.
+	listed := func(args ...string) map[string]bool {
+		out := map[string]bool{}
+		for _, v := range admin.do(append([]string{"COMMAND", "LIST"}, args...)...).Array {
+			out[string(v.Bulk)] = true
+		}
+		return out
+	}
+	if all := listed(); !all["acl"] || !all["acl|cat"] || !all["client|list"] || !all["config|get"] {
+		t.Fatalf("COMMAND LIST lacks subcommands: acl %v acl|cat %v client|list %v config|get %v", all["acl"], all["acl|cat"], all["client|list"], all["config|get"])
+	}
+	if acl := listed("FILTERBY", "PATTERN", "acl*"); len(acl) != 14 || !acl["acl|whoami"] {
+		t.Fatalf("COMMAND LIST FILTERBY PATTERN acl* = %v", acl)
+	}
+	if conn := listed("FILTERBY", "ACLCAT", "connection"); !conn["client|id"] || !conn["client|kill"] || conn["client"] || conn["config|get"] {
+		t.Fatalf("COMMAND LIST FILTERBY ACLCAT connection = %v", conn)
+	}
 	if got := admin.do("ACL", "CAT", "dangerous"); len(got.Array) < 10 {
 		t.Fatalf("ACL CAT dangerous = %+v", got)
 	}

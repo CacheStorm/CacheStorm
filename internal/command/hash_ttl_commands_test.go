@@ -181,22 +181,24 @@ func TestHGetExRedis8Semantics(t *testing.T) {
 	r.want(bulks("<nil>", "<nil>"), "HGETEX", "nokey", "EX", "10", "FIELDS", "2", "a", "b")
 
 	r.want(":1\r\n", "HSET", "h", "a", "1")
+	// Redis 8.6 takes the options on either side of FIELDS; the errors
+	// are Redis 8.10.3's.
+	r.want(bulks("1"), "HGETEX", "h", "FIELDS", "1", "a", "EX", "10")
 	for _, c := range []struct {
 		want string
 		args []string
 	}{
-		{"ERR Mandatory argument FIELDS is missing or not at the right position", []string{"PX", "100", "EX", "5", "FIELDS", "1", "a"}},
-		{"ERR Mandatory argument FIELDS is missing or not at the right position", []string{"FOO", "1", "a"}},
-		{"ERR Mandatory argument FIELDS is missing or not at the right position", []string{"KEEPTTL", "FIELDS", "1", "a"}},
+		{"ERR Only one of EX, PX, EXAT, PXAT or PERSIST arguments can be specified", []string{"PX", "100", "EX", "5", "FIELDS", "1", "a"}},
+		{"ERR unknown argument: FOO", []string{"FOO", "1", "a"}},
+		{"ERR unknown argument: KEEPTTL", []string{"KEEPTTL", "FIELDS", "1", "a"}},
 		{"ERR invalid expire time, must be >= 0", []string{"EX", "-1", "FIELDS", "1", "a"}},
 		{"ERR value is not an integer or out of range", []string{"EX", "abc", "FIELDS", "1", "a"}},
 		{"ERR value is not an integer or out of range", []string{"EX", "FIELDS", "1", "a"}},
 		{"ERR invalid expire time in 'hgetex' command", []string{"EX", "9999999999999", "FIELDS", "1", "a"}},
 		{"ERR invalid expire time in 'hgetex' command", []string{"PXAT", "70368744177664", "FIELDS", "1", "a"}},
-		{"ERR Number of fields must be a positive integer", []string{"FIELDS", "0", "a"}},
-		{"ERR Number of fields must be a positive integer", []string{"FIELDS", "x", "a"}},
-		{"ERR The `numfields` parameter must match the number of arguments", []string{"FIELDS", "2", "a"}},
-		{"ERR The `numfields` parameter must match the number of arguments", []string{"FIELDS", "1", "a", "EX", "10"}},
+		{"ERR invalid number of fields", []string{"FIELDS", "0", "a"}},
+		{"ERR invalid number of fields", []string{"FIELDS", "x", "a"}},
+		{"ERR wrong number of arguments", []string{"FIELDS", "2", "a"}},
 		{"ERR wrong number of arguments for 'hgetex' command", []string{"EX", "10", "FIELDS"}},
 	} {
 		r.want(errReply(c.want), append([]string{"HGETEX", "h"}, c.args...)...)
@@ -240,6 +242,9 @@ func TestHSetExRedis8Semantics(t *testing.T) {
 	r.want(":0\r\n", "EXISTS", "nokey2")
 	r.want(":1\r\n", "HSETEX", "h3", "fnx", "ex", "10", "fields", "1", "lq", "1")
 	r.want(ints(10), "HTTL", "h3", "FIELDS", "1", "lq")
+	// Options after the FIELDS block, as Redis 8.6 takes them.
+	r.want(":1\r\n", "HSETEX", "h3", "FIELDS", "1", "lq", "2", "EX", "20")
+	r.want(ints(20), "HTTL", "h3", "FIELDS", "1", "lq")
 
 	for _, c := range []struct {
 		want string
@@ -256,10 +261,9 @@ func TestHSetExRedis8Semantics(t *testing.T) {
 		{"ERR invalid number of fields", []string{"FIELDS", "0", "q", "1"}},
 		{"ERR invalid number of fields", []string{"FIELDS", "abc", "q", "1"}},
 		{"ERR value is not an integer or out of range", []string{"FNX", "EX", "FIELDS", "1", "a", "1"}},
-		{"ERR wrong number of arguments for 'hsetex' command", []string{"FIELDS", "2", "q", "1"}},
-		{"ERR wrong number of arguments for 'hsetex' command", []string{"FIELDS", "1", "q", "1", "r"}},
-		{"ERR wrong number of arguments for 'hsetex' command", []string{"FIELDS", "1", "q", "1", "EX", "10"}},
-		{"ERR wrong number of arguments for 'hsetex' command", []string{"EX", "10", "FIELDS", "1"}},
+		{"ERR wrong number of arguments", []string{"FIELDS", "2", "q", "1"}},
+		{"ERR unknown argument: r", []string{"FIELDS", "1", "q", "1", "r"}},
+		{"ERR wrong number of arguments", []string{"EX", "10", "FIELDS", "1"}},
 	} {
 		r.want(errReply(c.want), append([]string{"HSETEX", "h"}, c.args...)...)
 	}

@@ -37,7 +37,6 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 			shard.mu.Unlock()
 			if s.DeleteIfExpired(key) {
 				s.DeleteVersion(key)
-				GlobalMetrics.RecordExpiration()
 			}
 			continue
 		}

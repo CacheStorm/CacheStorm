@@ -13,6 +13,18 @@ Redis neither touches the key nor propagates it, so its replicas miss it.
 And an MSET over a key past its expiry announces "expired" before the "set"
 of the keys ahead of it: CacheStorm writes the keys of an MSET in one step.
 
+FUZZ_REDIS810=1 adds the commands of Redis 8.4-8.10 (run it against Redis
+8.10). XINFO STREAM leaves the IDMP fields out for a stream that never used
+IDMP, and its radix-tree-nodes counts the nodes of 7.4's radix tree (8.10's
+inlines the leaves, so it reports one node per entry fewer); the fuzzer does
+not compare that field. SORT reads an empty string or one with a leading
+space as a number, as 7.4 does; Redis 8.4 refuses it.
+
+SET with an EXAT/PXAT already past follows Redis 8.8: it stores nothing,
+deleting a key that was there ("del"). Redis 8.2 stores the key as expired
+("set", "expire", and "expired" later), so FUZZ_NOTIFY against 8.2 differs
+there.
+
 Both servers are flushed first. Replies that are unordered or random by
 definition are normalized; OBJECT ENCODING is not compared.
 """
@@ -375,6 +387,69 @@ LUA = [
     "math.randomseed(#KEYS[1]) return {math.random(100), tostring(math.random())}",
 ]
 
+# Redis 8.4-8.10 additions, sent with FUZZ_REDIS810=1. DIGESTS maps a
+# value to its DIGEST, filled from the Redis server at start.
+DIGESTS = {}
+
+
+def dg():
+    return DIGESTS.get(v(), "0" * 16) if random.random() < 0.8 else random.choice(["x", "00", "abc"])
+
+
+def idx():
+    return random.choice(["0", "1", "2", "5", "100", "-1", "x", "18446744073709551615", "18446744073709551616"])
+
+
+GENS_810 = [
+    lambda: ["DELEX", k()] + random.choice([[], ["IFEQ", v()], ["IFNE", v()], ["IFDEQ", dg()], ["IFDNE", dg()], ["IFEQ"], ["NX"]]),
+    lambda: ["DIGEST", k()],
+    lambda: ["SET", k(), v()] + random.choice([["IFEQ", v()], ["IFNE", v()], ["IFDEQ", dg()], ["IFDNE", dg()], ["IFEQ", v(), "GET"], ["IFNE", v(), "NX"]]) + random.choice([[], ["EX", "100"], ["KEEPTTL"], ["PXAT", "1"]]),
+    lambda: ["MSETEX", random.choice(["1", "2", "0", "3", "x"]), k(), v(), k(), v()] + random.choice([[], ["NX"], ["XX"]]) + random.choice([[], ["EX", "100"], ["PX", "0"], ["KEEPTTL"], ["EXAT", "1"], ["EX", "100", "PX", "500000"]]),
+    lambda: ["LMOVEM", k(), k(), random.choice(["LEFT", "RIGHT"]), random.choice(["LEFT", "RIGHT"])] + random.choice([[], ["COUNT", random.choice(["1", "2", "5", "0", "-1"])], ["EXACTLY", random.choice(["1", "2", "5", "0"])]]) + random.choice([[], ["OBO"], ["BULK"]]),
+    lambda: ["BLMOVEM", k(), k(), "LEFT", "RIGHT", "COUNT", "2", "BULK", "0.01"],
+    lambda: [random.choice(["SUNIONCARD", "SDIFFCARD"]), random.choice(["1", "2", "3", "0"]), k(), k()] + random.choice([[], ["LIMIT", random.choice(["0", "1", "2", "-1"])], ["APPROX"]]),
+    lambda: ["SADD", k(), v(), v(), v()],
+    lambda: ["INCREX", k()] + random.choice([[], ["BYINT", n()], ["BYFLOAT", random.choice(["1.5", "-0.5", "inf", "x", "1e308"])]]) + random.choice([[], ["SATURATE"]]) + random.choice([[], ["LBOUND", n()], ["UBOUND", n()], ["LBOUND", "-5", "UBOUND", "5"]]) + random.choice([[], ["EX", "100"], ["PX", "0"], ["PERSIST"], ["PXAT", "1"]]) + random.choice([[], ["ENX"]]),
+    lambda: ["XNACK", k(), "g", random.choice(["SILENT", "FAIL", "FATAL"]), "IDS", "1", random.choice(["1-1", "2-0", "5-0"])] + random.choice([[], ["RETRYCOUNT", "3"], ["FORCE"]]),
+    lambda: ["XREADGROUP", "GROUP", "g", "c1", "COUNT", "2", "STREAMS", k(), ">"],
+    lambda: ["XADD", k()] + random.choice([["IDMP", "p1", random.choice(["i1", "i2"])], ["IDMPAUTO", "p1"]]) + [random.choice(["9-0", "10-0", "*"]), "f", v()],
+    lambda: ["XCFGSET", k()] + random.choice([["IDMP-DURATION", random.choice(["1", "100", "0"])], ["IDMP-MAXSIZE", random.choice(["1", "10", "0"])], []]),
+    lambda: ["XIDMPRECORD", k(), "p1", "i3", random.choice(["1-1", "2-0"])],
+    lambda: ["ARSET", k(), idx(), v()] + random.choice([[], [v()]]),
+    lambda: ["ARGET", k(), idx()],
+    lambda: ["ARMSET", k(), idx(), v(), idx(), v()],
+    lambda: ["ARMGET", k(), idx(), idx()],
+    lambda: ["ARDEL", k(), idx(), idx()],
+    lambda: ["ARDELRANGE", k(), idx(), idx()],
+    lambda: ["ARGETRANGE", k(), idx(), idx()],
+    lambda: ["ARINSERT", k(), v(), v()],
+    lambda: ["ARRING", k(), random.choice(["1", "3", "0"]), v(), v()],
+    lambda: ["ARLEN", k()],
+    lambda: ["ARCOUNT", k()],
+    lambda: ["ARNEXT", k()],
+    lambda: ["ARSEEK", k(), idx()],
+    lambda: ["ARLASTITEMS", k(), random.choice(["1", "3", "0", "-1"])] + random.choice([[], ["REV"]]),
+    lambda: ["ARSCAN", k(), idx(), idx()] + random.choice([[], ["LIMIT", random.choice(["1", "0"])]]),
+    lambda: ["AROP", k(), idx(), idx(), random.choice(["SUM", "MIN", "MAX", "AND", "OR", "XOR", "USED"])],
+    lambda: ["AROP", k(), "0", "100", "MATCH", v()],
+    lambda: ["ARGREP", k(), "0", "100", random.choice(["EXACT", "MATCH", "GLOB"]), random.choice(["a", "1", "*b*", "A"])] + random.choice([[], ["NOCASE"], ["WITHVALUES"], ["LIMIT", "1"]]),
+    lambda: ["ARINFO", k()],
+    lambda: ["HIMPORT", "PREPARE", random.choice(["fs1", "fs2"]), random.choice(FIELDS), random.choice(FIELDS)],
+    lambda: ["HIMPORT", "SET", k(), random.choice(["fs1", "fs2", "nofs"]), v(), v()],
+    lambda: ["HIMPORT", "DISCARD", random.choice(["fs1", "fs2"])],
+    lambda: ["HGETALL", k()],
+    lambda: [random.choice(["ZUNION", "ZINTER"]), "2", k(), k(), "WEIGHTS", random.choice(["1", "-inf", "2", "0"]), random.choice(["1", "inf", "0.5"]), "AGGREGATE", random.choice(["SUM", "MIN", "MAX", "COUNT"]), "WITHSCORES"],
+    lambda: [random.choice(["ZUNIONSTORE", "ZINTERSTORE"]), k(), "2", k(), k(), "AGGREGATE", "COUNT"],
+]
+
+if os.environ.get("FUZZ_REDIS810"):
+    GENS += GENS_810
+
+IDMP_DEFAULTS = {b"idmp-duration": 100, b"idmp-maxsize": 100, b"pids-tracked": 0, b"iids-tracked": 0, b"iids-added": 0, b"iids-duplicates": 0}
+LEX_RANGE = {"ZRANGEBYLEX", "ZREVRANGEBYLEX", "ZLEXCOUNT", "ZREMRANGEBYLEX"}
+# Redis 8.10 builds a SUNION, SINTER or SDIFF reply in a hash table with a
+# random seed, so its order is not comparable.
+SET_ALGEBRA = {"SINTER", "SUNION", "SDIFF"}
 UNORDERED = {"SMEMBERS", "SINTER", "SUNION", "SDIFF", "HGETALL", "HKEYS", "HVALS", "KEYS"}
 SKIP_RESULT = {"HRANDFIELD", "ZRANDMEMBER", "SRANDMEMBER"}
 UNORDERED_SCAN = {"SCAN", "HSCAN", "SSCAN", "ZSCAN"}
@@ -441,7 +516,7 @@ def norm(cmd, r):
             name = "HGETALL"
         elif "smembers" in cmd[1]:
             name = "SMEMBERS"
-    if name in UNORDERED and isinstance(r, list) and not (KEEP_ORDER and name != "KEYS"):
+    if name in UNORDERED and isinstance(r, list) and not (KEEP_ORDER and name != "KEYS" and not (os.environ.get("FUZZ_REDIS810") and name in SET_ALGEBRA)):
         if name == "HGETALL":
             pairs = sorted(zip(r[0::2], r[1::2]))
             return pairs
@@ -451,7 +526,7 @@ def norm(cmd, r):
         return sorted(r)
     if name == "SINTERCARD":
         return r
-    if name in UNORDERED_SCAN and isinstance(r, list) and len(r) == 2 and isinstance(r[1], list) and not KEEP_ORDER:
+    if name in UNORDERED_SCAN and isinstance(r, list) and len(r) == 2 and isinstance(r[1], list) and (not KEEP_ORDER or name == "SCAN"):
         if name in ("HSCAN", "ZSCAN") and "NOVALUES" not in cmd and "NOSCORES" not in cmd:
             return [r[0], sorted(zip(r[1][0::2], r[1][1::2]))]
         return [r[0], sorted(r[1])]
@@ -460,6 +535,13 @@ def norm(cmd, r):
     if name == "XINFO" and isinstance(r, list):
         r = [[x for kv in m[1] for x in kv] if isinstance(m, tuple) and m[0] == "map" else m for m in r]
     if name == "XINFO" and cmd[1] == "STREAM" and isinstance(r, list):
+        # Redis 8.6+ lists the IDMP fields of every stream; CacheStorm only
+        # of a stream that uses IDMP, so clients written for 7.4 still parse
+        # the reply. Fields at their defaults are dropped from both.
+        pairs = list(zip(r[0::2], r[1::2]))
+        idmp = dict(p for p in pairs if p[0] in IDMP_DEFAULTS)
+        if idmp == IDMP_DEFAULTS:
+            r = [x for p in pairs if p[0] not in IDMP_DEFAULTS for x in p]
         # Auto IDs and timestamps differ; compare the field names and counts.
         return [x if not isinstance(x, (bytes, list)) else ("v" if isinstance(x, bytes) and x[:1].isdigit() else x) for x in r[0::2]] + [r[1::2][:1]]
     if name == "XINFO" and cmd[1] in ("CONSUMERS",) and isinstance(r, list):
@@ -495,6 +577,7 @@ def contents(conn, key):
         "zset": lambda: conn.cmd("ZRANGE", key, "0", "-1", "WITHSCORES"),
         "hash": lambda: sorted(zip(*[iter(conn.cmd("HGETALL", key))] * 2)),
         "stream": lambda: conn.cmd("XRANGE", key, "-", "+"),
+        "array": lambda: conn.cmd("ARSCAN", key, "0", "18446744073709551614"),
     }.get(t, lambda: t)()
 
 
@@ -519,6 +602,11 @@ def main():
         b.cmd("HELLO", "3")
     a.cmd("FLUSHALL")
     b.cmd("FLUSHALL")
+    if os.environ.get("FUZZ_REDIS810"):
+        for val in VALS:
+            b.cmd("SET", "__digest", val)
+            DIGESTS[val] = b.cmd("DIGEST", "__digest").decode()
+        b.cmd("DEL", "__digest")
     if os.environ.get("FUZZ_NOTIFY"):
         # The active expiry cycles of the two servers run at different
         # moments, so an "expired" event would race the drain.
@@ -546,6 +634,8 @@ def main():
         if i == stop:
             # Leave both servers in the state the step would run against.
             print("stopped before step", i, ":", " ".join(c))
+            if in_multi:
+                print("  inside MULTI, queued:", [" ".join(q) for q in queued])
             return 0
         ra, rb = a.cmd(*c), b.cmd(*c)
         history.append(c)
@@ -582,9 +672,25 @@ def main():
                 na, nb = ("state", ta), ("state", tb)
         if c[0] == "XADD" and isinstance(ra, bytes) and "*" in c[-3]:
             auto_stream = True
+        if c[0] == "EXEC" and any(q[0] == "XADD" and "*" in q for q in queued):
+            auto_stream = True
         if na != nb and has_debug(c, queued) and (auto_stream or any(a.cmd("TYPE", x) == ("+", "stream") for x in KEYS)):
             # Stream IDs XADD * took from each server's clock differ, so
             # their digests do.
+            na = nb
+        if na != nb and os.environ.get("FUZZ_REDIS810") and c[0] in ("SORT", "SORT_RO") and isinstance(ra, list) and rb == ("-", "ERR One or more scores can't be converted into double"):
+            # Redis 8.4 parses SORT scores with string2d, which refuses an
+            # empty string and leading spaces that 7.4 (and CacheStorm) read
+            # as numbers.
+            na = nb
+        if na != nb and KEEP_ORDER and c[0] in ("HSCAN", "SSCAN", "ZSCAN", "HGETALL", "HKEYS", "HVALS", "SMEMBERS") and b.cmd("OBJECT", "ENCODING", c[1]) not in (b"listpack", b"listpackex", b"intset"):
+            # A hash table's order is its own.
+            fa, fb = (ra[1], rb[1]) if c[0].endswith("SCAN") and isinstance(ra, list) and len(ra) == 2 else (ra, rb)
+            if isinstance(fa, list) and isinstance(fb, list) and sorted(map(repr, fa)) == sorted(map(repr, fb)):
+                na = nb
+        if na != nb and c[0] in LEX_RANGE and b.cmd("OBJECT", "ENCODING", c[1]) == b"skiplist" and len(set(b.cmd("ZRANGE", c[1], "0", "-1", "WITHSCORES")[1::2])) > 1:
+            # A lex range over members whose scores differ is undefined; on
+            # a skiplist Redis' answer depends on its random node levels.
             na = nb
         if na != nb:
             print("seed", seed, "step", i, "DIVERGE:", " ".join(c))

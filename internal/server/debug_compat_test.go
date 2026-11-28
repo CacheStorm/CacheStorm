@@ -120,6 +120,18 @@ func TestDebugDigestMatchesRedis(t *testing.T) {
 	}, " ")+"]"; got != w {
 		t.Fatalf("module DIGEST-VALUE\n got %s\nwant %s", got, w)
 	}
+	// Redis 8.8's array type: every index below the length, "(null)" for
+	// the empty ones. The values are Redis 8.10.3's.
+	c.str("FLUSHALL")
+	c.str("ARMSET", "ar", "0", "x", "3", "5", "2", "1.5", "7", "-12", "9", "abcdefghijklmnopqrstuvwxyz0123456789")
+	c.str("ARSET", "ar2", "100000", "v")
+	if got, w := c.str("DEBUG", "DIGEST-VALUE", "ar", "ar2"), "[1cecdd3b260f18b8b7067f18f5d1184aa3ca9665 d3f09ff119c1bcfac53c3dff19668678f2ae34aa]"; got != w {
+		t.Fatalf("array DIGEST-VALUE\n got %s\nwant %s", got, w)
+	}
+	c.str("PEXPIRE", "ar", "100000")
+	if got, w := c.str("DEBUG", "DIGEST"), "9d0f3f282aeb8494fb3305bc864bcb14c0df017e"; got != w {
+		t.Fatalf("array dataset digest = %s, want %s", got, w)
+	}
 	c.str("FLUSHALL")
 	if got := c.str("DEBUG", "DIGEST"); got != strings.Repeat("0", 40) {
 		t.Fatalf("empty dataset digest = %s", got)
@@ -235,11 +247,11 @@ func TestDebugSetActiveExpire(t *testing.T) {
 	eventually(t, 5*time.Second, "active expiry to remove c", func() bool { return c.str("DBSIZE") == "0" })
 }
 
-// SET with an expiry already past stores the key as expired, as Redis'
-// setGenericCommand does: it announces "set" and "expire", counts in
-// DBSIZE until a read or the active cycle removes it, which announces
-// "expired" and propagates the DEL; a replica and an AOF restart agree.
-func TestSetWithPastExpiryStoresAnExpiredKey(t *testing.T) {
+// SET with an expiry already past stores nothing, as Redis 8.8's
+// setGenericCommand: a key that was there is deleted, announced as "del"
+// and propagated as DEL; a missing key stays missing without an event. Both
+// count in expired_keys. A replica and an AOF restart agree.
+func TestSetWithPastExpiryStoresNothing(t *testing.T) {
 	dir := t.TempDir()
 	cfg := replTestConfig(t, func(c *config.Config) {
 		c.Persistence.Enabled = true
@@ -252,48 +264,66 @@ func TestSetWithPastExpiryStoresAnExpiredKey(t *testing.T) {
 	rc := replicate(t, replica, master)
 	c := dialRepl(t, master)
 	c.str("CONFIG", "SET", "notify-keyspace-events", "KEA")
-	c.str("DEBUG", "SET-ACTIVE-EXPIRE", "0")
 	sub := dialRepl(t, master)
 	sub.do("PSUBSCRIBE", "__keyevent@*")
+	expiredKeys := func() int {
+		for _, line := range strings.Split(c.str("INFO", "stats"), "\r\n") {
+			if v, ok := strings.CutPrefix(line, "expired_keys:"); ok {
+				n, _ := strconv.Atoi(v)
+				return n
+			}
+		}
+		t.Fatal("no expired_keys in INFO stats")
+		return 0
+	}
 
 	for _, opts := range [][]string{{"PXAT", "1"}, {"EXAT", "1"}, {"PXAT", "1", "GET"}} {
 		c.str("SET", "old", "v")
 		drainEvents(t, sub)
+		before := expiredKeys()
 		if got := c.str(append([]string{"SET", "old", "new"}, opts...)...); got != "OK" && got != "v" {
 			t.Fatalf("SET %v = %s", opts, got)
 		}
-		sameEvents(t, drainEvents(t, sub), "set old", "expire old")
-		if got := c.str("DBSIZE"); got != "1" {
-			t.Fatalf("DBSIZE after SET %v = %s, want the expired key counted", opts, got)
+		sameEvents(t, drainEvents(t, sub), "del old")
+		if got := c.str("DBSIZE"); got != "0" {
+			t.Fatalf("DBSIZE after SET %v = %s", opts, got)
 		}
-		if got := c.str("EXISTS", "old"); got != "0" {
-			t.Fatalf("EXISTS = %s", got)
+		if got := expiredKeys() - before; got != 1 {
+			t.Fatalf("expired_keys grew by %d after SET %v", got, opts)
 		}
-		sameEvents(t, drainEvents(t, sub), "expired old")
 	}
-	// NX and XX see the expired key as missing.
-	c.str("SET", "k", "a", "PXAT", "1")
-	if got := c.str("SET", "k", "b", "NX"); got != "OK" {
-		t.Fatalf("SET NX over an expired key = %s", got)
+	before := expiredKeys()
+	if got := c.str("SET", "missing", "v", "PXAT", "1"); got != "OK" {
+		t.Fatalf("SET missing PXAT 1 = %s", got)
 	}
-	c.str("SET", "x", "a", "PXAT", "1")
-	if got := c.str("SET", "x", "b", "XX"); got != "<null>" {
-		t.Fatalf("SET XX over an expired key = %s", got)
+	sameEvents(t, drainEvents(t, sub))
+	if got := expiredKeys() - before; got != 1 {
+		t.Fatalf("expired_keys grew by %d after SET of a missing key", got)
 	}
-	c.str("SET", "gone", "v", "PXAT", "1")
+	// NX and XX are judged before the expiry.
+	c.str("SET", "k", "a")
+	if got := c.str("SET", "k", "b", "NX", "PXAT", "1"); got != "<null>" {
+		t.Fatalf("SET NX PXAT 1 over a key = %s", got)
+	}
+	if got := c.str("SET", "x", "b", "XX", "PXAT", "1"); got != "<null>" {
+		t.Fatalf("SET XX PXAT 1 of a missing key = %s", got)
+	}
+	c.str("SET", "gone", "v")
+	waitSynced(t, replica, master)
+	c.str("SET", "gone", "w", "PXAT", "1")
 	c.str("SET", "kept", "v")
 	waitSynced(t, replica, master)
 	if got := rc.str("EXISTS", "gone"); got != "0" {
 		t.Fatalf("replica EXISTS gone = %s", got)
 	}
-	if got := rc.str("GET", "k"); got != "b" {
+	if got := rc.str("GET", "k"); got != "a" {
 		t.Fatalf("replica k = %s", got)
 	}
 
 	stopReplServer(master)
 	restarted := startReplServerCfg(t, cfg)
 	rc2 := dialRepl(t, restarted)
-	for key, want := range map[string]string{"gone": "<null>", "old": "<null>", "x": "<null>", "k": "b", "kept": "v"} {
+	for key, want := range map[string]string{"gone": "<null>", "old": "<null>", "missing": "<null>", "k": "a", "kept": "v"} {
 		if got := rc2.str("GET", key); got != want {
 			t.Fatalf("after AOF restart %s = %s, want %s", key, got, want)
 		}
@@ -302,7 +332,8 @@ func TestSetWithPastExpiryStoresAnExpiredKey(t *testing.T) {
 
 // A write to a watched key looks at what it stored without expiring it: an
 // "expired" event belongs to the read that expires the key, as in Redis,
-// not to the bookkeeping WATCH does around the write.
+// not to the bookkeeping WATCH does around the write. MSETEX still stores a
+// key whose expiry has passed, as Redis 8.10 does.
 func TestWatchedWritesDoNotExpireKeys(t *testing.T) {
 	s := startReplServer(t, nil)
 	c, w, sub := dialRepl(t, s), dialRepl(t, s), dialRepl(t, s)
@@ -310,12 +341,30 @@ func TestWatchedWritesDoNotExpireKeys(t *testing.T) {
 	c.str("DEBUG", "SET-ACTIVE-EXPIRE", "0")
 	sub.do("PSUBSCRIBE", "__keyevent@*")
 	w.str("WATCH", "k")
-	c.str("SET", "k", "v", "PXAT", "1")
-	sameEvents(t, drainEvents(t, sub), "set k", "expire k")
+	c.str("MSETEX", "1", "k", "v", "PXAT", "1")
+	sameEvents(t, drainEvents(t, sub), "expire k", "set k")
 	w.str("MULTI")
 	w.str("PING")
 	if got := w.str("EXEC"); got != "<nullarray>" {
 		t.Fatalf("EXEC after a write to the watched key = %s", got)
+	}
+
+	// A SET in the past of a missing key writes nothing, so a WATCH of it
+	// holds; of an existing key it deletes, which aborts the transaction.
+	w.str("WATCH", "none")
+	c.str("SET", "none", "v", "PXAT", "1")
+	w.str("MULTI")
+	w.str("PING")
+	if got := w.str("EXEC"); got != "[PONG]" {
+		t.Fatalf("EXEC after a past-expiry SET of a missing watched key = %s", got)
+	}
+	c.str("SET", "there", "v")
+	w.str("WATCH", "there")
+	c.str("SET", "there", "w", "PXAT", "1")
+	w.str("MULTI")
+	w.str("PING")
+	if got := w.str("EXEC"); got != "<nullarray>" {
+		t.Fatalf("EXEC after a past-expiry SET deleted the watched key = %s", got)
 	}
 }
 
