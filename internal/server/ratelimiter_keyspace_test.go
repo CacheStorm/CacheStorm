@@ -60,8 +60,11 @@ func TestRateLimitersAreKeys(t *testing.T) {
 
 	// WAIT takes the slot the oldest request frees.
 	c.do("RATELIMITER.CREATE", "slow", "1", "150")
-	c.do("RATELIMITER.TRY", "slow")
+	// Timed from before the TRY: a slow machine that pauses between TRY
+	// and WAIT finds the slot freed already, and WAIT rightly returns at
+	// once.
 	start := time.Now()
+	c.do("RATELIMITER.TRY", "slow")
 	if got := c.do("RATELIMITER.WAIT", "slow", "2000"); got.Type != ':' {
 		t.Fatalf("WAIT: %+v", got)
 	}
