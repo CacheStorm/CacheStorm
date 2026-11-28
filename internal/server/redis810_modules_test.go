@@ -116,3 +116,37 @@ func TestTSQUERYLABELS(t *testing.T) {
 	expect("ERR:ERR wrong number of arguments for 'VRANGE' command", "VRANGE", "k")
 	expect("ERR:EXECABORT Transaction discarded because of previous errors.", "EXEC")
 }
+
+// RedisTimeSeries 8.10's TS.NRANGE/TS.NREVRANGE: several series merged by
+// timestamp, one value per key (and aggregator), NaN where a key has no
+// sample. The replies are Redis 8.10.3's.
+func TestTSNRANGE(t *testing.T) {
+	c := dialRepl(t, startReplServer(t, nil))
+	for _, cmd := range [][]string{
+		{"TS.ADD", "a", "1", "1"}, {"TS.ADD", "a", "12", "nan"}, {"TS.ADD", "a", "20", "3"},
+		{"TS.ADD", "b", "1", "5"}, {"TS.ADD", "b", "15", "6"}, {"SET", "s", "x"},
+	} {
+		c.do(cmd...)
+	}
+	steps := [][]string{
+		{"[[1 [1 5]] [12 [NaN NaN]] [15 [NaN 6]] [20 [3 NaN]]]", "TS.NRANGE", "2", "a", "b", "-", "+"},
+		{"[[20 [3 NaN]] [15 [NaN 6]]]", "TS.NREVRANGE", "2", "a", "b", "-", "+", "COUNT", "2"},
+		{"[[0 [1 5 1]] [10 [NaN 6 1]] [20 [3 NaN NaN]]]", "TS.NRANGE", "2", "a", "b", "0", "30", "AGGREGATION", "avg", "sum,count", "10"},
+		{"[[0 [1 1]] [20 [3 3]]]", "TS.NRANGE", "1", "a", "0", "30", "AGGREGATION", "avg,max", "10"},
+		{"[[1 [1 5]] [20 [3 NaN]]]", "TS.NRANGE", "2", "a", "b", "-", "+", "FILTER_BY_VALUE", "0", "5"},
+		{"ERR:ERR TSDB: the number of AGGREGATION arguments must be equal to numkeys", "TS.NRANGE", "2", "a", "b", "0", "30", "AGGREGATION", "avg", "10"},
+		{"ERR:ERR TSDB: the number of AGGREGATION arguments must be equal to numkeys", "TS.NRANGE", "2", "a", "b", "0", "30", "AGGREGATION", "avg", "sum", "max", "10"},
+		{"ERR:ERR TSDB: Unknown aggregation type", "TS.NRANGE", "2", "a", "b", "0", "30", "AGGREGATION", "avg", "foo", "10"},
+		{"ERR:ERR TSDB: Couldn't parse AGGREGATION", "TS.NRANGE", "1", "a", "0", "30", "AGGREGATION", "avg"},
+		{"ERR:ERR TSDB: numkeys must be a positive integer", "TS.NRANGE", "0", "a", "-", "+"},
+		{"ERR:ERR wrong number of arguments for 'ts.nrange' command", "TS.NRANGE", "5", "a", "-", "+"},
+		{"ERR:ERR TSDB: the key does not exist", "TS.NRANGE", "2", "a", "nokey", "-", "+"},
+		{"ERR:ERR WRONGTYPE Operation against a key holding the wrong kind of value", "TS.NRANGE", "2", "a", "s", "-", "+"},
+		{"[a b]", "COMMAND", "GETKEYS", "TS.NRANGE", "2", "a", "b", "-", "+"},
+	}
+	for _, s := range steps {
+		if got := c.str(s[1:]...); got != s[0] {
+			t.Fatalf("%v = %q, want %q", s[1:], got, s[0])
+		}
+	}
+}

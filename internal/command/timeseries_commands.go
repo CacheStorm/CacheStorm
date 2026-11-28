@@ -50,6 +50,9 @@ var (
 	errTSAggTooMany       = errors.New("ERR TSDB: Too many aggregation types")
 	errTSGroupByMulti     = errors.New("ERR TSDB: GROUPBY is not allowed when multiple aggregators are specified")
 	errTSRuleOneAgg       = errors.New("ERR TSDB: CREATERULE requires exactly one aggregation type")
+	errTSNumKeys          = errors.New("ERR TSDB: numkeys must be a positive integer")
+	errTSParseAggregation = errors.New("ERR TSDB: Couldn't parse AGGREGATION")
+	errTSNAggCount        = errors.New("ERR TSDB: the number of AGGREGATION arguments must be equal to numkeys")
 	errTSBucket           = errors.New("ERR TSDB: bucketDuration must be greater than zero")
 	errTSBucketTimestamp  = errors.New("ERR TSDB: unknown BUCKETTIMESTAMP parameter")
 	errTSAlignStart       = errors.New("ERR TSDB: start alignment can only be used with explicit start timestamp")
@@ -74,7 +77,8 @@ func RegisterTSCommands(router *Router) {
 		"TS.INCRBY": cmdTSINCRBY, "TS.DECRBY": cmdTSDECRBY, "TS.DEL": cmdTSDEL,
 		"TS.GET": cmdTSGET, "TS.MGET": cmdTSMGET, "TS.RANGE": cmdTSRANGE, "TS.REVRANGE": cmdTSREVRANGE,
 		"TS.MRANGE": cmdTSMRANGE, "TS.MREVRANGE": cmdTSMREVRANGE, "TS.INFO": cmdTSINFO,
-		"TS.QUERYINDEX": cmdTSQUERYINDEX, "TS.QUERYLABELS": cmdTSQUERYLABELS, "TS.CREATERULE": cmdTSCREATERULE, "TS.DELETERULE": cmdTSDELETERULE,
+		"TS.QUERYINDEX": cmdTSQUERYINDEX, "TS.QUERYLABELS": cmdTSQUERYLABELS,
+		"TS.NRANGE": cmdTSNRANGE, "TS.NREVRANGE": cmdTSNREVRANGE, "TS.CREATERULE": cmdTSCREATERULE, "TS.DELETERULE": cmdTSDELETERULE,
 	} {
 		router.Register(&CommandDef{Name: name, Handler: handler})
 	}
@@ -1031,15 +1035,20 @@ func parseTSRange(ctx *Context, at int, multi bool) (*tsRangeQuery, error) {
 			alignText = ctx.ArgString(i + 1)
 			i++
 		case "AGGREGATION":
+			// RedisTimeSeries reads the type and an integer duration
+			// first, then checks the type, then the duration.
 			if i+2 >= n {
-				return nil, arityError(ctx.Command)
+				return nil, errTSParseAggregation
+			}
+			b, err := strconv.ParseInt(ctx.ArgString(i+2), 10, 64)
+			if err != nil {
+				return nil, errTSParseAggregation
 			}
 			aggs, err := parseTSAggSpec(ctx.ArgString(i + 1))
 			if err != nil {
 				return nil, err
 			}
-			b, err := strconv.ParseInt(ctx.ArgString(i+2), 10, 64)
-			if err != nil || b <= 0 {
+			if b <= 0 {
 				return nil, errTSBucket
 			}
 			q.agg, q.aggs, q.bucket = aggs[0], aggs, b
@@ -1752,6 +1761,143 @@ func tsMRange(ctx *Context, rev bool) error {
 			tsSamplesReply(true, reduced)})
 	}
 	return tsMultiReply(ctx, names, entries)
+}
+
+func cmdTSNRANGE(ctx *Context) error    { return tsNRange(ctx, false) }
+func cmdTSNREVRANGE(ctx *Context) error { return tsNRange(ctx, true) }
+
+// tsNRange is RedisTimeSeries 8.10's TS.NRANGE / TS.NREVRANGE numkeys key
+// ... from to [options]: each key queried as TS.RANGE queries it, the
+// results merged into one row per timestamp with a value for each key (and
+// each of its aggregators), NaN where a key has no sample there. With
+// several keys, AGGREGATION takes one aggregator spec per key before the
+// shared bucket duration.
+func tsNRange(ctx *Context, rev bool) error {
+	n := ctx.ArgCount()
+	if n < 4 {
+		return ctx.WriteError(arityError(ctx.Command))
+	}
+	numKeys, err := redisAtoi64(ctx.ArgString(0))
+	if err != nil || numKeys <= 0 {
+		return ctx.WriteError(errTSNumKeys)
+	}
+	if numKeys > int64(n-3) {
+		return ctx.WriteError(arityError(ctx.Command))
+	}
+	nk := int(numKeys)
+	keys := make([]string, nk)
+	for i := range keys {
+		keys[i] = ctx.ArgString(1 + i)
+	}
+	rangeAt := 1 + nk
+	perKey := make([][]string, nk)
+	args := ctx.Args
+	aggAt := -1
+	for i := rangeAt; i < n; i++ {
+		if strings.EqualFold(ctx.ArgString(i), "AGGREGATION") {
+			aggAt = i
+			break
+		}
+	}
+	if nk > 1 && aggAt >= 0 {
+		first := aggAt + 1
+		for k := 0; k < nk; k++ {
+			if first+k >= n {
+				return ctx.WriteError(errTSNAggCount)
+			}
+			spec := ctx.ArgString(first + k)
+			if _, err := redisAtoi64(spec); err == nil {
+				return ctx.WriteError(errTSNAggCount)
+			}
+			if spec == "" {
+				return ctx.WriteError(errTSAggregation)
+			}
+			aggs, err := parseTSAggSpec(spec)
+			if err != nil {
+				return ctx.WriteError(err)
+			}
+			perKey[k] = aggs
+		}
+		if first+nk < n {
+			if _, ok := store.ParseTSAggregation(ctx.ArgString(first + nk)); ok {
+				return ctx.WriteError(errTSNAggCount)
+			}
+		}
+		// The range options as one key's: the first key's spec stands
+		// for all of them.
+		args = append(args[:first+1:first+1], args[first+nk:]...)
+	}
+	sub := *ctx
+	sub.Args = args
+	q, err := parseTSRange(&sub, rangeAt, false)
+	if err != nil {
+		return ctx.WriteError(err)
+	}
+	series := make([]*store.TimeSeriesValue, nk)
+	for i, k := range keys {
+		ts, err := getTimeSeries(ctx, k, errTSWrongType)
+		if err != nil {
+			return ctx.WriteError(err)
+		}
+		if ts == nil {
+			return ctx.WriteError(errTSKeyMissing)
+		}
+		series[i] = ts
+	}
+	width := 0
+	results := make([][]tsRow, nk)
+	widths := make([]int, nk)
+	for i, k := range keys {
+		kq := *q
+		if nk > 1 && aggAt >= 0 {
+			kq.aggs, kq.agg = perKey[i], perKey[i][0]
+		}
+		kq.count = 0
+		if len(kq.aggs) > 0 {
+			results[i] = kq.runRows(ctx, k, series[i], rev)
+			widths[i] = len(kq.aggs)
+		} else {
+			for _, s := range kq.run(ctx, k, series[i], rev) {
+				results[i] = append(results[i], tsRow{Timestamp: s.Timestamp, Values: []float64{s.Value}})
+			}
+			widths[i] = 1
+		}
+		width += widths[i]
+	}
+	resp3 := ctx.Writer.IsRESP3()
+	pos := make([]int, nk)
+	var rows []*resp.Value
+	for q.count <= 0 || len(rows) < q.count {
+		found := false
+		var target int64
+		for i := range keys {
+			if pos[i] >= len(results[i]) {
+				continue
+			}
+			at := results[i][pos[i]].Timestamp
+			if !found || (rev && at > target) || (!rev && at < target) {
+				target, found = at, true
+			}
+		}
+		if !found {
+			break
+		}
+		values := make([]*resp.Value, 0, width)
+		for i := range keys {
+			if pos[i] < len(results[i]) && results[i][pos[i]].Timestamp == target {
+				for _, v := range results[i][pos[i]].Values {
+					values = append(values, tsDouble(resp3, v))
+				}
+				pos[i]++
+				continue
+			}
+			for range widths[i] {
+				values = append(values, tsDouble(resp3, math.NaN()))
+			}
+		}
+		rows = append(rows, resp.ArrayValue([]*resp.Value{resp.IntegerValue(target), resp.ArrayValue(values)}))
+	}
+	return ctx.WriteValue(resp.ArrayValue(rows))
 }
 
 // tsReduce is a GROUPBY reducer over the series' values at one timestamp:

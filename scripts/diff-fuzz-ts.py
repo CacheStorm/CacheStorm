@@ -97,6 +97,24 @@ def range_cmd():
     return cmd + [lo, hi] + tail
 
 
+def nrange_cmd():
+    keys = [k() for _ in range(random.randint(1, 3))]
+    cmd = [random.choice(["TS.NRANGE"] if FORWARD else ["TS.NRANGE", "TS.NREVRANGE"]), str(len(keys))] + keys
+    lo = random.choice(["-", "0", str(random.randint(0, 200))])
+    hi = random.choice(["+", "400", str(random.randint(100, 400))])
+    tail = []
+    if random.random() < 0.6:
+        specs = [aggs() for _ in keys] if len(keys) > 1 else [aggs()]
+        if random.random() < 0.05:
+            specs = specs[:-1]
+        tail = ["AGGREGATION"] + specs + [bucket()]
+    if random.random() < 0.2:
+        tail = ["COUNT", random.choice(["1", "3"])] + tail
+    if random.random() < 0.15:
+        tail = ["FILTER_BY_VALUE", "-10", "100"] + tail
+    return cmd + [lo, hi] + tail
+
+
 GENS = [
     lambda: ["TS.ADD", k(), ts(), val()] + random.choice([[], [], ["ON_DUPLICATE", random.choice(POLICIES)]]),
     lambda: ["TS.ADD", k(), ts(), val()],
@@ -111,6 +129,7 @@ GENS = [
     lambda: ["TS.CREATERULE", k(), k(), "AGGREGATION", aggs(), bucket()] + random.choice([[], ["0"], ["3"]]),
     lambda: ["TS.DELETERULE", k(), k()],
     range_cmd, range_cmd, range_cmd,
+    *([] if os.environ.get("FUZZ_TS82") else [nrange_cmd, nrange_cmd]),
     lambda: ["TS.GET", k()] + random.choice([[], ["LATEST"]]),
     lambda: [random.choice(["TS.MRANGE"] if FORWARD else ["TS.MRANGE", "TS.MREVRANGE"]), "0", "400"] + random.choice([[], ["AGGREGATION", aggs(), bucket()]]) + ["FILTER", "g=(a,b)"] + random.choice([[], ["GROUPBY", "g", "REDUCE", random.choice(["sum", "max", "count", "avg"])]]),
     lambda: ["DEL", k()],

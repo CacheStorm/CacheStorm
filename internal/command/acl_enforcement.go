@@ -211,7 +211,7 @@ func aclNamedKeys(cmd string, args [][]byte) ([]string, bool) {
 		}
 		keys = append(keys, storeKeyAfter(args)...)
 		return append(keys, sortLookupKeys(args)...), true
-	case "SINTERCARD":
+	case "SINTERCARD", "TS.NRANGE", "TS.NREVRANGE":
 		return keysAfterNumkeys(args, 0), true
 	case "CMS.MERGE", "TDIGEST.MERGE":
 		// CMS.MERGE destination numkeys source [source ...] [WEIGHTS ...]

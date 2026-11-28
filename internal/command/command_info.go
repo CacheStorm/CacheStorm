@@ -364,8 +364,12 @@ func cmdCommandGetKeys(ctx *Context, withFlags bool) error {
 		if def.Arity != 0 && !arityFits(def.Arity, len(argv)) {
 			return ctx.WriteError(errors.New("ERR Invalid number of arguments specified for command"))
 		}
+		flags := []string{"RW", "access", "update"}
+		if m := moduleCommand(argv[0]); m != nil {
+			flags = moduleKeyFlags(m)
+		}
 		for _, k := range CommandKeys(argv[0], ctx.Args[2:]) {
-			keys = append(keys, commandKeyRef{name: k, flags: []string{"RW", "access", "update"}})
+			keys = append(keys, commandKeyRef{name: k, flags: flags})
 		}
 		if len(keys) == 0 {
 			return ctx.WriteError(errors.New("ERR The command has no key arguments"))
@@ -639,4 +643,27 @@ func cmdACLCat(ctx *Context) error {
 		}
 	}
 	return ctx.WriteArray(out)
+}
+
+// moduleKeyFlags is the flags COMMAND GETKEYSANDFLAGS gives a module
+// command's keys: its key spec's, or for a command registered with first,
+// last and step keys, RW when it writes and RO when not, as Redis derives
+// them.
+func moduleKeyFlags(m *moduleCommandMeta) []string {
+	info := m.info.Array
+	if len(info) > 8 && len(info[8].Array) > 0 {
+		if f := pairsField(info[8].Array[0], "flags"); f != nil {
+			out := make([]string, 0, len(f.Array))
+			for _, v := range f.Array {
+				out = append(out, v.Str)
+			}
+			return out
+		}
+	}
+	for _, f := range info[2].Array {
+		if f.Str == "write" {
+			return []string{"RW"}
+		}
+	}
+	return []string{"RO"}
 }
