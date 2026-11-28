@@ -25,7 +25,7 @@ func RegisterSearchCommands(router *Router) {
 		"FT.CREATE": cmdFTCREATE, "FT.DROPINDEX": cmdFTDROPINDEX, "FT.INFO": cmdFTINFO,
 		"FT.SEARCH": cmdFTSEARCH, "FT.AGGREGATE": cmdFTAGGREGATE, "FT._LIST": cmdFTLIST,
 		"FT.TAGVALS": cmdFTTAGVALS, "FT.ALIASADD": cmdFTALIASADD, "FT.ALIASDEL": cmdFTALIASDEL,
-		"FT.ALIASUPDATE": cmdFTALIASUPDATE, "FT.EXPLAIN": cmdFTEXPLAIN,
+		"FT.ALIASUPDATE": cmdFTALIASUPDATE, "FT.ALIASLIST": cmdFTALIASLIST, "FT.EXPLAIN": cmdFTEXPLAIN,
 		"FT.ADD": cmdFTADD, "FT.DEL": cmdFTDEL, "FT.GET": cmdFTGET, "FT.ALTER": cmdFTALTER,
 		"FT.CURSOR": cmdFTCURSOR, "FT.SYNUPDATE": cmdFTSYNUPDATE, "FT.SYNDUMP": cmdFTSYNDUMP,
 		"FT.SYNADD": cmdFTSYNADD, "FT.DICTADD": cmdFTDICTADD, "FT.DICTDEL": cmdFTDICTDEL,
@@ -2005,6 +2005,24 @@ func cmdFTALIASUPDATE(ctx *Context) error {
 		return ctx.WriteError(err)
 	}
 	return ctx.WriteOK()
+}
+
+// cmdFTALIASLIST is RediSearch 8.10's FT.ALIASLIST index: the index's
+// aliases in RediSearch's order (an alias given in place of the index is not
+// resolved, as in RediSearch); a set in RESP3.
+func cmdFTALIASLIST(ctx *Context) error {
+	if ctx.ArgCount() != 1 {
+		return ctx.WriteError(moduleArityError(ctx))
+	}
+	aliases, ok := searchIndexesFor(ctx).Aliases(ctx.ArgString(0))
+	if !ok {
+		return ctx.WriteError(search.ErrUnknownIndex)
+	}
+	out := make([]*resp.Value, len(aliases))
+	for i, a := range aliases {
+		out[i] = resp.BulkString(a)
+	}
+	return ctx.WriteValue(resp.SetValue(out))
 }
 
 func cmdFTALIASDEL(ctx *Context) error {

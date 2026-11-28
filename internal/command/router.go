@@ -101,8 +101,15 @@ type commandSpec struct {
 
 // arityError is the Redis reply for a call with the wrong number of
 // arguments.
+// arityError is Redis' addReplyErrorArity: a module command is named as
+// its module registered it (VCARD, FT.SEARCH, json.set), a core one in
+// lower case.
 func arityError(cmd string) error {
-	return errors.New("ERR wrong number of arguments for '" + strings.ToLower(cmd) + "' command")
+	name := strings.ToLower(cmd)
+	if m := moduleCommand(cmd); m != nil {
+		name = m.name
+	}
+	return errors.New("ERR wrong number of arguments for '" + name + "' command")
 }
 
 // extensionSubcommands are subcommands CacheStorm adds to a Redis container
@@ -185,15 +192,40 @@ func FullName(cmd string, args [][]byte) string {
 // counts the command name; a negative arity is a minimum. Commands Redis does
 // not have are not checked here.
 func checkArity(cmd string, args int) bool {
-	spec, ok := redisCommandSpecs[cmd]
-	if !ok {
+	arity := 0
+	if spec, ok := redisCommandSpecs[cmd]; ok {
+		arity = spec.Arity
+	} else if a, ok := moduleArities()[cmd]; ok {
+		// Redis checks a module command against the arity its module
+		// registered, before running or queuing it.
+		arity = a
+	} else {
 		return true
 	}
 	n := args + 1
-	if spec.Arity >= 0 {
-		return n == spec.Arity
+	if arity >= 0 {
+		return n == arity
 	}
-	return n >= -spec.Arity
+	return n >= -arity
+}
+
+var (
+	moduleArityOnce sync.Once
+	moduleArityMap  map[string]int
+)
+
+// moduleArities maps the upper-case names of the module commands to the
+// arity their COMMAND INFO gives.
+func moduleArities() map[string]int {
+	moduleArityOnce.Do(func() {
+		moduleArityMap = make(map[string]int, len(redisModuleCommands))
+		for key := range redisModuleCommands {
+			if m := moduleCommand(key); m != nil && len(m.info.Array) > 1 {
+				moduleArityMap[strings.ToUpper(key)] = int(m.info.Array[1].Int)
+			}
+		}
+	})
+	return moduleArityMap
 }
 
 // ExecutedCommand is one command an EXEC ran without an error reply, with

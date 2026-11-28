@@ -499,6 +499,7 @@ FT.TAGVALS index field
 FT.ALIASADD alias index
 FT.ALIASUPDATE alias index
 FT.ALIASDEL alias
+FT.ALIASLIST index
 FT.INFO index
 FT._LIST
 ```
@@ -556,6 +557,7 @@ VSETATTR key element json
 VGETATTR key element
 VRANDMEMBER key [count]
 VISMEMBER key element
+VRANGE key start end [count]
 ```
 
 Vectors are normalized and stored as Redis stores them: 8-bit quantized by default (`Q8`), or as floats (`NOQUANT`) or signs (`BIN`), so `VEMB`, `VEMB RAW` and every similarity score are bit for bit Redis 8.2's. `TRUTH` searches exhaustively; without it the HNSW graph is searched exactly as Redis searches it. A graph built here differs from one Redis builds only in the levels its nodes draw at random, so an approximate search can return elements Redis would not, and elements with equal scores may come in another order; a set loaded from Redis keeps Redis's graph and answers every search as Redis does. `FILTER` takes Redis's expression language (`.year > 1950 and .genre in ["a", "b"]`, arithmetic, `**`, string and tuple membership) over the element's JSON attributes, with Redis's coercions and errors. `REDUCE` projects vectors with Redis's deterministic matrix.

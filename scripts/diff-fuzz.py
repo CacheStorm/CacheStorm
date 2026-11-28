@@ -440,6 +440,11 @@ GENS_810 = [
     lambda: ["HGETALL", k()],
     lambda: [random.choice(["ZUNION", "ZINTER"]), "2", k(), k(), "WEIGHTS", random.choice(["1", "-inf", "2", "0"]), random.choice(["1", "inf", "0.5"]), "AGGREGATE", random.choice(["SUM", "MIN", "MAX", "COUNT"]), "WITHSCORES"],
     lambda: [random.choice(["ZUNIONSTORE", "ZINTERSTORE"]), k(), "2", k(), k(), "AGGREGATE", "COUNT"],
+    lambda: ["VADD", k(), "VALUES", "2", n(), random.choice(["1", "2", "0.5"]), v()],
+    lambda: ["VRANGE", k(), random.choice(["-", "[a", "(a", "[1", "(", "x"]), random.choice(["+", "[c", "(b", "[z", "-"])] + random.choice([[], ["1"], ["-1"], ["0"], ["x"]]),
+    # Redis 8.10's modules check tighter arities than 8.2's, whose command
+    # table CacheStorm keeps, so only well-formed calls are sent.
+    lambda: random.choice([["VCARD", k()], ["VISMEMBER", k(), v()]]),
 ]
 
 if os.environ.get("FUZZ_REDIS810"):

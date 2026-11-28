@@ -377,6 +377,9 @@ type IndexManager struct {
 	mu      sync.RWMutex
 	indexes map[string]*Index
 	aliases map[string]string
+	// byIndex lists each index's aliases in RediSearch's order: added at
+	// the end, removed by moving the last one into the gap.
+	byIndex map[string][]string
 	count   atomic.Int32
 
 	cursorOnce sync.Once
@@ -400,7 +403,7 @@ func (m *IndexManager) All() []*Index {
 }
 
 func NewIndexManager() *IndexManager {
-	return &IndexManager{indexes: make(map[string]*Index), aliases: make(map[string]string)}
+	return &IndexManager{indexes: make(map[string]*Index), aliases: make(map[string]string), byIndex: make(map[string][]string)}
 }
 
 var defaultManager = NewIndexManager()
@@ -431,12 +434,46 @@ func (m *IndexManager) Drop(name string) (*Index, bool) {
 	}
 	delete(m.indexes, idx.Name)
 	m.count.Store(int32(len(m.indexes)))
-	for a, target := range m.aliases {
-		if target == idx.Name {
-			delete(m.aliases, a)
+	for _, a := range m.byIndex[idx.Name] {
+		delete(m.aliases, a)
+	}
+	delete(m.byIndex, idx.Name)
+	return idx, true
+}
+
+// unlinkAliasLocked takes alias off its index's list as RediSearch's
+// array_del_fast does: the last alias moves into its place.
+func (m *IndexManager) unlinkAliasLocked(alias string) {
+	index, ok := m.aliases[alias]
+	if !ok {
+		return
+	}
+	list := m.byIndex[index]
+	for i, a := range list {
+		if a == alias {
+			last := len(list) - 1
+			list[i] = list[last]
+			list = list[:last]
+			break
 		}
 	}
-	return idx, true
+	if len(list) == 0 {
+		delete(m.byIndex, index)
+	} else {
+		m.byIndex[index] = list
+	}
+	delete(m.aliases, alias)
+}
+
+// Aliases returns the aliases of an index (by name or alias) in
+// RediSearch's order, for FT.ALIASLIST.
+func (m *IndexManager) Aliases(index string) ([]string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.indexes[index]; !ok {
+		return nil, false
+	}
+	return append([]string(nil), m.byIndex[index]...), true
 }
 
 func (m *IndexManager) resolve(name string) string {
@@ -488,7 +525,9 @@ func (m *IndexManager) AddAlias(alias, index string, update bool) error {
 	if _, ok := m.aliases[alias]; ok && !update {
 		return ErrAliasExists
 	}
+	m.unlinkAliasLocked(alias)
 	m.aliases[alias] = index
+	m.byIndex[index] = append(m.byIndex[index], alias)
 	return nil
 }
 
@@ -498,7 +537,7 @@ func (m *IndexManager) DelAlias(alias string) error {
 	if _, ok := m.aliases[alias]; !ok {
 		return ErrAliasMissing
 	}
-	delete(m.aliases, alias)
+	m.unlinkAliasLocked(alias)
 	return nil
 }
 
@@ -517,8 +556,10 @@ func (m *IndexManager) Commands() [][]string {
 			}
 		}
 	}
-	for _, a := range sortedKeys(m.aliases) {
-		out = append(out, []string{"FT.ALIASADD", a, m.aliases[a]})
+	for _, n := range sortedKeys(m.byIndex) {
+		for _, a := range m.byIndex[n] {
+			out = append(out, []string{"FT.ALIASADD", a, n})
+		}
 	}
 	return append(out, m.dictCommandsLocked()...)
 }
@@ -538,6 +579,7 @@ func (m *IndexManager) Reset() {
 	m.mu.Lock()
 	m.indexes = make(map[string]*Index)
 	m.aliases = make(map[string]string)
+	m.byIndex = make(map[string][]string)
 	m.dicts = nil
 	m.count.Store(0)
 	m.mu.Unlock()

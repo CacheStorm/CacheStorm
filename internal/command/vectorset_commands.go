@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"sort"
 	"strings"
 
 	"github.com/cachestorm/cachestorm/internal/resp"
@@ -20,7 +21,7 @@ func RegisterVectorSetCommands(router *Router) {
 		"VADD": cmdVADD, "VREM": cmdVREM, "VSIM": cmdVSIM, "VDIM": cmdVDIM,
 		"VCARD": cmdVCARD, "VEMB": cmdVEMB, "VLINKS": cmdVLINKS, "VINFO": cmdVINFO,
 		"VSETATTR": cmdVSETATTR, "VGETATTR": cmdVGETATTR, "VRANDMEMBER": cmdVRANDMEMBER,
-		"VISMEMBER": cmdVISMEMBER,
+		"VISMEMBER": cmdVISMEMBER, "VRANGE": cmdVRANGE,
 	} {
 		router.Register(&CommandDef{Name: name, Handler: h})
 	}
@@ -711,4 +712,76 @@ func cmdVISMEMBER(ctx *Context) error {
 	_, ok := v.Elems[ctx.ArgString(1)]
 	v.RUnlock()
 	return vsetBool(ctx, ok)
+}
+
+// vsetRangeOp is one end of a VRANGE range: "-", "+", "[ele" or "(ele".
+type vsetRangeOp struct {
+	min, max, incl bool
+	ele            string
+}
+
+func parseVsetRangeOp(s string) (vsetRangeOp, bool) {
+	switch {
+	case s == "-":
+		return vsetRangeOp{min: true}, true
+	case s == "+":
+		return vsetRangeOp{max: true}, true
+	case len(s) > 1 && (s[0] == '[' || s[0] == '('):
+		return vsetRangeOp{incl: s[0] == '[', ele: s[1:]}, true
+	}
+	return vsetRangeOp{}, false
+}
+
+// cmdVRANGE is Redis 8.4's VRANGE key start end [count]: the elements in
+// the lexicographic (byte) range, at most count of them (all when count is
+// negative).
+func cmdVRANGE(ctx *Context) error {
+	if n := ctx.ArgCount(); n < 3 || n > 4 {
+		return ctx.WriteError(moduleArityError(ctx))
+	}
+	count := int64(-1)
+	if ctx.ArgCount() == 4 {
+		c, err := redisAtoi64(ctx.ArgString(3))
+		if err != nil {
+			return ctx.WriteError(errors.New("ERR invalid COUNT value"))
+		}
+		count = c
+	}
+	start, ok := parseVsetRangeOp(ctx.ArgString(1))
+	if !ok {
+		return ctx.WriteError(errors.New("ERR invalid start range format"))
+	}
+	end, ok := parseVsetRangeOp(ctx.ArgString(2))
+	if !ok {
+		return ctx.WriteError(errors.New("ERR invalid end range format"))
+	}
+	if start.max || end.min {
+		return ctx.WriteError(errors.New("ERR '-' can only be used as first argument, '+' only as second"))
+	}
+	v, err := getVectorSet(ctx, ctx.ArgString(0))
+	if err != nil {
+		return ctx.WriteError(err)
+	}
+	if v == nil || count == 0 {
+		return ctx.WriteArray([]*resp.Value{})
+	}
+	v.RLock()
+	names := make([]string, 0, len(v.Elems))
+	for name := range v.Elems {
+		afterStart := start.min || name > start.ele || (start.incl && name == start.ele)
+		beforeEnd := end.max || name < end.ele || (end.incl && name == end.ele)
+		if afterStart && beforeEnd {
+			names = append(names, name)
+		}
+	}
+	v.RUnlock()
+	sort.Strings(names)
+	if count > 0 && int64(len(names)) > count {
+		names = names[:count]
+	}
+	out := make([]*resp.Value, len(names))
+	for i, name := range names {
+		out[i] = resp.BulkString(name)
+	}
+	return ctx.WriteArray(out)
 }
