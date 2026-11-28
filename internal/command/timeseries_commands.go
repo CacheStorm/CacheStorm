@@ -69,7 +69,7 @@ func RegisterTSCommands(router *Router) {
 		"TS.INCRBY": cmdTSINCRBY, "TS.DECRBY": cmdTSDECRBY, "TS.DEL": cmdTSDEL,
 		"TS.GET": cmdTSGET, "TS.MGET": cmdTSMGET, "TS.RANGE": cmdTSRANGE, "TS.REVRANGE": cmdTSREVRANGE,
 		"TS.MRANGE": cmdTSMRANGE, "TS.MREVRANGE": cmdTSMREVRANGE, "TS.INFO": cmdTSINFO,
-		"TS.QUERYINDEX": cmdTSQUERYINDEX, "TS.CREATERULE": cmdTSCREATERULE, "TS.DELETERULE": cmdTSDELETERULE,
+		"TS.QUERYINDEX": cmdTSQUERYINDEX, "TS.QUERYLABELS": cmdTSQUERYLABELS, "TS.CREATERULE": cmdTSCREATERULE, "TS.DELETERULE": cmdTSDELETERULE,
 	} {
 		router.Register(&CommandDef{Name: name, Handler: handler})
 	}
@@ -1733,6 +1733,88 @@ func cmdTSQUERYINDEX(ctx *Context) error {
 		results = append(results, resp.BulkString(k))
 	}
 	return ctx.WriteValue(resp.SetValue(results))
+}
+
+// cmdTSQUERYLABELS is RedisTimeSeries 8.10's TS.QUERYLABELS LABELS|VALUES
+// label [FILTER filterExpr ...]: the label names, or the values of one
+// label, of the series the filter matches (every series without FILTER),
+// as a set in byte order.
+func cmdTSQUERYLABELS(ctx *Context) error {
+	n := ctx.ArgCount()
+	if n < 1 {
+		return ctx.WriteError(arityError(ctx.Command))
+	}
+	values := false
+	switch strings.ToUpper(ctx.ArgString(0)) {
+	case "LABELS":
+	case "VALUES":
+		values = true
+	default:
+		return ctx.WriteError(errors.New("ERR TSDB: unknown subtype, must be one of LABELS|VALUES"))
+	}
+	label, filterAt := "", 1
+	if values {
+		if n < 2 {
+			return ctx.WriteError(arityError(ctx.Command))
+		}
+		label, filterAt = ctx.ArgString(1), 2
+	}
+	var keys []string
+	var series map[string]*store.TimeSeriesValue
+	if n > filterAt {
+		if !strings.EqualFold(ctx.ArgString(filterAt), "FILTER") {
+			return ctx.WriteError(errors.New("ERR TSDB: unknown argument, expected FILTER"))
+		}
+		if n-filterAt-1 <= 0 {
+			return ctx.WriteError(errors.New("ERR TSDB: FILTER given with no filter expressions"))
+		}
+		filters := make([]tsFilter, 0, n-filterAt-1)
+		for i := filterAt + 1; i < n; i++ {
+			f, ok := parseTSFilter(ctx.ArgString(i))
+			if !ok {
+				return ctx.WriteError(errTSFilter)
+			}
+			filters = append(filters, f)
+		}
+		var err error
+		if keys, series, err = matchingSeries(ctx, filters); err != nil {
+			return ctx.WriteError(err)
+		}
+	} else {
+		series = make(map[string]*store.TimeSeriesValue)
+		//nolint:errcheck // the callback never fails
+		ctx.Store.ForEachLive(func(key string, entry *store.Entry) error {
+			if ts, ok := entry.Value.(*store.TimeSeriesValue); ok {
+				keys = append(keys, key)
+				series[key] = ts
+			}
+			return nil
+		})
+	}
+	found := make(map[string]struct{})
+	for _, key := range keys {
+		ts := series[key]
+		ts.RLock()
+		for _, kv := range ts.LabelList() {
+			switch {
+			case !values:
+				found[kv[0]] = struct{}{}
+			case kv[0] == label:
+				found[kv[1]] = struct{}{}
+			}
+		}
+		ts.RUnlock()
+	}
+	out := make([]string, 0, len(found))
+	for s := range found {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	reply := make([]*resp.Value, len(out))
+	for i, s := range out {
+		reply[i] = resp.BulkString(s)
+	}
+	return ctx.WriteValue(resp.SetValue(reply))
 }
 
 // tsFilter is one RedisTimeSeries label filter: label=value, label!=value,

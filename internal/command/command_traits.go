@@ -23,9 +23,14 @@ type commandTraits struct {
 
 func traitsOf(name string) *commandTraits {
 	spec, ok := redisCommandSpecs[name]
+	arity := spec.Arity
+	if !ok {
+		// A module command has the arity its module registered.
+		arity, ok = moduleArities()[name]
+	}
 	return &commandTraits{
 		name:         name,
-		arity:        spec.Arity,
+		arity:        arity,
 		hasArity:     ok,
 		container:    loadContainerMeta()[name],
 		hasSubs:      hasSubcommands(name),

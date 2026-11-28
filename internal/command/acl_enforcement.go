@@ -31,7 +31,7 @@ var aclNoKeyCommands = map[string]bool{
 	"REPLICAOF": true, "RESET": true, "ROLE": true, "SAVE": true, "SCAN": true,
 	"SCRIPT": true, "SELECT": true, "SHUTDOWN": true, "SLAVEOF": true, "SLOWLOG": true,
 	"SUBSCRIBE": true, "SWAPDB": true, "TIME": true, "UNSUBSCRIBE": true,
-	"UNWATCH": true, "WAIT": true, "RANDOMKEY": true, "TS.QUERYINDEX": true,
+	"UNWATCH": true, "WAIT": true, "RANDOMKEY": true, "TS.QUERYINDEX": true, "TS.QUERYLABELS": true,
 	"TS.MGET": true, "TS.MRANGE": true, "TS.MREVRANGE": true,
 	// The tag commands that name tags, not keys. Like FLUSHDB and KEYS they
 	// reach whatever keys have the tag, on the node they run on.

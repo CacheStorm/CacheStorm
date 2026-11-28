@@ -82,3 +82,37 @@ func TestFTALIASLIST(t *testing.T) {
 	expect(restarted, "[d b c]", "FT.ALIASLIST", "idx")
 	expect(restarted, "[]", "FT.ALIASLIST", "idx2")
 }
+
+// RedisTimeSeries 8.10's TS.QUERYLABELS: label names, or one label's
+// values, of the matching series in byte order. The replies are Redis
+// 8.10.3's; a module command with the wrong argument count is refused
+// before MULTI queues it, as in Redis.
+func TestTSQUERYLABELS(t *testing.T) {
+	c := dialRepl(t, startReplServer(t, nil))
+	expect := func(want string, args ...string) {
+		t.Helper()
+		if got := c.str(args...); got != want {
+			t.Fatalf("%v = %q, want %q", args, got, want)
+		}
+	}
+	c.do("TS.CREATE", "t1", "LABELS", "area", "eu", "kind", "cpu")
+	c.do("TS.CREATE", "t2", "LABELS", "area", "us", "kind", "mem", "x", "1")
+	c.do("TS.CREATE", "t3")
+	c.do("TS.CREATE", "t4", "LABELS", "Area", "EU")
+	expect("[Area area kind x]", "TS.QUERYLABELS", "LABELS")
+	expect("[eu us]", "TS.QUERYLABELS", "values", "area")
+	expect("[area kind]", "TS.QUERYLABELS", "LABELS", "FILTER", "area=eu")
+	expect("[cpu mem]", "TS.QUERYLABELS", "VALUES", "kind", "FILTER", "area=(eu,us)")
+	expect("[us]", "TS.QUERYLABELS", "VALUES", "area", "FILTER", "area=(eu,us)", "kind!=cpu")
+	expect("[]", "TS.QUERYLABELS", "VALUES", "nosuch")
+	expect("ERR:ERR TSDB: unknown subtype, must be one of LABELS|VALUES", "TS.QUERYLABELS", "BAD")
+	expect("ERR:ERR TSDB: FILTER given with no filter expressions", "TS.QUERYLABELS", "LABELS", "FILTER")
+	expect("ERR:ERR TSDB: failed parsing labels", "TS.QUERYLABELS", "LABELS", "FILTER", "bad")
+	expect("ERR:ERR TSDB: unknown argument, expected FILTER", "TS.QUERYLABELS", "LABELS", "x")
+	expect("ERR:ERR TSDB: please provide at least one matcher", "TS.QUERYLABELS", "LABELS", "FILTER", "area!=eu")
+	expect("ERR:ERR wrong number of arguments for 'ts.querylabels' command", "TS.QUERYLABELS", "VALUES")
+	c.do("MULTI")
+	expect("ERR:ERR wrong number of arguments for 'ts.querylabels' command", "TS.QUERYLABELS")
+	expect("ERR:ERR wrong number of arguments for 'VRANGE' command", "VRANGE", "k")
+	expect("ERR:EXECABORT Transaction discarded because of previous errors.", "EXEC")
+}
