@@ -36,6 +36,7 @@ var (
 	errTSTimestamp        = errors.New("ERR TSDB: invalid timestamp")
 	errTSNegativeTS       = errors.New("ERR TSDB: invalid timestamp, must be a nonnegative integer")
 	errTSValue            = errors.New("ERR TSDB: invalid value")
+	errTSIncrNaN          = errors.New("ERR TSDB: cannot increment/decrement NaN value")
 	errTSIncrValue        = errors.New("ERR TSDB: invalid increase/decrease value")
 	errTSIncrOlder        = errors.New("TSDB: timestamp must be equal to or higher than the maximum existing timestamp")
 	errTSFrom             = errors.New("ERR TSDB: wrong fromTimestamp")
@@ -45,6 +46,10 @@ var (
 	errTSFilterMin        = errors.New("ERR TSDB: Couldn't parse MIN")
 	errTSFilterMax        = errors.New("ERR TSDB: Couldn't parse MAX")
 	errTSAggregation      = errors.New("ERR TSDB: Unknown aggregation type")
+	errTSAggEmpty         = errors.New("ERR TSDB: Empty aggregation type in list")
+	errTSAggTooMany       = errors.New("ERR TSDB: Too many aggregation types")
+	errTSGroupByMulti     = errors.New("ERR TSDB: GROUPBY is not allowed when multiple aggregators are specified")
+	errTSRuleOneAgg       = errors.New("ERR TSDB: CREATERULE requires exactly one aggregation type")
 	errTSBucket           = errors.New("ERR TSDB: bucketDuration must be greater than zero")
 	errTSBucketTimestamp  = errors.New("ERR TSDB: unknown BUCKETTIMESTAMP parameter")
 	errTSAlignStart       = errors.New("ERR TSDB: start alignment can only be used with explicit start timestamp")
@@ -287,14 +292,91 @@ func parseTSTimestamp(s string) (int64, error) {
 	return v, nil
 }
 
+// parseTSValue reads a sample value: a finite number, or "nan", "+nan" or
+// "-nan" in any case (RedisTimeSeries 8.10's is_nan_string), which is a NaN
+// sample.
 func parseTSValue(s string) (float64, bool) {
+	if len(s) == 3 && strings.EqualFold(s, "nan") || len(s) == 4 && (s[0] == '+' || s[0] == '-') && strings.EqualFold(s[1:], "nan") {
+		return math.NaN(), true
+	}
+	return parseTSNumber(s)
+}
+
+// parseTSNumber reads a finite number.
+func parseTSNumber(s string) (float64, bool) {
 	v, err := strconv.ParseFloat(s, 64)
 	return v, err == nil && !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+// tsDropDeadRefs is RedisTimeSeries' deleteReferenceToDeletedSeries: the
+// series at key forgets a source that no longer has a rule to it, and the
+// rules whose destination is gone, is no series or names another source.
+// RedisTimeSeries leaves these references when a series is deleted and
+// drops them the next time it opens one of the series this way (TS.INFO,
+// TS.CREATERULE, TS.DELETERULE, a write to a series with rules).
+func tsDropDeadRefs(ctx *Context, key string, ts *store.TimeSeriesValue) {
+	ts.RLock()
+	source := ts.SourceKey
+	dests := make([]string, len(ts.Rules))
+	for i := range ts.Rules {
+		dests[i] = ts.Rules[i].Dest
+	}
+	ts.RUnlock()
+	dropSource := false
+	if source != "" {
+		src, err := getTimeSeries(ctx, source, errTSWrongType)
+		ok := err == nil && src != nil
+		if ok {
+			src.RLock()
+			ok = false
+			for i := range src.Rules {
+				ok = ok || src.Rules[i].Dest == key
+			}
+			src.RUnlock()
+		}
+		dropSource = !ok
+	}
+	dead := make(map[string]bool)
+	for _, d := range dests {
+		dest, err := getTimeSeries(ctx, d, errTSWrongType)
+		ok := err == nil && dest != nil
+		if ok {
+			dest.RLock()
+			ok = dest.SourceKey == key
+			dest.RUnlock()
+		}
+		if !ok {
+			dead[d] = true
+		}
+	}
+	if !dropSource && len(dead) == 0 {
+		return
+	}
+	ts.Lock()
+	if dropSource && ts.SourceKey == source {
+		ts.SourceKey = ""
+	}
+	if len(dead) > 0 {
+		kept := ts.Rules[:0]
+		for i := range ts.Rules {
+			if !dead[ts.Rules[i].Dest] {
+				kept = append(kept, ts.Rules[i])
+			}
+		}
+		ts.Rules = kept
+	}
+	ts.Unlock()
 }
 
 // addSample adds a sample to the series at key and feeds its compaction
 // rules; policy overrides the series' duplicate policy when set.
 func addSample(ctx *Context, key string, ts *store.TimeSeriesValue, at int64, value float64, policy string) (int64, error) {
+	ts.RLock()
+	hasRules := len(ts.Rules) > 0
+	ts.RUnlock()
+	if hasRules {
+		tsDropDeadRefs(ctx, key, ts)
+	}
 	ts.Lock()
 	last, had := ts.Last()
 	ignored := ts.Ignores(at, value, policy)
@@ -427,6 +509,12 @@ func deleteRules(ts *store.TimeSeriesValue, from, to, last int64) []tsRuleDeleti
 // deleteSamples is TS.DEL on a series, recomputing its compaction rules;
 // deleting buckets from a destination cascades to that series' own rules.
 func deleteSamples(ctx *Context, key string, ts *store.TimeSeriesValue, from, to int64, depth int) int {
+	ts.RLock()
+	hasRules := len(ts.Rules) > 0
+	ts.RUnlock()
+	if hasRules {
+		tsDropDeadRefs(ctx, key, ts)
+	}
 	ts.Lock()
 	last, had := ts.Last()
 	deleted := ts.DeleteRange(from, to)
@@ -560,7 +648,7 @@ func tsIncrBy(ctx *Context, sign float64) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	key := ctx.ArgString(0)
-	delta, ok := parseTSValue(ctx.ArgString(1))
+	delta, ok := parseTSNumber(ctx.ArgString(1))
 	if !ok {
 		return ctx.WriteError(errTSIncrValue)
 	}
@@ -595,6 +683,9 @@ func tsIncrBy(ctx *Context, sign float64) error {
 	if hasLast {
 		if at < last.Timestamp {
 			return ctx.WriteError(errTSIncrOlder)
+		}
+		if math.IsNaN(last.Value) {
+			return ctx.WriteError(errTSIncrNaN)
 		}
 		value += last.Value
 	}
@@ -773,10 +864,11 @@ func tsGetReply(ctx *Context, key string, ts *store.TimeSeriesValue, latest bool
 	return tsLastReply(ctx.Writer.IsRESP3(), ts)
 }
 
-// latestSample is what LATEST adds for a compaction (a series a rule
-// fills): the source's bucket the rule has not closed yet, aggregated as
-// far as it goes. ok is false for a series that is not a compaction or
-// whose open bucket is empty.
+// latestSample is RedisTimeSeries' calculate_latest_sample, what LATEST
+// adds for a compaction (a series a rule fills): the rule's open bucket, its
+// aggregation context finalized as it stands. ok is false for a series that
+// is not a compaction, whose source is empty, or whose rule has no open
+// bucket.
 func latestSample(ctx *Context, key string, ts *store.TimeSeriesValue) (store.TimeSeriesSample, bool) {
 	ts.RLock()
 	source := ts.SourceKey
@@ -790,28 +882,78 @@ func latestSample(ctx *Context, key string, ts *store.TimeSeriesValue) (store.Ti
 	}
 	src.RLock()
 	defer src.RUnlock()
+	if src.TotalSamples() == 0 {
+		return store.TimeSeriesSample{}, false
+	}
 	for i := range src.Rules {
 		r := &src.Rules[i]
-		if r.Dest != key || !r.Started {
+		if r.Dest != key {
 			continue
 		}
-		v, ok := ruleBucketValue(src, r, int64(r.Start))
-		if !ok {
+		if !r.Started {
 			return store.TimeSeriesSample{}, false
 		}
+		c := r.Ctx
+		v, _ := c.Finalize(r.Aggregation)
 		return store.TimeSeriesSample{Timestamp: int64(r.Start), Value: v}, true
 	}
 	return store.TimeSeriesSample{}, false
 }
 
+// tsAggTypesMax is RedisTimeSeries' TS_AGG_TYPES_MAX, the most aggregators
+// one AGGREGATION takes.
+const tsAggTypesMax = 16
+
+// parseTSAggSpec is ParseAggSpec: one aggregator, or several separated by
+// commas (RedisTimeSeries 8.10).
+func parseTSAggSpec(spec string) ([]string, error) {
+	var out []string
+	for _, tok := range strings.Split(spec, ",") {
+		if tok == "" {
+			return nil, errTSAggEmpty
+		}
+		if len(out) >= tsAggTypesMax {
+			return nil, errTSAggTooMany
+		}
+		agg, ok := store.ParseTSAggregation(tok)
+		if !ok {
+			return nil, errTSAggregation
+		}
+		out = append(out, agg)
+	}
+	return out, nil
+}
+
+// tsRow is one bucket of a query with several aggregators.
+type tsRow struct {
+	Timestamp int64
+	Values    []float64
+}
+
+func tsRowsReply(resp3 bool, rows []tsRow) *resp.Value {
+	out := make([]*resp.Value, len(rows))
+	for i, r := range rows {
+		row := make([]*resp.Value, 0, 1+len(r.Values))
+		row = append(row, resp.IntegerValue(r.Timestamp))
+		for _, v := range r.Values {
+			row = append(row, tsDouble(resp3, v))
+		}
+		out[i] = resp.ArrayValue(row)
+	}
+	return resp.ArrayValue(out)
+}
+
 // tsRangeQuery is a TS.RANGE or TS.MRANGE query.
 type tsRangeQuery struct {
-	from, to       int64
-	filterTS       []int64
-	filterMin      *float64
-	filterMax      float64
-	count          int
-	agg            string
+	from, to  int64
+	filterTS  []int64
+	filterMin *float64
+	filterMax float64
+	count     int
+	agg       string
+	// aggs lists every aggregator of a comma-separated AGGREGATION
+	// (RedisTimeSeries 8.10); agg is the first.
+	aggs           []string
 	bucket         int64
 	align          int64
 	bucketTS       string
@@ -893,15 +1035,15 @@ func parseTSRange(ctx *Context, at int, multi bool) (*tsRangeQuery, error) {
 			if i+2 >= n {
 				return nil, arityError(ctx.Command)
 			}
-			agg, ok := store.ParseTSAggregation(ctx.ArgString(i + 1))
-			if !ok {
-				return nil, errTSAggregation
+			aggs, err := parseTSAggSpec(ctx.ArgString(i + 1))
+			if err != nil {
+				return nil, err
 			}
 			b, err := strconv.ParseInt(ctx.ArgString(i+2), 10, 64)
 			if err != nil || b <= 0 {
 				return nil, errTSBucket
 			}
-			q.agg, q.bucket = agg, b
+			q.agg, q.aggs, q.bucket = aggs[0], aggs, b
 			i += 2
 		case "BUCKETTIMESTAMP":
 			if i+1 >= n {
@@ -956,6 +1098,9 @@ func parseTSRange(ctx *Context, at int, multi bool) (*tsRangeQuery, error) {
 	}
 	if q.withLabels && len(q.selectedLabels) > 0 {
 		return nil, errTSSelectedWithBoth
+	}
+	if q.groupBy != "" && len(q.aggs) > 1 {
+		return nil, errTSGroupByMulti
 	}
 	if alignText != "" {
 		switch strings.ToLower(alignText) {
@@ -1041,6 +1186,35 @@ func tsMultiKeyword(s string) bool {
 	return false
 }
 
+// samples returns the series' samples the query covers, after LATEST and
+// the FILTER_BY_TS and FILTER_BY_VALUE filters (which a NaN never passes),
+// oldest first. The caller holds the series' read lock. As in
+// RedisTimeSeries, LATEST's open bucket comes after the samples when the
+// query reaches past the series' newest sample, wherever it starts.
+func (q *tsRangeQuery) samples(ts *store.TimeSeriesValue, open store.TimeSeriesSample, hasOpen bool) []store.TimeSeriesSample {
+	samples := ts.Range(q.from, q.to)
+	last, _ := ts.Last()
+	if hasOpen && q.to > last.Timestamp && open.Timestamp >= q.from && open.Timestamp <= q.to {
+		n := len(samples)
+		// A copy: Range may share the series' own array.
+		samples = append(samples[:n:n], open)
+	}
+	if len(q.filterTS) > 0 || q.filterMin != nil {
+		kept := make([]store.TimeSeriesSample, 0, len(samples))
+		for _, s := range samples {
+			if len(q.filterTS) > 0 && !containsInt64(q.filterTS, s.Timestamp) {
+				continue
+			}
+			if q.filterMin != nil && (math.IsNaN(s.Value) || s.Value < *q.filterMin || s.Value > q.filterMax) {
+				continue
+			}
+			kept = append(kept, s)
+		}
+		samples = kept
+	}
+	return samples
+}
+
 // run answers the query for one series, newest first when rev.
 func (q *tsRangeQuery) run(ctx *Context, key string, ts *store.TimeSeriesValue, rev bool) []store.TimeSeriesSample {
 	var open store.TimeSeriesSample
@@ -1050,42 +1224,88 @@ func (q *tsRangeQuery) run(ctx *Context, key string, ts *store.TimeSeriesValue, 
 	}
 	ts.RLock()
 	defer ts.RUnlock()
-	samples := ts.Range(q.from, q.to)
-	if hasOpen && open.Timestamp >= q.from && open.Timestamp <= q.to {
-		if n := len(samples); n == 0 || samples[n-1].Timestamp < open.Timestamp {
-			// A copy: Range may share the series' own array.
-			samples = append(samples[:n:n], open)
-		}
-	}
-	if len(q.filterTS) > 0 || q.filterMin != nil {
-		kept := samples[:0]
-		for _, s := range samples {
-			if len(q.filterTS) > 0 && !containsInt64(q.filterTS, s.Timestamp) {
-				continue
-			}
-			if q.filterMin != nil && (s.Value < *q.filterMin || s.Value > q.filterMax) {
-				continue
-			}
-			kept = append(kept, s)
-		}
-		samples = kept
-	}
-	switch q.agg {
-	case "":
-	case "twa":
-		samples = q.aggregateTWA(ts.Samples, samples, rev)
-	default:
-		samples = q.aggregate(samples, rev)
+	samples := q.samples(ts, open, hasOpen)
+	if q.agg != "" {
+		samples = q.aggregateOne(ts.Samples, samples, rev, q.agg)
 	}
 	if rev {
-		for i, j := 0, len(samples)-1; i < j; i, j = i+1, j-1 {
-			samples[i], samples[j] = samples[j], samples[i]
-		}
+		reverseSamples(samples)
 	}
 	if q.count > 0 && len(samples) > q.count {
 		samples = samples[:q.count]
 	}
 	return samples
+}
+
+// runRows answers a query with several aggregators: a row for each bucket
+// some aggregator has a valid sample in (every bucket with EMPTY), the
+// aggregators without one giving their empty value.
+func (q *tsRangeQuery) runRows(ctx *Context, key string, ts *store.TimeSeriesValue, rev bool) []tsRow {
+	var open store.TimeSeriesSample
+	hasOpen := false
+	if q.latest {
+		open, hasOpen = latestSample(ctx, key, ts)
+	}
+	ts.RLock()
+	samples := q.samples(ts, open, hasOpen)
+	results := make([]map[int64]float64, len(q.aggs))
+	var stamps []int64
+	seen := make(map[int64]bool)
+	for k, agg := range q.aggs {
+		results[k] = make(map[int64]float64)
+		for _, s := range q.aggregateOne(ts.Samples, samples, rev, agg) {
+			results[k][s.Timestamp] = s.Value
+			if !seen[s.Timestamp] {
+				seen[s.Timestamp] = true
+				stamps = append(stamps, s.Timestamp)
+			}
+		}
+	}
+	ts.RUnlock()
+	sort.Slice(stamps, func(i, j int) bool { return stamps[i] < stamps[j] })
+	rows := make([]tsRow, len(stamps))
+	for i, at := range stamps {
+		rows[i] = tsRow{Timestamp: at, Values: make([]float64, len(q.aggs))}
+		for k, agg := range q.aggs {
+			v, ok := results[k][at]
+			if !ok {
+				v = store.TSAggregate(agg, nil)
+				if agg == "last" && i > 0 {
+					v = rows[i-1].Values[k]
+				}
+			}
+			rows[i].Values[k] = v
+		}
+	}
+	if rev {
+		for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
+			rows[i], rows[j] = rows[j], rows[i]
+		}
+	}
+	if q.count > 0 && len(rows) > q.count {
+		rows = rows[:q.count]
+	}
+	return rows
+}
+
+// aggregateOne aggregates the samples with agg, oldest first; all is the
+// whole series, which twa takes its neighbouring samples from. A sample
+// the aggregator does not take (NaN, but for countnan and countall) is left
+// out; a bucket left with none is not reported, except with EMPTY.
+func (q *tsRangeQuery) aggregateOne(all, samples []store.TimeSeriesSample, rev bool, agg string) []store.TimeSeriesSample {
+	if agg != "twa" {
+		return q.aggregate(samples, rev, agg)
+	}
+	valid := func(in []store.TimeSeriesSample) []store.TimeSeriesSample {
+		out := make([]store.TimeSeriesSample, 0, len(in))
+		for _, s := range in {
+			if !math.IsNaN(s.Value) {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return q.aggregateTWA(valid(all), valid(samples), rev)
 }
 
 func containsInt64(list []int64, v int64) bool {
@@ -1109,13 +1329,23 @@ func (q *tsRangeQuery) bucketShift() int64 {
 
 // aggregate buckets the samples. A reverse query feeds each bucket newest
 // first, as RedisTimeSeries does: sums accumulate in that order and "last"
-// is the oldest sample. With EMPTY, a gap gets the aggregation's empty
-// value, which for "last" is the previous bucket's value. A bucket that
-// ALIGN starts before 0 is reported at 0.
-func (q *tsRangeQuery) aggregate(samples []store.TimeSeriesSample, rev bool) []store.TimeSeriesSample {
+// is the oldest sample. A bucket's samples the aggregation does not take
+// are left out, and a bucket left without any is not reported. With EMPTY,
+// such a bucket and a gap get the aggregation's empty value, which for
+// "last" is the previous bucket's value. A bucket that ALIGN starts before
+// 0 is reported at 0.
+func (q *tsRangeQuery) aggregate(samples []store.TimeSeriesSample, rev bool, agg string) []store.TimeSeriesSample {
 	shift := q.bucketShift()
 	var out []store.TimeSeriesSample
-	var bucket []store.TimeSeriesSample
+	emptyValue := func() float64 {
+		if agg == "last" {
+			if len(out) > 0 {
+				return out[len(out)-1].Value
+			}
+			return math.NaN()
+		}
+		return store.TSAggregate(agg, nil)
+	}
 	next := int64(math.MinInt64)
 	for i := 0; i < len(samples); {
 		start := store.TSBucketStart(samples[i].Timestamp, q.bucket, q.align)
@@ -1124,20 +1354,25 @@ func (q *tsRangeQuery) aggregate(samples []store.TimeSeriesSample, rev bool) []s
 			j++
 		}
 		if q.empty && next != math.MinInt64 {
-			empty := store.TSAggregate(q.agg, nil)
-			if q.agg == "last" && len(out) > 0 {
-				empty = out[len(out)-1].Value
-			}
 			for gap := next; gap < start; gap += q.bucket {
-				out = append(out, store.TimeSeriesSample{Timestamp: max(gap, 0) + shift, Value: empty})
+				out = append(out, store.TimeSeriesSample{Timestamp: max(gap, 0) + shift, Value: emptyValue()})
 			}
 		}
-		bucket = samples[i:j]
+		bucket := make([]store.TimeSeriesSample, 0, j-i)
+		for _, s := range samples[i:j] {
+			if store.TSValueValid(agg, s.Value) {
+				bucket = append(bucket, s)
+			}
+		}
 		if rev {
-			bucket = append(bucket[:0:0], bucket...)
 			reverseSamples(bucket)
 		}
-		out = append(out, store.TimeSeriesSample{Timestamp: max(start, 0) + shift, Value: store.TSAggregate(q.agg, bucket)})
+		switch {
+		case len(bucket) > 0:
+			out = append(out, store.TimeSeriesSample{Timestamp: max(start, 0) + shift, Value: store.TSAggregate(agg, bucket)})
+		case q.empty:
+			out = append(out, store.TimeSeriesSample{Timestamp: max(start, 0) + shift, Value: emptyValue()})
+		}
 		next = start + q.bucket
 		i = j
 	}
@@ -1284,16 +1519,20 @@ func tsRange(ctx *Context, rev bool) error {
 	if ctx.ArgCount() < 3 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
-	q, err := parseTSRange(ctx, 1, false)
-	if err != nil {
-		return ctx.WriteError(err)
-	}
+	// RedisTimeSeries opens the series before it reads the options.
 	ts, err := getTimeSeries(ctx, ctx.ArgString(0), errTSWrongType)
 	if err != nil {
 		return ctx.WriteError(err)
 	}
 	if ts == nil {
 		return ctx.WriteError(errTSKeyMissing)
+	}
+	q, err := parseTSRange(ctx, 1, false)
+	if err != nil {
+		return ctx.WriteError(err)
+	}
+	if len(q.aggs) > 1 {
+		return ctx.WriteValue(tsRowsReply(ctx.Writer.IsRESP3(), q.runRows(ctx, ctx.ArgString(0), ts, rev)))
 	}
 	return ctx.WriteValue(tsSamplesReply(ctx.Writer.IsRESP3(), q.run(ctx, ctx.ArgString(0), ts, rev)))
 }
@@ -1436,8 +1675,8 @@ func tsMRange(ctx *Context, rev bool) error {
 	resp3 := ctx.Writer.IsRESP3()
 	if q.groupBy == "" {
 		var aggregators []*resp.Value
-		if q.agg != "" {
-			aggregators = []*resp.Value{resp.BulkString(q.agg)}
+		for _, agg := range q.aggs {
+			aggregators = append(aggregators, resp.BulkString(agg))
 		}
 		entries := make([][]*resp.Value, len(keys))
 		for i, k := range keys {
@@ -1445,6 +1684,10 @@ func tsMRange(ctx *Context, rev bool) error {
 			entries[i] = []*resp.Value{labelsReply(resp3, ts, q.withLabels, q.selectedLabels)}
 			if resp3 {
 				entries[i] = append(entries[i], resp.PairsValue([]*resp.Value{resp.BulkString("aggregators"), resp.ArrayValue(aggregators)}))
+			}
+			if len(q.aggs) > 1 {
+				entries[i] = append(entries[i], tsRowsReply(resp3, q.runRows(ctx, k, ts, rev)))
+				continue
 			}
 			entries[i] = append(entries[i], tsSamplesReply(resp3, q.run(ctx, k, ts, rev)))
 		}
@@ -1482,7 +1725,7 @@ func tsMRange(ctx *Context, rev bool) error {
 		sort.Slice(stamps, func(i, j int) bool { return stamps[i] < stamps[j] })
 		reduced := make([]store.TimeSeriesSample, 0, len(stamps))
 		for _, at := range stamps {
-			reduced = append(reduced, store.TimeSeriesSample{Timestamp: at, Value: store.TSAggregate(q.reducer, byTS[at])})
+			reduced = append(reduced, store.TimeSeriesSample{Timestamp: at, Value: tsReduce(q.reducer, byTS[at])})
 		}
 		if rev {
 			reverseSamples(reduced)
@@ -1512,6 +1755,27 @@ func tsMRange(ctx *Context, rev bool) error {
 	return tsMultiReply(ctx, names, entries)
 }
 
+// tsReduce is a GROUPBY reducer over the series' values at one timestamp:
+// the values the reducer does not take (NaN, but for countnan and
+// countall) are left out, and with none left a count is 0 and the others
+// NaN.
+func tsReduce(reducer string, values []store.TimeSeriesSample) float64 {
+	valid := make([]store.TimeSeriesSample, 0, len(values))
+	for _, v := range values {
+		if store.TSValueValid(reducer, v.Value) {
+			valid = append(valid, v)
+		}
+	}
+	if len(valid) == 0 {
+		switch reducer {
+		case "count", "countnan", "countall":
+			return 0
+		}
+		return math.NaN()
+	}
+	return store.TSAggregate(reducer, valid)
+}
+
 func cmdTSMRANGE(ctx *Context) error    { return tsMRange(ctx, false) }
 func cmdTSMREVRANGE(ctx *Context) error { return tsMRange(ctx, true) }
 
@@ -1527,6 +1791,7 @@ func cmdTSINFO(ctx *Context) error {
 	if ts == nil {
 		return ctx.WriteError(errTSKeyMissing)
 	}
+	tsDropDeadRefs(ctx, key, ts)
 	ts.RLock()
 	defer ts.RUnlock()
 	info := ts.Info()
@@ -1613,10 +1878,14 @@ func cmdTSCREATERULE(ctx *Context) error {
 	if !strings.EqualFold(ctx.ArgString(2), "AGGREGATION") {
 		return ctx.WriteError(ErrSyntaxError)
 	}
-	agg, ok := store.ParseTSAggregation(ctx.ArgString(3))
-	if !ok {
-		return ctx.WriteError(errTSAggregation)
+	aggs, err := parseTSAggSpec(ctx.ArgString(3))
+	if err != nil {
+		return ctx.WriteError(err)
 	}
+	if len(aggs) > 1 {
+		return ctx.WriteError(errTSRuleOneAgg)
+	}
+	agg := aggs[0]
 	bucket, err := strconv.ParseInt(ctx.ArgString(4), 10, 64)
 	if err != nil || bucket <= 0 {
 		return ctx.WriteError(errTSBucket)
@@ -1631,12 +1900,21 @@ func cmdTSCREATERULE(ctx *Context) error {
 	if srcKey == destKey {
 		return ctx.WriteError(errTSSameKey)
 	}
+	// RedisTimeSeries' order: the source (dropping its dead references)
+	// and whether it is a destination, then the destination.
 	src, err := getTimeSeries(ctx, srcKey, errTSWrongType)
 	if err == nil && src == nil {
 		err = errTSKeyMissing
 	}
 	if err != nil {
 		return ctx.WriteError(err)
+	}
+	tsDropDeadRefs(ctx, srcKey, src)
+	src.RLock()
+	srcHasSource := src.SourceKey != ""
+	src.RUnlock()
+	if srcHasSource {
+		return ctx.WriteError(errTSSrcHasSource)
 	}
 	dest, err := getTimeSeries(ctx, destKey, errTSWrongType)
 	if err == nil && dest == nil {
@@ -1645,17 +1923,12 @@ func cmdTSCREATERULE(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	src.RLock()
-	srcHasSource := src.SourceKey != ""
-	src.RUnlock()
-	if srcHasSource {
-		return ctx.WriteError(errTSSrcHasSource)
-	}
+	tsDropDeadRefs(ctx, destKey, dest)
 	dest.Lock()
-	if dest.SourceKey != "" || len(dest.Rules) > 0 {
-		err := errTSDestHasSource
-		if dest.SourceKey == "" {
-			err = errTSDestHasDest
+	if len(dest.Rules) > 0 || dest.SourceKey != "" {
+		err := errTSDestHasDest
+		if len(dest.Rules) == 0 {
+			err = errTSDestHasSource
 		}
 		dest.Unlock()
 		return ctx.WriteError(err)
@@ -1689,6 +1962,7 @@ func cmdTSDELETERULE(ctx *Context) error {
 	if src == nil {
 		return ctx.WriteError(errTSKeyMissing)
 	}
+	tsDropDeadRefs(ctx, srcKey, src)
 	src.Lock()
 	found := false
 	for i := range src.Rules {

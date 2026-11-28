@@ -31,7 +31,7 @@ const (
 )
 
 // tsAggTypes are RedisTimeSeries' aggregation types by their enum value.
-var tsAggTypes = []string{"", "min", "max", "sum", "avg", "count", "first", "last", "range", "std.p", "std.s", "var.p", "var.s", "twa"}
+var tsAggTypes = []string{"", "min", "max", "sum", "avg", "count", "first", "last", "range", "std.p", "std.s", "var.p", "var.s", "twa", "countnan", "countall"}
 
 // tsDupPolicies are the duplicate policies by their enum value; 0 is none,
 // a series that follows the module's default.
@@ -139,7 +139,7 @@ func appendTSContext(w *moduleWriter, agg string, ctx *store.TSAggContext) {
 	case "min", "max", "range":
 		w.double(c.Max)
 		w.double(c.Min)
-	case "sum", "count", "last":
+	case "sum", "count", "last", "countnan", "countall":
 		w.double(c.Value)
 	case "first":
 		w.double(c.Value)
@@ -330,8 +330,11 @@ func (d *dumpDecoder) timeSeries(encver uint64) store.Value {
 		}
 		agg := d.moduleUint()
 		start := d.moduleUint()
+		// Before version 9 a rule had no such flag: an open bucket was
+		// always written, as with the flag set.
+		r.Valid = true
 		if encver >= tsEncNaN {
-			d.moduleUint() // validSamplesInBucket
+			r.Valid = d.moduleUint() != 0
 		}
 		if d.err != nil || bucket == 0 || bucket > math.MaxInt64 || agg == 0 || agg >= uint64(len(tsAggTypes)) {
 			d.err = ErrDumpFormat
@@ -475,7 +478,7 @@ func (d *dumpDecoder) tsContext(agg string, encver uint64) store.TSAggContext {
 		if encver < tsEncAlignment {
 			d.moduleBuffer()
 		}
-	case "sum", "count", "last":
+	case "sum", "count", "last", "countnan", "countall":
 		c.Value = d.moduleDouble()
 		if encver >= tsEncResetDupPol && encver < tsEncLastAggEmpty {
 			d.moduleUint()
@@ -562,7 +565,7 @@ func (l *legacyTimeSeries) value() *store.TimeSeriesValue {
 	v.DuplicatePolicy, v.ChunkSize, v.Uncompressed = l.DuplicatePolicy, l.ChunkSize, l.Uncompressed
 	v.IgnoreMaxTimeDiff, v.IgnoreMaxValDiff, v.SourceKey = l.IgnoreMaxTimeDiff, l.IgnoreMaxValDiff, l.SourceKey
 	for _, lr := range l.Rules {
-		r := store.TSRule{Dest: lr.Dest, Aggregation: lr.Aggregation, Bucket: lr.Bucket, Align: lr.Align}
+		r := store.TSRule{Dest: lr.Dest, Aggregation: lr.Aggregation, Bucket: lr.Bucket, Align: lr.Align, Valid: true}
 		r.Ctx.Init()
 		if len(lr.Open) > 0 && r.Bucket > 0 {
 			first := uint64(lr.Open[0].Timestamp)

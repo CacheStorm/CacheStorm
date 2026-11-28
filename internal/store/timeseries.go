@@ -56,6 +56,9 @@ type TSRule struct {
 	Started     bool
 	Start       uint64
 	Ctx         TSAggContext
+	// Valid is validSamplesInBucket: whether the open bucket has had a
+	// sample the aggregation takes, so closing it writes a value.
+	Valid bool
 }
 
 // TSDefaultChunkSize is a series' default CHUNK_SIZE.
@@ -64,7 +67,10 @@ const TSDefaultChunkSize = 4096
 //nolint:staticcheck // RedisTimeSeries' reply texts
 var (
 	ErrTSDuplicateBlock = errors.New("ERR TSDB: Error at upsert, update is not supported when DUPLICATE_POLICY is set to BLOCK mode")
-	ErrTSRetention      = errors.New("ERR TSDB: Timestamp is older than retention")
+	// ErrTSDuplicateNaN is RedisTimeSeries 8.10's text for the same error,
+	// given here only when a NaN is why the sample is refused.
+	ErrTSDuplicateNaN = errors.New("ERR TSDB: Error at upsert, update is not supported when DUPLICATE_POLICY is set to BLOCK mode, or either current or new value is NaN and DUPLICATE_POLICY is MAX/MIN/SUM")
+	ErrTSRetention    = errors.New("ERR TSDB: Timestamp is older than retention")
 )
 
 func (v *TimeSeriesValue) Lock()    { v.mu.Lock() }
@@ -224,6 +230,10 @@ func (v *TimeSeriesValue) Ignores(ts int64, value float64, policy string) bool {
 		policy = v.Policy()
 	}
 	last, ok := v.Last()
+	if math.IsNaN(value) || math.IsNaN(last.Value) {
+		// RedisTimeSeries 8.10 never filters a NaN, nor next to one.
+		return false
+	}
 	return ok && policy == "LAST" && ts >= last.Timestamp && ts-last.Timestamp <= v.IgnoreMaxTimeDiff &&
 		math.Abs(value-last.Value) <= v.IgnoreMaxValDiff && (v.IgnoreMaxTimeDiff > 0 || v.IgnoreMaxValDiff > 0)
 }
@@ -263,6 +273,9 @@ func (v *TimeSeriesValue) Upsert(ts int64, value float64, policy string) (int64,
 		v.layout.valid = false
 		merged, ok := tsDuplicate(policy, s.Value, value)
 		if !ok {
+			if math.IsNaN(s.Value) || math.IsNaN(value) {
+				return 0, ErrTSDuplicateNaN
+			}
 			return 0, ErrTSDuplicateBlock
 		}
 		s.Value = merged
@@ -281,9 +294,13 @@ func (v *TimeSeriesValue) Upsert(ts int64, value float64, policy string) (int64,
 }
 
 // tsDuplicate is handleDuplicateSample: the value a sample at an occupied
-// timestamp leaves under policy; ok is false when BLOCK refuses it. A NaN
-// gives way to the other value whatever the policy.
+// timestamp leaves under policy; ok is false when BLOCK refuses it, or MIN,
+// MAX or SUM when one of the two is NaN. Otherwise a NaN gives way to the
+// other value whatever the policy.
 func tsDuplicate(policy string, old, value float64) (float64, bool) {
+	if math.IsNaN(old) != math.IsNaN(value) && (policy == "MIN" || policy == "MAX" || policy == "SUM") {
+		return 0, false
+	}
 	if policy == "BLOCK" {
 		return 0, false
 	}
@@ -402,7 +419,19 @@ func (v *TimeSeriesValue) Info() TSInfo {
 }
 
 // TSAggregations are the aggregation types.
-var TSAggregations = []string{"avg", "sum", "min", "max", "range", "count", "first", "last", "std.p", "std.s", "var.p", "var.s", "twa"}
+var TSAggregations = []string{"avg", "sum", "min", "max", "range", "count", "first", "last", "std.p", "std.s", "var.p", "var.s", "twa", "countnan", "countall"}
+
+// TSValueValid is the aggregation's isValueValid: countnan takes only NaN
+// samples, countall every sample, the others every sample but NaN.
+func TSValueValid(agg string, value float64) bool {
+	switch agg {
+	case "countnan":
+		return math.IsNaN(value)
+	case "countall":
+		return true
+	}
+	return !math.IsNaN(value)
+}
 
 // ParseTSAggregation returns an aggregation name in lower case.
 func ParseTSAggregation(s string) (string, bool) {
@@ -419,7 +448,8 @@ func ParseTSAggregation(s string) (string, bool) {
 func TSAggregate(agg string, samples []TimeSeriesSample) float64 {
 	n := float64(len(samples))
 	if n == 0 {
-		if agg == "count" || agg == "sum" {
+		switch agg {
+		case "count", "sum", "countnan", "countall":
 			return 0
 		}
 		return math.NaN()

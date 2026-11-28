@@ -158,8 +158,10 @@ func TestTimeSeriesRepliesMatchRedisTimeSeries(t *testing.T) {
 		{[]string{"ts.add", "f", "3", "1e20"}, ":3\r\n"},
 		{[]string{"ts.add", "f", "4", "-3.5e-7"}, ":4\r\n"},
 		{[]string{"ts.add", "f", "5", "inf"}, "-ERR TSDB: invalid value\r\n"},
-		{[]string{"ts.add", "f", "6", "nan"}, "-ERR TSDB: invalid value\r\n"},
-		{[]string{"ts.range", "f", "-", "+"}, "*4\r\n*2\r\n:1\r\n+1\r\n*2\r\n:2\r\n+1E-1\r\n*2\r\n:3\r\n+1E20\r\n*2\r\n:4\r\n+-3.5E-7\r\n"},
+		// Redis 8.10 takes NaN samples.
+		{[]string{"ts.add", "f", "6", "nan"}, ":6\r\n"},
+		{[]string{"ts.add", "f", "7", "nan(1)"}, "-ERR TSDB: invalid value\r\n"},
+		{[]string{"ts.range", "f", "-", "+"}, "*5\r\n*2\r\n:1\r\n+1\r\n*2\r\n:2\r\n+1E-1\r\n*2\r\n:3\r\n+1E20\r\n*2\r\n:4\r\n+-3.5E-7\r\n*2\r\n:6\r\n+NaN\r\n"},
 		{[]string{"ts.alter", "s1", "DUPLICATE_POLICY", "MAX", "IGNORE", "5", "1"}, "+OK\r\n"},
 		{[]string{"ts.alter", "s1", "LABELS"}, "+OK\r\n"},
 		{[]string{"flushall"}, ""},

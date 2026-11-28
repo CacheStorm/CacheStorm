@@ -55,7 +55,7 @@ func (c *TSAggContext) Add(agg string, value float64, ts uint64) {
 	switch agg {
 	case "sum":
 		c.Value += value
-	case "count":
+	case "count", "countnan", "countall":
 		c.Value++
 	case "last":
 		c.Value = value
@@ -131,7 +131,7 @@ func tsVariance(sum, sum2, count float64) float64 {
 func (c *TSAggContext) Finalize(agg string) (float64, bool) {
 	c.ready()
 	switch agg {
-	case "sum", "count", "last", "first":
+	case "sum", "count", "last", "first", "countnan", "countall":
 		return c.Value, true
 	case "min":
 		return c.Min, true
@@ -279,21 +279,33 @@ func (r *TSRule) Feed(at int64, value float64) (bucket int64, agg float64, close
 			c.TwaBucket(curNorm, cur+dur)
 		}
 	}
+	valid := TSValueValid(r.Aggregation, value)
 	if curNorm > r.Start {
-		if twa {
+		if twa && valid {
 			c.TwaNext(value, uint64(at))
 		}
-		agg, closed = c.Finalize(r.Aggregation)
-		bucket = int64(r.Start)
+		// RedisTimeSeries 8.10 writes a bucket only when it had a sample
+		// the aggregation takes.
+		had := r.Valid
+		if had {
+			agg, closed = c.Finalize(r.Aggregation)
+			bucket = int64(r.Start)
+		}
 		lastTS, lastValue := c.PrevTS, c.PrevValue
 		c.ResetFor(r.Aggregation)
+		r.Valid = false
 		if twa {
 			c.TwaBucket(curNorm, cur+dur)
-			c.TwaPrev(lastValue, lastTS)
+			if had && TSValueValid(r.Aggregation, lastValue) {
+				c.TwaPrev(lastValue, lastTS)
+			}
 		}
 		r.Start = curNorm
 	}
-	c.Add(r.Aggregation, value, uint64(at))
+	if valid {
+		c.Add(r.Aggregation, value, uint64(at))
+		r.Valid = true
+	}
 	return bucket, agg, closed
 }
 
