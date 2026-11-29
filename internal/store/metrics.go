@@ -313,6 +313,9 @@ type SlowLog struct {
 	sequence  atomic.Int64
 	threshold time.Duration
 	enabled   bool
+	// slowlog-entry-max-argc and slowlog-entry-max-string-len; 0 is the
+	// default.
+	maxArgc, maxString atomic.Int64
 }
 
 type SlowLogEntry struct {
@@ -389,40 +392,59 @@ func (sl *SlowLog) SetMaxSize(n int) {
 	}
 }
 
-// Redis keeps at most slowLogMaxArgc words of a slow command (the command
-// name included) and slowLogMaxString bytes of each, so one slow command
-// with huge arguments cannot make the log hold copies of them.
+// By default Redis keeps at most 32 words of a slow command (the command
+// name included) and 128 bytes of each, so one slow command with huge
+// arguments cannot make the log hold copies of them; slowlog-entry-max-argc
+// and slowlog-entry-max-string-len change the limits.
 const (
 	slowLogMaxArgc   = 32
 	slowLogMaxString = 128
 )
 
-// slowLogArgs copies args, the arguments after the command name, trimmed as
-// Redis' slowlogCreateEntry trims them.
-func slowLogArgs(args [][]byte) [][]byte {
-	argc := len(args) + 1
-	kept := len(args)
-	if argc > slowLogMaxArgc {
-		kept = slowLogMaxArgc - 1
+// SetEntryLimits sets slowlog-entry-max-argc and
+// slowlog-entry-max-string-len for the entries logged from now on.
+func (sl *SlowLog) SetEntryLimits(maxArgc, maxString int64) {
+	sl.maxArgc.Store(maxArgc)
+	sl.maxString.Store(maxString)
+}
+
+// slowLogArgs copies cmd and args, the arguments after the command name,
+// trimmed as Redis' slowlogCreateEntry trims them.
+func (sl *SlowLog) slowLogArgs(cmd string, args [][]byte) (string, [][]byte) {
+	maxArgc, maxString := sl.maxArgc.Load(), sl.maxString.Load()
+	if maxArgc == 0 {
+		maxArgc = slowLogMaxArgc
+	}
+	if maxString == 0 {
+		maxString = slowLogMaxString
+	}
+	trim := func(a []byte) []byte {
+		if int64(len(a)) > maxString {
+			return fmt.Appendf(slices.Clone(a[:maxString]), "... (%d more bytes)", int64(len(a))-maxString)
+		}
+		return slices.Clone(a)
+	}
+	if int64(len(cmd)) > maxString {
+		cmd = string(trim([]byte(cmd)))
+	}
+	argc := int64(len(args)) + 1
+	kept := int64(len(args))
+	if argc > maxArgc {
+		kept = maxArgc - 1
 	}
 	out := make([][]byte, kept)
 	for i := range out {
-		if argc > slowLogMaxArgc && i == kept-1 {
-			out[i] = fmt.Appendf(nil, "... (%d more arguments)", argc-slowLogMaxArgc+1)
+		if argc > maxArgc && int64(i) == kept-1 {
+			out[i] = fmt.Appendf(nil, "... (%d more arguments)", argc-maxArgc+1)
 			continue
 		}
-		a := args[i]
-		if len(a) > slowLogMaxString {
-			out[i] = fmt.Appendf(slices.Clone(a[:slowLogMaxString]), "... (%d more bytes)", len(a)-slowLogMaxString)
-			continue
-		}
-		out[i] = slices.Clone(a)
+		out[i] = trim(args[i])
 	}
-	return out
+	return cmd, out
 }
 
 func (sl *SlowLog) addLocked(duration time.Duration, cmd string, args [][]byte, clientIP, clientName string) {
-	args = slowLogArgs(args)
+	cmd, args = sl.slowLogArgs(cmd, args)
 	entry := SlowLogEntry{
 		ID:         sl.sequence.Add(1),
 		Timestamp:  time.Now(),

@@ -21,6 +21,8 @@ type Config struct {
 	databases              int
 	slowlogLogSlowerThan   int64
 	slowlogMaxLen          int
+	slowlogEntryMaxArgc    int64
+	slowlogEntryMaxString  int64
 	logLevel               string
 	saveIntervals          []string
 	appendOnly             bool
@@ -58,6 +60,8 @@ var globalConfig = &Config{
 	databases:              16,
 	slowlogLogSlowerThan:   10000,
 	slowlogMaxLen:          128,
+	slowlogEntryMaxArgc:    32,
+	slowlogEntryMaxString:  128,
 	logLevel:               "notice",
 	saveIntervals:          []string{},
 	appendOnly:             false,
@@ -183,6 +187,7 @@ const (
 var configSettable = map[string]bool{
 	"maxmemory": true, "maxmemory-policy": true, "maxmemory-samples": true, "maxclients": true,
 	"timeout": true, "slowlog-log-slower-than": true, "slowlog-max-len": true, "loglevel": true,
+	"slowlog-entry-max-argc": true, "slowlog-entry-max-string-len": true,
 	"appendonly": true, "appendfsync": true, "tcp-keepalive": true, "lfu-decay-time": true,
 	"lfu-log-factor": true, "latency-monitor-threshold": true, "latency-tracking": true,
 	"latency-tracking-info-percentiles": true, "activedefrag": true,
@@ -236,6 +241,8 @@ func configValues(ctx *Context) map[string]string {
 		"databases":                         strconv.Itoa(c.databases),
 		"slowlog-log-slower-than":           strconv.FormatInt(c.slowlogLogSlowerThan, 10),
 		"slowlog-max-len":                   strconv.Itoa(c.slowlogMaxLen),
+		"slowlog-entry-max-argc":            strconv.FormatInt(c.slowlogEntryMaxArgc, 10),
+		"slowlog-entry-max-string-len":      strconv.FormatInt(c.slowlogEntryMaxString, 10),
 		"loglevel":                          c.logLevel,
 		"daemonize":                         boolStr(c.daemonize),
 		"pidfile":                           c.pidfile,
@@ -433,6 +440,20 @@ func (c *Config) setLocked(ctx *Context, param, value string) error {
 		}
 		c.slowlogMaxLen = int(v)
 		store.GlobalSlowLog.SetMaxSize(int(v))
+	case "slowlog-entry-max-argc":
+		v, err := ParseConfigInt(param, value, 2, configIntMax)
+		if err != nil {
+			return err
+		}
+		c.slowlogEntryMaxArgc = v
+		store.GlobalSlowLog.SetEntryLimits(c.slowlogEntryMaxArgc, c.slowlogEntryMaxString)
+	case "slowlog-entry-max-string-len":
+		v, err := ParseConfigInt(param, value, 1, configLongMax)
+		if err != nil {
+			return err
+		}
+		c.slowlogEntryMaxString = v
+		store.GlobalSlowLog.SetEntryLimits(c.slowlogEntryMaxArgc, c.slowlogEntryMaxString)
 	case "loglevel":
 		v, err := ParseConfigEnum(param, value, "debug", "verbose", "notice", "warning", "nothing")
 		if err != nil {

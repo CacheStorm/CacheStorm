@@ -30,3 +30,28 @@ func TestSlowLogTrimsArguments(t *testing.T) {
 		t.Errorf("DEL args %q", del.Args)
 	}
 }
+
+// slowlog-entry-max-argc and slowlog-entry-max-string-len change the limits,
+// the command name's length included, as Redis 8 does.
+func TestSlowLogEntryLimits(t *testing.T) {
+	sl := NewSlowLog(10)
+	sl.SetEntryLimits(3, 4)
+	sl.AddIfSlow(time.Second, "MSET", [][]byte{[]byte("k1"), []byte("valuevalue"), []byte("k2"), []byte("v2")}, "", "")
+	sl.AddIfSlow(time.Second, "ECHO", [][]byte{[]byte("abcdefgh")}, "", "")
+	sl.AddIfSlow(time.Second, "SLOWLOG", [][]byte{[]byte("RESET")}, "", "")
+	got := sl.Get(3)
+	var lines []string
+	for _, e := range got {
+		line := e.Command
+		for _, a := range e.Args {
+			line += " " + string(a)
+		}
+		lines = append(lines, line)
+	}
+	want := []string{"SLOW... (3 more bytes) RESE... (1 more bytes)", "ECHO abcd... (4 more bytes)", "MSET k1 ... (3 more arguments)"}
+	for i := range want {
+		if lines[i] != want[i] {
+			t.Fatalf("entries %q, want %q", lines, want)
+		}
+	}
+}
