@@ -1118,7 +1118,8 @@ func doSort(ctx *Context, readOnly bool) error {
 	case *store.SetValue:
 		isSet = true
 		v.RLock()
-		v.Range(func(member string) bool {
+		// Logically expired members are skipped (Redis 8.12).
+		v.RangeLive(setMemberClock(ctx), func(member string) bool {
 			elements = append(elements, member)
 			return true
 		})

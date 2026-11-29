@@ -109,8 +109,11 @@ func (s *Shard) installLocked(key string, entry *Entry, held bool) (int64, *Entr
 		// the caller's copy.
 		s.data[key] = entry
 	}
-	if h, ok := entry.Value.(*HashValue); ok {
-		s.hfe.schedule(key, h.NextFieldExpiry())
+	switch v := entry.Value.(type) {
+	case *HashValue:
+		s.hfe.schedule(key, v.NextFieldExpiry())
+	case *SetValue:
+		scheduleSetMembers(s.hfe, key, v)
 	}
 
 	return newMem - oldMem, old

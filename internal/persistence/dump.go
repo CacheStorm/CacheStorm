@@ -76,6 +76,13 @@ func appendDumpValue(out []byte, value store.Value) ([]byte, uint16, error) {
 		if v.Card() == 0 {
 			return out, 0, ErrDumpFormat
 		}
+		if v.HasExpireSupport() {
+			var ok bool
+			if out, ok = appendDumpSetTTL(out, v); ok {
+				version = rdbVersionSetTTL
+				break
+			}
+		}
 		out = append(out, 2)
 		out = appendDumpLength(out, uint64(v.Card()))
 		for _, k := range v.SaveOrder() {
@@ -370,11 +377,16 @@ func decodeDumpLZF(input []byte, size int) ([]byte, error) {
 	return out, nil
 }
 
-// maxRDBVersion is the newest RDB format CacheStorm reads: Redis 8.10's.
+// maxRDBVersion is the newest RDB format CacheStorm reads: Redis 8.12's.
 // Versions 13 to 15 added stream IDMP state and NACK zones (read), key
 // metadata (skipped), and the array type and hash templates, which CacheStorm
-// refuses by name.
-const maxRDBVersion = 15
+// refuses by name; 16 and 17 sets with member expiries (read), the key's
+// NO-EVICT flag (skipped) and the roaring bitmap type (refused).
+const maxRDBVersion = 17
+
+// rdbOpcodeKeyNoEvict flags the next key as blessed NO-EVICT (Redis 8.12);
+// it has no payload.
+const rdbOpcodeKeyNoEvict = 241
 
 // rdbOpcodeKeyMeta precedes a value's type when modules attached metadata
 // to its key (Redis 8.6).
@@ -507,6 +519,8 @@ func (d *dumpDecoder) valueOf(typ byte) store.Value {
 		return v
 	case dumpTypeHashMetadata, dumpTypeHashListpackEx:
 		return d.hashWithTTLs(typ)
+	case dumpTypeSetListpackEx, dumpTypeSetMetadata:
+		return d.setWithTTLs(typ)
 	case rdbTypeHashTmplLp, rdbTypeHashTmplLpRef, rdbTypeHashTmplArray, rdbTypeHashTmplArrayRef:
 		return d.templateHash(typ)
 	case 9, 10, 11, 12, 13, 16, 17, 20:

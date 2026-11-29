@@ -86,7 +86,15 @@ func objectDigest(d *digest, e *store.Entry) {
 	case *store.SetValue:
 		val.RLock()
 		for m := range val.All() {
-			d.xorBytes([]byte(m))
+			if val.MemberExpireAt(m) == 0 {
+				d.xorBytes([]byte(m))
+				continue
+			}
+			// A member with an expiry (Redis 8.12), whatever the time.
+			var ed digest
+			ed.mixString(m)
+			ed.xorBytes([]byte("!!sexpire!!"))
+			d.xorBytes(ed[:])
 		}
 		val.RUnlock()
 	case *store.SortedSetValue:

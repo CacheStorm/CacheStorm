@@ -45,6 +45,9 @@ const (
 	setEncIntset
 	setEncListpack
 	setEncHashtable
+	// setEncListpackEx is Redis 8.12's listpack with member expiries,
+	// held in dict with order (see set_ttl.go).
+	setEncListpackEx
 )
 
 // redisSetInt reports whether s is an integer Redis stores in an intset: the
@@ -70,6 +73,8 @@ func (v *SetValue) Encoding() string {
 		return "listpack"
 	case setEncHashtable:
 		return "hashtable"
+	case setEncListpackEx:
+		return "listpackex"
 	}
 	return ""
 }
@@ -135,7 +140,7 @@ func (v *SetValue) lpFind(member string) (int, int, bool) {
 func (v *SetValue) Range(fn func(member string) bool) {
 	switch {
 	case v.dict != nil:
-		if (v.enc == setEncIntset || v.enc == setEncListpack) && len(v.order) == len(v.dict) {
+		if (v.enc == setEncIntset || v.enc == setEncListpack || v.enc == setEncListpackEx) && len(v.order) == len(v.dict) {
 			for _, m := range v.order {
 				if !fn(m) {
 					return
@@ -229,7 +234,7 @@ func (v *SetValue) PrepareAdd(first string, n int) {
 		return
 	}
 	switch v.enc {
-	case setEncListpack:
+	case setEncListpack, setEncListpackEx:
 		if int64(n) > setMaxListpackEntries.Load() {
 			v.convertLocked()
 		}
@@ -297,6 +302,10 @@ func (v *SetValue) MaybeConvertToIntset() {
 // was one, otherwise a listpack filled in keep's order that converts as it
 // grows. The caller holds the value's write lock.
 func (v *SetValue) KeepOnly(keep []string) {
+	if v.ttl.Load() != nil {
+		v.keepOnlyEx(keep)
+		return
+	}
 	enc := setEncListpack
 	if v.enc == setEncIntset {
 		enc = setEncIntset
@@ -330,6 +339,11 @@ func (v *SetValue) toDict() {
 func (v *SetValue) convertLocked() {
 	if v.dict == nil {
 		v.toDict()
+	}
+	if t := v.ttl.Load(); t != nil && v.enc == setEncListpackEx {
+		// Redis adds a listpackex's members to the new hash table in
+		// their order, so that order breaks the ties of expiry.
+		t.renumber(v.order)
 	}
 	v.enc, v.order = setEncHashtable, nil
 }
@@ -451,7 +465,7 @@ func (v *SetValue) orderAddLocked(member string) {
 			return
 		}
 		v.convertLocked()
-	case setEncListpack:
+	case setEncListpack, setEncListpackEx:
 		if int64(len(v.order)) < setMaxListpackEntries.Load() && int64(len(member)) <= setMaxListpackValue.Load() {
 			v.order = append(v.order, member)
 			return
@@ -461,7 +475,7 @@ func (v *SetValue) orderAddLocked(member string) {
 }
 
 func (v *SetValue) orderRemoveLocked(member string) {
-	if v.enc != setEncIntset && v.enc != setEncListpack {
+	if v.enc != setEncIntset && v.enc != setEncListpack && v.enc != setEncListpackEx {
 		return
 	}
 	for i, m := range v.order {
@@ -508,7 +522,7 @@ func (v *SetValue) SaveOrder() []string {
 		out = append(out, m)
 		return true
 	})
-	if v.enc != setEncIntset && v.enc != setEncListpack {
+	if v.enc != setEncIntset && v.enc != setEncListpack && v.enc != setEncListpackEx {
 		sort.Strings(out)
 	}
 	return out

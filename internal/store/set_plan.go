@@ -200,7 +200,23 @@ func (s *Store) moveSetMember(srcKey, dstKey, member string) (bool, error) {
 			}
 			continue
 		}
-		dst.AddMember(member)
+		// The member moves with its expiry, which replaces the one of a
+		// member already in the destination; a member without one makes
+		// the destination's member persistent (Redis' smoveCommand).
+		srcAt := src.MemberExpireAt(member)
+		dstAt := dst.MemberExpireAt(member)
+		expireChanged, persisted := false, false
+		if srcAt != 0 {
+			if dst.Card() == 0 {
+				dst.PrepareAdd(member, 1)
+			}
+			dst.ConvertToExpireEncoding()
+			dst.AddMemberEx(member, srcAt)
+			expireChanged = true
+		} else if !dst.AddMember(member) && dstAt != 0 {
+			dst.SetMemberExpire(member, 0)
+			persisted = true
+		}
 		src.RemoveMember(member)
 		entry := previous
 		if !live {
@@ -234,9 +250,15 @@ func (s *Store) moveSetMember(srcKey, dstKey, member string) (bool, error) {
 		if !duplicate {
 			s.Notify(NotifySet, "sadd", dstKey)
 		}
+		if expireChanged {
+			s.Notify(NotifySet, "sexpire", dstKey)
+		}
+		if persisted {
+			s.Notify(NotifySet, "spersist", dstKey)
+		}
 		s.TouchKey(srcKey)
 		s.keyNotifier.NotifyKey(srcKey)
-		if !duplicate {
+		if !duplicate || expireChanged || persisted {
 			s.published(dstKey, dst)
 		}
 		return true, nil

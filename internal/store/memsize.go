@@ -98,7 +98,7 @@ func (v *HashValue) RecountSize() int64 {
 func (v *SetValue) RecountSize() int64 {
 	switch {
 	case v.dict != nil:
-		n := int64(setBaseSize)
+		n := int64(setBaseSize) + v.ttlSizeLocked()
 		for m := range v.dict {
 			n += setMemberSize(m)
 		}

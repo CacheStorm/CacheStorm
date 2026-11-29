@@ -70,9 +70,10 @@ func cmdSUNIONCARD(ctx *Context) error {
 			if set == nil {
 				continue
 			}
-			for m := range set.All() {
+			src.each(set, func(m string) bool {
 				hll.Add([]byte(m))
-			}
+				return true
+			})
 		}
 		return ctx.WriteInteger(capCard(hll.Count(), limit))
 	}
@@ -81,11 +82,14 @@ func cmdSUNIONCARD(ctx *Context) error {
 		if set == nil {
 			continue
 		}
-		for m := range set.All() {
+		reached := false
+		src.each(set, func(m string) bool {
 			seen[m] = struct{}{}
-			if limit > 0 && int64(len(seen)) >= limit {
-				return ctx.WriteInteger(limit)
-			}
+			reached = limit > 0 && int64(len(seen)) >= limit
+			return !reached
+		})
+		if reached {
+			return ctx.WriteInteger(limit)
 		}
 	}
 	return ctx.WriteInteger(int64(len(seen)))
@@ -116,20 +120,14 @@ func cmdSDIFFCARD(ctx *Context) error {
 		}
 	}
 	count := int64(0)
-	for m := range first.All() {
-		found := false
+	src.each(first, func(m string) bool {
 		for _, other := range src.sets[1:] {
-			if other != nil && other.Has(m) {
-				found = true
-				break
+			if other != nil && src.has(other, m) {
+				return true
 			}
 		}
-		if !found {
-			count++
-			if limit > 0 && count >= limit {
-				break
-			}
-		}
-	}
+		count++
+		return limit <= 0 || count < limit
+	})
 	return ctx.WriteInteger(count)
 }

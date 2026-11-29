@@ -19,18 +19,56 @@ const (
 )
 
 // setOpSources holds the sets an operation reads, nil for a missing key,
-// read-locked together in key order so the result is one snapshot.
+// read-locked together in key order so the result is one snapshot. Members
+// logically expired at now are not in the sets (see store/set_ttl.go).
 type setOpSources struct {
 	ctx    *Context
 	sets   []*store.SetValue
 	locked []*store.SetValue
+	now    int64
+}
+
+// has reports whether member is a live member of set.
+func (s *setOpSources) has(set *store.SetValue, member string) bool {
+	return set.HasLive(member, s.now)
+}
+
+// each calls fn for the live members of set, in its order.
+func (s *setOpSources) each(set *store.SetValue, fn func(member string) bool) {
+	set.RangeLive(s.now, fn)
+}
+
+// sweepSetOpSources removes the logically expired members of the sources of
+// a STORE command first, as Redis does with the SREM of each propagated, so
+// a replica does not decide which ones count. Like Redis it goes through the
+// keys in order and stops at one holding another type, which
+// openSetOpSources then refuses.
+func sweepSetOpSources(ctx *Context, keys []string) {
+	now := setMemberClock(ctx)
+	if now == 0 {
+		return
+	}
+	for _, key := range keys {
+		entry, ok := ctx.Store.PeekStored(key)
+		if !ok {
+			continue
+		}
+		set, isSet := entry.Value.(*store.SetValue)
+		if !isSet {
+			return
+		}
+		if next := set.NextMemberExpiry(); next != 0 && next < now {
+			ctx.Store.ReapSetMembers(key, nil, now)
+		}
+	}
 }
 
 // openSetOpSources resolves keys and locks the sets. On error nothing is
 // left locked.
 func openSetOpSources(ctx *Context, keys []string) (*setOpSources, error) {
+	now := setMemberClock(ctx)
 	ctx.Store.SetOpsRLock()
-	src := &setOpSources{ctx: ctx, sets: make([]*store.SetValue, len(keys))}
+	src := &setOpSources{ctx: ctx, sets: make([]*store.SetValue, len(keys)), now: now}
 	type keyed struct {
 		key string
 		set *store.SetValue
@@ -64,18 +102,27 @@ func (s *setOpSources) close() {
 	s.ctx.Store.SetOpsRUnlock()
 }
 
-// unionDiff is sunionDiffGenericCommand's computation.
-func (s *setOpSources) unionDiff(op int) *store.SetValue {
+// unionDiff is sunionDiffGenericCommand's computation. With keepTTL, the
+// result of SUNIONSTORE or SDIFFSTORE, a member keeps its expiry: the
+// farthest of its sources' for a union, the first set's for a difference.
+func (s *setOpSources) unionDiff(op int, keepTTL bool) *store.SetValue {
 	dst := store.NewIntsetSet()
 	sets := s.sets
+	add := func(set *store.SetValue, m string, farthest bool) {
+		if !keepTTL {
+			dst.AddMember(m)
+			return
+		}
+		dst.AddMergeExpire(m, set.MemberExpireAt(m), farthest)
+	}
 	switch op {
 	case setOpUnion:
 		for _, set := range sets {
 			if set == nil {
 				continue
 			}
-			set.Range(func(m string) bool {
-				dst.AddMember(m)
+			s.each(set, func(m string) bool {
+				add(set, m, true)
 				return true
 			})
 		}
@@ -96,27 +143,25 @@ func (s *setOpSources) unionDiff(op int) *store.SetValue {
 			}
 		}
 		if one/2 <= two {
-			sets[0].Range(func(m string) bool {
+			s.each(sets[0], func(m string) bool {
 				for _, other := range sets[1:] {
-					if other != nil {
-						if ok := other.Has(m); ok {
-							return true
-						}
+					if other != nil && s.has(other, m) {
+						return true
 					}
 				}
-				dst.AddMember(m)
+				add(sets[0], m, false)
 				return true
 			})
 		} else {
-			sets[0].Range(func(m string) bool {
-				dst.AddMember(m)
+			s.each(sets[0], func(m string) bool {
+				add(sets[0], m, false)
 				return true
 			})
 			for _, other := range sets[1:] {
 				if other == nil {
 					continue
 				}
-				other.Range(func(m string) bool {
+				s.each(other, func(m string) bool {
 					dst.RemoveMember(m)
 					return true
 				})
@@ -145,12 +190,12 @@ func (s *setOpSources) interFirst() ([]string, *store.SetValue) {
 	}
 	sort.SliceStable(sets, func(i, j int) bool { return sets[i].Card() < sets[j].Card() })
 	var out []string
-	sets[0].Range(func(m string) bool {
+	s.each(sets[0], func(m string) bool {
 		for _, other := range sets[1:] {
 			if other == sets[0] {
 				continue
 			}
-			if ok := other.Has(m); !ok {
+			if !s.has(other, m) {
 				return true
 			}
 		}
@@ -158,6 +203,18 @@ func (s *setOpSources) interFirst() ([]string, *store.SetValue) {
 		return true
 	})
 	return out, sets[0]
+}
+
+// interExpiry is the expiry SINTERSTORE gives member: the nearest of the
+// sets', 0 when none has one.
+func (s *setOpSources) interExpiry(member string) int64 {
+	var at int64
+	for _, set := range s.sets {
+		if e := set.MemberExpireAt(member); e != 0 && (at == 0 || e < at) {
+			at = e
+		}
+	}
+	return at
 }
 
 func setMembersReply(set *store.SetValue) []*resp.Value {
@@ -199,7 +256,7 @@ func setOpCommand(ctx *Context, op int) error {
 		}
 		return w.Flush()
 	}
-	dst := src.unionDiff(op)
+	dst := src.unionDiff(op, false)
 	src.close()
 	w.WriteSetHeader(dst.Card())
 	dst.RangeTransient(func(m string) bool {
@@ -216,7 +273,9 @@ func setOpStoreCommand(ctx *Context, op int, event string) error {
 	}
 	ctx.writeEffectsHandled = true
 	dstKey := ctx.ArgString(0)
-	src, err := openSetOpSources(ctx, setOpKeys(ctx, 1))
+	keys := setOpKeys(ctx, 1)
+	sweepSetOpSources(ctx, keys)
+	src, err := openSetOpSources(ctx, keys)
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -224,7 +283,7 @@ func setOpStoreCommand(ctx *Context, op int, event string) error {
 	if op == setOpInter {
 		// As sinterGenericCommand: the result starts as an intset when the
 		// smallest set is one and as a listpack otherwise, and becomes an
-		// intset at the end when it holds only integers.
+		// intset at the end when it holds only integers and no expiry.
 		members, first := src.interFirst()
 		if first != nil && first.Encoding() == "intset" {
 			dst = store.NewIntsetSet()
@@ -232,11 +291,13 @@ func setOpStoreCommand(ctx *Context, op int, event string) error {
 			dst = store.NewListpackSet()
 		}
 		for _, m := range members {
-			dst.AddMember(m)
+			dst.AddMergeExpire(m, src.interExpiry(m), false)
 		}
-		dst.MaybeConvertToIntset()
+		if !dst.HasExpireSupport() {
+			dst.MaybeConvertToIntset()
+		}
 	} else {
-		dst = src.unionDiff(op)
+		dst = src.unionDiff(op, true)
 	}
 	for _, set := range src.locked {
 		set.RUnlock()
@@ -256,6 +317,7 @@ func setOpStoreCommand(ctx *Context, op int, event string) error {
 	if err := ctx.replaceKey(dstKey, dst, store.SetOptions{Overwrite: true}); err != nil {
 		return ctx.WriteError(err)
 	}
+	ctx.Store.ScheduleSetMemberExpiry(dstKey, dst)
 	ctx.notify(store.NotifySet, event, dstKey)
 	return ctx.WriteInteger(int64(dst.Card()))
 }

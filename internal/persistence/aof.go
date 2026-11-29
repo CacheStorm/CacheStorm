@@ -1176,8 +1176,12 @@ func (rw *AOFRewriter) writeValueCommands(w *bufio.Writer, key string, value sto
 	case *store.SetValue:
 		vt.RLock()
 		members := vt.SaveOrder()
+		ats, groups := vt.ExpiryGroups()
 		vt.RUnlock()
-		return rw.writeBatched(w, "SADD", key, 1, members)
+		if err := rw.writeBatched(w, "SADD", key, 1, members); err != nil {
+			return err
+		}
+		return rw.writeSetTTLs(w, key, ats, groups)
 
 	case *store.SortedSetValue:
 		vt.RLock()

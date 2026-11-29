@@ -162,7 +162,56 @@ SDIFF key [key ...]
 SDIFFSTORE destination key [key ...]
 SMOVE source destination member
 SSCAN key cursor [MATCH pattern] [COUNT count]
+SADDEX key [MNX|MXX] [EX seconds|PX milliseconds|EXAT unix-time-seconds|PXAT unix-time-milliseconds|KEEPTTL] MEMBERS nummembers member [member ...]
+SEXPIRE key seconds [NX|XX|GT|LT] MEMBERS nummembers member [member ...]
+SPEXPIRE key milliseconds [NX|XX|GT|LT] MEMBERS nummembers member [member ...]
+SEXPIREAT key unix-time-seconds [NX|XX|GT|LT] MEMBERS nummembers member [member ...]
+SPEXPIREAT key unix-time-milliseconds [NX|XX|GT|LT] MEMBERS nummembers member [member ...]
+STTL key MEMBERS nummembers member [member ...]
+SPTTL key MEMBERS nummembers member [member ...]
+SEXPIRETIME key MEMBERS nummembers member [member ...]
+SPEXPIRETIME key MEMBERS nummembers member [member ...]
+SPERSIST key MEMBERS nummembers member [member ...]
 ```
+
+Set members can expire on their own (Redis 8.12 set member expiration).
+The SEXPIRE family replies per member: `-2` no such member, `0` the
+NX/XX/GT/LT condition was not met (a member without an expiry counts as an
+infinite one for GT and LT), `1` the expiry was set, `2` the member was
+deleted because the time is already past; the condition and the MEMBERS
+block may come in any order. STTL/SPTTL/SEXPIRETIME/SPEXPIRETIME reply `-2`
+for a missing member and `-1` for one without expiry; SPERSIST replies `-2`,
+`-1` or `1`. SADDEX adds the members, giving them the expiry (or, without
+an expiry option, removing theirs unless KEEPTTL); MNX adds only if none of
+the members exists and MXX only if all do, and it replies `1` when a member
+was added, deleted or got another expiry, `0` otherwise. An expiry in the
+past deletes the members.
+
+A member whose expiry has passed is logically expired, as in Redis: the
+reads skip it without removing it (SMEMBERS, SSCAN, SINTER, SUNION, SDIFF
+and their CARD forms, SORT), SISMEMBER, SMISMEMBER and SMOVE remove the
+member they look up, SADD, SADDEX, SPOP, SRANDMEMBER and the STORE commands
+first remove all the expired members of the sets they work on, and active
+expiry removes them in the background. Until then SCARD, keysizes and
+DEBUG DIGEST-VALUE still count them. Each removal is propagated to replicas
+and the AOF as an SREM, and announced as `sexpired` (`del` with the last
+member). SMOVE moves a member with its expiry, and the STORE commands keep the
+expiries of the members they store (the nearest for SINTERSTORE, the
+farthest for SUNIONSTORE, the first set's for SDIFFSTORE). A small set with
+member expiries is a `listpackex`, its members ordered by expiry as Redis
+orders them; DUMP, RESTORE and RDB files use Redis 8.12's encodings (RDB
+version 17), so payloads and files move between CacheStorm and Redis 8.12
+either way.
+
+Known differences: INFO keyspace `subexpiry` counts the sets that have a
+member expiry now, where Redis keeps counting a set until the active expiry
+cycle visits it at the expiry time it was registered with, when SREM, SMOVE
+or a lookup removed the member that expires first. A hash table set lists its members (and,
+among members expiring at the same millisecond, removes them) in another
+order than Redis' dict, as for every hash table set. Redis removes the
+expired members of a hash table set with more than 16 member expiries in
+the order of its expiry buckets; CacheStorm by time, then by when each got
+its expiry.
 
 ### Sorted Set Commands
 

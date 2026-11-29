@@ -173,6 +173,15 @@ func (w *RDBWriter) writeEntry(f io.Writer, key string, entry *store.Entry) erro
 		}
 		hashSnap = &snap
 	}
+	var setSnap *setSnapshot
+	if sv, ok := entry.Value.(*store.SetValue); ok {
+		sv.RLock()
+		if sv.HasExpireSupport() {
+			snap := snapshotSet(sv)
+			setSnap = &snap
+		}
+		sv.RUnlock()
+	}
 	switch entry.Value.(type) {
 	case *store.StringValue, store.CompactString, *store.ListValue, *store.SetValue, *store.HashValue, *store.SortedSetValue, *store.GeoValue, *store.JSONValue, *store.StreamValue, *store.TimeSeriesValue:
 	default:
@@ -207,6 +216,9 @@ func (w *RDBWriter) writeEntry(f io.Writer, key string, entry *store.Entry) erro
 	if hashSnap != nil && hashSnap.anyTTL {
 		valueType = rdbTypeHashTTL
 	}
+	if setSnap != nil {
+		valueType = rdbTypeSetTTL
+	}
 	if err := w.writeByte(f, byte(valueType)); err != nil {
 		return err
 	}
@@ -217,6 +229,9 @@ func (w *RDBWriter) writeEntry(f io.Writer, key string, entry *store.Entry) erro
 
 	if hashSnap != nil {
 		return w.writeHashSnapshot(f, hashSnap)
+	}
+	if setSnap != nil {
+		return w.writeSetSnapshot(f, setSnap)
 	}
 	return w.writeValue(f, entry.Value, valueType)
 }
@@ -679,6 +694,9 @@ func (r *RDBReader) readRDB(f io.Reader) error {
 				if len(r.functions) > 0 {
 					r.AuxFields["cachestorm-functions"] = string(EncodeFunctionDump(r.functions))
 				}
+			case rdbOpcodeKeyNoEvict:
+				// CacheStorm keeps no per-key eviction exemption.
+				continue
 			case rdbOpcodeHashTemplate:
 				if err := r.readHashTemplate(f); err != nil {
 					return fmt.Errorf("RDB hash template: %w", err)
@@ -847,6 +865,11 @@ func (r *RDBReader) readEntry(f io.Reader, valueType byte, expiresAtMS int64, ta
 			members = append(members, member)
 		}
 		value = store.NewLoadedSet(members)
+
+	case rdbTypeSetTTL:
+		if value, err = r.readSetSnapshot(f); err != nil {
+			return err
+		}
 
 	case 3:
 		length, err := r.readLength(f)

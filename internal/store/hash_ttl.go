@@ -503,6 +503,9 @@ func (s *Store) expireHashFieldsOf(key string, now int64, limit int) int {
 		shard.mu.Unlock()
 		return 0
 	}
+	if set, isSet := entry.Value.(*SetValue); isSet {
+		return s.expireSetMembersOf(shard, key, entry, set, now, limit)
+	}
 	h, ok := entry.Value.(*HashValue)
 	if !ok || entry.IsExpired() {
 		shard.mu.Unlock()
@@ -524,8 +527,11 @@ func (s *Store) expireHashFieldsOf(key string, now int64, limit int) int {
 // scheduleHashValue lists key in the field expiry index when value is a hash
 // with field expiries. The caller may hold the shard lock.
 func (s *Store) scheduleHashValue(key string, value Value) {
-	if h, ok := value.(*HashValue); ok {
-		s.hfe.schedule(key, h.NextFieldExpiry())
+	switch v := value.(type) {
+	case *HashValue:
+		s.hfe.schedule(key, v.NextFieldExpiry())
+	case *SetValue:
+		scheduleSetMembers(s.hfe, key, v)
 	}
 }
 

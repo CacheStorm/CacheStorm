@@ -72,7 +72,7 @@ func TestDumpStreamIDMPAndNackZone(t *testing.T) {
 }
 
 // Redis 8.6 puts module key metadata before a value's type; it is skipped,
-// and payloads up to RDB version 15 are read.
+// and payloads up to RDB version 17 (Redis 8.12) are read.
 func TestDumpKeyMetadataAndVersion15(t *testing.T) {
 	body := []byte{rdbOpcodeKeyMeta, 1, 'a', 'b', 'c', 'd', rdbModuleOpcodeEOF, 0, 2, 'h', 'i'}
 	payload := binary.LittleEndian.AppendUint16(append([]byte(nil), body...), 15)
@@ -84,10 +84,15 @@ func TestDumpKeyMetadataAndVersion15(t *testing.T) {
 	if s, ok := v.(store.CompactString); !ok || string(s.Bytes()) != "hi" {
 		t.Fatalf("value %#v", v)
 	}
-	payload = binary.LittleEndian.AppendUint16([]byte{0, 1, 'x'}, 16)
+	payload = binary.LittleEndian.AppendUint16([]byte{0, 1, 'x'}, 17)
+	payload = binary.LittleEndian.AppendUint64(payload, rdbChecksum(0, payload))
+	if _, err := DecodeDump(payload); err != nil {
+		t.Fatalf("version 17: %v", err)
+	}
+	payload = binary.LittleEndian.AppendUint16([]byte{0, 1, 'x'}, 18)
 	payload = binary.LittleEndian.AppendUint64(payload, rdbChecksum(0, payload))
 	if _, err := DecodeDump(payload); err != ErrDumpChecksum {
-		t.Fatalf("version 16: %v", err)
+		t.Fatalf("version 18: %v", err)
 	}
 }
 

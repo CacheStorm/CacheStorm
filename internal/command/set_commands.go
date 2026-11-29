@@ -35,6 +35,7 @@ func RegisterSetCommands(router *Router) {
 	router.Register(&CommandDef{Name: "SINTERSTORE", Handler: cmdSINTERSTORE})
 	router.Register(&CommandDef{Name: "SDIFFSTORE", Handler: cmdSDIFFSTORE})
 	router.Register(&CommandDef{Name: "SSCAN", Handler: cmdSSCAN})
+	RegisterSetTTLCommands(router)
 }
 
 func getSet(ctx *Context, key string) (*store.SetValue, error) {
@@ -60,6 +61,12 @@ func cmdSADD(ctx *Context) error {
 	members := make([]string, ctx.ArgCount()-1)
 	for i := 1; i < ctx.ArgCount(); i++ {
 		members[i-1] = ctx.ArgString(i)
+	}
+	// The logically expired members are removed first, each with its SREM:
+	// a member added again must not silently take the place of one that a
+	// replica or the AOF would keep with its old expiry.
+	if set, err := peekSet(ctx, ctx.ArgString(0)); err == nil {
+		sweepSet(ctx, ctx.ArgString(0), set)
 	}
 	added, err := ctx.Store.AddSetMembers(ctx.ArgString(0), members)
 	if err != nil {
@@ -127,10 +134,19 @@ func cmdSMEMBERS(ctx *Context) error {
 	}
 
 	// The reply is written as the members are walked, under the set's lock,
-	// instead of as a Value per member.
+	// instead of as a Value per member. Logically expired members are
+	// skipped, not removed.
 	set.RLock()
 	defer set.RUnlock()
 	w := ctx.Writer
+	if now := setMemberClock(ctx); set.HasExpireSupport() {
+		w.WriteSetHeader(set.LiveCard(now))
+		set.RangeLive(now, func(m string) bool {
+			w.WriteBulkStringItem(m)
+			return true
+		})
+		return w.Flush()
+	}
 	w.WriteSetHeader(set.Card())
 	set.RangeTransient(func(m string) bool {
 		w.WriteBulkStringItem(m)
@@ -155,15 +171,10 @@ func cmdSISMEMBER(ctx *Context) error {
 		return ctx.WriteInteger(0)
 	}
 
-	set.RLock()
-	if exists := set.Has(member); exists {
-		reply := int64(1)
-		set.RUnlock()
-		return ctx.WriteInteger(reply)
+	if live, _ := setIsMemberLazy(ctx, key, set, member, setMemberClock(ctx)); live {
+		return ctx.WriteInteger(1)
 	}
-	reply := int64(0)
-	set.RUnlock()
-	return ctx.WriteInteger(reply)
+	return ctx.WriteInteger(0)
 }
 
 func cmdSCARD(ctx *Context) error {
@@ -204,6 +215,13 @@ func cmdSPOP(ctx *Context) error {
 		}
 	}
 
+	// The logically expired members are removed first (unless the count is
+	// 0), so the rest of the command works on live members.
+	if peek, err := peekSet(ctx, key); err != nil {
+		return ctx.WriteError(err)
+	} else if !withCount || count > 0 {
+		sweepSet(ctx, key, peek)
+	}
 	set, err := lockSet(ctx, key)
 	if err != nil {
 		return ctx.WriteError(err)
@@ -355,6 +373,10 @@ func cmdSRANDMEMBER(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
+	// The logically expired members are removed first, so none is picked.
+	if sweepSet(ctx, key, set) {
+		set = nil
+	}
 	if set == nil {
 		if withCount {
 			return ctx.WriteArray([]*resp.Value{})
@@ -413,7 +435,14 @@ func cmdSMOVE(ctx *Context) error {
 	}
 
 	ctx.writeEffectsHandled = true
-	moved, err := ctx.Store.MoveSetMember(ctx.ArgString(0), ctx.ArgString(1), ctx.ArgString(2))
+	srcKey, dstKey, member := ctx.ArgString(0), ctx.ArgString(1), ctx.ArgString(2)
+	if gone, err := smoveExpireMembers(ctx, srcKey, dstKey, member); err != nil {
+		return ctx.WriteError(err)
+	} else if gone {
+		ctx.PropagateAs()
+		return ctx.WriteInteger(0)
+	}
+	moved, err := ctx.Store.MoveSetMember(srcKey, dstKey, member)
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -425,6 +454,46 @@ func cmdSMOVE(ctx *Context) error {
 		return ctx.WriteInteger(1)
 	}
 	return ctx.WriteInteger(0)
+}
+
+// smoveExpireMembers is the member expiry part of Redis' smoveCommand: a
+// source member that is logically expired is removed and nothing moves
+// (gone, also for a missing member), and a destination member that is
+// logically expired is removed so the moved one is new there. SMOVE within
+// one set only looks the member up. The type errors come in Redis' order:
+// none when the source is missing.
+func smoveExpireMembers(ctx *Context, srcKey, dstKey, member string) (bool, error) {
+	src, err := peekSet(ctx, srcKey)
+	if src == nil || err != nil {
+		return false, err
+	}
+	dst, err := peekSet(ctx, dstKey)
+	if err != nil {
+		return false, err
+	}
+	now := setMemberClock(ctx)
+	if srcKey == dstKey {
+		setIsMemberLazy(ctx, srcKey, src, member, now)
+		return false, nil
+	}
+	// As Redis, each set is looked at only if it can hold member expiries:
+	// a source member missing from one that can is answered right away,
+	// before the destination is looked at.
+	if hasExpireSupport(src) {
+		if live, _ := setIsMemberLazy(ctx, srcKey, src, member, now); !live {
+			return true, nil
+		}
+	}
+	if dst != nil && hasExpireSupport(dst) {
+		setIsMemberLazy(ctx, dstKey, dst, member, now)
+	}
+	return false, nil
+}
+
+func hasExpireSupport(set *store.SetValue) bool {
+	set.RLock()
+	defer set.RUnlock()
+	return set.HasExpireSupport()
 }
 
 func cmdSSCAN(ctx *Context) error {
@@ -455,7 +524,22 @@ func cmdSSCAN(ctx *Context) error {
 	set.RLock()
 	defer set.RUnlock()
 	w := ctx.Writer
-	if enc := set.Encoding(); enc == "intset" || enc == "listpack" {
+	// Logically expired members are skipped, not removed.
+	now := setMemberClock(ctx)
+	if enc := set.Encoding(); enc == "listpackex" {
+		var members []string
+		set.RangeLive(now, func(m string) bool {
+			if !opts.match || matchPattern(m, opts.pattern) {
+				members = append(members, m)
+			}
+			return true
+		})
+		writeScanHead(w, 0, len(members))
+		for _, m := range members {
+			w.WriteBulkStringItem(m)
+		}
+		return w.Flush()
+	} else if enc == "intset" || enc == "listpack" {
 		// A compact set is returned whole, in its order, as Redis does.
 		n := set.Card()
 		if opts.match {
@@ -481,6 +565,15 @@ func cmdSSCAN(ctx *Context) error {
 			emit(m)
 		}
 	})
+	if set.HasExpireSupport() {
+		live := members[:0]
+		for _, m := range members {
+			if !store.MemberExpired(set.MemberExpireAt(m), now) {
+				live = append(live, m)
+			}
+		}
+		members = live
+	}
 	members = opts.matching(members)
 	writeScanHead(w, next, len(members))
 	for _, m := range members {
@@ -537,21 +630,15 @@ func cmdSINTERCARD(ctx *Context) error {
 	}
 	sets := append([]*store.SetValue(nil), src.sets...)
 	sort.SliceStable(sets, func(i, j int) bool { return sets[i].Card() < sets[j].Card() })
-	for m := range sets[0].All() {
-		found := true
+	src.each(sets[0], func(m string) bool {
 		for _, other := range sets[1:] {
-			if ok := other.Has(m); !ok {
-				found = false
-				break
+			if !src.has(other, m) {
+				return true
 			}
 		}
-		if found {
-			count++
-			if count == limit {
-				break
-			}
-		}
-	}
+		count++
+		return count != limit
+	})
 	return ctx.WriteInteger(count)
 }
 
@@ -567,20 +654,23 @@ func cmdSMISMEMBER(ctx *Context) error {
 		return ctx.WriteError(err)
 	}
 
+	now := setMemberClock(ctx)
 	result := make([]*resp.Value, 0, ctx.ArgCount()-1)
 	for i := 1; i < ctx.ArgCount(); i++ {
 		member := ctx.ArgString(i)
 		if set == nil {
 			result = append(result, resp.IntegerValue(0))
+			continue
+		}
+		live, deleted := setIsMemberLazy(ctx, key, set, member, now)
+		if deleted {
+			// The last member was a logically expired one.
+			set = nil
+		}
+		if live {
+			result = append(result, resp.IntegerValue(1))
 		} else {
-			set.RLock()
-			exists := set.Has(member)
-			set.RUnlock()
-			if exists {
-				result = append(result, resp.IntegerValue(1))
-			} else {
-				result = append(result, resp.IntegerValue(0))
-			}
+			result = append(result, resp.IntegerValue(0))
 		}
 	}
 
