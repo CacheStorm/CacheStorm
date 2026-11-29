@@ -174,37 +174,116 @@ func tdOverflow(unmerged, total float64) bool {
 	return math.IsInf(unmerged, 1) || math.IsInf(total, 1) || math.IsInf(2*math.Pi*total*tdLog(total), 1)
 }
 
-// tdQsort is t-digest-c's quicksort on the parallel arrays, central pivot,
-// so equal means end up in the same order as in RedisBloom.
-func tdQsort(means []float64, weights []int64, start, end int) {
-	for start < end {
-		if end-start == 1 {
-			if means[start] > means[end] {
-				means[start], means[end] = means[end], means[start]
-				weights[start], weights[end] = weights[end], weights[start]
-			}
+// tdQsort is t-digest-c's td_qsort as RedisBloom 8.10 and 8.12 build it:
+// an introsort over the parallel arrays (3-way partitioning around a
+// median-of-three pivot, heapsort past a depth limit, insertion sort for
+// small ranges), so equal means end up in the same order as there.
+func tdQsort(means []float64, weights []int64, lo, hi int) {
+	if lo >= hi {
+		return
+	}
+	depth := 0
+	for t := hi - lo + 1; t > 1; t >>= 1 {
+		depth += 2
+	}
+	tdIntrosort(means, weights, lo, hi, depth)
+}
+
+const tdInsortThreshold = 16
+
+func tdSwap(means []float64, weights []int64, i, j int) {
+	means[i], means[j] = means[j], means[i]
+	weights[i], weights[j] = weights[j], weights[i]
+}
+
+func tdInsertionSort(means []float64, weights []int64, lo, hi int) {
+	for i := lo + 1; i <= hi; i++ {
+		m, w := means[i], weights[i]
+		j := i - 1
+		for j >= lo && m < means[j] {
+			means[j+1], weights[j+1] = means[j], weights[j]
+			j--
+		}
+		means[j+1], weights[j+1] = m, w
+	}
+}
+
+func tdSiftDown(means []float64, weights []int64, lo, i, n int) {
+	for i < n/2 {
+		child := 2*i + 1
+		if child+1 < n && means[lo+child] < means[lo+child+1] {
+			child++
+		}
+		if !(means[lo+i] < means[lo+child]) {
+			break
+		}
+		tdSwap(means, weights, lo+i, lo+child)
+		i = child
+	}
+}
+
+func tdHeapSort(means []float64, weights []int64, lo, hi int) {
+	n := hi - lo + 1
+	for i := n/2 - 1; i >= 0; i-- {
+		tdSiftDown(means, weights, lo, i, n)
+	}
+	for end := n - 1; end > 0; end-- {
+		tdSwap(means, weights, lo, lo+end)
+		tdSiftDown(means, weights, lo, 0, end)
+	}
+}
+
+func tdMedian3(means []float64, weights []int64, lo, mid, hi int) float64 {
+	if means[mid] < means[lo] {
+		tdSwap(means, weights, lo, mid)
+	}
+	if means[hi] < means[lo] {
+		tdSwap(means, weights, lo, hi)
+	}
+	if means[hi] < means[mid] {
+		tdSwap(means, weights, mid, hi)
+	}
+	return means[mid]
+}
+
+func tdIntrosort(means []float64, weights []int64, lo, hi, depth int) {
+	for hi-lo > tdInsortThreshold {
+		if depth == 0 {
+			tdHeapSort(means, weights, lo, hi)
 			return
 		}
-		pivot := (end + start) / 2
-		pivotMean := means[pivot]
-		means[pivot], means[end] = means[end], means[pivot]
-		weights[pivot], weights[end] = weights[end], weights[pivot]
-		i := start - 1
-		for j := start; j < end; j++ {
-			if means[j] < pivotMean {
+		depth--
+		mid := lo + (hi-lo)/2
+		pivot := tdMedian3(means, weights, lo, mid, hi)
+		lt, i, gt := lo, lo, hi
+		for i <= gt {
+			v := means[i]
+			switch {
+			case v < pivot:
+				tdSwap(means, weights, i, lt)
+				lt++
 				i++
-				means[i], means[j] = means[j], means[i]
-				weights[i], weights[j] = weights[j], weights[i]
+			case pivot < v:
+				tdSwap(means, weights, i, gt)
+				gt--
+			default:
+				i++
 			}
 		}
-		means[i+1], means[end] = means[end], means[i+1]
-		weights[i+1], weights[end] = weights[end], weights[i+1]
-		p := i + 1
-		if p > start {
-			tdQsort(means, weights, start, p-1)
+		left, right := lt-lo, hi-gt
+		if left < right {
+			if left > 1 {
+				tdIntrosort(means, weights, lo, lt-1, depth)
+			}
+			lo = gt + 1
+		} else {
+			if right > 1 {
+				tdIntrosort(means, weights, gt+1, hi, depth)
+			}
+			hi = lt - 1
 		}
-		start = p + 1
 	}
+	tdInsertionSort(means, weights, lo, hi)
 }
 
 // addLocked is td_add.
@@ -230,8 +309,9 @@ func (td *tdigestSketch) addLocked(mean float64, weight int64) error {
 	return nil
 }
 
-// compressLocked is td_compress. Like it, a digest of total weight 1 keeps
-// its node unmerged.
+// compressLocked is td_compress. As in RedisBloom 8.10 and 8.12, a digest
+// of total weight 1 counts its node merged (8.2 kept it unmerged, so its
+// queries answered nan).
 func (td *tdigestSketch) compressLocked() error {
 	if td.unmergedNodes() == 0 {
 		return nil
@@ -244,6 +324,10 @@ func (td *tdigestSketch) compressLocked() error {
 		return errTDigestOverflow
 	}
 	if total <= 1 {
+		td.mergedNodes = n
+		td.mergedWeight = int64(total)
+		td.unmergedWeight = 0
+		td.totalCompressions++
 		return nil
 	}
 	denom := 2 * math.Pi * total * tdLog(total)

@@ -40,7 +40,7 @@ func TestRestoreRedisTopKAndTDigest(t *testing.T) {
 	}{
 		{"*6\r\n$1\r\na\r\n:3\r\n$1\r\nb\r\n:2\r\n$1\r\nd\r\n:1\r\n", []string{"TOPK.LIST", "tkg", "WITHCOUNT"}},
 		{bulks("10.5", "19"), []string{"TDIGEST.QUANTILE", "tdg", "0.5", "0.9"}},
-		{"*18\r\n+Compression\r\n:10\r\n+Capacity\r\n:70\r\n+Merged nodes\r\n:8\r\n+Unmerged nodes\r\n:0\r\n+Merged weight\r\n:20\r\n+Unmerged weight\r\n:0\r\n+Observations\r\n:20\r\n+Total compressions\r\n:1\r\n+Memory usage\r\n:1128\r\n", []string{"TDIGEST.INFO", "tdg"}},
+		{"*18\r\n+Compression\r\n:10\r\n+Capacity\r\n:70\r\n+Merged nodes\r\n:8\r\n+Unmerged nodes\r\n:0\r\n+Merged weight\r\n:20\r\n+Unmerged weight\r\n:0\r\n+Observations\r\n:20\r\n+Total compressions\r\n:1\r\n+Memory usage\r\n:1200\r\n", []string{"TDIGEST.INFO", "tdg"}},
 	} {
 		if got := runCmd(t, s, r, tc.args[0], tc.args[1:]...); got != tc.want {
 			t.Errorf("%v\n got %q\nwant %q", tc.args, got, tc.want)

@@ -18,7 +18,8 @@ import (
 // (RedisBloom 8.2.16) gave them: Bloom, cuckoo, count-min, top-k (decay 1,
 // so without randomness) and t-digest, in RESP2 and then RESP3. The
 // structures must be bit-for-bit the same as RedisBloom's for every false
-// positive, eviction and centroid to agree.
+// positive, eviction and centroid to agree. TDIGEST.INFO's Memory usage
+// is RedisBloom 8.10's and 8.12's, 72 bytes more than the recorded 8.2.
 func TestSketchesReplayRedisBloomCorpus(t *testing.T) {
 	router := NewRouter()
 	RegisterProbabilisticCommands(router)

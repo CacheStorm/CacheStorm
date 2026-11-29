@@ -121,6 +121,20 @@ func withTDigest(ctx *Context, fn func(td *tdigestSketch) *resp.Value) error {
 	return ctx.WriteValue(reply)
 }
 
+// tdigestKeyFirst checks the key before the arguments, as RedisBloom opens
+// it first: a missing key or another type is the error, whatever else the
+// arguments hold.
+func tdigestKeyFirst(ctx *Context) error {
+	td, err := getTDigest(ctx, ctx.ArgString(0))
+	if err != nil {
+		return err
+	}
+	if td == nil {
+		return errTDigestNoKey
+	}
+	return nil
+}
+
 func parseTDigestFloats(ctx *Context, from int, errParse error) ([]float64, error) {
 	vals := make([]float64, 0, ctx.ArgCount()-from)
 	for i := from; i < ctx.ArgCount(); i++ {
@@ -138,6 +152,12 @@ func cmdTDIGESTCREATE(ctx *Context) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	key := ctx.ArgString(0)
+	// The key is checked first, as RedisBloom does.
+	if existing, err := getTDigest(ctx, key); err != nil {
+		return ctx.WriteError(err)
+	} else if existing != nil {
+		return ctx.WriteError(errTDigestKeyExists)
+	}
 	compression := int64(tdigestDefaultCompression)
 	if ctx.ArgCount() == 3 {
 		if !strings.EqualFold(ctx.ArgString(1), "COMPRESSION") {
@@ -149,12 +169,6 @@ func cmdTDIGESTCREATE(ctx *Context) error {
 		}
 		compression = c
 	}
-
-	if existing, err := getTDigest(ctx, key); err != nil {
-		return ctx.WriteError(err)
-	} else if existing != nil {
-		return ctx.WriteError(errTDigestKeyExists)
-	}
 	if err := ctx.Store.Set(key, newTDigestSketch(compression), store.SetOptions{}); err != nil {
 		return ctx.WriteError(err)
 	}
@@ -165,14 +179,20 @@ func cmdTDIGESTADD(ctx *Context) error {
 	if ctx.ArgCount() < 2 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
-	values, err := parseTDigestFloats(ctx, 1, errTDigestValue)
-	if err != nil {
+	if err := tdigestKeyFirst(ctx); err != nil {
 		return ctx.WriteError(err)
 	}
-	for _, v := range values {
+	// Each value is read and checked in turn, as RedisBloom does.
+	values := make([]float64, 0, ctx.ArgCount()-1)
+	for i := 1; i < ctx.ArgCount(); i++ {
+		v, err := strconv.ParseFloat(ctx.ArgString(i), 64)
+		if err != nil || math.IsNaN(v) {
+			return ctx.WriteError(errTDigestValue)
+		}
 		if math.IsInf(v, 0) {
 			return ctx.WriteError(errTDigestFinite)
 		}
+		values = append(values, v)
 	}
 	return withTDigest(ctx, func(td *tdigestSketch) *resp.Value {
 		for _, v := range values {
@@ -188,14 +208,20 @@ func cmdTDIGESTQUANTILE(ctx *Context) error {
 	if ctx.ArgCount() < 2 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
-	qs, err := parseTDigestFloats(ctx, 1, errTDigestQuantileParse)
-	if err != nil {
+	if err := tdigestKeyFirst(ctx); err != nil {
 		return ctx.WriteError(err)
 	}
-	for _, q := range qs {
+	// Each quantile is read and checked in turn, as RedisBloom does.
+	qs := make([]float64, 0, ctx.ArgCount()-1)
+	for i := 1; i < ctx.ArgCount(); i++ {
+		q, err := strconv.ParseFloat(ctx.ArgString(i), 64)
+		if err != nil || math.IsNaN(q) {
+			return ctx.WriteError(errTDigestQuantileParse)
+		}
 		if q < 0 || q > 1 {
 			return ctx.WriteError(errTDigestQuantile)
 		}
+		qs = append(qs, q)
 	}
 	return withTDigest(ctx, func(td *tdigestSketch) *resp.Value {
 		vals := make([]float64, len(qs))
@@ -218,6 +244,9 @@ func cmdTDIGESTCDF(ctx *Context) error {
 	if ctx.ArgCount() < 2 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
+	if err := tdigestKeyFirst(ctx); err != nil {
+		return ctx.WriteError(err)
+	}
 	vals, err := parseTDigestFloats(ctx, 1, errTDigestCDFParse)
 	if err != nil {
 		return ctx.WriteError(err)
@@ -234,6 +263,9 @@ func cmdTDIGESTCDF(ctx *Context) error {
 func tdigestRankCmd(ctx *Context, reverse bool) error {
 	if ctx.ArgCount() < 2 {
 		return ctx.WriteError(arityError(ctx.Command))
+	}
+	if err := tdigestKeyFirst(ctx); err != nil {
+		return ctx.WriteError(err)
 	}
 	vals, err := parseTDigestFloats(ctx, 1, errTDigestValueParse)
 	if err != nil {
@@ -259,6 +291,9 @@ func cmdTDIGESTREVRANK(ctx *Context) error {
 func tdigestByRankCmd(ctx *Context, reverse bool) error {
 	if ctx.ArgCount() < 2 {
 		return ctx.WriteError(arityError(ctx.Command))
+	}
+	if err := tdigestKeyFirst(ctx); err != nil {
+		return ctx.WriteError(err)
 	}
 	ranks := make([]float64, 0, ctx.ArgCount()-1)
 	for i := 1; i < ctx.ArgCount(); i++ {
@@ -291,6 +326,9 @@ func cmdTDIGESTBYREVRANK(ctx *Context) error {
 func cmdTDIGESTTRIMMEDMEAN(ctx *Context) error {
 	if ctx.ArgCount() != 3 {
 		return ctx.WriteError(arityError(ctx.Command))
+	}
+	if err := tdigestKeyFirst(ctx); err != nil {
+		return ctx.WriteError(err)
 	}
 	low, err := strconv.ParseFloat(ctx.ArgString(1), 64)
 	if err != nil || math.IsNaN(low) {
@@ -360,7 +398,8 @@ func cmdTDIGESTINFO(ctx *Context) error {
 			label("Unmerged weight"), resp.IntegerValue(td.unmergedWeight),
 			label("Observations"), resp.IntegerValue(td.total()),
 			label("Total compressions"), resp.IntegerValue(td.totalCompressions),
-			label("Memory usage"), resp.IntegerValue(8 + 16*capacity),
+			// RedisBloom 8.10 and 8.12 report 72 bytes more than 8.2.
+			label("Memory usage"), resp.IntegerValue(80 + 16*capacity),
 		})
 	})
 }

@@ -20,56 +20,58 @@ const probabilisticMaxBytes = 512 * 1024 * 1024
 
 //nolint:staticcheck // RedisBloom's reply texts
 var (
-	errBloomNotFound       = errors.New("ERR not found")
-	errBloomExists         = errors.New("ERR item exists")
-	errBloomErrorRate      = errors.New("ERR bad error rate")
-	errBloomErrorRange     = errors.New("ERR error rate must be in the range (0.000000, 1.000000)")
-	errBloomCapacity       = errors.New("ERR bad capacity")
-	errBloomCapacityRange  = errors.New("ERR capacity must be in the range [1, 1073741824]")
-	errBloomExpansion      = errors.New("ERR bad expansion")
-	errBloomExpansionRng   = errors.New("ERR expansion must be in the range [0, 32768]")
-	errBloomNonScaling     = errors.New("Nonscaling filters cannot expand")
-	errBloomInfoField      = errors.New("Invalid information value")
-	errBloomBadCapacity    = errors.New("Bad capacity")
-	errBloomBadErrorRate   = errors.New("Bad error rate")
-	errBloomBadExpansion   = errors.New("Bad expansion")
-	errBloomUnknownArg     = errors.New("Unknown argument received")
-	errSketchTooLarge      = errors.New("ERR Insufficient memory to create filter")
-	errCuckooNotFound      = errors.New("Not found")
-	errCuckooCapacity      = errors.New("Capacity must be in the range [2 * BUCKETSIZE, 1073741824]")
-	errCuckooBucketParse   = errors.New("Couldn't parse BUCKETSIZE")
-	errCuckooBucketSize    = errors.New("BUCKETSIZE: value must be in the range [1, 255]")
-	errCuckooIterParse     = errors.New("Couldn't parse MAXITERATIONS")
-	errCuckooIterations    = errors.New("MAXITERATIONS: value must be in the range [1, 65535]")
-	errCuckooExpParse      = errors.New("Couldn't parse EXPANSION")
-	errCuckooExpansion     = errors.New("EXPANSION: value must be in the range [0, 32768]")
-	errCMSNoKey            = errors.New("CMS: key does not exist")
-	errCMSExists           = errors.New("CMS: key already exists")
-	errCMSWidth            = errors.New("CMS: invalid width")
-	errCMSDepth            = errors.New("CMS: invalid depth")
-	errCMSOverestimation   = errors.New("CMS: invalid overestimation value")
-	errCMSProb             = errors.New("CMS: invalid prob value")
-	errCMSNumber           = errors.New("CMS: Cannot parse number")
-	errCMSIncrement        = errors.New("CMS: invalid increment")
-	errCMSCellSize         = errors.New("CMS: CELL_SIZE must be 1, 2, 4 or 8")
-	errCMSUnknownArg       = errors.New("CMS: unknown argument")
-	errCMSInitArgs         = errors.New("CMS: invalid init arguments")
-	errCMSCellSizeMismatch = errors.New("CMS: cell size is not equal")
-	errCMSNumKeys          = errors.New("CMS: invalid numkeys")
-	errCMSNumKeysPositive  = errors.New("CMS: Number of keys must be positive")
-	errCMSKeys             = errors.New("CMS: wrong number of keys")
-	errCMSKeysWeights      = errors.New("CMS: wrong number of keys/weights")
-	errCMSWeight           = errors.New("CMS: invalid weight value")
-	errCMSDims             = errors.New("CMS: width/depth is not equal")
-	errTopKNoKey           = errors.New("TopK: key does not exist")
-	errTopKExists          = errors.New("TopK: key already exists")
-	errTopKK               = errors.New("TopK: invalid k")
-	errTopKWidth           = errors.New("TopK: invalid width")
-	errTopKDepth           = errors.New("TopK: invalid depth")
-	errTopKDecay           = errors.New("TopK: invalid decay value. must be '<= 1' & '> 0'")
-	errCuckooMaxExpansions = errors.New("Maximum expansions reached") //nolint:staticcheck // RedisBloom's reply text
-	errTopKIncrement       = errors.New("TopK: increment must be an integer greater or equal to 0                            and smaller or equal to 100,000")
-	errTopKWithCount       = errors.New("WITHCOUNT keyword expected")
+	errBloomNotFound      = errors.New("ERR not found")
+	errBloomExists        = errors.New("ERR item exists")
+	errBloomErrorRate     = errors.New("ERR bad error rate")
+	errBloomErrorRange    = errors.New("ERR error rate must be in the range (0.000000, 1.000000)")
+	errBloomCapacity      = errors.New("ERR bad capacity")
+	errBloomCapacityRange = errors.New("ERR capacity must be in the range [1, 1073741824]")
+	errBloomExpansion     = errors.New("ERR bad expansion")
+	errBloomExpansionRng  = errors.New("ERR expansion must be in the range [0, 32768]")
+	errBloomNonScaling    = errors.New("Nonscaling filters cannot expand")
+	errBloomInfoField     = errors.New("Invalid information value")
+	errBloomBadCapacity   = errors.New("Bad capacity")
+	errBloomBadErrorRate  = errors.New("Bad error rate")
+	errBloomBadExpansion  = errors.New("Bad expansion")
+	errBloomUnknownArg    = errors.New("Unknown argument received")
+	errSketchTooLarge     = errors.New("ERR Insufficient memory to create filter")
+	errCuckooNotFound     = errors.New("Not found")
+	errCuckooCapacity     = errors.New("Capacity must be in the range [2 * BUCKETSIZE, 1073741824]")
+	// errCuckooInsertCapacity is CF.INSERT's wording of errCuckooCapacity.
+	errCuckooInsertCapacity = errors.New("Capacity must be in the range [cf-bucket-size * 2, 1073741824]")
+	errCuckooBucketParse    = errors.New("Couldn't parse BUCKETSIZE")
+	errCuckooBucketSize     = errors.New("BUCKETSIZE: value must be in the range [1, 255]")
+	errCuckooIterParse      = errors.New("Couldn't parse MAXITERATIONS")
+	errCuckooIterations     = errors.New("MAXITERATIONS: value must be in the range [1, 65535]")
+	errCuckooExpParse       = errors.New("Couldn't parse EXPANSION")
+	errCuckooExpansion      = errors.New("EXPANSION: value must be in the range [0, 32768]")
+	errCMSNoKey             = errors.New("CMS: key does not exist")
+	errCMSExists            = errors.New("CMS: key already exists")
+	errCMSWidth             = errors.New("CMS: invalid width")
+	errCMSDepth             = errors.New("CMS: invalid depth")
+	errCMSOverestimation    = errors.New("CMS: invalid overestimation value")
+	errCMSProb              = errors.New("CMS: invalid prob value")
+	errCMSNumber            = errors.New("CMS: Cannot parse number")
+	errCMSIncrement         = errors.New("CMS: invalid increment")
+	errCMSCellSize          = errors.New("CMS: CELL_SIZE must be 1, 2, 4 or 8")
+	errCMSUnknownArg        = errors.New("CMS: unknown argument")
+	errCMSInitArgs          = errors.New("CMS: invalid init arguments")
+	errCMSCellSizeMismatch  = errors.New("CMS: cell size is not equal")
+	errCMSNumKeys           = errors.New("CMS: invalid numkeys")
+	errCMSNumKeysPositive   = errors.New("CMS: Number of keys must be positive")
+	errCMSKeys              = errors.New("CMS: wrong number of keys")
+	errCMSKeysWeights       = errors.New("CMS: wrong number of keys/weights")
+	errCMSWeight            = errors.New("CMS: invalid weight value")
+	errCMSDims              = errors.New("CMS: width/depth is not equal")
+	errTopKNoKey            = errors.New("TopK: key does not exist")
+	errTopKExists           = errors.New("TopK: key already exists")
+	errTopKK                = errors.New("TopK: invalid k")
+	errTopKWidth            = errors.New("TopK: invalid width")
+	errTopKDepth            = errors.New("TopK: invalid depth")
+	errTopKDecay            = errors.New("TopK: invalid decay value. must be '<= 1' & '> 0'")
+	errCuckooMaxExpansions  = errors.New("Maximum expansions reached") //nolint:staticcheck // RedisBloom's reply text
+	errTopKIncrement        = errors.New("TopK: increment must be an integer greater or equal to 0                            and smaller or equal to 100,000")
+	errTopKWithCount        = errors.New("WITHCOUNT keyword expected")
 )
 
 const (
@@ -169,13 +171,21 @@ func cmdBFRESERVE(ctx *Context) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	key := ctx.ArgString(0)
+	// Each value's range is checked as it is read, all before the key, as
+	// RedisBloom does.
 	errorRate, ok := parseFloatArg(ctx.Arg(1))
 	if !ok {
 		return ctx.WriteError(errBloomErrorRate)
 	}
+	if !(errorRate > 0 && errorRate < 1) {
+		return ctx.WriteError(errBloomErrorRange)
+	}
 	capacity, ok := parseIntArg(ctx.Arg(2))
 	if !ok {
 		return ctx.WriteError(errBloomCapacity)
+	}
+	if capacity < 1 || capacity > 1<<30 {
+		return ctx.WriteError(errBloomCapacityRange)
 	}
 	_, _, expansion := bloomDefaults()
 	nonScaling := false
@@ -190,6 +200,9 @@ func cmdBFRESERVE(ctx *Context) error {
 			i++
 			if expansion, ok = parseIntArg(ctx.Arg(i)); !ok {
 				return ctx.WriteError(errBloomExpansion)
+			}
+			if expansion < 0 || expansion > 32768 {
+				return ctx.WriteError(errBloomExpansionRng)
 			}
 		}
 	}
@@ -298,21 +311,23 @@ func cmdBFINSERT(ctx *Context) error {
 			if i++; i >= ctx.ArgCount() {
 				return ctx.WriteError(arityError(ctx.Command))
 			}
-			if capacity, ok = parseIntArg(ctx.Arg(i)); !ok {
+			// BF.INSERT checks the ranges as it reads the options, with
+			// its own wording.
+			if capacity, ok = parseIntArg(ctx.Arg(i)); !ok || capacity < 1 || capacity > 1<<30 {
 				return ctx.WriteError(errBloomBadCapacity)
 			}
 		case "ERROR":
 			if i++; i >= ctx.ArgCount() {
 				return ctx.WriteError(arityError(ctx.Command))
 			}
-			if errorRate, ok = parseFloatArg(ctx.Arg(i)); !ok {
+			if errorRate, ok = parseFloatArg(ctx.Arg(i)); !ok || !(errorRate > 0 && errorRate < 1) {
 				return ctx.WriteError(errBloomBadErrorRate)
 			}
 		case "EXPANSION":
 			if i++; i >= ctx.ArgCount() {
 				return ctx.WriteError(arityError(ctx.Command))
 			}
-			if expansion, ok = parseIntArg(ctx.Arg(i)); !ok {
+			if expansion, ok = parseIntArg(ctx.Arg(i)); !ok || expansion < 0 || expansion > 32768 {
 				return ctx.WriteError(errBloomBadExpansion)
 			}
 		case "NOCREATE":
@@ -464,27 +479,38 @@ func cmdCFRESERVE(ctx *Context) error {
 		return ctx.WriteError(errBloomBadCapacity)
 	}
 	_, bucketSize, maxIterations, expansion, _ := cuckooDefaults()
-	for i := 2; i < ctx.ArgCount(); i += 2 {
-		v, ok := parseIntArg(ctx.Arg(i + 1))
-		switch strings.ToUpper(ctx.ArgString(i)) {
-		case "BUCKETSIZE":
-			if !ok {
-				return ctx.WriteError(errCuckooBucketParse)
+	// RedisBloom looks each option up where it first appears, in this
+	// order, checking its range as it reads it; other words are ignored.
+	for _, opt := range []struct {
+		name      string
+		into      *int64
+		lo, hi    int64
+		parse, rg error
+	}{
+		{"MAXITERATIONS", &maxIterations, 1, 65535, errCuckooIterParse, errCuckooIterations},
+		{"BUCKETSIZE", &bucketSize, 1, 255, errCuckooBucketParse, errCuckooBucketSize},
+		{"EXPANSION", &expansion, 0, 32768, errCuckooExpParse, errCuckooExpansion},
+	} {
+		for i := 2; i < ctx.ArgCount(); i++ {
+			if !strings.EqualFold(ctx.ArgString(i), opt.name) {
+				continue
 			}
-			bucketSize = v
-		case "MAXITERATIONS":
-			if !ok {
-				return ctx.WriteError(errCuckooIterParse)
+			v, ok := int64(0), false
+			if i+1 < ctx.ArgCount() {
+				v, ok = parseIntArg(ctx.Arg(i + 1))
 			}
-			maxIterations = v
-		case "EXPANSION":
 			if !ok {
-				return ctx.WriteError(errCuckooExpParse)
+				return ctx.WriteError(opt.parse)
 			}
-			expansion = v
-		default:
-			return ctx.WriteError(arityError(ctx.Command))
+			if v < opt.lo || v > opt.hi {
+				return ctx.WriteError(opt.rg)
+			}
+			*opt.into = v
+			break
 		}
+	}
+	if capacity < 2*bucketSize || capacity > 1<<30 {
+		return ctx.WriteError(errCuckooCapacity)
 	}
 	if _, exists, err := lookupValue[*store.CuckooValue](ctx, key); err != nil {
 		return ctx.WriteError(err)
@@ -592,7 +618,11 @@ func cuckooInsert(ctx *Context, nx bool) error {
 	}
 	create := func() (*store.CuckooValue, error) {
 		_, bucketSize, maxIterations, expansion, _ := cuckooDefaults()
-		return newCuckoo(capacity, bucketSize, maxIterations, expansion)
+		cf, err := newCuckoo(capacity, bucketSize, maxIterations, expansion)
+		if errors.Is(err, errCuckooCapacity) {
+			err = errCuckooInsertCapacity
+		}
+		return cf, err
 	}
 	if noCreate {
 		create = nil
@@ -904,6 +934,10 @@ func cmdTOPKRESERVE(ctx *Context) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	key := ctx.ArgString(0)
+	// The key is checked before the parameters, as RedisBloom does.
+	if ctx.Store.Exists(key) {
+		return ctx.WriteError(errTopKExists)
+	}
 	k, ok := parseIntArg(ctx.Arg(1))
 	if !ok || k < 1 || k > math.MaxUint32 {
 		return ctx.WriteError(errTopKK)
