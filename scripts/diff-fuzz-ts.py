@@ -214,11 +214,24 @@ def main():
             c.cmd("FLUSHDB")
         else:
             c.cmd("FLUSHALL")
+    # FUZZ_NOTIFY compares keyspace events too (ts.add, ts.add:dest, ...):
+    # each subscriber is drained after each command. Compaction events
+    # name rule destinations, so FUZZ_PREFIX runs see them only for keys of
+    # this run.
+    subs = None
+    if os.environ.get("FUZZ_NOTIFY"):
+        subs = []
+        for c, port in ((a, os.environ.get("CACHESTORM_PORT", "6420")), (b, os.environ.get("REDIS_PORT", "6413"))):
+            c.cmd("CONFIG", "SET", "notify-keyspace-events", "KEA")
+            sc = df.Conn(int(port))
+            sc.cmd("PSUBSCRIBE", "__keyevent@%s__:*" % (db or "0"))
+            subs.append(sc)
     history = []
     for i in range(count):
         cmd = random.choice(GENS)()
         ra, rb = a.cmd(*cmd), b.cmd(*cmd)
         history.append(cmd)
+        ea, eb = [df.drain(sc) for sc in subs] if subs else ([], [])
         if "LATEST" in cmd and redis_garbage(rb):
             continue
         na, nb = norm(cmd, ra), norm(cmd, rb)
@@ -230,6 +243,8 @@ def main():
                 print("seed", seed, "step", i, "stopped: Redis left %s unsorted after" % e, " ".join(cmd))
                 return 0
             what = "state"
+        if na == nb and ea != eb:
+            na, nb, what = ea, eb, "events"
         if na != nb:
             print("seed", seed, "step", i, "DIVERGE (%s):" % what, " ".join(cmd))
             print("  cachestorm:", ra if what == "reply" else na)

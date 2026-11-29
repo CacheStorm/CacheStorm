@@ -256,6 +256,7 @@ func cmdTSCREATE(ctx *Context) error {
 	if _, err := createSeries(ctx, key, o); err != nil {
 		return ctx.WriteError(err)
 	}
+	ctx.notify(store.NotifyModule, "ts.create", key)
 	return ctx.WriteOK()
 }
 
@@ -279,6 +280,7 @@ func cmdTSALTER(ctx *Context) error {
 	o.apply(ts, false)
 	ts.Unlock()
 	valueWritten(ctx, key)
+	ctx.notify(store.NotifyModule, "ts.alter", key)
 	return ctx.WriteOK()
 }
 
@@ -408,6 +410,7 @@ func addSample(ctx *Context, key string, ts *store.TimeSeriesValue, at int64, va
 			continue
 		}
 		addSample(ctx, c.dest, dest, c.start, c.value, "LAST") //nolint:errcheck // a compaction is best effort, as in RedisTimeSeries
+		ctx.notify(store.NotifyModule, "ts.add:dest", c.dest)
 	}
 	for _, c := range recomputed {
 		upsertCompacted(ctx, c)
@@ -589,6 +592,9 @@ func cmdTSADD(ctx *Context) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	key := ctx.ArgString(0)
+	// RedisTimeSeries announces ts.add whatever became of the sample, after
+	// the events of the compactions it closed.
+	defer ctx.notify(store.NotifyModule, "ts.add", key)
 	at, err := parseTSTimestamp(ctx.ArgString(1))
 	if err != nil {
 		return ctx.WriteError(err)
@@ -648,6 +654,10 @@ func cmdTSMADD(ctx *Context) error {
 		}
 		replies = append(replies, resp.ErrorValue(err.Error()))
 	}
+	// One ts.add per sample, whether it went in or not, as RedisTimeSeries.
+	for i := 0; i < ctx.ArgCount(); i += 3 {
+		ctx.notify(store.NotifyModule, "ts.add", ctx.ArgString(i))
+	}
 	return ctx.WriteArray(replies)
 }
 
@@ -701,6 +711,12 @@ func tsIncrBy(ctx *Context, sign float64) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
+	// In the generic class, as RedisTimeSeries sends it.
+	event := "ts.incrby"
+	if sign < 0 {
+		event = "ts.decrby"
+	}
+	ctx.notify(store.NotifyGeneric, event, key)
 	return ctx.WriteInteger(reply)
 }
 
@@ -748,7 +764,9 @@ func cmdTSDEL(ctx *Context) error {
 	if !ok {
 		return ctx.WriteError(errTSDelRetention)
 	}
-	return ctx.WriteInteger(int64(deleteSamples(ctx, key, ts, from, to, 0)))
+	n := deleteSamples(ctx, key, ts, from, to, 0)
+	ctx.notify(store.NotifyModule, "ts.del", key)
+	return ctx.WriteInteger(int64(n))
 }
 
 // tsDeletePossible is RedisTimeSeries' check that TS.DEL from from on a
@@ -2096,6 +2114,8 @@ func cmdTSCREATERULE(ctx *Context) error {
 	src.Unlock()
 	valueWritten(ctx, srcKey)
 	valueWritten(ctx, destKey)
+	ctx.notify(store.NotifyModule, "ts.createrule:src", srcKey)
+	ctx.notify(store.NotifyModule, "ts.createrule:dest", destKey)
 	return ctx.WriteOK()
 }
 
@@ -2139,6 +2159,8 @@ func cmdTSDELETERULE(ctx *Context) error {
 		valueWritten(ctx, destKey)
 	}
 	valueWritten(ctx, srcKey)
+	ctx.notify(store.NotifyModule, "ts.deleterule:src", srcKey)
+	ctx.notify(store.NotifyModule, "ts.deleterule:dest", destKey)
 	return ctx.WriteOK()
 }
 
