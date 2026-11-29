@@ -2,6 +2,7 @@ package server
 
 import (
 	"testing"
+	"time"
 
 	"github.com/cachestorm/cachestorm/internal/config"
 )
@@ -169,4 +170,76 @@ func TestFTLISTWithClusterState(t *testing.T) {
 	expect("ERR:ERR wrong number of arguments for 'FT._LIST' command", "FT._LIST", "WITHCLUSTERSTATE", "x")
 	c.do("HELLO", "3")
 	expect("[{index:lstate status:ok}]", "FT._LIST", "WITHCLUSTERSTATE")
+}
+
+// RedisTimeSeries 8.10's TS.READ: the samples from a cursor (- all, + from
+// the newest, $ after it), and with BLOCK a wait until min_count of them
+// exist, ended early by a sample, a deletion or the timeout. The replies
+// are Redis 8.10.3's.
+func TestTSREAD(t *testing.T) {
+	s := startReplServer(t, nil)
+	c := dialRepl(t, s)
+	expect := func(want string, args ...string) {
+		t.Helper()
+		if got := c.str(args...); got != want {
+			t.Fatalf("%v = %q, want %q", args, got, want)
+		}
+	}
+	expect("OK", "SET", "str", "x")
+	expect("10", "TS.ADD", "r", "10", "1")
+	expect("20", "TS.ADD", "r", "20", "2.5")
+	expect("30", "TS.ADD", "r", "30", "nan")
+	expect("[[10 1] [20 2.5] [30 NaN]]", "TS.READ", "r", "-")
+	expect("[[20 2.5] [30 NaN]]", "TS.READ", "r", "15")
+	expect("[[30 NaN]]", "TS.READ", "r", "+")
+	expect("[]", "TS.READ", "r", "$")
+	expect("[[10 1] [20 2.5]]", "TS.READ", "r", "-", "max_count", "2")
+	expect("[]", "TS.READ", "nokey", "+")
+	expect("ERR:WRONGTYPE Operation against a key holding the wrong kind of value", "TS.READ", "str", "-")
+	expect("ERR:TSDB: invalid timestamp", "TS.READ", "r", "+5")
+	expect("ERR:ERR wrong number of arguments for 'ts.read' command", "TS.READ", "r", "-", "BLOCK", "10")
+	expect("ERR:TSDB: BLOCK milliseconds must be a non-negative integer", "TS.READ", "r", "-", "BLOCK", "10", "x")
+	expect("ERR:TSDB: BLOCK min_count must be a positive integer", "TS.READ", "r", "-", "BLOCK", "10", "0")
+	expect("ERR:TSDB: MAX_COUNT must be a positive integer", "TS.READ", "r", "-", "MAX_COUNT", "0")
+	expect("ERR:TSDB: BLOCK min_count must be <= MAX_COUNT", "TS.READ", "r", "-", "BLOCK", "10", "3", "MAX_COUNT", "2")
+	// Enough samples already: no wait.
+	expect("[[10 1] [20 2.5]]", "TS.READ", "r", "-", "BLOCK", "0", "2", "MAX_COUNT", "2")
+	// The timeout answers with what there is.
+	expect("[[30 NaN]]", "TS.READ", "r", "25", "BLOCK", "50", "2")
+	expect("OK", "MULTI")
+	expect("QUEUED", "TS.READ", "r", "$", "BLOCK", "10", "1")
+	expect("[ERR:TSDB: blocking TS.READ (with BLOCK) is not allowed inside MULTI, EVAL, or a deny-blocking context]", "EXEC")
+
+	waitFor := func(args ...string) <-chan string {
+		out := make(chan string, 1)
+		r := dialRepl(t, s)
+		go func() { out <- str(r.do(args...)) }()
+		time.Sleep(100 * time.Millisecond)
+		return out
+	}
+	got := func(ch <-chan string, want string) {
+		t.Helper()
+		select {
+		case v := <-ch:
+			if v != want {
+				t.Fatalf("blocked TS.READ = %q, want %q", v, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("blocked TS.READ did not return")
+		}
+	}
+	// $ waits for a sample after the newest; one before it does not count.
+	ch := waitFor("TS.READ", "r", "$", "BLOCK", "0", "2")
+	expect("5", "TS.ADD", "r", "5", "9")
+	expect("40", "TS.ADD", "r", "40", "4")
+	expect("41", "TS.ADD", "r", "41", "5")
+	got(ch, "[[40 4] [41 5]]")
+	// A deleted series ends the wait with nothing.
+	ch = waitFor("TS.READ", "r", "$", "BLOCK", "0", "1")
+	expect("1", "DEL", "r")
+	got(ch, "[]")
+	// A series created while waiting.
+	ch = waitFor("TS.READ", "fresh", "-", "BLOCK", "0", "1")
+	expect("1", "TS.ADD", "fresh", "1", "1")
+	got(ch, "[[1 1]]")
 }

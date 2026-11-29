@@ -460,6 +460,7 @@ TS.DELETERULE sourceKey destKey
 TS.INFO key [DEBUG]
 TS.QUERYINDEX filter ...
 TS.QUERYLABELS LABELS|VALUES label [FILTER filterExpr ...]
+TS.READ key timestamp [BLOCK milliseconds min_count] [MAX_COUNT count]   # RedisTimeSeries 8.10: samples from timestamp (- all, + the newest, $ after it); BLOCK waits for min_count (0 ms: no limit), the timeout answers with what there is
 TS.NRANGE|TS.NREVRANGE numkeys key [key ...] from to [range options] [AGGREGATION aggregators [aggregators ...] bucketDuration ...]
 ```
 

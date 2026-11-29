@@ -78,6 +78,7 @@ func RegisterTSCommands(router *Router) {
 		"TS.GET": cmdTSGET, "TS.MGET": cmdTSMGET, "TS.RANGE": cmdTSRANGE, "TS.REVRANGE": cmdTSREVRANGE,
 		"TS.MRANGE": cmdTSMRANGE, "TS.MREVRANGE": cmdTSMREVRANGE, "TS.INFO": cmdTSINFO,
 		"TS.QUERYINDEX": cmdTSQUERYINDEX, "TS.QUERYLABELS": cmdTSQUERYLABELS,
+		"TS.READ":   cmdTSREAD,
 		"TS.NRANGE": cmdTSNRANGE, "TS.NREVRANGE": cmdTSNREVRANGE, "TS.CREATERULE": cmdTSCREATERULE, "TS.DELETERULE": cmdTSDELETERULE,
 	} {
 		router.Register(&CommandDef{Name: name, Handler: handler})
@@ -398,6 +399,9 @@ func addSample(ctx *Context, key string, ts *store.TimeSeriesValue, at int64, va
 		return 0, err
 	}
 	valueWritten(ctx, key)
+	// Wake the TS.READ waiters on the series, as RedisTimeSeries signals
+	// the key at every sample it takes.
+	ctx.Store.KeyNotifier().NotifyKey(key)
 	for _, c := range closed {
 		dest, derr := getTimeSeries(ctx, c.dest, errTSNotTSDB)
 		if derr != nil || dest == nil {
@@ -428,6 +432,7 @@ func upsertCompacted(ctx *Context, c tsClosedBucket) {
 	dest.UpsertSample(c.start, c.value)
 	dest.Unlock()
 	valueWritten(ctx, c.dest)
+	ctx.Store.KeyNotifier().NotifyKey(c.dest)
 }
 
 // ruleBucketValue aggregates the series' samples in the rule's bucket at
