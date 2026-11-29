@@ -217,11 +217,25 @@ type jsonParser struct {
 	s     string
 	pos   int
 	depth int
+	// limited applies serde_json's recursion limit.
+	limited bool
 }
 
-// ParseJSON parses one JSON value.
+// ParseJSON parses one JSON value a command was given, with serde_json's
+// recursion limit.
 func ParseJSON(s string) (*JNode, error) {
-	p := &jsonParser{s: s}
+	return parseJSON(s, true)
+}
+
+// ParseJSONUnlimited parses a stored document: RedisJSON loads one from an
+// RDB file or a DUMP payload with no recursion limit, as nested writes
+// can make a document deeper than a command could set.
+func ParseJSONUnlimited(s string) (*JNode, error) {
+	return parseJSON(s, false)
+}
+
+func parseJSON(s string, limited bool) (*JNode, error) {
+	p := &jsonParser{s: s, limited: limited}
 	p.skipSpace()
 	n, err := p.value()
 	if err != nil {
@@ -304,9 +318,12 @@ func (p *jsonParser) ident(word string, n *JNode) (*JNode, error) {
 	return n, nil
 }
 
+// nest enters an array or object. serde_json starts with 128 levels to
+// spend and fails on the bracket that spends the last, so a value may nest
+// 127 levels.
 func (p *jsonParser) nest() error {
 	p.depth++
-	if p.depth > JSONMaxDepth {
+	if p.limited && p.depth >= JSONMaxDepth {
 		return p.errAt("recursion limit exceeded", p.pos+1)
 	}
 	return nil

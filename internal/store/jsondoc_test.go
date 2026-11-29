@@ -32,7 +32,9 @@ func TestJSONParseAndFormatMatchRedisJSON(t *testing.T) {
 		{`{`, "EOF while parsing an object at line 1 column 1"},
 		{`1e400`, "number out of range at line 1 column 5"},
 		{`1 2`, "trailing characters at line 1 column 3"},
-		{strings.Repeat("[", JSONMaxDepth+1), "recursion limit exceeded at line 1 column 129"},
+		// serde_json fails on the 128th bracket (Redis 8.2 and 8.12).
+		{strings.Repeat("[", JSONMaxDepth+1), "recursion limit exceeded at line 1 column 128"},
+		{strings.Repeat("[", JSONMaxDepth) + strings.Repeat("]", JSONMaxDepth), "recursion limit exceeded at line 1 column 128"},
 	} {
 		if _, err := ParseJSON(c.in); err == nil || err.Error() != c.err {
 			t.Errorf("ParseJSON(%q) error = %v, want %q", c.in, err, c.err)
@@ -147,5 +149,17 @@ func TestJSONIntArray(t *testing.T) {
 		if got := JSONIntArray(n.Arr); got != want {
 			t.Errorf("JSONIntArray(%s) = %v, want %v", doc, got, want)
 		}
+	}
+}
+
+// A stored document deeper than a command may set loads: RedisJSON reads
+// RDB files and DUMP payloads with no recursion limit.
+func TestParseJSONValueHasNoDepthLimit(t *testing.T) {
+	deep := strings.Repeat("[", 300) + strings.Repeat("]", 300)
+	if _, err := ParseJSON(deep); err == nil {
+		t.Fatal("a command value nesting 300 levels parsed")
+	}
+	if _, err := ParseJSONValue([]byte(deep)); err != nil {
+		t.Fatalf("a stored document nesting 300 levels: %v", err)
 	}
 }

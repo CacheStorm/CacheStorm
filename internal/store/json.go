@@ -19,9 +19,9 @@ func (v *JSONValue) Unlock()  { v.mu.Unlock() }
 func (v *JSONValue) RLock()   { v.mu.RLock() }
 func (v *JSONValue) RUnlock() { v.mu.RUnlock() }
 
-// ParseJSONValue parses a document.
+// ParseJSONValue parses a stored document, with no recursion limit.
 func ParseJSONValue(data []byte) (*JSONValue, error) {
-	root, err := ParseJSON(string(data))
+	root, err := ParseJSONUnlimited(string(data))
 	if err != nil {
 		return nil, err
 	}
