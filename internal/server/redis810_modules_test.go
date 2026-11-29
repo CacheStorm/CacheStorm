@@ -243,3 +243,32 @@ func TestTSREAD(t *testing.T) {
 	expect("1", "TS.ADD", "fresh", "1", "1")
 	got(ch, "[[1 1]]")
 }
+
+// LATEST adds a compaction's open bucket after the destination's own
+// samples, even when it is older than some of them (samples written to the
+// destination directly). RedisTimeSeries 8.10's first and last go by
+// timestamp, and TS.READ finds nothing past the series' last timestamp. The
+// replies are Redis 8.10.3's.
+func TestTSLatestOutOfOrder(t *testing.T) {
+	c := dialRepl(t, startReplServer(t, nil))
+	expect := func(want string, args ...string) {
+		t.Helper()
+		if got := c.str(args...); got != want {
+			t.Fatalf("%v = %q, want %q", args, got, want)
+		}
+	}
+	expect("OK", "TS.CREATE", "src")
+	expect("OK", "TS.CREATE", "dst")
+	expect("OK", "TS.CREATERULE", "src", "dst", "AGGREGATION", "avg", "5")
+	expect("245", "TS.ADD", "src", "245", "10")
+	expect("246", "TS.ADD", "src", "246", "20")
+	expect("248", "TS.ADD", "dst", "248", "0.25")
+	expect("249", "TS.ADD", "dst", "249", "-2")
+	expect("[[248 2.5E-1] [249 -2] [245 15]]", "TS.RANGE", "dst", "-", "+", "LATEST")
+	expect("[[245 15]]", "TS.RANGE", "dst", "-", "+", "LATEST", "AGGREGATION", "first", "5")
+	expect("[[245 -2]]", "TS.RANGE", "dst", "-", "+", "LATEST", "AGGREGATION", "last", "5")
+	expect("[[245 2.5E-1]]", "TS.RANGE", "dst", "-", "+", "AGGREGATION", "first", "5")
+	expect("200", "TS.ADD", "dst", "200", "1")
+	expect("[]", "TS.READ", "dst", "$")
+	expect("[[249 -2]]", "TS.READ", "dst", "+")
+}

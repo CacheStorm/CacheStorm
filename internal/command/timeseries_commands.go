@@ -1379,6 +1379,12 @@ func (q *tsRangeQuery) aggregate(samples []store.TimeSeriesSample, rev bool, agg
 		}
 		if rev {
 			reverseSamples(bucket)
+		} else if agg == "first" || agg == "last" {
+			// The LATEST sample of a compaction comes after the series'
+			// own samples even when it is older than some of them (a
+			// destination also written directly); RedisTimeSeries 8.10's
+			// first and last go by timestamp, ties in arrival order.
+			sort.SliceStable(bucket, func(a, b int) bool { return bucket[a].Timestamp < bucket[b].Timestamp })
 		}
 		switch {
 		case len(bucket) > 0:

@@ -11,7 +11,8 @@ rewrote how those iterate buckets, and CacheStorm keeps Redis 8.2's way.
 
 Timestamps stay below 400 and EMPTY queries get numeric bounds: Redis fills
 an open-ended EMPTY range bucket by bucket up to the largest timestamp and
-runs out of memory. Both servers are flushed first.
+runs out of memory. Both servers are flushed first (only database FUZZ_DB
+when it is set).
 """
 import importlib.util
 import os
@@ -22,7 +23,11 @@ _spec = importlib.util.spec_from_file_location("df", os.path.join(os.path.dirnam
 df = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(df)
 
-KEYS = ["t1", "t2", "t3"]
+# FUZZ_PREFIX=p names the series p+"t1"... and deletes only them instead of
+# flushing, for a Redis shared with other work. (Use database 0: Redis
+# recomputes a closed compaction bucket against database 0's keys whatever
+# the database, and drops the rule when it does not find the destination.)
+KEYS = [os.environ.get("FUZZ_PREFIX", "") + k for k in ["t1", "t2", "t3"]]
 POLICIES = ["BLOCK", "FIRST", "LAST", "MIN", "MAX", "SUM"]
 AGGS = ["avg", "sum", "min", "max", "range", "count", "first", "last", "std.p", "std.s", "var.p", "var.s", "twa", "countnan", "countall"]
 VALUES = ["1", "2", "-3", "0", "1.5", "nan", "NaN", "-nan", "+nan", "10", "100", "0.25", "-0.5", "1e3", "x", "inf"]
@@ -131,6 +136,7 @@ GENS = [
     range_cmd, range_cmd, range_cmd,
     *([] if os.environ.get("FUZZ_TS82") else [nrange_cmd, nrange_cmd]),
     lambda: ["TS.GET", k()] + random.choice([[], ["LATEST"]]),
+    *([] if os.environ.get("FUZZ_TS82") else [lambda: ["TS.READ", k(), random.choice(["-", "+", "$", ts()])] + random.choice([[], ["MAX_COUNT", random.choice(["1", "3"])]])]),
     lambda: [random.choice(["TS.MRANGE"] if FORWARD else ["TS.MRANGE", "TS.MREVRANGE"]), "0", "400"] + random.choice([[], ["AGGREGATION", aggs(), bucket()]]) + ["FILTER", "g=(a,b)"] + random.choice([[], ["GROUPBY", "g", "REDUCE", random.choice(["sum", "max", "count", "avg"])]]),
     lambda: ["DEL", k()],
 ]
@@ -149,6 +155,25 @@ def norm(cmd, r):
     return r
 
 
+def redis_garbage(r):
+    """RedisTimeSeries reads an uninitialized value for LATEST over a
+    compaction whose open bucket holds nothing it aggregates (a subnormal
+    such as 5.28E-310); such a read is not compared."""
+    if isinstance(r, list):
+        return any(redis_garbage(x) for x in r)
+    if isinstance(r, tuple) and len(r) == 2 and r[0] == "+":
+        try:
+            f = float(r[1])
+        except ValueError:
+            return False
+        return f != 0 and abs(f) < 1e-300
+    return False
+
+
+class RedisUnsorted(Exception):
+    pass
+
+
 def state(conn):
     out = []
     for key in KEYS:
@@ -160,7 +185,16 @@ def state(conn):
             out.append(info)
             continue
         info = dict(zip(info[0::2], info[1::2]))
-        out.append((conn.cmd("TS.RANGE", key, "-", "+"), info.get(("+", "totalSamples")), info.get(("+", "rules")), info.get(("+", "sourceKey"))))
+        # A compaction's destination written out of order keeps its samples
+        # unsorted in RedisTimeSeries (a bug CacheStorm does not copy); the
+        # seed stops there, as every later read of it differs.
+        samples = conn.cmd("TS.RANGE", key, "-", "+")
+        if isinstance(samples, list):
+            ordered = sorted(samples, key=lambda x: x[0])
+            if ordered != samples:
+                raise RedisUnsorted(key)
+            samples = ordered
+        out.append((samples, info.get(("+", "totalSamples")), info.get(("+", "rules")), info.get(("+", "sourceKey"))))
     return out
 
 
@@ -169,17 +203,32 @@ def main():
     random.seed(seed)
     a = df.Conn(int(os.environ.get("CACHESTORM_PORT", "6420")))
     b = df.Conn(int(os.environ.get("REDIS_PORT", "6413")))
+    # FUZZ_DB=n uses database n and flushes only it, for a Redis shared
+    # with other work.
+    db = os.environ.get("FUZZ_DB")
     for c in (a, b):
-        c.cmd("FLUSHALL")
+        if os.environ.get("FUZZ_PREFIX"):
+            c.cmd("DEL", *KEYS)
+        elif db:
+            c.cmd("SELECT", db)
+            c.cmd("FLUSHDB")
+        else:
+            c.cmd("FLUSHALL")
     history = []
     for i in range(count):
         cmd = random.choice(GENS)()
         ra, rb = a.cmd(*cmd), b.cmd(*cmd)
         history.append(cmd)
+        if "LATEST" in cmd and redis_garbage(rb):
+            continue
         na, nb = norm(cmd, ra), norm(cmd, rb)
         what = "reply"
         if na == nb:
-            na, nb = state(a), state(b)
+            try:
+                na, nb = state(a), state(b)
+            except RedisUnsorted as e:
+                print("seed", seed, "step", i, "stopped: Redis left %s unsorted after" % e, " ".join(cmd))
+                return 0
             what = "state"
         if na != nb:
             print("seed", seed, "step", i, "DIVERGE (%s):" % what, " ".join(cmd))

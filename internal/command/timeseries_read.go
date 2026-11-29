@@ -140,7 +140,11 @@ func tsReadReply(ctx *Context, a tsReadArgs, strict bool) (*resp.Value, error) {
 	}
 	ts.RLock()
 	var samples []store.TimeSeriesSample
-	if a.cursor <= math.MaxInt64 {
+	// As RedisTimeSeries, nothing qualifies when the series' last timestamp
+	// is before the cursor, even if a sample written to a compaction's
+	// destination lies later.
+	last, _ := ts.Last()
+	if a.cursor <= math.MaxInt64 && last.Timestamp >= int64(a.cursor) {
 		samples = ts.Range(int64(a.cursor), math.MaxInt64)
 	}
 	ts.RUnlock()
