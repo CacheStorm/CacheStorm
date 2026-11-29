@@ -9,6 +9,11 @@ FUZZ_RESP3=1 speaks RESP3 to both (JSON.GET and JSON.ARRPOP then also send
 FORMAT EXPAND and EXPAND1). Both servers are flushed first (FLUSHALL, or
 with FUZZ_DB=n, SELECT n and FLUSHDB).
 
+FUZZ_JSON_AUTOCREATE=1 (against Redis 8.12) sets json-auto-create-deep-paths
+on both servers (=0 sets it off) and adds paths with missing object levels
+to create (=0 too, to compare the setting off on those paths); unset, the
+setting is left as it is.
+
 JSON.GET with several paths answers with an object whose key order is a
 hash map's in RedisJSON, so those replies are compared as parsed JSON.
 """
@@ -37,6 +42,14 @@ PATHS = ["$", "$.a", "$.b", "$..a", "$.a[0]", "$.a[*]", "$[*]", "$..*", "$.c.d",
          # and computed expressions, which only reads answer.
          "$.a[ 0 ]", "$[?@ > 1]", "$..[?(!@.a)]", '$[?@ in [1,"x"]]', "$.a.length()", "a + 1"]
 FIELDS = ["a", "b", "c", "d"]
+
+AUTOCREATE = os.environ.get("FUZZ_JSON_AUTOCREATE")
+if AUTOCREATE is not None:
+    # Paths whose trailing object keys may be missing: plain chains, under
+    # wildcards, filters, unions and descents, and legacy ones.
+    PATHS += ["$.c.d.e", "$.a.b.c", "$.*.e", "$.*.e.f", "$..a.b", "$..b", "$.a[*].e", "$.a[0].e.f",
+              "$[*].e", "$..*.e", "$['a','b'].c.d", "$['b','b'].c", "$.a[?(@.a)].e", "$..[?(@.b)].c.d",
+              "a.b.c", ".c.d.e", "..a.b", "$.a[0:2].c", "$[\"x y\"].z", "$..a.a.b"]
 
 
 def value(depth=0):
@@ -175,6 +188,15 @@ def crashes_redis(conn, cmd):
     into a typed numeric array (JSON.SET m $ [1.5], then JSON.SET m $[*]
     [] or '"x"'): writes of anything but numbers are skipped while a
     document holds an array of numbers."""
+    if cmd[0] == "JSON.NUMPOWBY" or cmd[0] in ("JSON.NUMINCRBY", "JSON.NUMMULTBY") and cmd[3] == "1e308":
+        # Redis 8.12 crashes too on a result a typed array cannot hold:
+        # JSON.SET x $ '{"d":[-2]}', then JSON.NUMPOWBY x $.d[0] 1e308
+        # (or 0.5).
+        for key in KEYS:
+            doc = conn.cmd("JSON.GET", key)
+            if isinstance(doc, bytes) and float_array(json.loads(doc)):
+                return True
+        return False
     if cmd[0] not in ("JSON.SET", "JSON.MSET", "JSON.MERGE", "JSON.ARRAPPEND", "JSON.ARRINSERT"):
         return False
     def number(a):
@@ -186,9 +208,30 @@ def crashes_redis(conn, cmd):
         return False
     for key in KEYS:
         doc = conn.cmd("JSON.GET", key)
-        if isinstance(doc, bytes) and float_array(json.loads(doc)):
+        if not isinstance(doc, bytes):
+            continue
+        doc = json.loads(doc)
+        if float_array(doc):
             return True
+        # An array of numbers emptied by ARRPOP or ARRTRIM stays typed (Redis
+        # 8.12 too), which only its size tells apart from an empty one.
+        for path in empty_arrays(doc, "$"):
+            size = conn.cmd("JSON.DEBUG", "MEMORY", key, path)
+            if isinstance(size, list) and size and isinstance(size[0], int) and size[0] > 8:
+                return True
     return False
+
+
+def empty_arrays(v, path):
+    """The paths of the empty arrays in v, in bracket notation."""
+    if isinstance(v, list):
+        if not v:
+            yield path
+        for i, x in enumerate(v):
+            yield from empty_arrays(x, "%s[%d]" % (path, i))
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            yield from empty_arrays(x, "%s[%s]" % (path, json.dumps(k)))
 
 
 def state(conn):
@@ -210,6 +253,8 @@ def main():
             c.cmd("FLUSHALL")
         if RESP3:
             c.cmd("HELLO", "3")
+        if AUTOCREATE is not None:
+            c.cmd("CONFIG", "SET", "json-auto-create-deep-paths", "yes" if AUTOCREATE == "1" else "no")
     history = []
     for i in range(count):
         cmd = random.choice(GENS)()
@@ -225,6 +270,10 @@ def main():
                 print("  %s before:" % key, doc)
             return 2
         history.append(cmd)
+        # Redis 8.12's JSON.CLEAR counts a value a union names twice
+        # ($['b','b']) twice; CacheStorm counts it once.
+        if cmd[0] == "JSON.CLEAR" and "['b','b']" in " ".join(cmd) and ra != rb:
+            continue
         # RedisJSON keeps an array untyped once it held a non-number, even
         # after that element is gone (until it empties, or a restart
         # rebuilds it): integer arithmetic there overflows at the i64 limit
@@ -233,7 +282,10 @@ def main():
         numop = cmd[0] in ("JSON.NUMINCRBY", "JSON.NUMMULTBY", "JSON.NUMPOWBY")
         overflow = ("-", "ERR numeric overflow")
         sticky = numop and ((overflow in (ra, rb) and ra != rb) or (ra != rb and half_float_close(ra, rb)))
-        if sticky or (isinstance(rb, tuple) and rb[0] == "-" and rb[1] in REDIS_BUGS):
+        # Redis 8.12 checks every ARRINSERT index before it inserts
+        # anywhere; CacheStorm (as 8.10) inserts until the bad one.
+        atomic_insert = cmd[0] == "JSON.ARRINSERT" and ra == rb == ("-", "ERR index out of bounds")
+        if sticky or atomic_insert or (isinstance(rb, tuple) and rb[0] == "-" and rb[1] in REDIS_BUGS and ra != rb):
             for key in KEYS:
                 doc = b.cmd("JSON.GET", key)
                 a.cmd("DEL", key)
@@ -244,6 +296,10 @@ def main():
         # finite; 8.10 says "ERR result is not a number", or "ERR numeric
         # overflow" inside an array of floats.
         if ra == ("-", "result is not a number") and rb in (("-", "ERR result is not a number"), ("-", "ERR numeric overflow")):
+            rb = ra
+        # Redis 8.12 capitalizes RedisJSON's "Err wrong static path";
+        # CacheStorm keeps 8.2's text.
+        if ra == ("-", "Err wrong static path") and rb == ("-", "ERR wrong static path"):
             rb = ra
         na, nb = canon(cmd, ra), canon(cmd, rb)
         what = "reply"
