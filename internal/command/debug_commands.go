@@ -519,12 +519,18 @@ func cmdMemoryStats(ctx *Context) error {
 		resp.BulkString("total.allocated"), integer(m.used),
 		resp.BulkString("startup.allocated"), integer(0),
 		resp.BulkString("replication.backlog"), integer(0),
+		resp.BulkString("replica.fullsync.buffer"), integer(0),
 		resp.BulkString("clients.slaves"), integer(0),
 		resp.BulkString("clients.normal"), integer(0),
+		resp.BulkString("clients.normal.shared"), integer(0),
+		resp.BulkString("clients.normal.unshared"), integer(0),
 		resp.BulkString("cluster.links"), integer(0),
 		resp.BulkString("aof.buffer"), integer(0),
 		resp.BulkString("lua.caches"), integer(evalBytes),
 		resp.BulkString("functions.caches"), integer(functionBytes),
+		// Lua's VMs are not counted apart, as INFO's used_memory_vm_total.
+		resp.BulkString("script.VMs"), integer(0),
+		resp.BulkString("hash.templates"), integer(0),
 	}
 	// The per-database overhead is what Redis' dictionaries would take for
 	// the same keys: a bucket array sized to a power of two and an entry per
@@ -542,11 +548,12 @@ func cmdMemoryStats(ctx *Context) error {
 			return
 		}
 		expires, _ := s.ExpiryStats()
-		main, exp := dictBytes(n), dictBytes(expires)
-		overhead += main + exp
+		main, exp, blessed := dictBytes(n), dictBytes(expires), dictBytes(s.BlessedCount())
+		overhead += main + exp + blessed
 		out = append(out, resp.BulkString("db."+strconv.Itoa(index)), resp.PairsValue([]*resp.Value{
 			resp.BulkString("overhead.hashtable.main"), integer(main),
 			resp.BulkString("overhead.hashtable.expires"), integer(exp),
+			resp.BulkString("overhead.hashtable.blessed"), integer(blessed),
 		}))
 	})
 	dataset := max(m.used-overhead, 0)

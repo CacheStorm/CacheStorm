@@ -116,6 +116,7 @@ func TestDirtyCountsSuccessfulWrites(t *testing.T) {
 	}
 }
 
+// TestMemoryStatsFields: the fields are Redis 8.12.0's, in its order.
 func TestMemoryStatsFields(t *testing.T) {
 	h := newLuaHarness(t)
 	RegisterDebugCommands(h.router)
@@ -127,7 +128,7 @@ func TestMemoryStatsFields(t *testing.T) {
 			names = append(names, line)
 		}
 	}
-	want := "peak.allocated total.allocated startup.allocated replication.backlog clients.slaves clients.normal cluster.links aof.buffer lua.caches functions.caches db.0 overhead.hashtable.main overhead.hashtable.expires overhead.db.hashtable.lut overhead.db.hashtable.rehashing overhead.total db.dict.rehashing.count keys.count keys.bytes-per-key dataset.bytes dataset.percentage peak.percentage allocator.allocated allocator.active allocator.resident allocator.muzzy allocator-fragmentation.ratio allocator-fragmentation.bytes allocator-rss.ratio allocator-rss.bytes rss-overhead.ratio rss-overhead.bytes fragmentation fragmentation.bytes"
+	want := "peak.allocated total.allocated startup.allocated replication.backlog replica.fullsync.buffer clients.slaves clients.normal clients.normal.shared clients.normal.unshared cluster.links aof.buffer lua.caches functions.caches script.VMs hash.templates db.0 overhead.hashtable.main overhead.hashtable.expires overhead.hashtable.blessed overhead.db.hashtable.lut overhead.db.hashtable.rehashing overhead.total db.dict.rehashing.count keys.count keys.bytes-per-key dataset.bytes dataset.percentage peak.percentage allocator.allocated allocator.active allocator.resident allocator.muzzy allocator-fragmentation.ratio allocator-fragmentation.bytes allocator-rss.ratio allocator-rss.bytes rss-overhead.ratio rss-overhead.bytes fragmentation fragmentation.bytes"
 	if strings.Join(names, " ") != want {
 		t.Fatalf("MEMORY STATS fields:\n got: %s\nwant: %s", strings.Join(names, " "), want)
 	}
