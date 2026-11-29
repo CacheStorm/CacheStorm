@@ -452,6 +452,7 @@ func (ctx *Context) GetTransaction() *Transaction {
 func (ctx *Context) GetSubscriber() *store.Subscriber {
 	if ctx.Subscriber == nil {
 		ctx.Subscriber = store.NewSubscriber(subscriberID.Add(1))
+		ctx.Subscriber.ClientID = ctx.ClientID
 	}
 	return ctx.Subscriber
 }

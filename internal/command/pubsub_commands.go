@@ -66,7 +66,10 @@ func doSubscribe(ctx *Context, kind string, fn subscribeFn) error {
 	if ps == nil {
 		return ctx.WriteError(ErrPubSubNotAvailable)
 	}
-	return writeSubAcks(ctx, kind, fn(ps, ctx.GetSubscriber(), argStrings(ctx)...))
+	sub := ctx.GetSubscriber()
+	// The subscriptions answer to the user making them (Redis 8.12).
+	sub.SetOwner(ctx.userName())
+	return writeSubAcks(ctx, kind, fn(ps, sub, argStrings(ctx)...))
 }
 
 // doUnsubscribe answers (P|S)UNSUBSCRIBE. Without arguments it confirms each

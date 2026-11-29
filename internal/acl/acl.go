@@ -1123,3 +1123,53 @@ func matchKeyPattern(key, pattern string) bool {
 
 	return pi == len(pattern)
 }
+
+// ChannelRules are the channel permissions of a user's selectors, root
+// first, as ACL SETUSER found them.
+type ChannelRules [][]string
+
+// ChannelRules copies the user's channel permissions.
+func (u *User) ChannelRules() ChannelRules {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	out := ChannelRules{append([]string(nil), u.Permissions.AllowedChannels...)}
+	for _, s := range u.Selectors {
+		out = append(out, append([]string(nil), s.AllowedChannels...))
+	}
+	return out
+}
+
+// UpcomingChannels is Redis' getUpcomingChannelList: when the new rules
+// allow every channel the old ones did (a selector allows all channels, or
+// each old channel pattern is among the new ones), kept is true; otherwise
+// it returns every new channel pattern, against which the subscriptions
+// made under the old rules are checked.
+func UpcomingChannels(old, updated ChannelRules) (upcoming []string, kept bool) {
+	for _, s := range updated {
+		if hasPattern(s, "*") {
+			return nil, true
+		}
+	}
+	for _, s := range updated {
+		upcoming = append(upcoming, s...)
+	}
+	for _, s := range old {
+		if hasPattern(s, "*") {
+			return upcoming, false
+		}
+		for _, ch := range s {
+			if !hasPattern(upcoming, ch) {
+				return upcoming, false
+			}
+		}
+	}
+	return nil, true
+}
+
+// ChannelAllowedBy is Redis' ACLCheckChannelAgainstList: a pattern
+// subscription must equal a channel pattern of the list, a channel must
+// match one.
+func ChannelAllowedBy(list []string, channel string, isPattern bool) bool {
+	p := Permission{AllowedChannels: list}
+	return p.channelAllowed(channel, isPattern)
+}

@@ -1681,8 +1681,12 @@ func cmdACL(ctx *Context) error {
 				return ctx.WriteError(err)
 			}
 		}
+		before := user.ChannelRules()
 		if err := acl.ParseACLRules(ruleParts, user); err != nil {
 			return ctx.WriteError(err)
+		}
+		if exists {
+			killDeniedSubscribers(ctx, username, before, user.ChannelRules())
 		}
 		return ctx.WriteOK()
 	case "DELUSER":
@@ -1699,6 +1703,7 @@ func cmdACL(ctx *Context) error {
 			username := ctx.ArgString(i)
 			if err := globalACL.DeleteUser(username); err == nil {
 				deleted++
+				killUserClients(ctx, username)
 			}
 		}
 		return ctx.WriteInteger(deleted)

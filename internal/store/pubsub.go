@@ -28,7 +28,9 @@ type PubSub struct {
 // without taking that lock.
 type Subscriber struct {
 	ID int64
-	ch chan []byte
+	// ClientID is the connection the subscriber belongs to.
+	ClientID int64
+	ch       chan []byte
 	// ready is signalled after a frame is queued. A reader waits on it and
 	// takes the frames themselves only while it holds its connection's write
 	// lock, so frames are written in the order they were published.
@@ -41,9 +43,16 @@ type Subscriber struct {
 	channelSet map[string]struct{}
 	patternSet map[string]struct{}
 	shardSet   map[string]struct{}
-	nChannels  atomic.Int64
-	nPatterns  atomic.Int64
-	nShards    atomic.Int64
+	// owner is the ACL user the next subscriptions are made by (guarded by
+	// mu), and owners the user each subscription was made by, per kind
+	// (guarded by the PubSub's mu), as Redis 8.12 stamps them: a client
+	// that authenticates as another user keeps subscriptions that answer to
+	// the user that made them.
+	owner     string
+	owners    [3]map[string]string
+	nChannels atomic.Int64
+	nPatterns atomic.Int64
+	nShards   atomic.Int64
 
 	pendingBytes atomic.Int64
 	// softSince is when the pending bytes went over the soft limit, in unix
@@ -313,7 +322,7 @@ func (s *Subscriber) countFor(k subKind) int {
 // how many names were accepted (duplicates included). Caller holds ps.mu.
 func (ps *PubSub) subscribe(k subKind, sub *Subscriber, names []string) ([]SubAck, int) {
 	sub.mu.Lock()
-	closed := sub.closed
+	closed, owner := sub.closed, sub.owner
 	sub.mu.Unlock()
 	acks := make([]SubAck, 0, len(names))
 	if closed {
@@ -337,6 +346,10 @@ func (ps *PubSub) subscribe(k subKind, sub *Subscriber, names []string) ([]SubAc
 				continue
 			}
 			own[name] = struct{}{}
+			if sub.owners[k] == nil {
+				sub.owners[k] = make(map[string]string)
+			}
+			sub.owners[k][name] = owner
 			counter.Add(1)
 			if idx[name] == nil {
 				idx[name] = make(map[*Subscriber]struct{})
@@ -370,6 +383,7 @@ func (ps *PubSub) unsubscribe(k subKind, sub *Subscriber, names []string) ([]Sub
 	for _, name := range names {
 		if _, have := own[name]; have {
 			delete(own, name)
+			delete(sub.owners[k], name)
 			counter.Add(-1)
 			removed++
 			if subs := idx[name]; subs != nil {
@@ -385,6 +399,39 @@ func (ps *PubSub) unsubscribe(k subKind, sub *Subscriber, names []string) ([]Sub
 		delete(ps.subscribers, sub)
 	}
 	return acks, removed
+}
+
+// SetOwner names the ACL user the subscriber's next subscriptions are made
+// by.
+func (s *Subscriber) SetOwner(user string) {
+	s.mu.Lock()
+	s.owner = user
+	s.mu.Unlock()
+}
+
+// ClientsOwning returns the clients holding a subscription made by user for
+// which denied reports true (any such subscription when denied is nil), as
+// Redis' ACL checks find the clients to disconnect when a user is deleted or
+// loses channels. pattern marks a PSUBSCRIBE pattern.
+func (ps *PubSub) ClientsOwning(user string, denied func(name string, pattern bool) bool) []int64 {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	var out []int64
+	for sub := range ps.subscribers {
+		if sub.ClientID == 0 {
+			continue
+		}
+	kinds:
+		for k := range sub.owners {
+			for name, owner := range sub.owners[k] {
+				if owner == user && (denied == nil || denied(name, subKind(k) == kindPattern)) {
+					out = append(out, sub.ClientID)
+					break kinds
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (ps *PubSub) Subscribe(sub *Subscriber, channels ...string) int {
