@@ -294,7 +294,7 @@ func keyspaceInfo(ctx *Context) string {
 var (
 	keysizeTypeNames = [store.KeysizeTypes]string{
 		"distrib_strings_sizes", "distrib_lists_items", "distrib_sets_items",
-		"distrib_zsets_items", "distrib_hashes_items",
+		"distrib_zsets_items", "distrib_hashes_items", "distrib_streams_items",
 	}
 	keysizeLabels = func() (labels [store.KeysizeBins]string) {
 		labels[0] = "0"

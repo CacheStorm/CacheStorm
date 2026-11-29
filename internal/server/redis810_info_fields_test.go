@@ -78,3 +78,25 @@ func TestInfoStreams(t *testing.T) {
 	}
 	c.do("CONFIG", "SET", "stream-stats", "no")
 }
+
+// Redis 8.12's INFO keysizes counts streams by their entries, an empty
+// stream in bin 0. Redis 8.12.0's reply.
+func TestInfoKeysizesStreams(t *testing.T) {
+	c := dialRepl(t, startReplServer(t, nil))
+	for _, cmd := range [][]string{
+		{"XADD", "s1", "*", "a", "1"}, {"XADD", "s1", "*", "a", "2"}, {"XADD", "s3", "MAXLEN", "0", "*", "a", "1"},
+		{"XGROUP", "CREATE", "s5", "g", "$", "MKSTREAM"}, {"XADD", "s7", "*", "b", "1"}, {"XADD", "s7", "*", "b", "2"},
+		{"XADD", "s7", "*", "b", "3"}, {"XADD", "s7", "*", "b", "4"}, {"XTRIM", "s1", "MAXLEN", "1"},
+	} {
+		c.do(cmd...)
+	}
+	var got []string
+	for _, line := range strings.Split(c.str("INFO", "keysizes"), "\r\n") {
+		if strings.HasPrefix(line, "db0_") {
+			got = append(got, line)
+		}
+	}
+	if want := "db0_distrib_streams_items:0=2,1=1,4=1"; strings.Join(got, " ") != want {
+		t.Fatalf("INFO keysizes = %q, want %q", got, want)
+	}
+}

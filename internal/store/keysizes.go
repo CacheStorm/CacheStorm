@@ -6,7 +6,8 @@ import (
 )
 
 // Redis 8's INFO keysizes: per database, how many strings, lists, sets,
-// sorted sets and hashes fall in each power-of-two length bin. Bin 0 holds
+// sorted sets, hashes and (Redis 8.12) streams fall in each power-of-two
+// length bin. Bin 0 holds
 // empty strings and bin i the lengths in [2^(i-1), 2^i).
 //
 // Each entry's bin rides in the top bits of its accounted word, next to the
@@ -14,14 +15,15 @@ import (
 // an entry moves it between bins under the same shard lock.
 
 const (
-	KeysizeTypes = 5
+	KeysizeTypes = 6
 	KeysizeBins  = 50
 
 	chargeBits = 52
 	chargeMask = 1<<chargeBits - 1
 )
 
-// KeysizeHist counts keys per type (string, list, set, zset, hash) and bin.
+// KeysizeHist counts keys per type (string, list, set, zset, hash, stream)
+// and bin.
 type KeysizeHist [KeysizeTypes][KeysizeBins]int64
 
 func (e *Entry) charged() int64 { return e.accounted.Load() & chargeMask }
@@ -87,6 +89,10 @@ func sizeTag(v Value, held bool) (int64, bool) {
 	case *HashValue:
 		typ = 4
 		n, ok = lengthUnder(&v.mu, held, v.Len)
+	case *StreamValue:
+		// Redis 8.12 counts streams by their entries, an empty one in bin 0.
+		typ = 5
+		n, ok = lengthUnder(&v.mu, held, func() int { return int(v.count) })
 	case StringLener:
 		n, ok = v.StringLen(held)
 	default:
@@ -95,7 +101,7 @@ func sizeTag(v Value, held bool) (int64, bool) {
 	if !ok {
 		return 0, false
 	}
-	if n == 0 && typ != 0 {
+	if n == 0 && typ != 0 && typ != 5 {
 		return 0, true
 	}
 	bin := bits.Len64(uint64(n))
