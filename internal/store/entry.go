@@ -508,10 +508,14 @@ type SetValue struct {
 	// intset bytes (see set_intset.go) or the listpack (see set_order.go).
 	dict map[string]struct{}
 	lp   []byte
-	// order is, for an intset or listpack kept in dict, its member order.
+	// order is, for an intset, listpack or listpackex kept in dict, its
+	// member order.
 	order []string
-	mu    sync.RWMutex
-	size  sizeCounter
+	// ttl holds the member expiries of a set that can hold them (a
+	// listpackex or a hash table with the expiry metadata), nil otherwise.
+	ttl  atomic.Pointer[setMemberTTLs]
+	mu   sync.RWMutex
+	size sizeCounter
 	// adj corrects size, counted at the map form's rates, to the form the
 	// set is in.
 	adj atomic.Int64
@@ -543,7 +547,7 @@ func (v *SetValue) SizeOf() int64 {
 	}
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	var n int64
+	n := v.ttlSizeLocked()
 	v.Range(func(k string) bool {
 		n += setMemberSize(k)
 		return true
@@ -564,6 +568,7 @@ func (v *SetValue) RemoveMember(member string) bool {
 	if !v.removeLocked(member) {
 		return false
 	}
+	v.dropTTL(member)
 	v.size.add(-setMemberSize(member))
 	v.invalidateScan()
 	return true
@@ -571,6 +576,7 @@ func (v *SetValue) RemoveMember(member string) bool {
 func (v *SetValue) ClearMembers() {
 	v.dict, v.lp, v.lpN = nil, nil, 0
 	v.enc, v.order = setEncNone, nil
+	v.ttl.Store(nil)
 	v.adj.Store(0)
 	v.size.set(0)
 	v.invalidateScan()
@@ -603,6 +609,7 @@ func (v *SetValue) Clone() Value {
 	if v.order != nil {
 		cloned.order = append([]string(nil), v.order...)
 	}
+	v.cloneTTLsLocked(cloned)
 	return cloned
 }
 

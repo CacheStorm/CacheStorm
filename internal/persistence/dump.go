@@ -76,6 +76,13 @@ func appendDumpValue(out []byte, value store.Value) ([]byte, uint16, error) {
 		if v.Card() == 0 {
 			return out, 0, ErrDumpFormat
 		}
+		if v.HasExpireSupport() {
+			var ok bool
+			if out, ok = appendDumpSetTTL(out, v); ok {
+				version = rdbVersionSetTTL
+				break
+			}
+		}
 		out = append(out, 2)
 		out = appendDumpLength(out, uint64(v.Card()))
 		for _, k := range v.SaveOrder() {
@@ -511,6 +518,8 @@ func (d *dumpDecoder) valueOf(typ byte) store.Value {
 		return v
 	case dumpTypeHashMetadata, dumpTypeHashListpackEx:
 		return d.hashWithTTLs(typ)
+	case dumpTypeSetListpackEx, dumpTypeSetMetadata:
+		return d.setWithTTLs(typ)
 	case rdbTypeHashTmplLp, rdbTypeHashTmplLpRef, rdbTypeHashTmplArray, rdbTypeHashTmplArrayRef:
 		return d.templateHash(typ)
 	case 9, 10, 11, 12, 13, 16, 17, 20:

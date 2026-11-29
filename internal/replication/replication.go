@@ -365,6 +365,16 @@ func (m *Manager) FeedDelete(s *store.Store, key string) {
 // as one HDEL per field, as Redis propagates field expiry. It is called with
 // the key's shard lock held.
 func (m *Manager) FeedHashFieldDeletes(s *store.Store, key string, fields []string) {
+	m.feedSubkeyDeletes(s, "HDEL", key, fields)
+}
+
+// FeedSetMemberDeletes streams the expiry of set members as one SREM per
+// member, as Redis' propagateSetMemberDeletion.
+func (m *Manager) FeedSetMemberDeletes(s *store.Store, key string, members []string) {
+	m.feedSubkeyDeletes(s, "SREM", key, members)
+}
+
+func (m *Manager) feedSubkeyDeletes(s *store.Store, name, key string, subkeys []string) {
 	if !m.feeding.Load() && m.tap.Load() == nil {
 		return
 	}
@@ -372,9 +382,9 @@ func (m *Manager) FeedHashFieldDeletes(s *store.Store, key string, fields []stri
 	if db < 0 {
 		return
 	}
-	cmds := make([]command.ExecutedCommand, len(fields))
-	for i, f := range fields {
-		cmds[i] = command.ExecutedCommand{Name: "HDEL", Args: [][]byte{[]byte(key), []byte(f)}, DB: db}
+	cmds := make([]command.ExecutedCommand, len(subkeys))
+	for i, f := range subkeys {
+		cmds[i] = command.ExecutedCommand{Name: name, Args: [][]byte{[]byte(key), []byte(f)}, DB: db}
 	}
 	m.feed(cmds, false)
 }

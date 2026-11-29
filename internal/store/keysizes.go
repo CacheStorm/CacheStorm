@@ -105,6 +105,8 @@ func sizeTag(v Value, held bool) (int64, bool) {
 	tag := int64(typ+1)<<6 | int64(bin)
 	if h, isHash := v.(*HashValue); isHash && h.HasFieldTTLs() {
 		tag |= subexpiryBit
+	} else if set, isSet := v.(*SetValue); isSet && set.NextMemberExpiry() != 0 {
+		tag |= subexpiryBit
 	}
 	return tag, true
 }

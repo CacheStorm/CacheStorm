@@ -27,6 +27,10 @@ type StoreHooks struct {
 	// when fields of the hash at key expired and were removed. Replication
 	// and the AOF record them as HDEL, as Redis propagates field expiry.
 	OnHashFieldsExpiredLocked func(s *Store, key string, fields []string)
+	// OnSetMembersExpiredLocked is called, with the shard lock of key held,
+	// when members of the set at key expired and were removed. Replication
+	// and the AOF record them as SREM, as Redis propagates member expiry.
+	OnSetMembersExpiredLocked func(s *Store, key string, members []string)
 	// EvictGuard, when set, is asked before a key is evicted for a write of
 	// writing (empty when the write names no key), before the command ran
 	// (before) or halfway through it. It returns what to call once the key
@@ -120,6 +124,15 @@ func (s *Store) evictGuard(victim, writing string, before bool) (func(), bool) {
 		return func() {}, true
 	}
 	return h(s, victim, writing, before)
+}
+
+func (s *Store) fireSetMembersExpiredLocked(key string, members []string) {
+	s.hooksMu.RLock()
+	h := s.hooks.OnSetMembersExpiredLocked
+	s.hooksMu.RUnlock()
+	if h != nil {
+		h(s, key, members)
+	}
 }
 
 func (s *Store) fireHashFieldsExpiredLocked(key string, fields []string) {

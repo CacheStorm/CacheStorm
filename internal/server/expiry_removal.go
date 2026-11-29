@@ -68,8 +68,44 @@ func (s *Server) recordFieldRemoval(st *store.Store, key string, fields []string
 	}
 }
 
-// withFieldExpiryHooks adds the propagation of hash field expiry to h.
+// recordMemberRemoval records the expiry of set members as SREM in the AOF
+// and the replication stream, one per member as Redis propagates it, and
+// invalidates tracking clients' caches of the key. It is called with the
+// key's shard lock held.
+func (s *Server) recordMemberRemoval(st *store.Store, key string, members []string) {
+	dbIndex := -1
+	for db := 0; db < s.dbs.Count(); db++ {
+		if s.dbs.Existing(db) == st {
+			dbIndex = db
+			break
+		}
+	}
+	if dbIndex < 0 {
+		return
+	}
+	if s.tracker != nil && s.tracker.active() {
+		s.tracker.invalidate(0, []string{key})
+	}
+	if s.repl != nil {
+		s.repl.MarkLocalWrite()
+	}
+	if aof := s.aof(); aof != nil {
+		for _, m := range members {
+			if err := aof.AppendDB(dbIndex, "SREM", [][]byte{[]byte(key), []byte(m)}); err != nil {
+				logger.Error().Err(err).Msg("AOF member expiry append failed")
+			}
+		}
+		s.syncRemoval(aof)
+	}
+	if s.repl != nil {
+		s.repl.FeedSetMemberDeletes(st, key, members)
+	}
+}
+
+// withFieldExpiryHooks adds the propagation of hash field and set member
+// expiry to h.
 func (s *Server) withFieldExpiryHooks(h store.StoreHooks) store.StoreHooks {
 	h.OnHashFieldsExpiredLocked = s.recordFieldRemoval
+	h.OnSetMembersExpiredLocked = s.recordMemberRemoval
 	return h
 }
