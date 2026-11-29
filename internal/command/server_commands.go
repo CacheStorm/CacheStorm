@@ -197,7 +197,7 @@ func cmdINFO(ctx *Context) error {
 		if all || sections[name] {
 			return true
 		}
-		return defaults && name != "commandstats" && name != "latencystats"
+		return defaults && name != "commandstats" && name != "latencystats" && name != "streams"
 	}
 
 	port := globalConfig.port
@@ -290,6 +290,10 @@ func cmdINFO(ctx *Context) error {
 
 	if want("keysizes") {
 		sb.WriteString(keysizesInfo(ctx))
+	}
+
+	if want("streams") {
+		sb.WriteString(streamsInfo(ctx))
 	}
 
 	// CacheStorm's tag section comes with INFO tags or everything, so the

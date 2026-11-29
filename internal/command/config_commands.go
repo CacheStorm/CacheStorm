@@ -189,7 +189,7 @@ var configSettable = map[string]bool{
 	"timeout": true, "slowlog-log-slower-than": true, "slowlog-max-len": true, "loglevel": true,
 	"slowlog-entry-max-argc": true, "slowlog-entry-max-string-len": true,
 	"appendonly": true, "appendfsync": true, "tcp-keepalive": true, "lfu-decay-time": true,
-	"lfu-log-factor": true, "latency-monitor-threshold": true, "latency-tracking": true,
+	"lfu-log-factor": true, "latency-monitor-threshold": true, "latency-tracking": true, "stream-stats": true,
 	"latency-tracking-info-percentiles": true, "activedefrag": true,
 	"notify-keyspace-events": true, "lazyfree-lazy-eviction": true, "lazyfree-lazy-expire": true,
 	"lazyfree-lazy-server-del": true, "hash-max-listpack-entries": true, "hash-max-listpack-value": true,
@@ -266,6 +266,7 @@ func configValues(ctx *Context) map[string]string {
 		"zset-max-listpack-entries":         strconv.Itoa(c.zsetMaxListpackEntries),
 		"latency-monitor-threshold":         strconv.FormatInt(LatencyThreshold(), 10),
 		"latency-tracking":                  boolStr(commandStats.tracking.Load()),
+		"stream-stats":                      boolStr(streamStatsEnabled.Load()),
 		"latency-tracking-info-percentiles": formatLatencyPercentiles(),
 	}
 	for name, p := range configParams {
@@ -550,6 +551,12 @@ func (c *Config) setLocked(ctx *Context, param, value string) error {
 			return err
 		}
 		commandStats.tracking.Store(v)
+	case "stream-stats":
+		v, err := ParseConfigBool(param, value)
+		if err != nil {
+			return err
+		}
+		streamStatsEnabled.Store(v)
 	case "latency-tracking-info-percentiles":
 		ps, msg := parseLatencyPercentiles(value)
 		if msg != "" {

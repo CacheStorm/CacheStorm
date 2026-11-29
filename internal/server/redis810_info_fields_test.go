@@ -49,3 +49,32 @@ func TestInfoRedis810Fields(t *testing.T) {
 		t.Fatalf("cmdstat_echo = %s", line)
 	}
 }
+
+// Redis 8.12's INFO Streams: empty while stream-stats is off (and left out
+// of the default INFO), then the histograms of groups per stream and of
+// pending entries and consumers per group. Redis 8.12.0's replies.
+func TestInfoStreams(t *testing.T) {
+	c := dialRepl(t, startReplServer(t, nil))
+	if got := c.str("INFO", "streams"); got != "# Streams\r\n" {
+		t.Fatalf("INFO streams with stream-stats off = %q", got)
+	}
+	if strings.Contains(c.str("INFO"), "# Streams") {
+		t.Fatal("the default INFO has a Streams section")
+	}
+	c.do("CONFIG", "SET", "stream-stats", "yes")
+	c.do("XADD", "s2", "*", "a", "1")
+	for i := 0; i < 5; i++ {
+		c.do("XADD", "s1", "*", "a", strconv.Itoa(i))
+	}
+	for _, g := range []string{"g", "g2", "g3"} {
+		c.do("XGROUP", "CREATE", "s1", g, "0")
+	}
+	c.do("XREADGROUP", "GROUP", "g", "c", "COUNT", "3", "STREAMS", "s1", ">")
+	c.do("XREADGROUP", "GROUP", "g", "c2", "COUNT", "2", "STREAMS", "s1", ">")
+	c.do("XGROUP", "CREATECONSUMER", "s1", "g2", "x")
+	want := "# Streams\r\ndb0_stream_distrib_streams_cgroups:0=1,2=1\r\ndb0_stream_distrib_cgroups_pel:0=2,4=1\r\ndb0_stream_distrib_cgroups_consumers:0=1,1=1,2=1\r\n"
+	if got := c.str("INFO", "streams"); got != want {
+		t.Fatalf("INFO streams = %q, want %q", got, want)
+	}
+	c.do("CONFIG", "SET", "stream-stats", "no")
+}

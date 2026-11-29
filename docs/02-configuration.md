@@ -410,6 +410,7 @@ These parameters take effect immediately, for every connected client:
 | `requirepass` | New password; existing authenticated clients stay authenticated |
 | `slowlog-log-slower-than`, `slowlog-max-len` | Slow log threshold (µs) and size |
 | `slowlog-entry-max-argc`, `slowlog-entry-max-string-len` | Words (at least 2, default 32) and bytes per word (default 128) a slow-log entry keeps |
+| `stream-stats` | `yes` adds INFO's `Streams` section (Redis 8.12): per database, histograms of consumer groups per stream and of pending entries and consumers per group (default `no`) |
 | `notify-keyspace-events` | Keyspace notification classes (`K E g $ l s h z x e t m d n A`); see "Keyspace notifications" in commands-detailed.md |
 | `save` | Save rules, `<seconds> <changes>` pairs as in Redis; `""` stops periodic snapshots. Needs `persistence.enabled` |
 | `appendonly` | `yes` switches the AOF on as Redis does: the reply comes at once, the dataset is written to a new `appendonly.aof` in the background (writes pause only while it is encoded in memory) and every write follows it, those made meanwhile included; `CONFIG GET` and `INFO` report `yes` from the start. `no` writes out, fsyncs and closes the AOF. Needs `persistence.enabled` |
