@@ -3,19 +3,28 @@ package store
 import (
 	"errors"
 	"fmt"
-	"regexp"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
-// JSONPath is a parsed RedisJSON path: JSONPath when it starts with $, the
-// legacy syntax (".a.b[0]", "a.b", ".") otherwise. A legacy path answers
-// with its first match only.
+// JSONPath is a parsed RedisJSON path. A path starting with "$." or "$["
+// (or "$" alone, "$~", a parenthesized group, a signed rooted operand or a
+// function call) is JSONPath; anything else is the legacy syntax, which
+// RedisJSON rewrites to JSONPath ("." to "$", ".a" to "$.a", "a" to "$.a")
+// and answers with its first match. Either may be a computed expression
+// (a projection such as "$.a + 1" or "$.obj.keys()") instead of a path:
+// only JSON.GET, JSON.MGET and JSON.RESP evaluate those.
 type JSONPath struct {
 	Text   string
 	Legacy bool
-	steps  []jpStep
+	// Projection reports a computed expression; Compute evaluates it, and
+	// it selects nothing.
+	Projection bool
+	steps      []jpStep
+	expr       *pnode
 }
 
 type jpStepKind uint8
@@ -32,58 +41,310 @@ type jpStep struct {
 	kind    jpStepKind
 	deep    bool
 	keys    []string
-	indexes []int
-	slice   [3]*int
-	filter  jpExpr
+	indexes []int64
+	rng     jpRange
+	filter  *pnode
 }
 
-// JSONPathError is a path syntax error.
+// jpRange is a slice [start:end:step]: a nil bound is the array's start
+// or end; the step is at least 1.
+type jpRange struct {
+	start, end *int64
+	step       uint64
+}
+
+// JSONPathError is a path syntax error, as RedisJSON prints a pest error.
 type JSONPathError struct {
 	Pos int
 	Msg string
+	// Bare is an error reported without pest's "Error at position" part.
+	Bare bool
 }
 
 func (e *JSONPathError) Error() string {
+	if e.Bare {
+		return fmt.Sprintf("Error occurred at position %d, %s", e.Pos, e.Msg)
+	}
 	return fmt.Sprintf("Error occurred at position %d, Error at position %d: %s", e.Pos, e.Pos, e.Msg)
 }
 
-const jpBracketExpect = "expected one of the following: '<string>[,<string>,...]', '<number>', ['start:end:steps'], '*'"
+// ErrJSONProjection is the reply of every command but JSON.GET, JSON.MGET
+// and JSON.RESP to a computed expression.
+var ErrJSONProjection = errors.New("ERR computed/projection expressions are only supported by JSON.GET/JSON.MGET/JSON.RESP")
 
-type jpParser struct {
-	s   string
-	pos int
+// isJSONPathV2 is RedisJSON's Path::is_jsonpath: whether s is JSONPath
+// rather than a legacy path.
+func isJSONPathV2(s string) bool {
+	skipSpaces := func(i int) int {
+		for i < len(s) && s[i] == ' ' {
+			i++
+		}
+		return i
+	}
+	rootedOrParen := func(i int) bool {
+		if i >= len(s) {
+			return false
+		}
+		switch s[i] {
+		case '$':
+			return i+1 >= len(s) || s[i+1] == '.' || s[i+1] == '[' || s[i+1] == '~'
+		case '(':
+			return true
+		}
+		return false
+	}
+	if s == "" {
+		return false
+	}
+	switch c := s[0]; {
+	case c == '$':
+		return rootedOrParen(0)
+	case c == '(':
+		return true
+	case c == '-' || c == '+':
+		return rootedOrParen(skipSpaces(1))
+	case isASCIIAlpha(c) || c == '_':
+		n := 0
+		for n < len(s) && (isASCIIAlnum(s[n]) || s[n] == '_') {
+			n++
+		}
+		i := skipSpaces(n)
+		return i < len(s) && s[i] == '('
+	}
+	return false
 }
 
-func (p *jpParser) fail(msg string) error { return &JSONPathError{Pos: p.pos, Msg: msg} }
+// JSONPathLegacy reports whether RedisJSON reads s as a legacy path.
+func JSONPathLegacy(s string) bool { return !isJSONPathV2(s) }
 
-// ParseJSONPath parses a RedisJSON path.
+// ParseJSONPath parses a RedisJSON path; a syntax error is a
+// *JSONPathError with RedisJSON's text, its position counted in the path
+// as rewritten from the legacy syntax.
 func ParseJSONPath(s string) (*JSONPath, error) {
+	if len(s) > jpCacheMaxLen {
+		return parseJSONPath(s)
+	}
+	jpCache.RLock()
+	c, ok := jpCache.m[s]
+	jpCache.RUnlock()
+	if !ok {
+		c.path, c.err = parseJSONPath(s)
+		jpCache.Lock()
+		if len(jpCache.m) >= jpCacheSize {
+			clear(jpCache.m)
+		}
+		jpCache.m[s] = c
+		jpCache.Unlock()
+	}
+	if c.err != nil {
+		return nil, c.err
+	}
+	// A parsed path is never changed: callers share its steps and tree.
+	cp := *c.path
+	return &cp, nil
+}
+
+// jpCache keeps recently parsed paths, as commands parse the same few
+// paths over and over; it is emptied when it fills.
+var jpCache = struct {
+	sync.RWMutex
+	m map[string]jpCached
+}{m: make(map[string]jpCached)}
+
+type jpCached struct {
+	path *JSONPath
+	err  error
+}
+
+const (
+	jpCacheSize   = 4096
+	jpCacheMaxLen = 512
+)
+
+func parseJSONPath(s string) (*JSONPath, error) {
 	path := &JSONPath{Text: s}
-	p := &jpParser{s: s}
-	if strings.HasPrefix(s, "$") {
-		p.pos = 1
-	} else {
+	fixed := s
+	if !isJSONPathV2(s) {
 		path.Legacy = true
-		if s == "." {
-			return path, nil
-		}
-		// A legacy path may start with a bare key.
-		if s != "" && s[0] != '.' && s[0] != '[' {
-			key := p.ident()
-			if key == "" {
-				return nil, p.fail("expected a key")
-			}
-			path.steps = append(path.steps, jpStep{kind: jpKeys, keys: []string{key}})
+		switch {
+		case s == ".":
+			fixed = "$"
+		case strings.HasPrefix(s, "."):
+			fixed = "$" + s
+		default:
+			fixed = "$." + s
 		}
 	}
-	for p.pos < len(p.s) {
-		step, err := p.step()
-		if err != nil {
-			return nil, err
-		}
-		path.steps = append(path.steps, step)
+	expr, err := pegParse(fixed)
+	if err != nil {
+		return nil, err
 	}
+	jpCompile(expr)
+	if root, ok := jpPathRoot(expr); ok {
+		if root != nil {
+			path.steps = root.steps
+		}
+		return path, nil
+	}
+	path.Projection = true
+	path.expr = expr
 	return path, nil
+}
+
+// ParseJSONPathNoProjection is ParseJSONPath for the commands that take a
+// path to a value: a computed expression is ErrJSONProjection.
+func ParseJSONPathNoProjection(s string) (*JSONPath, error) {
+	path, err := ParseJSONPath(s)
+	if err == nil && path.Projection {
+		return nil, ErrJSONProjection
+	}
+	return path, err
+}
+
+// jpPathRoot is RedisJSON's classify_query: a top-level expression that is
+// a single $-rooted term (in any number of parentheses), with no operator,
+// sign or method, is a path; it returns the path's root (nil for "$").
+func jpPathRoot(expr *pnode) (*pnode, bool) {
+	if len(expr.kids) != 1 || len(expr.kids[0].kids) != 1 {
+		return nil, false
+	}
+	factor := expr.kids[0].kids[0]
+	if len(factor.kids) != 1 {
+		return nil, false
+	}
+	switch prim := factor.kids[0]; prim.rule {
+	case rFromRoot:
+		if len(prim.kids) == 0 {
+			return nil, true
+		}
+		return prim.kids[0], true
+	case rArithExpr:
+		return jpPathRoot(prim)
+	}
+	return nil, false
+}
+
+// jpCompile prepares a parse tree for evaluation: each root's steps and
+// each array or object literal's value.
+func jpCompile(n *pnode) {
+	for _, k := range n.kids {
+		jpCompile(k)
+	}
+	switch n.rule {
+	case rRoot:
+		n.steps = jpSteps(n.kids)
+	case rArrayLiteral, rObjectLiteral:
+		n.lit = jpBuildLiteral(n)
+	}
+}
+
+func jpSteps(kids []*pnode) []jpStep {
+	var steps []jpStep
+	deep := false
+	for _, k := range kids {
+		step := jpStep{deep: deep}
+		deep = false
+		switch k.rule {
+		case rFullScan:
+			deep = true
+			continue
+		case rLiteral:
+			step.kind, step.keys = jpKeys, []string{k.text}
+		case rAll:
+			step.kind = jpWildcard
+		case rStringList:
+			step.kind = jpKeys
+			for _, v := range k.kids {
+				step.keys = append(step.keys, jpUnescape(v))
+			}
+		case rNumbersList:
+			step.kind = jpIndexes
+			for _, v := range k.kids {
+				step.indexes = append(step.indexes, jpParseIndex(v.text))
+			}
+		case rNumbersRange:
+			step.kind, step.rng = jpSlice, jpParseRange(k.kids[0])
+		case rFilter:
+			step.kind, step.filter = jpFilter, k
+		}
+		steps = append(steps, step)
+	}
+	return steps
+}
+
+// jpUnescape is RedisJSON's unescape_string_value.
+func jpUnescape(n *pnode) string {
+	switch n.rule {
+	case rStringValueEscape1:
+		return strings.ReplaceAll(strings.ReplaceAll(n.text, `\\`, `\`), `\"`, `"`)
+	case rStringValueEscape2:
+		return strings.ReplaceAll(strings.ReplaceAll(n.text, `\\`, `\`), `\'`, `'`)
+	}
+	return n.text
+}
+
+// jpParseIndex reads an index, saturating as RedisJSON's parse_index does.
+func jpParseIndex(s string) int64 {
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		if strings.HasPrefix(s, "-") {
+			return math.MinInt64
+		}
+		return math.MaxInt64
+	}
+	return n
+}
+
+func jpParseRange(r *pnode) jpRange {
+	out := jpRange{step: 1}
+	var nums []int64
+	for _, k := range r.kids {
+		if k.rule == rPosNumber {
+			step, err := strconv.ParseUint(k.text, 10, 64)
+			if err != nil {
+				step = math.MaxUint64
+			}
+			out.step = step
+			continue
+		}
+		nums = append(nums, jpParseIndex(k.text))
+	}
+	switch r.rule {
+	case rRightRange:
+		out.end = &nums[0]
+	case rLeftRange:
+		out.start = &nums[0]
+	case rFullRange:
+		out.start, out.end = &nums[0], &nums[1]
+	}
+	return out
+}
+
+// jpAbsIndex is RedisJSON's calc_abs_index.
+func jpAbsIndex(i int64, n int) int {
+	if i >= 0 {
+		return int(min(i, int64(n)))
+	}
+	return int(max(i+int64(n), 0))
+}
+
+func (r jpRange) indexes(n int) []int {
+	start, end := 0, n
+	if r.start != nil {
+		start = jpAbsIndex(*r.start, n)
+	}
+	if r.end != nil {
+		end = jpAbsIndex(*r.end, n)
+	}
+	var out []int
+	for i := start; i < end; {
+		out = append(out, i)
+		if r.step >= uint64(end-i) {
+			break
+		}
+		i += int(r.step)
+	}
+	return out
 }
 
 // Static reports whether the path names at most one value: only plain keys
@@ -103,340 +364,7 @@ func (path *JSONPath) Static() bool {
 func RootJSONPath() *JSONPath { return &JSONPath{Text: ".", Legacy: true} }
 
 // IsRoot reports whether the path names the document itself.
-func (path *JSONPath) IsRoot() bool { return len(path.steps) == 0 }
-
-func (p *jpParser) ident() string {
-	start := p.pos
-	for p.pos < len(p.s) {
-		c := p.s[p.pos]
-		if c == '.' || c == '[' || c == ']' || c == ' ' || c == '(' || c == ')' || c == '=' || c == '<' || c == '>' || c == '!' || c == '&' || c == '|' || c == ',' {
-			break
-		}
-		p.pos++
-	}
-	return p.s[start:p.pos]
-}
-
-func (p *jpParser) step() (jpStep, error) {
-	var step jpStep
-	switch {
-	case strings.HasPrefix(p.s[p.pos:], ".."):
-		step.deep = true
-		p.pos += 2
-		if p.pos < len(p.s) && p.s[p.pos] == '[' {
-			return p.bracket(step)
-		}
-	case p.s[p.pos] == '.':
-		p.pos++
-		if p.pos < len(p.s) && p.s[p.pos] == '[' {
-			// "$.[0]" and "$.['a']": RedisJSON reads a bracket after a
-			// dot as the bracket alone.
-			return p.bracket(step)
-		}
-	case p.s[p.pos] == '[':
-		return p.bracket(step)
-	default:
-		return step, p.fail("expected '.' or '['")
-	}
-	if p.pos < len(p.s) && p.s[p.pos] == '*' {
-		p.pos++
-		step.kind = jpWildcard
-		return step, nil
-	}
-	key := p.ident()
-	if key == "" {
-		return step, p.fail("expected a key")
-	}
-	step.kind, step.keys = jpKeys, []string{key}
-	return step, nil
-}
-
-func (p *jpParser) skipSpace() {
-	for p.pos < len(p.s) && p.s[p.pos] == ' ' {
-		p.pos++
-	}
-}
-
-func (p *jpParser) bracket(step jpStep) (jpStep, error) {
-	p.pos++
-	p.skipSpace()
-	if p.pos >= len(p.s) {
-		return step, p.fail(jpBracketExpect)
-	}
-	switch p.s[p.pos] {
-	case '*':
-		p.pos++
-		step.kind = jpWildcard
-	case '?':
-		p.pos++
-		expr, err := p.filterExpr()
-		if err != nil {
-			return step, err
-		}
-		step.kind, step.filter = jpFilter, expr
-	case '\'', '"':
-		step.kind = jpKeys
-		for {
-			p.skipSpace()
-			key, err := p.quoted()
-			if err != nil {
-				return step, err
-			}
-			step.keys = append(step.keys, key)
-			p.skipSpace()
-			if p.pos < len(p.s) && p.s[p.pos] == ',' {
-				p.pos++
-				continue
-			}
-			break
-		}
-	default:
-		if err := p.indexesOrSlice(&step); err != nil {
-			return step, err
-		}
-	}
-	p.skipSpace()
-	if p.pos >= len(p.s) || p.s[p.pos] != ']' {
-		return step, p.fail(jpBracketExpect)
-	}
-	p.pos++
-	return step, nil
-}
-
-func (p *jpParser) quoted() (string, error) {
-	if p.pos >= len(p.s) || (p.s[p.pos] != '\'' && p.s[p.pos] != '"') {
-		return "", p.fail(jpBracketExpect)
-	}
-	quote := p.s[p.pos]
-	p.pos++
-	var b strings.Builder
-	for p.pos < len(p.s) && p.s[p.pos] != quote {
-		if p.s[p.pos] == '\\' && p.pos+1 < len(p.s) {
-			p.pos++
-		}
-		b.WriteByte(p.s[p.pos])
-		p.pos++
-	}
-	if p.pos >= len(p.s) {
-		return "", p.fail(jpBracketExpect)
-	}
-	p.pos++
-	return b.String(), nil
-}
-
-func (p *jpParser) integer() (int, bool) {
-	start := p.pos
-	if p.pos < len(p.s) && (p.s[p.pos] == '-' || p.s[p.pos] == '+') {
-		p.pos++
-	}
-	for p.pos < len(p.s) && p.s[p.pos] >= '0' && p.s[p.pos] <= '9' {
-		p.pos++
-	}
-	n, err := strconv.Atoi(p.s[start:p.pos])
-	if err != nil {
-		p.pos = start
-		return 0, false
-	}
-	return n, true
-}
-
-func (p *jpParser) indexesOrSlice(step *jpStep) error {
-	first, hasFirst := p.integer()
-	p.skipSpace()
-	if p.pos < len(p.s) && p.s[p.pos] == ':' {
-		step.kind = jpSlice
-		if hasFirst {
-			step.slice[0] = &first
-		}
-		for part := 1; part < 3 && p.pos < len(p.s) && p.s[p.pos] == ':'; part++ {
-			p.pos++
-			p.skipSpace()
-			if n, ok := p.integer(); ok {
-				step.slice[part] = &n
-			}
-			p.skipSpace()
-		}
-		return nil
-	}
-	if !hasFirst {
-		return p.fail(jpBracketExpect)
-	}
-	step.kind, step.indexes = jpIndexes, []int{first}
-	for p.pos < len(p.s) && p.s[p.pos] == ',' {
-		p.pos++
-		p.skipSpace()
-		n, ok := p.integer()
-		if !ok {
-			return p.fail(jpBracketExpect)
-		}
-		step.indexes = append(step.indexes, n)
-		p.skipSpace()
-	}
-	return nil
-}
-
-// jpExpr is a filter expression node.
-type jpExpr interface{}
-
-type jpLogic struct {
-	and         bool
-	left, right jpExpr
-}
-
-type jpCompare struct {
-	op          string
-	left, right jpOperand
-}
-
-type jpOperand struct {
-	rel     *JSONPath
-	root    *JSONPath
-	literal *JNode
-}
-
-func (p *jpParser) filterExpr() (jpExpr, error) {
-	p.skipSpace()
-	wrapped := p.pos < len(p.s) && p.s[p.pos] == '('
-	if wrapped {
-		p.pos++
-	}
-	expr, err := p.orExpr()
-	if err != nil {
-		return nil, err
-	}
-	if wrapped {
-		p.skipSpace()
-		if p.pos >= len(p.s) || p.s[p.pos] != ')' {
-			return nil, p.fail("expected ')'")
-		}
-		p.pos++
-	}
-	return expr, nil
-}
-
-func (p *jpParser) orExpr() (jpExpr, error) {
-	left, err := p.andExpr()
-	if err != nil {
-		return nil, err
-	}
-	for {
-		p.skipSpace()
-		if !strings.HasPrefix(p.s[p.pos:], "||") {
-			return left, nil
-		}
-		p.pos += 2
-		right, err := p.andExpr()
-		if err != nil {
-			return nil, err
-		}
-		left = &jpLogic{left: left, right: right}
-	}
-}
-
-func (p *jpParser) andExpr() (jpExpr, error) {
-	left, err := p.atom()
-	if err != nil {
-		return nil, err
-	}
-	for {
-		p.skipSpace()
-		if !strings.HasPrefix(p.s[p.pos:], "&&") {
-			return left, nil
-		}
-		p.pos += 2
-		right, err := p.atom()
-		if err != nil {
-			return nil, err
-		}
-		left = &jpLogic{and: true, left: left, right: right}
-	}
-}
-
-var jpOps = []string{"==", "!=", "<=", ">=", "=~", "<", ">"}
-
-func (p *jpParser) atom() (jpExpr, error) {
-	p.skipSpace()
-	if p.pos < len(p.s) && p.s[p.pos] == '(' {
-		p.pos++
-		expr, err := p.orExpr()
-		if err != nil {
-			return nil, err
-		}
-		p.skipSpace()
-		if p.pos >= len(p.s) || p.s[p.pos] != ')' {
-			return nil, p.fail("expected ')'")
-		}
-		p.pos++
-		return expr, nil
-	}
-	left, err := p.operand()
-	if err != nil {
-		return nil, err
-	}
-	p.skipSpace()
-	for _, op := range jpOps {
-		if strings.HasPrefix(p.s[p.pos:], op) {
-			p.pos += len(op)
-			right, err := p.operand()
-			if err != nil {
-				return nil, err
-			}
-			return &jpCompare{op: op, left: left, right: right}, nil
-		}
-	}
-	return &jpCompare{left: left}, nil
-}
-
-// subPath reads a relative (@) or absolute ($) path inside a filter.
-func (p *jpParser) subPath() (*JSONPath, error) {
-	p.pos++
-	path := &JSONPath{}
-	for p.pos < len(p.s) && (p.s[p.pos] == '.' || p.s[p.pos] == '[') {
-		step, err := p.step()
-		if err != nil {
-			return nil, err
-		}
-		path.steps = append(path.steps, step)
-	}
-	return path, nil
-}
-
-func (p *jpParser) operand() (jpOperand, error) {
-	p.skipSpace()
-	if p.pos >= len(p.s) {
-		return jpOperand{}, p.fail("expected one of the following: single_filter")
-	}
-	switch c := p.s[p.pos]; {
-	case c == '@':
-		rel, err := p.subPath()
-		return jpOperand{rel: rel}, err
-	case c == '$':
-		root, err := p.subPath()
-		return jpOperand{root: root}, err
-	case c == '\'' || c == '"':
-		s, err := p.quoted()
-		return jpOperand{literal: &JNode{Kind: JString, Str: s}}, err
-	case c == '-' || c >= '0' && c <= '9':
-		start := p.pos
-		p.pos++
-		for p.pos < len(p.s) && strings.IndexByte("0123456789.eE+-", p.s[p.pos]) >= 0 {
-			p.pos++
-		}
-		n, err := ParseJSON(p.s[start:p.pos])
-		if err != nil {
-			return jpOperand{}, p.fail("expected a number")
-		}
-		return jpOperand{literal: n}, nil
-	default:
-		for word, n := range map[string]*JNode{"true": {Kind: JBool, Bool: true}, "false": {Kind: JBool}, "null": {Kind: JNull}} {
-			if strings.HasPrefix(p.s[p.pos:], word) {
-				p.pos += len(word)
-				return jpOperand{literal: n}, nil
-			}
-		}
-	}
-	return jpOperand{}, p.fail("expected one of the following: single_filter")
-}
+func (path *JSONPath) IsRoot() bool { return !path.Projection && len(path.steps) == 0 }
 
 // JSONMatch is one value a path selects, with where it sits so it can be
 // replaced or removed. Parent is nil for the document itself.
@@ -515,7 +443,10 @@ func TopLevel(matches []JSONMatch) []JSONMatch {
 
 // EvalPaths is Eval with each match's Path filled in.
 func (path *JSONPath) EvalPaths(root *JNode) []JSONMatch {
-	return evalFrom(root, JSONMatch{Node: root, Path: []JSONStep{}}, path.steps)
+	if path.Projection {
+		return nil
+	}
+	return newJPEval(root).from(JSONMatch{Node: root, Path: []JSONStep{}}, path.steps)
 }
 
 // Follow finds m's path again in root, as RedisJSON reaches each value it
@@ -536,24 +467,24 @@ func (m JSONMatch) Follow(root *JNode) (JSONMatch, bool) {
 	return cur, true
 }
 
-// Eval returns the values path selects in root, in RedisJSON's order.
+// Eval returns the values path selects in root, in RedisJSON's order; a
+// computed expression selects nothing.
 func (path *JSONPath) Eval(root *JNode) []JSONMatch {
-	return evalSteps(root, root, path.steps)
+	if path.Projection {
+		return nil
+	}
+	return newJPEval(root).from(JSONMatch{Node: root}, path.steps)
 }
 
-func evalSteps(root, doc *JNode, steps []jpStep) []JSONMatch {
-	return evalFrom(root, JSONMatch{Node: doc}, steps)
-}
-
-func evalFrom(root *JNode, start JSONMatch, steps []jpStep) []JSONMatch {
+func (ev *jpEval) from(start JSONMatch, steps []jpStep) []JSONMatch {
 	cur := []JSONMatch{start}
 	for _, step := range steps {
 		var next []JSONMatch
 		for _, m := range cur {
 			if step.deep {
-				next = deepApply(root, m, step, next)
+				next = ev.deepApply(m, step, next)
 			} else {
-				next = applyStep(root, m, step, next)
+				next = ev.applyStep(m, step, next)
 			}
 		}
 		cur = next
@@ -563,17 +494,17 @@ func evalFrom(root *JNode, start JSONMatch, steps []jpStep) []JSONMatch {
 
 // deepApply applies step to n and every value under it: a node's own
 // matches first, then each child's, as RedisJSON orders a descendant search.
-func deepApply(root *JNode, m JSONMatch, step jpStep, out []JSONMatch) []JSONMatch {
-	out = applyStep(root, m, step, out)
+func (ev *jpEval) deepApply(m JSONMatch, step jpStep, out []JSONMatch) []JSONMatch {
+	out = ev.applyStep(m, step, out)
 	n := m.Node
 	switch n.Kind {
 	case JArray:
 		for i, c := range n.Arr {
-			out = deepApply(root, m.childIndex(n, c, i), step, out)
+			out = ev.deepApply(m.childIndex(n, c, i), step, out)
 		}
 	case JObject:
 		for i, c := range n.Vals {
-			out = deepApply(root, m.childKey(n, c, n.Keys[i]), step, out)
+			out = ev.deepApply(m.childKey(n, c, n.Keys[i]), step, out)
 		}
 	}
 	return out
@@ -583,7 +514,7 @@ func deepApply(root *JNode, m JSONMatch, step jpStep, out []JSONMatch) []JSONMat
 // below the start of an array selects its first element. A filter tests
 // the children of an array or object only: Redis 8.2 tested a scalar
 // itself (so $..[?(...)] matched values twice), Redis 8.10 no longer does.
-func applyStep(root *JNode, m JSONMatch, step jpStep, out []JSONMatch) []JSONMatch {
+func (ev *jpEval) applyStep(m JSONMatch, step jpStep, out []JSONMatch) []JSONMatch {
 	n := m.Node
 	switch step.kind {
 	case jpKeys:
@@ -599,22 +530,19 @@ func applyStep(root *JNode, m JSONMatch, step jpStep, out []JSONMatch) []JSONMat
 	case jpIndexes:
 		if n.Kind == JArray {
 			for _, i := range step.indexes {
-				if i < 0 {
-					i = max(i+len(n.Arr), 0)
-				}
-				if i < len(n.Arr) {
-					out = append(out, m.childIndex(n, n.Arr[i], i))
+				if j := jpAbsIndex(i, len(n.Arr)); j < len(n.Arr) {
+					out = append(out, m.childIndex(n, n.Arr[j], j))
 				}
 			}
 		}
 	case jpSlice:
 		if n.Kind == JArray {
-			for _, i := range sliceIndexes(len(n.Arr), step.slice) {
+			for _, i := range step.rng.indexes(len(n.Arr)) {
 				out = append(out, m.childIndex(n, n.Arr[i], i))
 			}
 		}
 	case jpFilter:
-		out = appendChildren(m, out, func(c *JNode) bool { return evalFilter(root, c, step.filter) })
+		out = appendChildren(m, out, func(c *JNode) bool { return ev.filter(step.filter.kids, c) })
 	}
 	return out
 }
@@ -638,126 +566,12 @@ func appendChildren(m JSONMatch, out []JSONMatch, keep func(*JNode) bool) []JSON
 	return out
 }
 
-func sliceIndexes(n int, s [3]*int) []int {
-	step := 1
-	if s[2] != nil {
-		step = *s[2]
-	}
-	if step == 0 {
-		return nil
-	}
-	norm := func(v *int, def int) int {
-		if v == nil {
-			return def
-		}
-		i := *v
-		if i < 0 {
-			i += n
-		}
-		return i
-	}
-	var out []int
-	if step > 0 {
-		start, end := max(norm(s[0], 0), 0), min(norm(s[1], n), n)
-		for i := start; i < end; i += step {
-			out = append(out, i)
-		}
-		return out
-	}
-	start, end := min(norm(s[0], n-1), n-1), max(norm(s[1], -1), -1)
-	for i := start; i > end; i += step {
-		out = append(out, i)
-	}
-	return out
-}
-
-func evalFilter(root, n *JNode, e jpExpr) bool {
-	switch e := e.(type) {
-	case *jpLogic:
-		if e.and {
-			return evalFilter(root, n, e.left) && evalFilter(root, n, e.right)
-		}
-		return evalFilter(root, n, e.left) || evalFilter(root, n, e.right)
-	case *jpCompare:
-		left := operandValue(root, n, e.left)
-		if e.op == "" {
-			return left != nil
-		}
-		right := operandValue(root, n, e.right)
-		if left == nil || right == nil {
-			return false
-		}
-		return compareJSON(left, right, e.op)
-	}
-	return false
-}
-
-func operandValue(root, n *JNode, o jpOperand) *JNode {
-	var matches []JSONMatch
-	switch {
-	case o.literal != nil:
-		return o.literal
-	case o.rel != nil:
-		matches = evalSteps(root, n, o.rel.steps)
-	case o.root != nil:
-		matches = evalSteps(root, root, o.root.steps)
-	}
-	if len(matches) == 0 {
-		return nil
-	}
-	return matches[0].Node
-}
-
-func compareJSON(a, b *JNode, op string) bool {
-	if op == "=~" {
-		if a.Kind != JString || b.Kind != JString {
-			return false
-		}
-		re, err := regexp.Compile(b.Str)
-		return err == nil && re.MatchString(a.Str)
-	}
-	var cmp int
-	switch {
-	case a.IsNumber() && b.IsNumber():
-		x, y := a.Number(), b.Number()
-		switch {
-		case x < y:
-			cmp = -1
-		case x > y:
-			cmp = 1
-		}
-	case a.Kind == JString && b.Kind == JString:
-		cmp = strings.Compare(a.Str, b.Str)
-	default:
-		equal := a.Equal(b)
-		switch op {
-		case "==":
-			return equal
-		case "!=":
-			return !equal
-		}
-		return false
-	}
-	switch op {
-	case "==":
-		return cmp == 0
-	case "!=":
-		return cmp != 0
-	case "<":
-		return cmp < 0
-	case "<=":
-		return cmp <= 0
-	case ">":
-		return cmp > 0
-	case ">=":
-		return cmp >= 0
-	}
-	return false
-}
-
 // ErrJSONStaticPath is a write to a path that selects nothing and is not
 // static, so there is nowhere to create the value.
 var ErrJSONStaticPath = errors.New("Err wrong static path") //nolint:staticcheck // RedisJSON's reply text
+
+// ErrJSONPathEndKey is JSON.SET NX to a path to the root other than "$".
+var ErrJSONPathEndKey = errors.New("Err path must end with object key to set") //nolint:staticcheck // RedisJSON's reply text
 
 // UpdateTargets is RedisJSON's find_paths for JSON.SET, JSON.MERGE and
 // JSON.MSET: the values path selects (none with nx), or else where a value
@@ -771,8 +585,13 @@ func (path *JSONPath) UpdateTargets(root *JNode, nx, xx bool) ([]JSONMatch, erro
 			return matches, nil
 		}
 	}
-	if xx || len(path.steps) == 0 {
+	if xx {
 		return nil, nil
+	}
+	if len(path.steps) == 0 {
+		// RedisJSON handles "$" itself; another path to the root, such as
+		// "($)", has no key to create with NX.
+		return nil, ErrJSONPathEndKey
 	}
 	if !path.Static() {
 		return nil, ErrJSONStaticPath
@@ -785,7 +604,7 @@ func (path *JSONPath) UpdateTargets(root *JNode, nx, xx bool) ([]JSONMatch, erro
 		return nil, nil
 	}
 	var out []JSONMatch
-	for _, p := range evalSteps(root, root, path.steps[:len(path.steps)-1]) {
+	for _, p := range newJPEval(root).from(JSONMatch{Node: root}, path.steps[:len(path.steps)-1]) {
 		out = append(out, JSONMatch{Parent: p.Node, Key: last.keys[0]})
 	}
 	return out, nil

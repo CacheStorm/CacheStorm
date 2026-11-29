@@ -168,3 +168,67 @@ func TestJSONNumberParsing(t *testing.T) {
 	expect("[-0.0,120.0000000046566,9007199254740994.0,0.0]", "JSON.GET", "n")
 	expect("ERR:number out of range at line 1 column 12", "JSON.SET", "n", "$", "1e99999999999")
 }
+
+// RedisJSON 8.10's JSONPath (Redis 8.2 refused or misread most of these):
+// the unquoted key charset, spacing between tokens, negation, word
+// operators, literals, functions, methods, ~ and computed expressions
+// that only JSON.GET, JSON.MGET and JSON.RESP answer, and pest's error
+// texts, positions counted in the path as rewritten from legacy syntax.
+func TestJSONPath810(t *testing.T) {
+	c := dialRepl(t, startReplServer(t, nil))
+	expect := jsonExpect(t, c)
+	const projection = "ERR:ERR computed/projection expressions are only supported by JSON.GET/JSON.MGET/JSON.RESP"
+	expect("OK", "JSON.SET", "d", "$", `{"a":[1,2,3],"b":{"y":1,"x":"s"},"c":"str","aé":1,"in":5,"f":[1.5,2.25],"n":null}`)
+
+	expect("ERR:Error occurred at position 3, Error at position 3: expected one of the following: EOI, add, sub, mul, div, rem, postfix_method, get_keys_op, '..'", "JSON.GET", "d", "$.aé")
+	expect("ERR:Error occurred at position 2, Error at position 2: expected one of the following: '<string>[,<string>,...]', '<number>', ['start:end:steps'], '*'", "JSON.GET", "d", "$[bad")
+	expect("ERR:ERR Path does not exist", "JSON.GET", "d", "$a")
+	expect("ERR:Error occurred at position 2, Error at position 2: expected one of the following: <string>, function_name, '*'", "JSON.GET", "d", "")
+	expect("ERR:Error occurred at position 6, Error at position 6: expected one of the following: pos_number", "JSON.GET", "d", "$.a[::-1]")
+	expect("ERR:Error occurred at position 12, Error at position 12: expected one of the following: EOI, add, sub, mul, div, rem, postfix_method", "JSON.GET", "d", "$.a.first() == 1")
+	expect("ERR:Error occurred at position 4, Error at position 4: expected one of the following: EOI, add, sub, mul, div, rem", "JSON.GET", "d", "$.a~b")
+	expect("ERR:Error occurred at position 9, Error at position 9: expected one of the following: arith_factor", "JSON.GET", "d", "$[?@.a > ]")
+
+	expect("[[1,2,3]]", "JSON.GET", "d", "$. a")
+	expect("[1,3]", "JSON.GET", "d", "$.a[ 0 , 2 ]")
+	expect("[1,3]", "JSON.GET", "d", "$.a[?@ in [1,3]]")
+	expect("[1]", "JSON.GET", "d", "$.a[?(!(@ > 1))]")
+	expect(`[[1,2,3],"str"]`, "JSON.GET", "d", "$[?@ size 3]")
+	expect(`[{"y":1,"x":"s"}]`, "JSON.GET", "d", `$[?@ == {"y":1,"x":"s"}]`)
+	expect("[[1,2,3]]", "JSON.GET", "d", "$[?@ anyof [2,9]]")
+	expect(`[2,"s",1.5,2.25]`, "JSON.GET", "d", `$.*[?@ =~ "^s" || @ > 1 && @ < 3]`)
+
+	expect(`["y","x"]`, "JSON.GET", "d", "$.b~")
+	expect(`["a","b","c","aé","in","f","n"]`, "JSON.GET", "d", "$~")
+	expect("[3]", "JSON.GET", "d", "$.a.length()")
+	expect("[4]", "JSON.GET", "d", "length($.a) + 1")
+	expect("[3.75]", "JSON.GET", "d", "$.f.sum()")
+	expect("[2.0]", "JSON.GET", "d", "$.a.avg()")
+	expect("[9]", "JSON.GET", "d", "($.a[0] + $.a[1]) * 3")
+	expect("[]", "JSON.GET", "d", "$.a[0] / 0")
+	expect("[6]", "JSON.GET", "d", "in + 1") // legacy: $.in + 1
+	expect(`[1,2,3,"z"]`, "JSON.GET", "d", `$.a.append("z")`)
+	expect(`["str!"]`, "JSON.GET", "d", `concat($.c, "!")`)
+	// Several paths leave out one that does not parse.
+	expect(`{"$.a":[[1,2,3]]}`, "JSON.GET", "d", "$.a", "$[bad")
+	expect("[[3] <null>]", "JSON.MGET", "d", "nokey", "$.a.length()")
+	expect("[<null>]", "JSON.MGET", "d", "$[bad")
+	expect("[y x]", "JSON.RESP", "d", "$.b.keys()")
+	expect("[2.25]", "JSON.RESP", "d", "$.f.max()")
+
+	// Other commands refuse a computed expression; most look at the key
+	// before they parse the path.
+	expect(projection, "JSON.TYPE", "d", "$.b.keys()")
+	expect(projection, "JSON.TYPE", "nokey", "b.keys()")
+	expect("<null>", "JSON.TYPE", "nokey", "$.b.keys()")
+	expect("<null>", "JSON.TYPE", "d", "[bad")
+	expect("<null>", "JSON.OBJLEN", "d", "[bad")
+	expect(projection, "JSON.SET", "d", "$.a.length()", "1")
+	expect("ERR:ERR could not perform this operation on a key that doesn't exist", "JSON.STRLEN", "nokey", "$[bad")
+	expect("0", "JSON.DEL", "d", "($)")
+	expect("ERR:Err path must end with object key to set", "JSON.SET", "d", "($)", "1", "NX")
+
+	c.do("HELLO", "3")
+	expect("[[,2.25]]", "JSON.GET", "d", "$.f.max()", "FORMAT", "EXPAND")
+	expect(`[["y" "x"]]`, "JSON.GET", "d", "$.b~", "FORMAT", "EXPAND1")
+}

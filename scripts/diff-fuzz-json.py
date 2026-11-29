@@ -6,7 +6,8 @@ is compared too.
     CACHESTORM_PORT=6420 REDIS_PORT=6413 python3 scripts/diff-fuzz-json.py SEED COUNT
 
 FUZZ_RESP3=1 speaks RESP3 to both (JSON.GET and JSON.ARRPOP then also send
-FORMAT EXPAND and EXPAND1). Both servers are flushed first.
+FORMAT EXPAND and EXPAND1). Both servers are flushed first (FLUSHALL, or
+with FUZZ_DB=n, SELECT n and FLUSHDB).
 
 JSON.GET with several paths answers with an object whose key order is a
 hash map's in RedisJSON, so those replies are compared as parsed JSON.
@@ -31,7 +32,10 @@ RESP3 = bool(os.environ.get("FUZZ_RESP3"))
 SCALARS = ["1", "-2", "0", "3.7", "1e300", "2.5e-3", "120.00000000465661", "9007199254740993.0",
            "18446744073709551615", '"x"', '""', '"a\\"b"', '"\\u00e9"', "true", "false", "null"]
 PATHS = ["$", "$.a", "$.b", "$..a", "$.a[0]", "$.a[*]", "$[*]", "$..*", "$.c.d", "$.a[-1]", "$.a[1:3]",
-         ".", ".a", "a", ".c.d", "a[0]", "$.missing", "$['a','b']", "$..[0]", "$.a[?(@>1)]"]
+         ".", ".a", "a", ".c.d", "a[0]", "$.missing", "$['a','b']", "$..[0]", "$.a[?(@>1)]",
+         # RedisJSON 8.10's JSONPath: spacing, negation, word operators,
+         # and computed expressions, which only reads answer.
+         "$.a[ 0 ]", "$[?@ > 1]", "$..[?(!@.a)]", '$[?@ in [1,"x"]]', "$.a.length()", "a + 1"]
 FIELDS = ["a", "b", "c", "d"]
 
 
@@ -97,10 +101,23 @@ GENS = [
 ]
 
 
+def get_paths(cmd):
+    """The paths of a JSON.GET: its arguments but the options."""
+    out, skip = [], False
+    for a in cmd[2:]:
+        if skip:
+            skip = False
+        elif a in ("INDENT", "NEWLINE", "SPACE", "FORMAT"):
+            skip = True
+        else:
+            out.append(a)
+    return out
+
+
 def canon(cmd, r):
     """Parses JSON text replies, so key order in multi-path JSON.GET and
     number spelling do not count; everything else compares as is."""
-    if isinstance(r, bytes) and cmd[0] == "JSON.GET" and sum(1 for a in cmd[2:] if a.startswith(("$", ".")) or a[:1].isalpha()) > 1:
+    if isinstance(r, bytes) and cmd[0] == "JSON.GET" and len(get_paths(cmd)) > 1:
         try:
             return ("json", json.loads(r))
         except ValueError:
@@ -140,6 +157,40 @@ def half_float_close(ra, rb):
     return True
 
 
+def float_array(v):
+    """Whether v holds a non-empty array of numbers, which RedisJSON 8.10
+    may store as a typed numeric array."""
+    if isinstance(v, list):
+        nums = all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v)
+        if v and nums:
+            return True
+        return any(float_array(x) for x in v)
+    if isinstance(v, dict):
+        return any(float_array(x) for x in v.values())
+    return False
+
+
+def crashes_redis(conn, cmd):
+    """RedisJSON 8.10.3 crashes writing an array, an object or a string
+    into a typed numeric array (JSON.SET m $ [1.5], then JSON.SET m $[*]
+    [] or '"x"'): writes of anything but numbers are skipped while a
+    document holds an array of numbers."""
+    if cmd[0] not in ("JSON.SET", "JSON.MSET", "JSON.MERGE", "JSON.ARRAPPEND", "JSON.ARRINSERT"):
+        return False
+    def number(a):
+        try:
+            return isinstance(json.loads(a), (int, float)) and a[:1] not in ("t", "f")
+        except ValueError:
+            return False
+    if all(number(a) for a in cmd[3:] if a not in ("NX", "XX", "FORMAT", "JSON", "STRING")):
+        return False
+    for key in KEYS:
+        doc = conn.cmd("JSON.GET", key)
+        if isinstance(doc, bytes) and float_array(json.loads(doc)):
+            return True
+    return False
+
+
 def state(conn):
     return [conn.cmd("JSON.GET", key) for key in KEYS]
 
@@ -150,12 +201,20 @@ def main():
     a = df.Conn(int(os.environ.get("CACHESTORM_PORT", "6420")))
     b = df.Conn(int(os.environ.get("REDIS_PORT", "6413")))
     for c in (a, b):
-        c.cmd("FLUSHALL")
+        # FUZZ_DB keeps to one database of a shared server: SELECT it and
+        # FLUSHDB only it.
+        if os.environ.get("FUZZ_DB"):
+            c.cmd("SELECT", os.environ["FUZZ_DB"])
+            c.cmd("FLUSHDB")
+        else:
+            c.cmd("FLUSHALL")
         if RESP3:
             c.cmd("HELLO", "3")
     history = []
     for i in range(count):
         cmd = random.choice(GENS)()
+        if crashes_redis(b, cmd):
+            continue
         before = {key: b.cmd("JSON.GET", key) for key in KEYS if key in cmd}
         ra = a.cmd(*cmd)
         try:
