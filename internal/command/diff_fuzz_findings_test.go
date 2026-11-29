@@ -121,10 +121,13 @@ func TestBITFIELDNotifiesLikeRedis(t *testing.T) {
 	}{
 		{[]string{"BITFIELD", "k", "SET", "u8", "0", "97"}, 0},
 		{[]string{"BITFIELD", "k", "INCRBY", "u8", "0", "0"}, 0},
+		// Redis 8.12: growing the string is a change even when every write
+		// failed.
+		{[]string{"BITFIELD", "k", "OVERFLOW", "FAIL", "INCRBY", "u2", "100", "5"}, 1},
 		{[]string{"BITFIELD", "k", "OVERFLOW", "FAIL", "INCRBY", "u2", "100", "5"}, 0},
 		{[]string{"BITFIELD", "k", "INCRBY", "u4", "200", "0"}, 1},
 		{[]string{"BITFIELD", "k", "SET", "u8", "0", "98"}, 1},
-		{[]string{"BITFIELD", "new", "OVERFLOW", "FAIL", "INCRBY", "u2", "0", "5"}, 0},
+		{[]string{"BITFIELD", "new", "OVERFLOW", "FAIL", "INCRBY", "u2", "0", "5"}, 1},
 	} {
 		run(c.args...)
 		if got := hgetdelEvents(sub); len(got) != c.events {

@@ -8,10 +8,13 @@ FUZZ_REDIS8=1 tolerates the Redis 8 differences CacheStorm keeps on purpose
 (it follows 7.4 there): OBJECT REFCOUNT and GEO coordinate digits.
 
 A known difference left on purpose: a BITFIELD whose writes all fail but that
-grows the string aborts a WATCH in CacheStorm, which propagates the growth;
-Redis neither touches the key nor propagates it, so its replicas miss it.
+grows the string touches, propagates and announces the key in CacheStorm, as
+in Redis 8.12; Redis before 8.12 does none of these, so its replicas miss it.
 And an MSET over a key past its expiry announces "expired" before the "set"
 of the keys ahead of it: CacheStorm writes the keys of an MSET in one step.
+The same goes for MSETEX naming a key twice with an expiry in the past: Redis
+stores the first pair, then expires it ("expired") when the second pair
+replaces it. The fuzzer leaves Redis' "expired" out for these commands.
 
 FUZZ_REDIS810=1 adds the commands of Redis 8.4-8.10 (run it against Redis
 8.10). XINFO STREAM leaves the IDMP fields out for a stream that never used
@@ -646,6 +649,12 @@ def main():
         history.append(c)
         if subs:
             events = [drain(sc) for sc in subs]
+            if events[0] != events[1] and c[0] in ("MSET", "MSETNX", "MSETEX"):
+                # CacheStorm writes the keys of a multi-key SET in one step,
+                # so a key past its expiry, or one an earlier pair of the
+                # same command stored already expired, is replaced without
+                # Redis' "expired" in between (see the note at the top).
+                events[1] = [e for e in events[1] if not (e[1] == b"expired" or e[0].endswith(b"__:expired"))]
             if events[0] != events[1]:
                 print("seed", seed, "step", i, "NOTIFY DIVERGE:", " ".join(c))
                 j = next((j for j, (x, y) in enumerate(zip(events[0], events[1])) if x != y), min(len(events[0]), len(events[1])))
