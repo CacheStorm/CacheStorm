@@ -629,11 +629,11 @@ CF.DEBUG key
 
 ### Count-Min Sketch
 
-32-bit counters; an increment past the maximum leaves the counter there, and an item whose estimate reaches the maximum is reported as `CMS: INCRBY overflow`. A `CMS.MERGE` whose weighted sums leave the counters' range fails with `CMS: MERGE overflow` and changes nothing.
+Counters of `CELL_SIZE` bytes (RedisBloom 8.12): 1, 2, 4 (the default) or 8, holding up to 255, 65,535, 4,294,967,295 or 9,223,372,036,854,775,807. `CMS.INFO` reports a size other than 4 as `cell_size` (Redis 8.12 always does, which clients written before it, go-redis up to 9.7 among them, fail on), and `CMS.MERGE` refuses sketches of different sizes (`CMS: cell size is not equal`). An increment may be negative. One that would take any of the item's counters past its maximum or below zero, or the sketch's total past 2^63-1 or below zero, changes nothing and is reported for that item as `CMS: INCRBY overflow` or `CMS: INCRBY underflow`; the other items of the command still count. A `CMS.MERGE` whose weighted sums leave the counters' range fails with `CMS: MERGE overflow` and changes nothing. Sketches with the default size are saved and dumped as RedisBloom has always saved them, so Redis before 8.12 loads them; the other sizes use 8.12's format.
 
 ```
-CMS.INITBYDIM key width depth
-CMS.INITBYPROB key error probability
+CMS.INITBYDIM key width depth [CELL_SIZE 1|2|4|8]
+CMS.INITBYPROB key error probability [CELL_SIZE 1|2|4|8]
 CMS.INCRBY key item increment [item increment ...]
 CMS.QUERY key item [item ...]
 CMS.MERGE destination numkeys source [source ...] [WEIGHTS weight [weight ...]]

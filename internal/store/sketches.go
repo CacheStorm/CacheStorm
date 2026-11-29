@@ -606,42 +606,127 @@ func decodeCuckoo(data []byte) (Value, error) {
 }
 
 // CMSValue is a count-min sketch, RedisBloom's CMSk-TYPE: Depth rows of
-// Width 32-bit counters.
+// Width counters, each CellSize bytes (1, 2, 4 or 8, RedisBloom 8.12's
+// CELL_SIZE; 4 before it), kept little-endian in Cells.
 type CMSValue struct {
 	mu       sync.RWMutex
 	Width    uint32
 	Depth    uint32
-	Counters []uint32
+	CellSize uint8
+	Cells    []byte
 	Count    uint64
 }
 
-// ErrCMSOverflow is reported when an increment leaves an item's estimate at
-// the counters' maximum.
-var ErrCMSOverflow = errors.New("CMS: INCRBY overflow")
+// CMSDefaultCellSize is the counters' size when CELL_SIZE is not given.
+const CMSDefaultCellSize = 4
 
-func NewCMSValue(width, depth uint32) *CMSValue {
-	return &CMSValue{Width: width, Depth: depth, Counters: make([]uint32, uint64(width)*uint64(depth))}
+var (
+	// ErrCMSOverflow is an increment past a counter's maximum, or past
+	// INT64_MAX in all.
+	ErrCMSOverflow = errors.New("CMS: INCRBY overflow")
+	// ErrCMSUnderflow is a decrement below zero.
+	ErrCMSUnderflow = errors.New("CMS: INCRBY underflow")
+)
+
+// CMSValidCellSize reports whether n is a CELL_SIZE RedisBloom accepts.
+func CMSValidCellSize(n int64) bool { return n == 1 || n == 2 || n == 4 || n == 8 }
+
+// cmsCellMax is the largest count a cellSize-byte counter holds; 8-byte
+// counters stop at INT64_MAX, as replies are signed.
+func cmsCellMax(cellSize uint8) uint64 {
+	if cellSize == 8 {
+		return math.MaxInt64
+	}
+	return 1<<(8*uint(cellSize)) - 1
+}
+
+func NewCMSValue(width, depth uint32, cellSize uint8) *CMSValue {
+	return &CMSValue{Width: width, Depth: depth, CellSize: cellSize, Cells: make([]byte, uint64(width)*uint64(depth)*uint64(cellSize))}
 }
 
 func (m *CMSValue) cell(row uint32, item []byte) int {
 	return int(uint64(row)*uint64(m.Width) + uint64(murmurHash2(item, row)%m.Width))
 }
 
-// IncrBy adds incr to item, saturating counters, and returns its new
-// estimate; an estimate at the counters' maximum is ErrCMSOverflow, as in
-// RedisBloom.
-func (m *CMSValue) IncrBy(item []byte, incr uint64) (uint64, error) {
+func (m *CMSValue) get(i int) uint64 {
+	switch m.CellSize {
+	case 1:
+		return uint64(m.Cells[i])
+	case 2:
+		return uint64(binary.LittleEndian.Uint16(m.Cells[2*i:]))
+	case 4:
+		return uint64(binary.LittleEndian.Uint32(m.Cells[4*i:]))
+	}
+	return binary.LittleEndian.Uint64(m.Cells[8*i:])
+}
+
+func (m *CMSValue) set(i int, v uint64) {
+	switch m.CellSize {
+	case 1:
+		m.Cells[i] = byte(v)
+	case 2:
+		binary.LittleEndian.PutUint16(m.Cells[2*i:], uint16(v))
+	case 4:
+		binary.LittleEndian.PutUint32(m.Cells[4*i:], uint32(v))
+	default:
+		binary.LittleEndian.PutUint64(m.Cells[8*i:], v)
+	}
+}
+
+// Len is how many counters the sketch has.
+func (m *CMSValue) Len() int { return int(m.Width) * int(m.Depth) }
+
+// Cell returns counter i, rows laid end to end.
+func (m *CMSValue) Cell(i int) uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.get(i)
+}
+
+// IncrBy adds incr (which may be negative) to item and returns its new
+// estimate. An increment that would take any of item's counters past its
+// maximum, or below zero, changes nothing and is ErrCMSOverflow or
+// ErrCMSUnderflow, as is one that would take the total count past INT64_MAX
+// or below zero (RedisBloom 8.12's CMS_IncrBy).
+func (m *CMSValue) IncrBy(item []byte, incr int64) (uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	mag := uint64(incr)
+	if incr < 0 {
+		mag = -uint64(incr)
+	}
+	if incr > 0 && mag > math.MaxInt64-m.Count {
+		return 0, ErrCMSOverflow
+	}
+	if incr < 0 && mag > m.Count {
+		return 0, ErrCMSUnderflow
+	}
+	cellMax := cmsCellMax(m.CellSize)
+	for row := uint32(0); row < m.Depth; row++ {
+		c := m.get(m.cell(row, item))
+		if incr > 0 && mag > cellMax-c {
+			return 0, ErrCMSOverflow
+		}
+		if incr < 0 && mag > c {
+			return 0, ErrCMSUnderflow
+		}
+	}
 	least := uint64(math.MaxUint64)
 	for row := uint32(0); row < m.Depth; row++ {
-		c := &m.Counters[m.cell(row, item)]
-		*c = uint32(min(uint64(*c)+incr, math.MaxUint32))
-		least = min(least, uint64(*c))
+		i := m.cell(row, item)
+		c := m.get(i)
+		if incr < 0 {
+			c -= mag
+		} else {
+			c += mag
+		}
+		m.set(i, c)
+		least = min(least, c)
 	}
-	m.Count += incr
-	if least == math.MaxUint32 {
-		return least, ErrCMSOverflow
+	if incr < 0 {
+		m.Count -= mag
+	} else {
+		m.Count += mag
 	}
 	return least, nil
 }
@@ -652,7 +737,7 @@ func (m *CMSValue) Query(item []byte) uint64 {
 	defer m.mu.RUnlock()
 	least := uint64(math.MaxUint64)
 	for row := uint32(0); row < m.Depth; row++ {
-		least = min(least, uint64(m.Counters[m.cell(row, item)]))
+		least = min(least, m.get(m.cell(row, item)))
 	}
 	return least
 }
@@ -661,16 +746,16 @@ func (m *CMSValue) Query(item []byte) uint64 {
 var ErrCMSMergeOverflow = errors.New("CMS: MERGE overflow")
 
 // Merge replaces m's counters with the weighted sum of srcs, which must
-// have m's dimensions; a sum below zero or past a counter's maximum fails
-// the whole merge, as in RedisBloom.
+// have m's dimensions and cell size; a sum below zero or past a counter's
+// maximum fails the whole merge, as in RedisBloom.
 func (m *CMSValue) Merge(srcs []*CMSValue, weights []int64) error {
-	counters := make([]int64, len(m.Counters))
+	counters := make([]int64, m.Len())
 	var count int64
 	overflow := false
 	for i, s := range srcs {
 		s.mu.RLock()
-		for j, c := range s.Counters {
-			mul, ok := mulInt64(int64(c), weights[i])
+		for j := range counters {
+			mul, ok := mulInt64(int64(s.get(j)), weights[i])
 			if !ok {
 				overflow = true
 			} else if counters[j], ok = addInt64(counters[j], mul); !ok {
@@ -685,8 +770,9 @@ func (m *CMSValue) Merge(srcs []*CMSValue, weights []int64) error {
 		}
 		s.mu.RUnlock()
 	}
+	cellMax := cmsCellMax(m.CellSize)
 	for _, c := range counters {
-		if c < 0 || c > math.MaxUint32 {
+		if c < 0 || uint64(c) > cellMax {
 			overflow = true
 		}
 	}
@@ -696,10 +782,28 @@ func (m *CMSValue) Merge(srcs []*CMSValue, weights []int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for j, c := range counters {
-		m.Counters[j] = uint32(c)
+		m.set(j, uint64(c))
 	}
 	m.Count = uint64(count)
 	return nil
+}
+
+// Valid reports whether a loaded sketch holds what RedisBloom would load:
+// a valid cell size, counters of the right length, a total and 8-byte
+// counters within INT64_MAX.
+func (m *CMSValue) Valid() bool {
+	if !CMSValidCellSize(int64(m.CellSize)) || m.Width == 0 || m.Depth == 0 ||
+		uint64(len(m.Cells)) != uint64(m.Width)*uint64(m.Depth)*uint64(m.CellSize) || m.Count > math.MaxInt64 {
+		return false
+	}
+	if m.CellSize == 8 {
+		for i := range m.Len() {
+			if m.get(i) > math.MaxInt64 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func mulInt64(a, b int64) (int64, bool) {
@@ -727,7 +831,7 @@ func (m *CMSValue) Total() uint64 {
 
 func (m *CMSValue) Type() DataType { return DataTypeCMS }
 func (m *CMSValue) String() string { return "cms" }
-func (m *CMSValue) SizeOf() int64  { return int64(len(m.Counters))*4 + 48 }
+func (m *CMSValue) SizeOf() int64  { return int64(len(m.Cells)) + 48 }
 func (m *CMSValue) ExtensionType() byte {
 	return ExtensionCMS
 }
@@ -735,35 +839,47 @@ func (m *CMSValue) ExtensionType() byte {
 func (m *CMSValue) Clone() Value {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return &CMSValue{Width: m.Width, Depth: m.Depth, Counters: append([]uint32(nil), m.Counters...), Count: m.Count}
+	return &CMSValue{Width: m.Width, Depth: m.Depth, CellSize: m.CellSize, Cells: append([]byte(nil), m.Cells...), Count: m.Count}
 }
 
+// MarshalBinary writes width, depth, count and the counters; a cell size
+// other than 4 follows them as one byte, so 4-byte sketches keep the
+// format they had before CELL_SIZE.
 func (m *CMSValue) MarshalBinary() ([]byte, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	w := &binWriter{b: make([]byte, 0, 24+4*len(m.Counters))}
+	w := &binWriter{b: make([]byte, 0, 17+len(m.Cells))}
 	w.u32(m.Width)
 	w.u32(m.Depth)
 	w.u64(m.Count)
-	for _, c := range m.Counters {
-		w.u32(c)
+	w.b = append(w.b, m.Cells...)
+	if m.CellSize != CMSDefaultCellSize {
+		w.b = append(w.b, m.CellSize)
 	}
 	return w.b, nil
 }
 
 func decodeCMS(data []byte) (Value, error) {
 	r := &binReader{b: data}
-	m := &CMSValue{Width: r.u32(), Depth: r.u32(), Count: r.u64()}
+	m := &CMSValue{Width: r.u32(), Depth: r.u32(), Count: r.u64(), CellSize: CMSDefaultCellSize}
 	cells := uint64(m.Width) * uint64(m.Depth)
-	if r.err != nil || cells == 0 || cells*4 != uint64(len(r.b)) {
+	if r.err != nil || cells == 0 {
 		return nil, ErrExtensionFormat
 	}
-	m.Counters = make([]uint32, cells)
-	for i := range m.Counters {
-		m.Counters[i] = r.u32()
+	rest := r.b
+	if cells*CMSDefaultCellSize != uint64(len(rest)) {
+		// cells*size+1 never equals cells*4 for the other sizes.
+		if len(rest) == 0 {
+			return nil, ErrExtensionFormat
+		}
+		m.CellSize = rest[len(rest)-1]
+		rest = rest[:len(rest)-1]
 	}
-	if err := r.done(); err != nil {
-		return nil, err
+	m.Cells = append([]byte(nil), rest...)
+	// Before 8.12's checks a total could pass INT64_MAX; keep such a sketch.
+	m.Count = min(m.Count, math.MaxInt64)
+	if !m.Valid() {
+		return nil, ErrExtensionFormat
 	}
 	return m, nil
 }

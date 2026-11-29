@@ -16,12 +16,16 @@ import (
 // sketches. CacheStorm's filters use RedisBloom's hashing and sizing, so a
 // filter keeps answering the same once moved either way.
 var (
-	rdbModuleJSON    = rdbModuleID("ReJSON-RL", 3)
-	rdbModuleBloom   = rdbModuleID("MBbloom--", 4)
-	rdbModuleCuckoo  = rdbModuleID("MBbloomCF", 4)
-	rdbModuleCMS     = rdbModuleID("CMSk-TYPE", 0)
-	rdbModuleTopK    = rdbModuleID("TopK-TYPE", 0)
-	rdbModuleTDigest = rdbModuleID("TDIS-TYPE", 0)
+	rdbModuleJSON   = rdbModuleID("ReJSON-RL", 3)
+	rdbModuleBloom  = rdbModuleID("MBbloom--", 4)
+	rdbModuleCuckoo = rdbModuleID("MBbloomCF", 4)
+	rdbModuleCMS    = rdbModuleID("CMSk-TYPE", 0)
+	// rdbModuleCMSCellSize is RedisBloom 8.12's CMSk-TYPE, which saves the
+	// cell size; 4-byte sketches still go out as encver 0, which every
+	// RedisBloom loads.
+	rdbModuleCMSCellSize = rdbModuleID("CMSk-TYPE", 1)
+	rdbModuleTopK        = rdbModuleID("TopK-TYPE", 0)
+	rdbModuleTDigest     = rdbModuleID("TDIS-TYPE", 0)
 	// Redis 8's vector sets, saved with their HNSW graph.
 	rdbModuleVectorSet = rdbModuleID("vectorset", 0)
 )
@@ -119,15 +123,18 @@ func appendRedisModuleValue(out []byte, value store.Value) ([]byte, bool) {
 		}
 	case *store.CMSValue:
 		m := v.Clone().(*store.CMSValue)
-		w.out = appendDumpLength(w.out, rdbModuleCMS)
+		if m.CellSize == store.CMSDefaultCellSize {
+			w.out = appendDumpLength(w.out, rdbModuleCMS)
+		} else {
+			w.out = appendDumpLength(w.out, rdbModuleCMSCellSize)
+		}
 		w.uint(uint64(m.Width))
 		w.uint(uint64(m.Depth))
 		w.uint(m.Count)
-		counters := make([]byte, 0, len(m.Counters)*4)
-		for _, c := range m.Counters {
-			counters = binary.LittleEndian.AppendUint32(counters, c)
+		if m.CellSize != store.CMSDefaultCellSize {
+			w.uint(uint64(m.CellSize))
 		}
-		w.buffer(counters)
+		w.buffer(m.Cells)
 	case *store.VectorSetValue:
 		w.out = appendDumpLength(w.out, rdbModuleVectorSet)
 		appendVectorSet(w, v)
@@ -452,10 +459,10 @@ func (d *dumpDecoder) redisBloomValue(id uint64) (value store.Value, handled boo
 		}
 		return d.cuckoo(), true
 	case rdbModuleCMS >> 10:
-		if encver != 0 {
+		if encver > 1 {
 			return nil, false
 		}
-		return d.cms(), true
+		return d.cms(encver), true
 	case rdbModuleTopK >> 10:
 		if encver != 0 {
 			return nil, false
@@ -556,17 +563,23 @@ func (d *dumpDecoder) cuckoo() store.Value {
 	return c
 }
 
-func (d *dumpDecoder) cms() store.Value {
+// cms loads a CMSk-TYPE; encver 1 (RedisBloom 8.12) adds the cell size.
+func (d *dumpDecoder) cms(encver uint64) store.Value {
 	width, depth, count := d.moduleUint(), d.moduleUint(), d.moduleUint()
+	cellSize := uint64(store.CMSDefaultCellSize)
+	if encver >= 1 {
+		cellSize = d.moduleUint()
+	}
 	counters := d.moduleBuffer()
 	if d.err != nil || width == 0 || depth == 0 || width > uint64(len(counters)) || depth > uint64(len(counters)) ||
-		width > math.MaxUint32 || depth > math.MaxUint32 || uint64(len(counters)) != width*depth*4 {
+		width > math.MaxUint32 || depth > math.MaxUint32 || cellSize > 8 || !store.CMSValidCellSize(int64(cellSize)) {
 		d.err = ErrDumpFormat
 		return nil
 	}
-	m := &store.CMSValue{Width: uint32(width), Depth: uint32(depth), Count: count, Counters: make([]uint32, width*depth)}
-	for i := range m.Counters {
-		m.Counters[i] = binary.LittleEndian.Uint32(counters[i*4:])
+	m := &store.CMSValue{Width: uint32(width), Depth: uint32(depth), CellSize: uint8(cellSize), Count: count, Cells: append([]byte(nil), counters...)}
+	if !m.Valid() {
+		d.err = ErrDumpFormat
+		return nil
 	}
 	return m
 }

@@ -50,7 +50,13 @@ var (
 	errCMSOverestimation   = errors.New("CMS: invalid overestimation value")
 	errCMSProb             = errors.New("CMS: invalid prob value")
 	errCMSNumber           = errors.New("CMS: Cannot parse number")
-	errCMSNegative         = errors.New("CMS: Number cannot be negative")
+	errCMSIncrement        = errors.New("CMS: invalid increment")
+	errCMSCellSize         = errors.New("CMS: CELL_SIZE must be 1, 2, 4 or 8")
+	errCMSUnknownArg       = errors.New("CMS: unknown argument")
+	errCMSInitArgs         = errors.New("CMS: invalid init arguments")
+	errCMSCellSizeMismatch = errors.New("CMS: cell size is not equal")
+	errCMSNumKeys          = errors.New("CMS: invalid numkeys")
+	errCMSNumKeysPositive  = errors.New("CMS: Number of keys must be positive")
 	errCMSKeys             = errors.New("CMS: wrong number of keys")
 	errCMSKeysWeights      = errors.New("CMS: wrong number of keys/weights")
 	errCMSWeight           = errors.New("CMS: invalid weight value")
@@ -134,9 +140,10 @@ func parseFloatArg(b []byte) (float64, bool) {
 	return v, err == nil && !math.IsNaN(v)
 }
 
+// parseIntArg parses an integer as RedisModule_StringToLongLong does,
+// which refuses "+1", "01" and "-0".
 func parseIntArg(b []byte) (int64, bool) {
-	v, err := strconv.ParseInt(string(b), 10, 64)
-	return v, err == nil
+	return parseRedisInt(b)
 }
 
 // newBloom checks a filter's parameters and builds it.
@@ -685,49 +692,71 @@ func cmdCFINFO(ctx *Context) error {
 }
 
 // createCMS stores a new sketch at key unless the key exists, of any type.
-func createCMS(ctx *Context, key string, width, depth int64) error {
-	if width*depth*4 > probabilisticMaxBytes {
-		return ctx.WriteError(errSketchTooLarge)
+// Like RedisBloom 8.12 the key is checked first, then the dimensions
+// (parse), then the optional CELL_SIZE.
+func createCMS(ctx *Context, parse func() (width, depth int64, err error)) error {
+	if ctx.ArgCount() != 3 && ctx.ArgCount() != 5 {
+		return ctx.WriteError(arityError(ctx.Command))
 	}
+	key := ctx.ArgString(0)
 	if ctx.Store.Exists(key) {
 		return ctx.WriteError(errCMSExists)
 	}
-	if err := ctx.Store.Set(key, store.NewCMSValue(uint32(width), uint32(depth)), store.SetOptions{}); err != nil {
+	width, depth, err := parse()
+	if err != nil {
+		return ctx.WriteError(err)
+	}
+	if width < 1 || depth < 1 || width > math.MaxInt64/depth {
+		return ctx.WriteError(errCMSInitArgs)
+	}
+	cellSize := int64(store.CMSDefaultCellSize)
+	if ctx.ArgCount() == 5 {
+		if !strings.EqualFold(ctx.ArgString(3), "CELL_SIZE") {
+			return ctx.WriteError(errCMSUnknownArg)
+		}
+		n, ok := parseIntArg(ctx.Arg(4))
+		if !ok || !store.CMSValidCellSize(n) {
+			return ctx.WriteError(errCMSCellSize)
+		}
+		cellSize = n
+	}
+	if width > math.MaxUint32 || depth > math.MaxUint32 || width*depth > probabilisticMaxBytes/cellSize {
+		return ctx.WriteError(errSketchTooLarge)
+	}
+	if err := ctx.Store.Set(key, store.NewCMSValue(uint32(width), uint32(depth), uint8(cellSize)), store.SetOptions{}); err != nil {
 		return ctx.WriteError(err)
 	}
 	return ctx.WriteOK()
 }
 
 func cmdCMSINITBYDIM(ctx *Context) error {
-	if ctx.ArgCount() != 3 {
-		return ctx.WriteError(arityError(ctx.Command))
-	}
-	width, ok := parseIntArg(ctx.Arg(1))
-	if !ok || width < 1 || width > math.MaxUint32 {
-		return ctx.WriteError(errCMSWidth)
-	}
-	depth, ok := parseIntArg(ctx.Arg(2))
-	if !ok || depth < 1 || depth > math.MaxUint32 {
-		return ctx.WriteError(errCMSDepth)
-	}
-	return createCMS(ctx, ctx.ArgString(0), width, depth)
+	return createCMS(ctx, func() (int64, int64, error) {
+		width, ok := parseIntArg(ctx.Arg(1))
+		if !ok || width < 1 {
+			return 0, 0, errCMSWidth
+		}
+		depth, ok := parseIntArg(ctx.Arg(2))
+		if !ok || depth < 1 {
+			return 0, 0, errCMSDepth
+		}
+		return width, depth, nil
+	})
 }
 
 func cmdCMSINITBYPROB(ctx *Context) error {
-	if ctx.ArgCount() != 3 {
-		return ctx.WriteError(arityError(ctx.Command))
-	}
-	overestimation, ok := parseFloatArg(ctx.Arg(1))
-	if !ok || overestimation <= 0 || overestimation >= 1 {
-		return ctx.WriteError(errCMSOverestimation)
-	}
-	prob, ok := parseFloatArg(ctx.Arg(2))
-	if !ok || prob <= 0 || prob >= 1 {
-		return ctx.WriteError(errCMSProb)
-	}
-	width := int64(math.Ceil(2 / overestimation))
-	depth := int64(math.Ceil(float64(log10f(prob) / log10f(0.5))))
-	return createCMS(ctx, ctx.ArgString(0), width, depth)
+	return createCMS(ctx, func() (int64, int64, error) {
+		overestimation, ok := parseFloatArg(ctx.Arg(1))
+		if !ok || overestimation <= 0 || overestimation >= 1 {
+			return 0, 0, errCMSOverestimation
+		}
+		prob, ok := parseFloatArg(ctx.Arg(2))
+		if !ok || prob <= 0 || prob >= 1 {
+			return 0, 0, errCMSProb
+		}
+		width := int64(math.Ceil(2 / overestimation))
+		depth := int64(math.Ceil(float64(log10f(prob) / log10f(0.5))))
+		return width, depth, nil
+	})
 }
 
 func getCMS(ctx *Context, key string) (*store.CMSValue, error) {
@@ -750,16 +779,16 @@ func cmdCMSINCRBY(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	incrs := make([]uint64, 0, ctx.ArgCount()/2)
+	incrs := make([]int64, 0, ctx.ArgCount()/2)
 	for i := 2; i < ctx.ArgCount(); i += 2 {
-		n, err := strconv.ParseInt(ctx.ArgString(i), 10, 64)
-		if err != nil {
+		n, ok := parseIntArg(ctx.Arg(i))
+		if !ok {
 			return ctx.WriteError(errCMSNumber)
 		}
-		if n < 0 {
-			return ctx.WriteError(errCMSNegative)
+		if n == math.MinInt64 {
+			return ctx.WriteError(errCMSIncrement)
 		}
-		incrs = append(incrs, uint64(n))
+		incrs = append(incrs, n)
 	}
 	replies := make([]*resp.Value, len(incrs))
 	for i, incr := range incrs {
@@ -789,49 +818,56 @@ func cmdCMSQUERY(ctx *Context) error {
 	return ctx.WriteArray(replies)
 }
 
+// cmdCMSMERGE follows RedisBloom's CMSketch_Merge check for check: the
+// destination, numkeys, the key and WEIGHTS counts, then each source's
+// weight, key, dimensions and cell size in turn.
 func cmdCMSMERGE(ctx *Context) error {
 	if ctx.ArgCount() < 3 {
 		return ctx.WriteError(arityError(ctx.Command))
-	}
-	numKeys, err := strconv.Atoi(ctx.ArgString(1))
-	if err != nil || numKeys < 1 {
-		return ctx.WriteError(errCMSNoKey)
-	}
-	rest := ctx.ArgCount() - 2
-	if numKeys > rest {
-		return ctx.WriteError(errCMSKeys)
-	}
-	weights := make([]int64, numKeys)
-	for i := range weights {
-		weights[i] = 1
-	}
-	if extra := rest - numKeys; extra > 0 {
-		if !strings.EqualFold(ctx.ArgString(2+numKeys), "WEIGHTS") {
-			return ctx.WriteError(errCMSKeys)
-		}
-		if extra-1 != numKeys {
-			return ctx.WriteError(errCMSKeysWeights)
-		}
-		for i := range weights {
-			w, err := strconv.ParseInt(ctx.ArgString(3+numKeys+i), 10, 64)
-			if err != nil {
-				return ctx.WriteError(errCMSWeight)
-			}
-			weights[i] = w
-		}
 	}
 	destKey := ctx.ArgString(0)
 	dest, err := getCMS(ctx, destKey)
 	if err != nil {
 		return ctx.WriteError(err)
 	}
+	numKeys, ok := parseIntArg(ctx.Arg(1))
+	if !ok {
+		return ctx.WriteError(errCMSNumKeys)
+	}
+	if numKeys <= 0 {
+		return ctx.WriteError(errCMSNumKeysPositive)
+	}
+	rest := int64(ctx.ArgCount() - 2)
+	pos := int64(-1)
+	for i := int64(0); i < rest; i++ {
+		if strings.EqualFold(ctx.ArgString(2+int(i)), "WEIGHTS") {
+			pos = i
+			break
+		}
+	}
+	if pos < 0 && numKeys != rest {
+		return ctx.WriteError(errCMSKeys)
+	}
+	if pos >= 0 && (pos != numKeys || rest != 1+numKeys*2) {
+		return ctx.WriteError(errCMSKeysWeights)
+	}
+	weights := make([]int64, numKeys)
 	srcs := make([]*store.CMSValue, numKeys)
 	for i := range srcs {
+		weights[i] = 1
+		if pos >= 0 {
+			if weights[i], ok = parseIntArg(ctx.Arg(3 + int(numKeys) + i)); !ok {
+				return ctx.WriteError(errCMSWeight)
+			}
+		}
 		if srcs[i], err = getCMS(ctx, ctx.ArgString(2+i)); err != nil {
 			return ctx.WriteError(err)
 		}
 		if srcs[i].Width != dest.Width || srcs[i].Depth != dest.Depth {
 			return ctx.WriteError(errCMSDims)
+		}
+		if srcs[i].CellSize != dest.CellSize {
+			return ctx.WriteError(errCMSCellSizeMismatch)
 		}
 	}
 	if err := dest.Merge(srcs, weights); err != nil {
@@ -849,11 +885,18 @@ func cmdCMSINFO(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	return ctx.WriteValue(resp.PairsValue([]*resp.Value{
+	pairs := []*resp.Value{
 		resp.SimpleString("width"), resp.IntegerValue(int64(m.Width)),
 		resp.SimpleString("depth"), resp.IntegerValue(int64(m.Depth)),
 		resp.SimpleString("count"), resp.IntegerValue(int64(m.Total())),
-	}))
+	}
+	// RedisBloom 8.12 always adds cell_size; clients written before it
+	// (go-redis up to 9.7 among them) fail on a key they do not know, so it
+	// is given only for a sketch made with another CELL_SIZE.
+	if m.CellSize != store.CMSDefaultCellSize {
+		pairs = append(pairs, resp.SimpleString("cell_size"), resp.IntegerValue(int64(m.CellSize)))
+	}
+	return ctx.WriteValue(resp.PairsValue(pairs))
 }
 
 func cmdTOPKRESERVE(ctx *Context) error {

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 )
@@ -85,22 +86,55 @@ func TestCuckooCountsDeletesAndExpands(t *testing.T) {
 }
 
 func TestCMSOverflowMergeAndRoundTrip(t *testing.T) {
-	m := NewCMSValue(100, 4)
+	m := NewCMSValue(100, 4, CMSDefaultCellSize)
 	if n, err := m.IncrBy([]byte("a"), 5); n != 5 || err != nil {
 		t.Fatalf("IncrBy = %d, %v", n, err)
 	}
-	if n, err := m.IncrBy([]byte("a"), 1<<32); n != 1<<32-1 || err != ErrCMSOverflow {
-		t.Fatalf("overflowing IncrBy = %d, %v", n, err)
+	if _, err := m.IncrBy([]byte("a"), 1<<32-5); err != ErrCMSOverflow || m.Query([]byte("a")) != 5 || m.Count != 5 {
+		t.Fatalf("overflowing IncrBy = %v, left %d (count %d)", err, m.Query([]byte("a")), m.Count)
 	}
-	src := NewCMSValue(100, 4)
+	if _, err := m.IncrBy([]byte("a"), -6); err != ErrCMSUnderflow || m.Query([]byte("a")) != 5 {
+		t.Fatalf("underflowing IncrBy = %v, left %d", err, m.Query([]byte("a")))
+	}
+	if n, err := m.IncrBy([]byte("a"), -5); n != 0 || err != nil || m.Count != 0 {
+		t.Fatalf("decrement = %d, %v (count %d)", n, err, m.Count)
+	}
+	src := NewCMSValue(100, 4, CMSDefaultCellSize)
 	src.IncrBy([]byte("b"), 3) //nolint:errcheck
-	dst := NewCMSValue(100, 4)
+	dst := NewCMSValue(100, 4, CMSDefaultCellSize)
 	dst.Merge([]*CMSValue{src, src}, []int64{2, 1})
 	if dst.Query([]byte("b")) != 9 || dst.Count != 9 {
 		t.Fatalf("weighted merge = %d (count %d)", dst.Query([]byte("b")), dst.Count)
 	}
 	if roundTrip(t, dst).(*CMSValue).Query([]byte("b")) != 9 {
 		t.Fatal("count lost in the round trip")
+	}
+}
+
+// TestCMSCellSizes: RedisBloom 8.12's CELL_SIZE bounds each counter by its
+// size (8-byte ones by INT64_MAX), a failed increment leaves every row as
+// it was, and the size survives the round trip.
+func TestCMSCellSizes(t *testing.T) {
+	for _, size := range []uint8{1, 2, 4, 8} {
+		m := NewCMSValue(50, 5, size)
+		limit := int64(cmsCellMax(size))
+		m.IncrBy([]byte("other"), 1) //nolint:errcheck
+		if n, err := m.IncrBy([]byte("a"), limit); err != nil && size != 8 || err == nil && n != uint64(limit) {
+			t.Fatalf("size %d: IncrBy to the max = %d, %v", size, n, err)
+		}
+		if size == 8 {
+			// The total would pass INT64_MAX.
+			m = NewCMSValue(50, 5, size)
+			m.IncrBy([]byte("a"), limit) //nolint:errcheck
+		}
+		before := append([]byte(nil), m.Cells...)
+		if _, err := m.IncrBy([]byte("a"), 1); err != ErrCMSOverflow || !bytes.Equal(before, m.Cells) {
+			t.Fatalf("size %d: IncrBy past the max = %v, cells changed %v", size, err, !bytes.Equal(before, m.Cells))
+		}
+		back := roundTrip(t, m).(*CMSValue)
+		if back.CellSize != size || back.Query([]byte("a")) != uint64(limit) || back.Count != m.Count {
+			t.Fatalf("size %d: round trip = size %d, a %d, count %d", size, back.CellSize, back.Query([]byte("a")), back.Count)
+		}
 	}
 }
 
