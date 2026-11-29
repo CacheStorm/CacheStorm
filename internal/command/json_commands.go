@@ -383,17 +383,6 @@ func parseJSONWritePath(s string) (*store.JSONPath, error) {
 	return path, nil
 }
 
-// jsonRootOnly refuses to create a document anywhere but at the root.
-func jsonRootOnly(path *store.JSONPath) error {
-	if path.IsRoot() {
-		return nil
-	}
-	if path.Legacy && !path.Static() {
-		return errJSONStaticPath
-	}
-	return errJSONRootOnly
-}
-
 // parseJSONGetOptions reads JSON.GET's formatting options; it returns the
 // format (nil for compact output) and the index of the first path.
 // jsonReplyFormat is RedisJSON's ReplyFormat: STRING (JSON text, the
@@ -585,21 +574,6 @@ func jsonGet(root *store.JNode, paths []*store.JSONPath, format *store.JSONForma
 		obj.Put(p.Text, matches[0].Node)
 	}
 	return appendJSONOut(nil, obj, format), nil
-}
-
-func parseJSONPaths(ctx *Context, from, to int) ([]*store.JSONPath, error) {
-	var paths []*store.JSONPath
-	for i := from; i < to; i++ {
-		p, err := store.ParseJSONPath(ctx.ArgString(i))
-		if err != nil {
-			return nil, err
-		}
-		paths = append(paths, p)
-	}
-	if len(paths) == 0 {
-		paths = append(paths, store.RootJSONPath())
-	}
-	return paths, nil
 }
 
 func cmdJSONGET(ctx *Context) error {
