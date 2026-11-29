@@ -126,7 +126,25 @@ func parseJSONPathArg(ctx *Context, i int) (*store.JSONPath, error) {
 	if i >= ctx.ArgCount() || !utf8.Valid(ctx.Arg(i)) {
 		return store.RootJSONPath(), nil
 	}
-	return store.ParseJSONPath(ctx.ArgString(i))
+	return store.ParseJSONPathNoProjection(ctx.ArgString(i))
+}
+
+// jsonPathArgLegacy reports whether the path argument i is a legacy path
+// (no path at all is the legacy root), without parsing it: RedisJSON looks
+// at the key before it parses the path.
+func jsonPathArgLegacy(ctx *Context, i int) bool {
+	return i >= ctx.ArgCount() || !utf8.Valid(ctx.Arg(i)) || store.JSONPathLegacy(ctx.ArgString(i))
+}
+
+// jsonLegacyProjection reports a legacy path argument that is a computed
+// expression, which JSON.TYPE and JSON.OBJKEYS refuse before they look at
+// the key.
+func jsonLegacyProjection(ctx *Context, i int) bool {
+	if !jsonPathArgLegacy(ctx, i) || i >= ctx.ArgCount() || !utf8.Valid(ctx.Arg(i)) {
+		return false
+	}
+	p, err := store.ParseJSONPath(ctx.ArgString(i))
+	return err == nil && p.Projection
 }
 
 // parseJSONArg parses a JSON argument; prefixed errors carry ERR, as some
@@ -306,6 +324,9 @@ func cmdJSONSET(ctx *Context) error {
 		}
 		return ctx.WriteOK()
 	}
+	if nx && jsonRootText(pathText) {
+		return ctx.WriteNullBulkString()
+	}
 	path, err := parseJSONWritePath(pathText)
 	if err != nil {
 		return ctx.WriteError(err)
@@ -373,7 +394,7 @@ func jsonRootText(s string) bool { return s == "$" || s == "." }
 // parseJSONWritePath parses the path of a write into an existing document,
 // refusing a legacy path that could match more than one place.
 func parseJSONWritePath(s string) (*store.JSONPath, error) {
-	path, err := store.ParseJSONPath(s)
+	path, err := store.ParseJSONPathNoProjection(s)
 	if err != nil {
 		return nil, err
 	}
@@ -536,20 +557,37 @@ func appendJSONOut(dst []byte, n *store.JNode, format *store.JSONFormat) []byte 
 	return store.AppendJSONFormatted(dst, n, format)
 }
 
-// jsonGet renders the paths of JSON.GET or JSON.MGET for root; a legacy
-// path that selects nothing is errJSONPathMissing.
-func jsonGet(root *store.JNode, paths []*store.JSONPath, format *store.JSONFormat) ([]byte, error) {
-	matchesOf := func(p *store.JSONPath) *store.JNode {
-		arr := &store.JNode{Kind: store.JArray, Arr: []*store.JNode{}}
-		for _, m := range p.Eval(root) {
-			arr.Arr = append(arr.Arr, m.Node)
-		}
-		return arr
+// jsonArrayOf is a JSON array of nodes, for a reply.
+func jsonArrayOf(nodes []*store.JNode) *store.JNode {
+	return &store.JNode{Kind: store.JArray, Arr: append([]*store.JNode{}, nodes...)}
+}
+
+// jsonMatchArray is the array of the values p selects in root, or of what
+// it computes.
+func jsonMatchArray(root *store.JNode, p *store.JSONPath) *store.JNode {
+	if p.Projection {
+		return jsonArrayOf(p.Compute(root))
 	}
-	if len(paths) == 1 {
-		p := paths[0]
-		if !p.Legacy {
-			return appendJSONOut(nil, matchesOf(p), format), nil
+	arr := &store.JNode{Kind: store.JArray, Arr: []*store.JNode{}}
+	for _, m := range p.Eval(root) {
+		arr.Arr = append(arr.Arr, m.Node)
+	}
+	return arr
+}
+
+// jsonGet renders the paths of JSON.GET or JSON.MGET for root as RedisJSON
+// does: a single path answers with its matches (a legacy path with its
+// first, errJSONPathMissing when there is none), a computed expression
+// with the array of its values; several paths answer with an object of
+// them, leaving out a path that does not parse.
+func jsonGet(root *store.JNode, texts []string, format *store.JSONFormat) ([]byte, error) {
+	if len(texts) == 1 {
+		p, err := store.ParseJSONPath(texts[0])
+		if err != nil {
+			return nil, err
+		}
+		if !p.Legacy || p.Projection {
+			return appendJSONOut(nil, jsonMatchArray(root, p), format), nil
 		}
 		matches := p.Eval(root)
 		if len(matches) == 0 {
@@ -558,20 +596,24 @@ func jsonGet(root *store.JNode, paths []*store.JSONPath, format *store.JSONForma
 		return appendJSONOut(nil, matches[0].Node, format), nil
 	}
 	legacy := true
-	for _, p := range paths {
-		legacy = legacy && p.Legacy
+	for _, t := range texts {
+		legacy = legacy && store.JSONPathLegacy(t)
 	}
 	obj := &store.JNode{Kind: store.JObject}
-	for _, p := range paths {
-		if !legacy {
-			obj.Put(p.Text, matchesOf(p))
+	for _, t := range texts {
+		p, err := store.ParseJSONPath(t)
+		if err != nil {
+			continue
+		}
+		if !legacy || p.Projection {
+			obj.Put(t, jsonMatchArray(root, p))
 			continue
 		}
 		matches := p.Eval(root)
 		if len(matches) == 0 {
 			return nil, errJSONPathMissing
 		}
-		obj.Put(p.Text, matches[0].Node)
+		obj.Put(t, matches[0].Node)
 	}
 	return appendJSONOut(nil, obj, format), nil
 }
@@ -584,45 +626,39 @@ func cmdJSONGET(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	var paths []*store.JSONPath
-	for _, t := range texts {
-		p, err := store.ParseJSONPath(t)
-		if err != nil {
-			return ctx.WriteError(err)
-		}
-		paths = append(paths, p)
-	}
-	if len(paths) == 0 {
-		paths = append(paths, store.RootJSONPath())
+	if len(texts) == 0 {
+		texts = []string{"."}
 	}
 	jv, err := getJSON(ctx, ctx.ArgString(0))
 	if err != nil {
 		return ctx.WriteError(err)
 	}
+	// RedisJSON reads the paths only once it has a document.
 	if jv == nil {
 		if reply >= jsonReplyExpand1 {
 			return ctx.WriteValue(resp.NullValue())
 		}
 		return ctx.WriteNullBulkString()
 	}
+	jv.RLock()
+	defer jv.RUnlock()
 	if reply >= jsonReplyExpand1 {
 		// An array for each path of its matches (a legacy path too).
-		jv.RLock()
-		out := make([]*resp.Value, len(paths))
-		for i, p := range paths {
-			matches := p.Eval(jv.Root)
-			vals := make([]*resp.Value, len(matches))
-			for j, m := range matches {
-				vals[j] = jsonRESP3(m.Node, reply, format)
+		out := make([]*resp.Value, len(texts))
+		for i, t := range texts {
+			p, err := store.ParseJSONPath(t)
+			if err != nil {
+				return ctx.WriteError(err)
 			}
-			out[i] = resp.ArrayValue(vals)
+			vals := jsonMatchArray(jv.Root, p).Arr
+			out[i] = resp.ArrayValue(make([]*resp.Value, len(vals)))
+			for j, v := range vals {
+				out[i].Array[j] = jsonRESP3(v, reply, format)
+			}
 		}
-		jv.RUnlock()
 		return ctx.WriteArray(out)
 	}
-	jv.RLock()
-	out, err := jsonGet(jv.Root, paths, format)
-	jv.RUnlock()
+	out, err := jsonGet(jv.Root, texts, format)
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -633,10 +669,8 @@ func cmdJSONMGET(ctx *Context) error {
 	if ctx.ArgCount() < 2 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
-	path, err := store.ParseJSONPath(ctx.ArgString(ctx.ArgCount() - 1))
-	if err != nil {
-		return ctx.WriteError(err)
-	}
+	// A path that does not parse leaves every key nil.
+	path := ctx.ArgString(ctx.ArgCount() - 1)
 	replies := make([]*resp.Value, ctx.ArgCount()-1)
 	for i := range replies {
 		replies[i] = resp.NullBulkString()
@@ -645,7 +679,7 @@ func cmdJSONMGET(ctx *Context) error {
 			continue
 		}
 		jv.RLock()
-		out, err := jsonGet(jv.Root, []*store.JSONPath{path}, nil)
+		out, err := jsonGet(jv.Root, []string{path}, nil)
 		jv.RUnlock()
 		if err == nil {
 			replies[i] = resp.BulkBytes(out)
@@ -792,7 +826,7 @@ func cmdJSONMERGE(ctx *Context) error {
 		}
 		return ctx.WriteOK()
 	}
-	path, err := store.ParseJSONPath(pathText)
+	path, err := store.ParseJSONPathNoProjection(pathText)
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -823,10 +857,6 @@ func cmdJSONDEL(ctx *Context) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	key := ctx.ArgString(0)
-	path, err := parseJSONPathArg(ctx, 1)
-	if err != nil {
-		return ctx.WriteError(err)
-	}
 	jv, err := getJSON(ctx, key)
 	if err != nil {
 		return ctx.WriteError(err)
@@ -834,7 +864,13 @@ func cmdJSONDEL(ctx *Context) error {
 	if jv == nil {
 		return ctx.WriteInteger(0)
 	}
-	if path.IsRoot() {
+	path, err := parseJSONPathArg(ctx, 1)
+	if err != nil {
+		return ctx.WriteError(err)
+	}
+	// Only "$" and "." delete the document; another path to the root, such
+	// as "($)", deletes nothing.
+	if ctx.ArgCount() < 2 || !utf8.Valid(ctx.Arg(1)) || jsonRootText(ctx.ArgString(1)) {
 		ctx.Store.Delete(key)
 		return ctx.WriteInteger(1)
 	}
@@ -844,6 +880,13 @@ func cmdJSONDEL(ctx *Context) error {
 		// Array elements go by identity, so removing one does not shift
 		// the positions of the others; object keys go in match order.
 		doomed := make(map[*store.JNode]bool)
+		withParent := matches[:0]
+		for _, m := range matches {
+			if m.Parent != nil {
+				withParent = append(withParent, m)
+			}
+		}
+		matches = withParent
 		for _, m := range matches {
 			if m.Parent.Kind == store.JArray {
 				doomed[m.Node] = true
@@ -885,9 +928,8 @@ func cmdJSONTYPE(ctx *Context) error {
 	if ctx.ArgCount() < 1 || ctx.ArgCount() > 2 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
-	path, err := parseJSONPathArg(ctx, 1)
-	if err != nil {
-		return ctx.WriteError(err)
+	if jsonLegacyProjection(ctx, 1) {
+		return ctx.WriteError(store.ErrJSONProjection)
 	}
 	jv, err := getJSON(ctx, ctx.ArgString(0))
 	if err != nil {
@@ -895,20 +937,28 @@ func cmdJSONTYPE(ctx *Context) error {
 	}
 	reply := resp.NullBulkString()
 	if jv != nil {
-		jv.RLock()
-		matches := path.Eval(jv.Root)
-		if path.Legacy {
-			if len(matches) > 0 {
+		path, err := parseJSONPathArg(ctx, 1)
+		switch {
+		case err != nil && !jsonPathArgLegacy(ctx, 1):
+			return ctx.WriteError(err)
+		case err != nil:
+			// A legacy path that does not parse has no type.
+		case path.Legacy:
+			jv.RLock()
+			if matches := path.Eval(jv.Root); len(matches) > 0 {
 				reply = resp.BulkString(matches[0].Node.TypeName())
 			}
-		} else {
+			jv.RUnlock()
+		default:
+			jv.RLock()
+			matches := path.Eval(jv.Root)
 			replies := make([]*resp.Value, len(matches))
 			for i, m := range matches {
 				replies[i] = resp.BulkString(m.Node.TypeName())
 			}
 			reply = resp.ArrayValue(replies)
+			jv.RUnlock()
 		}
-		jv.RUnlock()
 	}
 	if ctx.Writer.IsRESP3() {
 		reply = resp.ArrayValue([]*resp.Value{reply})
@@ -919,16 +969,16 @@ func cmdJSONTYPE(ctx *Context) error {
 // jsonWriteTargets loads the document a write command on (key, path)
 // changes; a missing key is errJSONNoKey.
 func jsonWriteTargets(ctx *Context, pathArg int) (*store.JSONValue, *store.JSONPath, error) {
-	path, err := parseJSONPathArg(ctx, pathArg)
-	if err != nil {
-		return nil, nil, err
-	}
 	jv, err := getJSON(ctx, ctx.ArgString(0))
 	if err != nil {
 		return nil, nil, err
 	}
 	if jv == nil {
 		return nil, nil, errJSONNoKey
+	}
+	path, err := parseJSONPathArg(ctx, pathArg)
+	if err != nil {
+		return nil, nil, err
 	}
 	return jv, path, nil
 }
@@ -1062,19 +1112,28 @@ var jsonMissingKeyErrors = map[string]error{
 // nil), and fn answers each match (nil for a match of the wrong kind,
 // which a legacy path reports as wrongLegacy).
 func jsonRead(ctx *Context, pathArg int, missingLegacy, wrongLegacy error, fn func(n *store.JNode) *resp.Value) error {
-	path, err := parseJSONPathArg(ctx, pathArg)
-	if err != nil {
-		return ctx.WriteError(err)
+	if ctx.Command == "JSON.OBJKEYS" && jsonLegacyProjection(ctx, pathArg) {
+		return ctx.WriteError(store.ErrJSONProjection)
 	}
 	jv, err := getJSON(ctx, ctx.ArgString(0))
 	if err != nil {
 		return ctx.WriteError(err)
 	}
 	if jv == nil {
-		if e := jsonMissingKeyErrors[ctx.Command]; e != nil && !path.Legacy {
+		if e := jsonMissingKeyErrors[ctx.Command]; e != nil && !jsonPathArgLegacy(ctx, pathArg) {
 			return ctx.WriteError(e)
 		}
 		return ctx.WriteNullBulkString()
+	}
+	path, err := parseJSONPathArg(ctx, pathArg)
+	if err != nil {
+		// JSON.OBJLEN and JSON.OBJKEYS answer a legacy path that does not
+		// parse with nil.
+		var syntax *store.JSONPathError
+		if errors.As(err, &syntax) && jsonPathArgLegacy(ctx, pathArg) && (ctx.Command == "JSON.OBJLEN" || ctx.Command == "JSON.OBJKEYS") {
+			return ctx.WriteNullBulkString()
+		}
+		return ctx.WriteError(err)
 	}
 	jv.RLock()
 	defer jv.RUnlock()
@@ -1200,6 +1259,31 @@ func cmdJSONRESP(ctx *Context) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	resp3 := ctx.Writer.IsRESP3()
+	// JSON.RESP answers a computed expression with its values, once it
+	// has a document.
+	if ctx.ArgCount() == 2 && utf8.Valid(ctx.Arg(1)) {
+		jv, err := getJSON(ctx, ctx.ArgString(0))
+		if err != nil {
+			return ctx.WriteError(err)
+		}
+		if jv == nil {
+			return ctx.WriteNullBulkString()
+		}
+		p, err := store.ParseJSONPath(ctx.ArgString(1))
+		if err != nil {
+			return ctx.WriteError(err)
+		}
+		if p.Projection {
+			jv.RLock()
+			defer jv.RUnlock()
+			vals := p.Compute(jv.Root)
+			out := make([]*resp.Value, len(vals))
+			for i, v := range vals {
+				out[i] = jsonResp(resp3, v)
+			}
+			return ctx.WriteArray(out)
+		}
+	}
 	return jsonRead(ctx, 1, errJSONPathMissing, errJSONPathMissing, func(n *store.JNode) *resp.Value {
 		return jsonResp(resp3, n)
 	})
@@ -1221,7 +1305,7 @@ func cmdJSONDEBUG(ctx *Context) error {
 		}
 		sub := NewContext(ctx.Command, ctx.Args[1:], ctx.Store, ctx.Writer)
 		if jv, err := getJSON(sub, sub.ArgString(0)); err == nil && jv == nil {
-			if p, err := parseJSONPathArg(sub, 1); err == nil && !p.Legacy {
+			if !jsonPathArgLegacy(sub, 1) {
 				return ctx.WriteArray(nil)
 			}
 			return ctx.WriteInteger(0)
@@ -1480,14 +1564,8 @@ func jsonArrPopAt(ctx *Context, reply jsonReplyFormat, pathAt, index int) error 
 	}
 	key := ctx.ArgString(0)
 	if reply != jsonReplyStrings {
-		path, err := parseJSONPathArg(ctx, pathAt)
-		if err != nil {
-			return ctx.WriteError(err)
-		}
-		if path.Legacy {
-			if _, err := getJSON(ctx, key); err != nil {
-				return ctx.WriteError(err)
-			}
+		// RedisJSON refuses a legacy path before it reads the key.
+		if jsonPathArgLegacy(ctx, pathAt) {
 			return ctx.WriteError(errJSONLegacyFormat)
 		}
 	}
