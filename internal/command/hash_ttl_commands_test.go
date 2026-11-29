@@ -363,3 +363,30 @@ func TestReplicaAppliesTheMastersHDELOfAnExpiredField(t *testing.T) {
 		t.Fatalf("stored fields %d, want 1", n)
 	}
 }
+
+// HPERSIST from the master persists a field this node's clock already has
+// past its expiry (a replica keeps it until the master deletes it), as
+// Redis 8.12 does (#16219): a replica applies its master's stream on the
+// store's authoritative clock, as it loads the AOF. A client's HPERSIST
+// sees no such field.
+func TestHPERSISTFromMasterIgnoresLocalExpiry(t *testing.T) {
+	r := newHFERun(t)
+	r.want(":2\r\n", "HSET", "h", "f", "v", "g", "w")
+	e, _ := r.s.Get("h")
+	h := e.Value.(*store.HashValue)
+	h.UseFieldTTLs()
+	h.SetFieldExpireAt("f", time.Now().UnixMilli()-1000)
+	r.s.BeginLoading()
+	got, prop := r.do("HPERSIST", "h", "FIELDS", "2", "f", "g")
+	r.s.EndLoading()
+	if got != "*2\r\n:1\r\n:-1\r\n" || len(prop) != 1 || prop[0] != "HPERSIST h FIELDS 1 f" {
+		t.Fatalf("authoritative HPERSIST = %q, propagated %q", got, prop)
+	}
+	if h.FieldExpireAt("f") > 0 {
+		t.Fatal("the field kept its expiry")
+	}
+	h.SetFieldExpireAt("f", time.Now().UnixMilli()-1000)
+	if got, _ := r.do("HPERSIST", "h", "FIELDS", "2", "f", "g"); got != "*2\r\n:-2\r\n:-1\r\n" {
+		t.Fatalf("client HPERSIST = %q", got)
+	}
+}
