@@ -115,3 +115,22 @@ func TestLMOVEMReplicates(t *testing.T) {
 		}
 	}
 }
+
+// LMOVEM on one list sends the push before the pop, as LMOVE does and
+// Redis 8.12 does (8.10 sent the pop first, #15587).
+func TestLMOVEMSameListEvents(t *testing.T) {
+	s := startReplServer(t, nil)
+	c := dialRepl(t, s)
+	c.do("CONFIG", "SET", "notify-keyspace-events", "El")
+	sub := dialRepl(t, s)
+	events := keyEvents(t, sub)
+	c.do("RPUSH", "l", "a", "b", "c")
+	sameEvents(t, events(1), "rpush l")
+	c.do("LMOVEM", "l", "l", "LEFT", "RIGHT", "COUNT", "1", "OBO")
+	sameEvents(t, events(2), "rpush l", "lpop l")
+	c.do("LMOVEM", "l", "l", "RIGHT", "LEFT", "COUNT", "2", "BULK")
+	sameEvents(t, events(2), "lpush l", "rpop l")
+	c.do("RPUSH", "m", "x")
+	c.do("LMOVEM", "l", "m", "LEFT", "RIGHT")
+	sameEvents(t, events(3), "rpush m", "rpush m", "lpop l")
+}

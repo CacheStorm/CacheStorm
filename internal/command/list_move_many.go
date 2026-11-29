@@ -120,8 +120,10 @@ func tryListMoveMany(ctx *Context, a *moveManyArgs) ([][]byte, bool, error) {
 	if a.src == a.dst {
 		pushMoved(srcList, vals, a.toLeft)
 		srcList.Unlock()
-		ctx.notify(store.NotifyList, popEvent(a.fromLeft), a.src)
+		// The push first, as LMOVE does; Redis 8.10 sent the pop first
+		// when the lists are one (fixed in 8.12, #15587).
 		ctx.notify(store.NotifyList, pushEvent(a.toLeft), a.dst)
+		ctx.notify(store.NotifyList, popEvent(a.fromLeft), a.src)
 		return vals, true, nil
 	}
 	srcEmpty := srcList.Len() == 0
