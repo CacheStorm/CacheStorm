@@ -47,6 +47,18 @@ func TestConfigParamsMatchRedis(t *testing.T) {
 		{[]string{"CONFIG", "SET", "set-max-listpack-entries", "2"}, "+OK"},
 		{[]string{"SADD", "s", "a", "b", "c"}, ":3"},
 		{[]string{"OBJECT", "ENCODING", "s"}, "hashtable"},
+		// Redis 8.4 to 8.12's parameters, Redis 8.12.0's replies.
+		{[]string{"CONFIG", "GET", "lookahead"}, "16"},
+		{[]string{"CONFIG", "SET", "lookahead", "0"}, "argument must be between 1 and 2147483647 inclusive"},
+		{[]string{"CONFIG", "GET", "off-cpu-tracking"}, "yes"},
+		{[]string{"CONFIG", "SET", "io-threads-client-types", "all"}, "can't set immutable config"},
+		{[]string{"CONFIG", "SET", "repl-compression", "3"}, "can't set immutable config"},
+		{[]string{"CONFIG", "GET", "repl-compression-max-latency"}, "100"},
+		{[]string{"CONFIG", "SET", "preload-file", "x"}, "can't set immutable config"},
+		{[]string{"CONFIG", "SET", "tls-auth-clients-user", "cn"}, "+OK"},
+		{[]string{"CONFIG", "GET", "tls-auth-clients-user"}, "CN"},
+		{[]string{"CONFIG", "SET", "tls-auth-clients-user", "off"}, "+OK"},
+		{[]string{"CONFIG", "SET", "hash-max-template-entries", "-1"}, "argument must be between 0 and 9223372036854775807 inclusive"},
 	} {
 		if got := h.do(c.args...); !strings.Contains(got, c.want) {
 			t.Errorf("%v: %q, want %q", c.args, got, c.want)

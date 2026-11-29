@@ -76,6 +76,28 @@ var aclLogMaxLenValue atomic.Int64
 func init() { aclLogMaxLenValue.Store(128) }
 
 var configParams = map[string]*configParam{
+	// Redis 8.4 to 8.12's parameters CacheStorm has no use for (pipeline
+	// lookahead, off-CPU tracking, I/O thread client types, replication
+	// compression, hash templates, memory histograms of INFO keysizes, AOF
+	// corrupt-tail recovery, the preload file and TLS groups and client
+	// names), kept so that CONFIG GET and CONFIG SET, and a Redis 8.12
+	// configuration file, answer as Redis does.
+	"lookahead":                                        intParam("16", 1, math.MaxInt32),
+	"off-cpu-tracking":                                 boolParam("yes"),
+	"io-threads-client-types":                          immutableParam("all"),
+	"repl-compression":                                 {kind: cfgInt, def: "0", lo: 0, hi: 22, immutable: true},
+	"repl-compression-max-latency":                     intParam("100", 0, math.MaxInt32),
+	"key-memory-histograms":                            boolParam("no"),
+	"aof-load-corrupt-tail-max-size":                   intParam("0", 0, math.MaxInt64),
+	"preload-file":                                     immutableParam(""),
+	"hash-max-template-entries":                        intParam("0", 0, math.MaxInt64),
+	"hash-min-template-entries":                        intParam("0", 0, math.MaxInt64),
+	"hash-rdb-load-max-template-entries":               intParam("0", 0, math.MaxInt64),
+	"hash-rdb-load-min-template-entries":               intParam("0", 0, math.MaxInt64),
+	"hash-rdb-load-template-disassembly-threshold":     intParam("0", 0, math.MaxInt64),
+	"tls-groups":                                       stringParam(""),
+	"tls-auth-clients-user":                            enumParam("off", "CN", "off"),
+	"tls-expected-peer-name":                           stringParam(""),
 	"acl-pubsub-default":                               enumParam("resetchannels", "allchannels", "resetchannels"),
 	"aclfile":                                          immutableParam(""),
 	"acllog-max-len":                                   {kind: cfgInt, def: "128", lo: 0, hi: configLongMax, apply: aclLogMaxLenValue.Store},
