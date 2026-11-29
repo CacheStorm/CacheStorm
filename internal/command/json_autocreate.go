@@ -207,7 +207,12 @@ func jsonMergeAutoCreate(ctx *Context, key string, jv *store.JSONValue, path *st
 			reply = resp.ErrorValue(err.Error())
 			return created > 0
 		}
-		merged := jsonApplyTargets(jv, updates, func(old *store.JNode) *store.JNode { return mergePatch(old, patch) })
+		merged := jsonApplyChecked(jv, updates, func(old *store.JNode) *store.JNode { return mergePatch(old, patch) }, func(m store.JSONMatch) bool {
+			if m.Node == nil {
+				return store.JSONWriteFits(m.Path, patch)
+			}
+			return store.JSONCanMerge(m.Node, patch, len(m.Path))
+		}) > 0
 		reply = resp.NullBulkString()
 		if created > 0 || merged {
 			reply = resp.SimpleString("OK")

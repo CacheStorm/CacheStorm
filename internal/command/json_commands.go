@@ -187,6 +187,15 @@ func jsonApplyTargets(jv *store.JSONValue, targets []store.JSONMatch, value func
 // jsonApplyCount writes value at each target and returns how many it
 // wrote (a new key under a value that is not an object is skipped).
 func jsonApplyCount(jv *store.JSONValue, targets []store.JSONMatch, value func(old *store.JNode) *store.JNode) int {
+	return jsonApplyChecked(jv, targets, value, nil)
+}
+
+// jsonApplyChecked is jsonApplyCount where fits, when given, decides before
+// the write whether a target takes it; otherwise a value that would nest
+// the document JSONMaxDepth levels deep is not written, as RedisJSON 8.12
+// skips it (set_value fails and the command answers as if the target took
+// nothing).
+func jsonApplyChecked(jv *store.JSONValue, targets []store.JSONMatch, value func(old *store.JNode) *store.JNode, fits func(m store.JSONMatch) bool) int {
 	applied := 0
 	for _, m := range targets {
 		if m.Node == nil && m.Parent != nil {
@@ -200,7 +209,14 @@ func jsonApplyCount(jv *store.JSONValue, targets []store.JSONMatch, value func(o
 			}
 			m = cur
 		}
-		jv.Root = replaceMatch(jv.Root, m, value(m.Node))
+		if fits != nil && !fits(m) {
+			continue
+		}
+		v := value(m.Node)
+		if fits == nil && !store.JSONWriteFits(m.Path, v) {
+			continue
+		}
+		jv.Root = replaceMatch(jv.Root, m, v)
 		applied++
 	}
 	return applied
@@ -868,15 +884,31 @@ func cmdJSONMERGE(ctx *Context) error {
 			reply = resp.ErrorValue(err.Error())
 			return false
 		}
-		changed := jsonApplyTargets(jv, targets, func(old *store.JNode) *store.JNode {
+		tooDeep := false
+		changed := jsonApplyChecked(jv, targets, func(old *store.JNode) *store.JNode {
 			if old == nil {
 				return patch.Clone()
 			}
 			return mergePatch(old, patch)
-		})
+		}, func(m store.JSONMatch) bool {
+			if tooDeep {
+				return false
+			}
+			if m.Node == nil {
+				// A new key that would nest too deep fails the command
+				// (RedisJSON's dict_add), the targets merged before it
+				// staying merged.
+				tooDeep = !store.JSONWriteFits(m.Path, patch)
+				return !tooDeep
+			}
+			return store.JSONCanMerge(m.Node, patch, len(m.Path))
+		}) > 0
 		reply = resp.NullBulkString()
 		if changed {
 			reply = resp.SimpleString("OK")
+		}
+		if tooDeep {
+			reply = resp.ErrorValue(store.ErrJSONRecursionLimit.Error())
 		}
 		return changed
 	})
@@ -1381,7 +1413,7 @@ func cmdJSONDEBUG(ctx *Context) error {
 //
 // With auto-creation on, a command given a seed (jsonSeed) first creates
 // its missing targets, each holding the seed.
-func jsonModify(ctx *Context, pathArg int, legacyErr error, want store.JKind, seed *jsonSeed, fn func(jv *store.JSONValue, m store.JSONMatch) *resp.Value) error {
+func jsonModify(ctx *Context, pathArg int, legacyErr error, want store.JKind, seed *jsonSeed, fn func(jv *store.JSONValue, m store.JSONMatch) *resp.Value, pre ...func([]store.JSONMatch) error) error {
 	key := ctx.ArgString(0)
 	jv, path, err := jsonWriteTargets(ctx, pathArg)
 	if err != nil {
@@ -1405,6 +1437,11 @@ func jsonModify(ctx *Context, pathArg int, legacyErr error, want store.JKind, se
 			}
 		} else {
 			matches = path.EvalPaths(jv.Root)
+			for _, check := range pre {
+				if opErr = check(matches); opErr != nil {
+					return changed
+				}
+			}
 		}
 		replies = make([]*resp.Value, len(matches))
 		order := jsonEditOrder(ctx, matches)
@@ -1491,6 +1528,13 @@ func cmdJSONARRAPPEND(ctx *Context) error {
 		if m.Node.Kind != store.JArray {
 			return nil
 		}
+		// RedisJSON 8.12 refuses an item that would nest the document
+		// JSONMaxDepth levels deep, before it appends any.
+		for _, v := range values {
+			if len(m.Path)+1+store.JSONValueDepth(v) >= store.JSONMaxDepth {
+				return resp.ErrorValue(store.ErrJSONRecursionLimit.Error())
+			}
+		}
 		for _, v := range values {
 			m.Node.Arr = append(m.Node.Arr, v.Clone())
 		}
@@ -1526,6 +1570,26 @@ func cmdJSONARRINSERT(ctx *Context) error {
 		}
 		seed = &jsonSeed{leaf: jsonEmptyArray(), accepts: jsonKindIs(store.JArray), insertDepth: depth}
 	}
+	operandDepth := 0
+	for _, v := range values {
+		operandDepth = max(operandDepth, store.JSONValueDepth(v))
+	}
+	// RedisJSON 8.12 checks every target's index and depth before it
+	// inserts anywhere.
+	pre := func(matches []store.JSONMatch) error {
+		for _, m := range matches {
+			if m.Node.Kind != store.JArray {
+				continue
+			}
+			if _, ok := position(m.Node); !ok {
+				return errJSONIndexBounds
+			}
+			if len(m.Path)+1+operandDepth >= store.JSONMaxDepth {
+				return store.ErrJSONRecursionLimit
+			}
+		}
+		return nil
+	}
 	return jsonModify(ctx, 1, errJSONNotArray, store.JArray, seed, func(_ *store.JSONValue, m store.JSONMatch) *resp.Value {
 		if m.Node.Kind != store.JArray {
 			return nil
@@ -1541,7 +1605,7 @@ func cmdJSONARRINSERT(ctx *Context) error {
 		}
 		m.Node.Arr = append(inserted, m.Node.Arr[at:]...)
 		return resp.IntegerValue(int64(len(m.Node.Arr)))
-	})
+	}, pre)
 }
 
 func cmdJSONARRINDEX(ctx *Context) error {

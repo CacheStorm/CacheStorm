@@ -299,8 +299,8 @@ def main():
         numop = cmd[0] in ("JSON.NUMINCRBY", "JSON.NUMMULTBY", "JSON.NUMPOWBY")
         overflow = ("-", "ERR numeric overflow")
         sticky = numop and ((overflow in (ra, rb) and ra != rb) or (ra != rb and half_float_close(ra, rb)))
-        # Redis 8.12 checks every ARRINSERT index before it inserts
-        # anywhere; CacheStorm (as 8.10) inserts until the bad one.
+        # Redis 8.12 (and CacheStorm) check every ARRINSERT index before
+        # inserting anywhere; 8.10 and 8.2 insert until the bad one.
         atomic_insert = cmd[0] == "JSON.ARRINSERT" and ra == rb == ("-", "ERR index out of bounds")
         if sticky or atomic_insert or (isinstance(rb, tuple) and rb[0] == "-" and rb[1] in REDIS_BUGS and ra != rb):
             for key in KEYS:

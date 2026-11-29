@@ -451,6 +451,37 @@ func (path *JSONPath) EvalPaths(root *JNode) []JSONMatch {
 
 // Follow finds m's path again in root, as RedisJSON reaches each value it
 // writes; false when an earlier write removed it.
+// JSONWriteFits reports whether v may be written at path: RedisJSON 8.12
+// refuses a write that would nest the document JSONMaxDepth levels deep.
+func JSONWriteFits(path []JSONStep, v *JNode) bool {
+	return len(path)+JSONValueDepth(v) < JSONMaxDepth
+}
+
+// JSONCanMerge is RedisJSON 8.12's can_merge: whether merging patch into
+// doc, depth levels down, keeps every value it writes under JSONMaxDepth.
+func JSONCanMerge(doc, patch *JNode, depth int) bool {
+	if depth >= JSONMaxDepth {
+		return false
+	}
+	if patch.Kind != JObject || doc == nil || doc.Kind != JObject {
+		return depth+JSONValueDepth(patch) < JSONMaxDepth
+	}
+	for i, k := range patch.Keys {
+		v := patch.Vals[i]
+		if v.Kind == JNull {
+			continue
+		}
+		child := doc.Get(k)
+		if child == nil {
+			child = &JNode{Kind: JNull}
+		}
+		if !JSONCanMerge(child, v, depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
 func (m JSONMatch) Follow(root *JNode) (JSONMatch, bool) {
 	cur := JSONMatch{Node: root, Path: m.Path}
 	for _, st := range m.Path {
@@ -604,8 +635,10 @@ func (path *JSONPath) UpdateTargets(root *JNode, nx, xx bool) ([]JSONMatch, erro
 		return nil, nil
 	}
 	var out []JSONMatch
-	for _, p := range newJPEval(root).from(JSONMatch{Node: root}, path.steps[:len(path.steps)-1]) {
-		out = append(out, JSONMatch{Parent: p.Node, Key: last.keys[0]})
+	// The new key's path, for the depth RedisJSON checks the write against.
+	for _, p := range newJPEval(root).from(JSONMatch{Node: root, Path: []JSONStep{}}, path.steps[:len(path.steps)-1]) {
+		at := append(append(make([]JSONStep, 0, len(p.Path)+1), p.Path...), JSONStep{Key: last.keys[0]})
+		out = append(out, JSONMatch{Parent: p.Node, Key: last.keys[0], Path: at})
 	}
 	return out, nil
 }
