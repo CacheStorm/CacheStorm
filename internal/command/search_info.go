@@ -47,6 +47,27 @@ func countSearchQuery(name string, h func(*Context) error) func(*Context) error 
 				markSearchDialect(ctx, 2)
 			}
 			return err
+		case "FT.HYBRID":
+			// RediSearch 8.10 counts FT.HYBRID's syntax and argument
+			// errors by their codes, and its queries in dialect 2 or more.
+			if failed {
+				msg := ""
+				if ctx.lastError != nil {
+					msg = ctx.lastError.Error()
+				}
+				switch {
+				case strings.HasPrefix(msg, hcSyntax+" "):
+					searchQueryStats.syntaxErrors.Add(1)
+				case strings.HasPrefix(msg, hcParse+" "), strings.HasPrefix(msg, hcUnknownArg+" "):
+					searchQueryStats.argErrors.Add(1)
+				}
+				return err
+			}
+			searchQueryStats.commands.Add(1)
+			searchQueryStats.processed.Add(1)
+			searchQueryStats.nanos.Add(int64(time.Since(start)))
+			searchQueryStats.dialects.Or(1 << (max(search.DefaultDialect(), 2) - 1))
+			return err
 		}
 		if failed {
 			msg := ""

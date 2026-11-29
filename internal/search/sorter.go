@@ -17,10 +17,13 @@ type sortItem struct {
 // the best keep in a min-max heap ordered by cmpByFields, ties going by
 // document id, and returns them best first.
 func SortRowsTop(rows []*Row, keys []SortKey, keep int) []*Row {
+	return sortRowsTop(rows, keep, func(a, b *sortItem) int { return cmpByFields(a, b, keys) })
+}
+
+func sortRowsTop(rows []*Row, keep int, cmp func(a, b *sortItem) int) []*Row {
 	if keep <= 0 || len(rows) == 0 {
 		return rows[:0]
 	}
-	cmp := func(a, b *sortItem) int { return cmpByFields(a, b, keys) }
 	h := &minMaxHeap{cmp: cmp, data: make([]*sortItem, 1, min(keep, len(rows))+1)}
 	pooled := &sortItem{}
 	for i, r := range rows {

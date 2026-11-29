@@ -33,9 +33,10 @@ func RegisterSearchCommands(router *Router) {
 		"FT.EXPLAINCLI": cmdFTEXPLAINCLI, "FT.CONFIG": cmdFTCONFIG, "FT.PROFILE": cmdFTPROFILE, "FT.MGET": cmdFTMGET, "FT.DROP": cmdFTDROPINDEX,
 		"FT._DROPIFX": cmdFTDROPIFX, "FT._DROPINDEXIFX": cmdFTDROPIFX, "FT._CREATEIFNX": cmdFTCREATEIFNX,
 		"FT._ALTERIFNX": cmdFTALTERIFNX, "FT._ALIASADDIFNX": cmdFTALIASADDIFNX, "FT._ALIASDELIFX": cmdFTALIASDELIFX,
+		"FT.HYBRID": cmdFTHYBRID,
 	} {
 		switch name {
-		case "FT.SEARCH", "FT.AGGREGATE", "FT.PROFILE", "FT.CURSOR", "FT.SPELLCHECK":
+		case "FT.SEARCH", "FT.AGGREGATE", "FT.PROFILE", "FT.CURSOR", "FT.SPELLCHECK", "FT.HYBRID":
 			handler = countSearchQuery(name, handler)
 		}
 		router.Register(&CommandDef{Name: name, Handler: handler})

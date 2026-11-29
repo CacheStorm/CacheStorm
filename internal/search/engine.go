@@ -115,7 +115,11 @@ func (e *scoreEngine) entries(docs []*Document, term string, tag bool) []posting
 	out := make([]postingEntry, 0, len(docs))
 	for _, d := range docs {
 		if tag {
-			out = append(out, postingEntry{id: e.docID(d), mask: math.MaxUint64, freq: 1})
+			freq := uint32(1)
+			if e.stats.noTagScore {
+				freq = 0
+			}
+			out = append(out, postingEntry{id: e.docID(d), mask: math.MaxUint64, freq: freq})
 			continue
 		}
 		tf := d.terms[term]
@@ -152,6 +156,14 @@ func (e *scoreEngine) tagReader(f *Field, value string, weight float64) rsIter {
 	r := newTermReader(e.entries(docs, value, true), math.MaxUint64, weight, e.stats.idf(len(docs)))
 	r.profType, r.profTerm, r.cur.term = "TAG", value, value
 	return e.wrap(r)
+}
+
+// newUnion opens a union iterator, keeping every child a skip stops on
+// for RediSearch 8.10's scores.
+func (e *scoreEngine) newUnion(its []rsIter, quick bool, weight float64) *unionIter {
+	u := newUnionIter(its, quick, weight)
+	u.all = e.stats.v810
+	return u
 }
 
 func (e *scoreEngine) list(n *qnode) rsIter {
@@ -191,7 +203,7 @@ func (e *scoreEngine) build(n *qnode, mask uint64) rsIter {
 		case 1:
 			return its[0]
 		}
-		return e.wrap(newUnionIter(its, false, n.weight))
+		return e.wrap(e.newUnion(its, false, n.weight))
 	case qPhrase:
 		if len(n.children) == 1 {
 			return e.build(n.children[0], mask)
@@ -215,7 +227,7 @@ func (e *scoreEngine) build(n *qnode, mask uint64) rsIter {
 		if len(its) == 0 {
 			return nil
 		}
-		u := newUnionIter(its, true, n.weight)
+		u := e.newUnion(its, true, n.weight)
 		u.queryType = map[qtype]string{qPrefix: "PREFIX", qFuzzy: "FUZZY", qWildcardQuery: "WILDCARD"}[n.typ] + " - " + n.str
 		return e.wrap(u)
 	case qNot:
@@ -255,7 +267,8 @@ func (e *scoreEngine) numeric(n *qnode) rsIter {
 	entries := make([]postingEntry, len(docs))
 	lo, hi := math.Inf(1), math.Inf(-1)
 	for i, d := range docs {
-		entries[i].id = e.docID(d)
+		// A numeric result counts once, as RediSearch's does.
+		entries[i].id, entries[i].freq = e.docID(d), 1
 		for _, v := range d.field(f.pos).nums {
 			lo, hi = min(lo, v), max(hi, v)
 			if (v > n.lo || v == n.lo && n.loIncl) && (v < n.hi || v == n.hi && n.hiIncl) {
@@ -302,7 +315,7 @@ func (e *scoreEngine) tag(n *qnode) rsIter {
 		if len(its) == 0 {
 			return nil
 		}
-		u := newUnionIter(its, true, n.weight)
+		u := e.newUnion(its, true, n.weight)
 		u.queryType = "PREFIX - " + want
 		return e.wrap(u)
 	}
@@ -318,7 +331,7 @@ func (e *scoreEngine) tag(n *qnode) rsIter {
 	if len(its) == 0 {
 		return nil
 	}
-	u := newUnionIter(its, false, n.weight)
+	u := e.newUnion(its, false, n.weight)
 	u.queryType = "TAG"
 	return e.wrap(u)
 }

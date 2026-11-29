@@ -31,6 +31,8 @@ type Row struct {
 	// drops them with the rest of its index result.
 	terms    []string
 	hasTerms bool
+	// score is what a sorter by score reads (FT.HYBRID's merged score).
+	score float64
 }
 
 // SetMatchedTerms gives the row its document's matched query terms.
@@ -247,6 +249,17 @@ func (red Reducer) Name() string {
 
 // Group groups rows by the props and runs the reducers on each group.
 func Group(rows []*Row, props []string, reducers []Reducer) ([]*Row, error) {
+	return group(rows, props, reducers, false)
+}
+
+// GroupExact groups rows as RediSearch 8.10 does: by the values
+// themselves (8.2 groups by a 64-bit hash of them, which two groups can
+// share), in the order they first come.
+func GroupExact(rows []*Row, props []string, reducers []Reducer) ([]*Row, error) {
+	return group(rows, props, reducers, true)
+}
+
+func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row, error) {
 	type group struct {
 		key  []string
 		null []bool
@@ -258,10 +271,31 @@ func Group(rows []*Row, props []string, reducers []Reducer) ([]*Row, error) {
 	// each item of a list value makes its own group, an empty list a null.
 	var table khashOrder
 	groups := make(map[uint64]*group)
+	exactIDs := make(map[string]uint64)
+	var exactOrder []uint64
 	cells := make([]cell, len(props))
 	var extract func(r *Row, i int, h uint64)
 	extract = func(r *Row, i int, h uint64) {
 		if i == len(props) {
+			if exact {
+				var b strings.Builder
+				for _, c := range cells {
+					switch {
+					case c.null || !c.present:
+						b.WriteString("n|")
+					case c.num:
+						b.WriteString("f" + strconv.FormatUint(math.Float64bits(c.f), 16) + "|")
+					default:
+						b.WriteString("s" + strconv.Itoa(len(c.v)) + ":" + c.v + "|")
+					}
+				}
+				id, ok := exactIDs[b.String()]
+				if !ok {
+					id = uint64(len(exactIDs))
+					exactIDs[b.String()] = id
+				}
+				h = id
+			}
 			g, ok := groups[h]
 			if !ok {
 				g = &group{key: make([]string, len(props)), null: make([]bool, len(props)), num: make([]bool, len(props)), f: make([]float64, len(props))}
@@ -269,7 +303,11 @@ func Group(rows []*Row, props []string, reducers []Reducer) ([]*Row, error) {
 					g.key[j], g.null[j], g.num[j], g.f[j] = c.v, c.null || !c.present, c.num, c.f
 				}
 				groups[h] = g
-				table.put(h)
+				if exact {
+					exactOrder = append(exactOrder, h)
+				} else {
+					table.put(h)
+				}
 			}
 			g.rows = append(g.rows, r)
 			return
@@ -300,6 +338,9 @@ func Group(rows []*Row, props []string, reducers []Reducer) ([]*Row, error) {
 		table.put(0)
 	}
 	order := table.order()
+	if exact {
+		order = exactOrder
+	}
 	out := make([]*Row, 0, len(order))
 	for _, k := range order {
 		g := groups[k]
