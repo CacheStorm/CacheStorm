@@ -59,6 +59,15 @@ func TestConfigParamsMatchRedis(t *testing.T) {
 		{[]string{"CONFIG", "GET", "tls-auth-clients-user"}, "CN"},
 		{[]string{"CONFIG", "SET", "tls-auth-clients-user", "off"}, "+OK"},
 		{[]string{"CONFIG", "SET", "hash-max-template-entries", "-1"}, "argument must be between 0 and 9223372036854775807 inclusive"},
+		{[]string{"CONFIG", "SET", "cluster-slot-stats-enabled", "net cpu"}, "+OK"},
+		{[]string{"CONFIG", "GET", "cluster-slot-stats-enabled"}, "cpu net"},
+		{[]string{"CONFIG", "SET", "cluster-slot-stats-enabled", "no CPU"}, "+OK"},
+		{[]string{"CONFIG", "GET", "cluster-slot-stats-enabled"}, "cpu"},
+		{[]string{"CONFIG", "SET", "cluster-slot-stats-enabled", "cpu,net"}, "argument(s) must be one of the following: no, yes, cpu, net, mem"},
+		{[]string{"CONFIG", "SET", "cluster-slot-stats-enabled", ""}, "argument(s) must be one of the following: no, yes, cpu, net, mem"},
+		{[]string{"CONFIG", "SET", "cluster-slot-stats-enabled", "net cpu mem"}, "+OK"},
+		{[]string{"CONFIG", "GET", "cluster-slot-stats-enabled"}, "yes"},
+		{[]string{"CONFIG", "SET", "cluster-slot-stats-enabled", "no"}, "+OK"},
 	} {
 		if got := h.do(c.args...); !strings.Contains(got, c.want) {
 			t.Errorf("%v: %q, want %q", c.args, got, c.want)

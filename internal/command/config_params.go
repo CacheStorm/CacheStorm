@@ -87,7 +87,7 @@ var configParams = map[string]*configParam{
 	"io-threads-client-types":                          immutableParam("all"),
 	"repl-compression":                                 {kind: cfgInt, def: "0", lo: 0, hi: 22, immutable: true},
 	"repl-compression-max-latency":                     intParam("100", 0, math.MaxInt32),
-	"key-memory-histograms":                            boolParam("no"),
+	"key-memory-histograms":                            {kind: cfgBool, def: "no", applyText: applyKeyMemoryHistograms},
 	"aof-load-corrupt-tail-max-size":                   intParam("0", 0, math.MaxInt64),
 	"preload-file":                                     immutableParam(""),
 	"hash-max-template-entries":                        intParam("0", 0, math.MaxInt64),
@@ -126,7 +126,7 @@ var configParams = map[string]*configParam{
 	"client-query-buffer-limit":                        {kind: cfgMemory, def: "1073741824", lo: 1 << 20, hi: configLongMax, apply: resp.SetQueryBufferLimit},
 	"cluster-allow-pubsubshard-when-down":              boolParam("yes"),
 	"cluster-allow-reads-when-down":                    boolParam("no"),
-	"cluster-slot-stats-enabled":                       {kind: cfgBool, def: "no", applyText: func(v string) { slotStatsEnabled.Store(v == "yes") }},
+	"cluster-slot-stats-enabled":                       {kind: cfgSpecial, def: "no", check: checkSlotStatsEnabled, applyText: applySlotStatsEnabled},
 	"cluster-compatibility-sample-ratio":               {kind: cfgInt, def: "0", lo: 0, hi: 100, apply: clusterCompatRatio.Store},
 	"cluster-slot-migration-handoff-max-lag-bytes":     {kind: cfgMemory, def: "1048576", lo: 0, hi: configLongMax, apply: asmHandoffMaxLagBytes.Store},
 	"cluster-slot-migration-write-pause-timeout":       {kind: cfgInt, def: "10000", lo: 0, hi: configLongMax, apply: asmWritePauseTimeout.Store},
@@ -437,6 +437,82 @@ func ValidateConfigParam(name, value string) error {
 		delete(c.params, name)
 	}
 	return nil
+}
+
+// Redis 8.12's cluster-slot-stats-enabled flags.
+const (
+	slotStatsCPU = 1 << iota
+	slotStatsNet
+	slotStatsMem
+	slotStatsAll = slotStatsCPU | slotStatsNet | slotStatsMem
+)
+
+var slotStatsNames = []struct {
+	name string
+	bits int32
+}{{"no", 0}, {"yes", slotStatsAll}, {"cpu", slotStatsCPU}, {"net", slotStatsNet}, {"mem", slotStatsMem}}
+
+// parseSlotStatsEnabled reads cluster-slot-stats-enabled as Redis 8.12 reads
+// a multi-argument enum: names separated by single spaces, ORed together.
+func parseSlotStatsEnabled(value string) (int32, bool) {
+	var v int32
+	for _, word := range strings.Split(value, " ") {
+		matched := false
+		for _, n := range slotStatsNames {
+			if strings.EqualFold(word, n.name) {
+				v |= n.bits
+				matched = true
+			}
+		}
+		if !matched {
+			return 0, false
+		}
+	}
+	return v, true
+}
+
+// slotStatsEnabledName is Redis' configEnumGetName for the flags v.
+func slotStatsEnabledName(v int32) string {
+	var names []string
+	unmatched := v
+	for _, n := range slotStatsNames {
+		if v == n.bits {
+			return n.name
+		}
+		if n.bits != 0 && unmatched&n.bits == n.bits {
+			names = append(names, n.name)
+			unmatched &^= n.bits
+		}
+	}
+	return strings.Join(names, " ")
+}
+
+func checkSlotStatsEnabled(name, value string) (string, error) {
+	v, ok := parseSlotStatsEnabled(value)
+	if !ok {
+		return "", ConfigSetError(name, "argument(s) must be one of the following: no, yes, cpu, net, mem")
+	}
+	return slotStatsEnabledName(v), nil
+}
+
+func applySlotStatsEnabled(v string) {
+	flags, _ := parseSlotStatsEnabled(v)
+	slotStatsFlags.Store(flags)
+	updateMemoryTracking()
+}
+
+var keyMemoryHistograms atomic.Bool
+
+func applyKeyMemoryHistograms(v string) {
+	keyMemoryHistograms.Store(v == "yes")
+	updateMemoryTracking()
+}
+
+// updateMemoryTracking is Redis' updateMemoryTrackingEnabled. Redis 8.12
+// refuses to start tracking at runtime; CacheStorm counts the keys it already
+// holds when it starts.
+func updateMemoryTracking() {
+	store.SetMemoryTracking(keyMemoryHistograms.Load() || slotStatsFlags.Load()&slotStatsMem != 0)
 }
 
 func checkHz(name, value string) (string, error) {

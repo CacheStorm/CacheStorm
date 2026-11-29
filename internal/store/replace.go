@@ -61,6 +61,7 @@ func (d *Databases) ReplaceFrom(src *Databases) error {
 			}
 			delta -= shard.memUsage
 			shard.scan = nil
+			shard.forgetMemLocked()
 			if shard.slots != nil {
 				for key := range shard.data {
 					shard.slots.remove(key)
@@ -75,6 +76,7 @@ func (d *Databases) ReplaceFrom(src *Databases) error {
 			} else {
 				from := incoming.shards[j]
 				from.mu.Lock()
+				from.forgetMemLocked()
 				shard.data, shard.keyCount, shard.memUsage = from.data, from.keyCount, from.memUsage
 				shard.expiring, shard.expSumHi, shard.expSumLo = from.expiring, from.expSumHi, from.expSumLo
 				shard.vol = from.vol

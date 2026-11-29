@@ -35,6 +35,10 @@ type Shard struct {
 	subexpiry int64
 	// blessed holds the shard's keys blessed NO-EVICT (BLESS SET).
 	blessed map[string]struct{}
+	// memOn says the shard tracks its keys' memory (memtrack.go) in
+	// memhist and its slot index's sums.
+	memOn   bool
+	memhist *KeysizeHist
 }
 
 func NewShard() *Shard {
@@ -111,6 +115,13 @@ func (s *Shard) installLocked(key string, entry *Entry, held bool) (int64, *Entr
 		// the caller's copy.
 		s.data[key] = entry
 	}
+	if s.memOn {
+		prev := oldMem | oldTag<<chargeBits
+		if !exists {
+			prev = 0
+		}
+		s.trackMemLocked(key, prev, word)
+	}
 	switch v := entry.Value.(type) {
 	case *HashValue:
 		s.hfe.schedule(key, v.NextFieldExpiry())
@@ -132,6 +143,9 @@ func (s *Shard) deleteLocked(key string, entry *Entry) int64 {
 	s.subExpiry(key, entry.ExpiresAt.Load())
 	delete(s.data, key)
 	delete(s.blessed, key)
+	if s.memOn {
+		s.trackMemLocked(key, word, 0)
+	}
 	if s.slots != nil {
 		s.slots.remove(key)
 	}
@@ -168,6 +182,9 @@ func rechargeLocked[K string | []byte](s *Shard, key K, entry *Entry) int64 {
 	cur := accountWord(key, entry, false)
 	prev := entry.accounted.Swap(cur)
 	s.moveKeysize(sizeTagOf(prev), sizeTagOf(cur))
+	if s.memOn {
+		s.trackMemLocked(string(key), prev, cur)
+	}
 	delta := cur&chargeMask - prev&chargeMask
 	s.memUsage += delta
 	return delta
@@ -249,6 +266,7 @@ func (s *Shard) Flush() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	freed := s.memUsage
+	s.forgetMemLocked()
 	if s.slots != nil {
 		for key := range s.data {
 			s.slots.remove(key)

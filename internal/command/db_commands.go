@@ -296,6 +296,12 @@ var (
 		"distrib_strings_sizes", "distrib_lists_items", "distrib_sets_items",
 		"distrib_zsets_items", "distrib_hashes_items", "distrib_streams_items",
 	}
+	// memsizeTypeNames name the memory rows; strings have none, as Redis
+	// leaves them out next to distrib_strings_sizes.
+	memsizeTypeNames = [store.KeysizeTypes]string{
+		"", "distrib_lists_sizes", "distrib_sets_sizes",
+		"distrib_zsets_sizes", "distrib_hashes_sizes", "distrib_streams_sizes",
+	}
 	keysizeLabels = func() (labels [store.KeysizeBins]string) {
 		labels[0] = "0"
 		for i := 1; i < store.KeysizeBins; i++ {
@@ -305,6 +311,38 @@ var (
 		return labels
 	}()
 )
+
+// writeKeysizeRows writes database index's rows of histogram hist, one per
+// type with a name in names.
+func writeKeysizeRows(sb *strings.Builder, index int, hist *store.KeysizeHist, names []string) {
+	for t := range hist {
+		if names[t] == "" {
+			continue
+		}
+		first := true
+		for b, n := range &hist[t] {
+			if n <= 0 {
+				continue
+			}
+			if first {
+				sb.WriteString("db")
+				sb.WriteString(strconv.Itoa(index))
+				sb.WriteByte('_')
+				sb.WriteString(names[t])
+				sb.WriteByte(':')
+				first = false
+			} else {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(keysizeLabels[b])
+			sb.WriteByte('=')
+			sb.WriteString(strconv.FormatInt(n, 10))
+		}
+		if !first {
+			sb.WriteString("\r\n")
+		}
+	}
+}
 
 // keysizesInfo is Redis 8's Keysizes section of INFO: for each non-empty
 // database, how many keys of each basic type fall in each power-of-two size
@@ -317,29 +355,10 @@ func keysizesInfo(ctx *Context) string {
 			return
 		}
 		hist := s.Keysizes()
-		for t := range hist {
-			first := true
-			for b, n := range &hist[t] {
-				if n <= 0 {
-					continue
-				}
-				if first {
-					sb.WriteString("db")
-					sb.WriteString(strconv.Itoa(index))
-					sb.WriteByte('_')
-					sb.WriteString(keysizeTypeNames[t])
-					sb.WriteByte(':')
-					first = false
-				} else {
-					sb.WriteByte(',')
-				}
-				sb.WriteString(keysizeLabels[b])
-				sb.WriteByte('=')
-				sb.WriteString(strconv.FormatInt(n, 10))
-			}
-			if !first {
-				sb.WriteString("\r\n")
-			}
+		writeKeysizeRows(&sb, index, &hist, keysizeTypeNames[:])
+		// Redis 8.12: with memory tracking on, the collections' memory too.
+		if mem, ok := s.MemoryHistogram(); ok {
+			writeKeysizeRows(&sb, index, &mem, memsizeTypeNames[:])
 		}
 	})
 	sb.WriteString("\r\n")

@@ -12,10 +12,10 @@ import (
 	"github.com/cachestorm/cachestorm/internal/resp"
 )
 
-// slotStatsEnabled is cluster-slot-stats-enabled: CLUSTER SLOT-STATS then
-// also reports each slot's CPU time and network bytes, which every command
-// with keys pays to count.
-var slotStatsEnabled atomic.Bool
+// slotStatsFlags is cluster-slot-stats-enabled: CLUSTER SLOT-STATS then also
+// reports each slot's CPU time (cpu), network bytes (net), which every
+// command with keys pays to count, and memory (mem, Redis 8.12).
+var slotStatsFlags atomic.Int32
 
 //nolint:staticcheck // Redis' reply texts
 var (
@@ -27,6 +27,7 @@ var (
 // Metrics CLUSTER SLOT-STATS ORDERBY sorts by.
 const (
 	slotStatKeyCount = iota
+	slotStatMemory
 	slotStatCPU
 	slotStatBytesIn
 	slotStatBytesOut
@@ -35,10 +36,15 @@ const (
 // clusterSlotStats is Redis' clusterSlotStatsCommand.
 func clusterSlotStats(ctx *Context, c *cluster.Cluster, args [][]byte) error {
 	db := clusterDB(ctx)
-	enabled := slotStatsEnabled.Load()
+	flags := slotStatsFlags.Load()
+	cpuOn, netOn := flags&slotStatsCPU != 0, flags&slotStatsNet != 0
+	memOn := flags&slotStatsMem != 0 && db.SyncSlotMemory()
 	stat := func(slot, metric int) uint64 {
-		if metric == slotStatKeyCount {
+		switch metric {
+		case slotStatKeyCount:
 			return uint64(db.CountKeysInSlot(slot))
+		case slotStatMemory:
+			return uint64(max(db.SlotMemory(slot), 0))
 		}
 		u := c.SlotUsageOf(slot)
 		switch metric {
@@ -51,10 +57,15 @@ func clusterSlotStats(ctx *Context, c *cluster.Cluster, args [][]byte) error {
 	}
 	entry := func(slot int) *resp.Value {
 		pairs := []*resp.Value{resp.BulkString("key-count"), resp.IntegerValue(int64(stat(slot, slotStatKeyCount)))}
-		if enabled {
-			u := c.SlotUsageOf(slot)
+		if memOn {
+			pairs = append(pairs, resp.BulkString("memory-bytes"), resp.IntegerValue(int64(stat(slot, slotStatMemory))))
+		}
+		u := c.SlotUsageOf(slot)
+		if cpuOn {
+			pairs = append(pairs, resp.BulkString("cpu-usec"), resp.IntegerValue(int64(u.CPUUsec)))
+		}
+		if netOn {
 			pairs = append(pairs,
-				resp.BulkString("cpu-usec"), resp.IntegerValue(int64(u.CPUUsec)),
 				resp.BulkString("network-bytes-in"), resp.IntegerValue(int64(u.BytesIn)),
 				resp.BulkString("network-bytes-out"), resp.IntegerValue(int64(u.BytesOut)))
 		}
@@ -87,11 +98,13 @@ func clusterSlotStats(ctx *Context, c *cluster.Cluster, args [][]byte) error {
 		switch m := strings.ToLower(string(args[1])); {
 		case m == "key-count":
 			metric = slotStatKeyCount
-		case m == "cpu-usec" && enabled:
+		case m == "cpu-usec" && cpuOn:
 			metric = slotStatCPU
-		case m == "network-bytes-in" && enabled:
+		case m == "memory-bytes" && memOn:
+			metric = slotStatMemory
+		case m == "network-bytes-in" && netOn:
 			metric = slotStatBytesIn
-		case m == "network-bytes-out" && enabled:
+		case m == "network-bytes-out" && netOn:
 			metric = slotStatBytesOut
 		default:
 			return ctx.WriteError(errSlotStatsMetric)
@@ -155,7 +168,8 @@ func clusterSlotStats(ctx *Context, c *cluster.Cluster, args [][]byte) error {
 // the bytes of its reply when it ran. nameLen is the length of the command
 // name the client sent.
 func (ctx *Context) RecordSlotUsage(nameLen, replyBytes int) {
-	if !slotStatsEnabled.Load() {
+	flags := slotStatsFlags.Load()
+	if flags&(slotStatsCPU|slotStatsNet) == 0 {
 		return
 	}
 	c := ctx.clusterState()
@@ -176,6 +190,12 @@ func (ctx *Context) RecordSlotUsage(nameLen, replyBytes int) {
 		out = uint64(max(replyBytes, 0))
 	}
 	out += ctx.ClusterConn.extraOut
+	if flags&slotStatsCPU == 0 {
+		cpu = 0
+	}
+	if flags&slotStatsNet == 0 {
+		in, out = 0, 0
+	}
 	c.AddSlotUsage(slot, cpu, in, out)
 }
 
@@ -184,7 +204,7 @@ func (ctx *Context) RecordSlotUsage(nameLen, replyBytes int) {
 // stream a command feeds (n is its bytes times the replicas) and the
 // messages SPUBLISH delivers.
 func (ctx *Context) AddSlotBytesOut(n int64) {
-	if n > 0 && ctx.ClusterConn != nil && (slotStatsEnabled.Load() || hotkeys.active.Load()) {
+	if n > 0 && ctx.ClusterConn != nil && (slotStatsFlags.Load()&slotStatsNet != 0 || hotkeys.active.Load()) {
 		ctx.ClusterConn.extraOut += uint64(n)
 	}
 }

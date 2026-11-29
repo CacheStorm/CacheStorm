@@ -411,6 +411,8 @@ These parameters take effect immediately, for every connected client:
 | `slowlog-log-slower-than`, `slowlog-max-len` | Slow log threshold (µs) and size |
 | `slowlog-entry-max-argc`, `slowlog-entry-max-string-len` | Words (at least 2, default 32) and bytes per word (default 128) a slow-log entry keeps |
 | `stream-stats` | `yes` adds INFO's `Streams` section (Redis 8.12): per database, histograms of consumer groups per stream and of pending entries and consumers per group (default `no`) |
+| `key-memory-histograms` | `yes` adds memory histograms to `INFO keysizes` (Redis 8.12): `db<n>_distrib_<type>_sizes` counts the lists, sets, sorted sets, hashes and streams per power-of-two bin of their memory (default `no`) |
+| `cluster-slot-stats-enabled` | Which per-slot metrics `CLUSTER SLOT-STATS` reports beside `key-count`: any of `cpu` (`cpu-usec`), `net` (`network-bytes-in`/`-out`) and `mem` (`memory-bytes`, Redis 8.12) separated by spaces; `yes` is all three (default `no`) |
 | `notify-keyspace-events` | Keyspace notification classes (`K E g $ l s h z x e t m d n A`); see "Keyspace notifications" in commands-detailed.md |
 | `save` | Save rules, `<seconds> <changes>` pairs as in Redis; `""` stops periodic snapshots. Needs `persistence.enabled` |
 | `appendonly` | `yes` switches the AOF on as Redis does: the reply comes at once, the dataset is written to a new `appendonly.aof` in the background (writes pause only while it is encoded in memory) and every write follows it, those made meanwhile included; `CONFIG GET` and `INFO` report `yes` from the start. `no` writes out, fsyncs and closes the AOF. Needs `persistence.enabled` |

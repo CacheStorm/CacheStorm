@@ -129,3 +129,54 @@ func TestInfoKeyspaceSubexpiry(t *testing.T) {
 		t.Fatalf("after the field expired: subexpiry=%s", got)
 	}
 }
+
+// With key-memory-histograms on, INFO keysizes also counts each collection
+// type's keys by their memory (Redis 8.12), strings left out; turning it on at
+// runtime counts the keys already there.
+func TestInfoKeysizesMemory(t *testing.T) {
+	s := startReplServerCfg(t, replTestConfig(t, nil))
+	c := dialRepl(t, s)
+	c.str("SET", "s", "hello")
+	c.do("RPUSH", "l", "a", "b", "c")
+	c.do("HSET", "h", "f", "v")
+	c.do("SADD", "st", "1", "2")
+	c.do("ZADD", "z", "1", "a")
+	c.do("XADD", "x", "*", "f", "v")
+	if got := c.str("CONFIG", "SET", "key-memory-histograms", "yes"); got != "OK" {
+		t.Fatalf("CONFIG SET: %s", got)
+	}
+	defer c.str("CONFIG", "SET", "key-memory-histograms", "no")
+	rows := func() map[string]string {
+		out := map[string]string{}
+		for _, line := range strings.Split(str(c.do("INFO", "keysizes")), "\r\n") {
+			if name, v, ok := strings.Cut(line, ":"); ok {
+				out[name] = v
+			}
+		}
+		return out
+	}
+	got := rows()
+	for _, typ := range []string{"lists", "sets", "zsets", "hashes", "streams"} {
+		v, ok := got["db0_distrib_"+typ+"_sizes"]
+		if !ok || !strings.HasSuffix(v, "=1") || strings.Contains(v, ",") {
+			t.Fatalf("db0_distrib_%s_sizes = %q in %v", typ, v, got)
+		}
+	}
+	if len(got) != 11 {
+		t.Fatalf("INFO keysizes rows %v", got)
+	}
+	// The bin follows the key's memory.
+	before := got["db0_distrib_lists_sizes"]
+	c.do("RPUSH", "l", strings.Repeat("x", 100000))
+	if after := rows()["db0_distrib_lists_sizes"]; after == before || !strings.HasPrefix(after, "64K=") {
+		t.Fatalf("lists sizes after a 100000-byte push: %q, before %q", after, before)
+	}
+	c.do("DEL", "l")
+	if _, ok := rows()["db0_distrib_lists_sizes"]; ok {
+		t.Fatal("lists sizes row after the only list was deleted")
+	}
+	c.str("CONFIG", "SET", "key-memory-histograms", "no")
+	if got := rows(); len(got) != 5 {
+		t.Fatalf("rows with key-memory-histograms off: %v", got)
+	}
+}

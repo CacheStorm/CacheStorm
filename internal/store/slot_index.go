@@ -2,6 +2,7 @@ package store
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/cachestorm/cachestorm/internal/hashslot"
 )
@@ -15,6 +16,9 @@ type slotIndex struct {
 type slotKeys struct {
 	mu   sync.Mutex
 	keys map[string]struct{}
+	// mem is the memory of the slot's keys while memory tracking is on
+	// (memtrack.go).
+	mem atomic.Int64
 }
 
 func (x *slotIndex) add(key string) {

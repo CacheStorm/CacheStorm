@@ -63,14 +63,64 @@ func TestClusterSlotStats(t *testing.T) {
 	usage := func(slot int) (cpu, in, out int64) {
 		t.Helper()
 		v := c.do("CLUSTER", "SLOT-STATS", "SLOTSRANGE", strconv.Itoa(slot), strconv.Itoa(slot))
-		if len(v.Array) != 1 || len(v.Array[0].Array) != 2 || len(v.Array[0].Array[1].Array) != 8 {
+		// Redis 8.12's order: key-count, memory-bytes, cpu-usec,
+		// network-bytes-in, network-bytes-out.
+		if len(v.Array) != 1 || len(v.Array[0].Array) != 2 || len(v.Array[0].Array[1].Array) != 10 {
 			t.Fatalf("SLOT-STATS reply %s", str(v))
 		}
 		m := v.Array[0].Array[1].Array
-		return m[3].Int, m[5].Int, m[7].Int
+		if str(m[2]) != "memory-bytes" || str(m[4]) != "cpu-usec" || str(m[6]) != "network-bytes-in" {
+			t.Fatalf("SLOT-STATS fields %s", str(v))
+		}
+		return m[5].Int, m[7].Int, m[9].Int
 	}
 	if cpu, in, out := usage(5); cpu != 0 || in != 0 || out != 0 {
 		t.Fatalf("usage before any command: %d %d %d", cpu, in, out)
+	}
+	// memory-bytes is the memory of the slot's keys, counted when tracking
+	// starts and kept current from then on.
+	memory := func(slot int) int64 {
+		t.Helper()
+		v := c.do("CLUSTER", "SLOT-STATS", "SLOTSRANGE", strconv.Itoa(slot), strconv.Itoa(slot))
+		return v.Array[0].Array[1].Array[3].Int
+	}
+	if m := memory(5); m <= 0 {
+		t.Fatalf("memory-bytes of a slot holding a key: %d", m)
+	}
+	big := keyInSlot(t, "big", 5)
+	memBefore := memory(5)
+	c.str("SET", big, strings.Repeat("x", 4000))
+	if m := memory(5); m < memBefore+4000 {
+		t.Fatalf("memory-bytes after a 4000-byte SET: %d, before %d", m, memBefore)
+	}
+	if got := c.str("CLUSTER", "SLOT-STATS", "ORDERBY", "memory-bytes", "LIMIT", "1"); got[:4] != "[[5 " {
+		t.Fatalf("ORDERBY memory-bytes: %s", got)
+	}
+	c.do("DEL", big)
+	if m := memory(5); m != memBefore {
+		t.Fatalf("memory-bytes after DEL: %d, want %d", m, memBefore)
+	}
+	// Each metric has its own flag.
+	c.str("CONFIG", "SET", "cluster-slot-stats-enabled", "cpu")
+	if got := c.str("CLUSTER", "SLOT-STATS", "SLOTSRANGE", "5", "5"); !strings.HasPrefix(got, "[[5 [key-count 1 cpu-usec ") || strings.Contains(got, "network") {
+		t.Fatalf("SLOT-STATS with cpu only: %s", got)
+	}
+	for _, metric := range []string{"memory-bytes", "network-bytes-in"} {
+		if got := c.str("CLUSTER", "SLOT-STATS", "ORDERBY", metric); got != "ERR:ERR Unrecognized sort metric for ORDERBY." {
+			t.Fatalf("ORDERBY %s with cpu only: %s", metric, got)
+		}
+	}
+	c.str("CONFIG", "SET", "cluster-slot-stats-enabled", "mem net")
+	if got := c.str("CONFIG", "GET", "cluster-slot-stats-enabled"); got != "[cluster-slot-stats-enabled net mem]" {
+		t.Fatalf("CONFIG GET: %s", got)
+	}
+	if got := c.str("CLUSTER", "SLOT-STATS", "SLOTSRANGE", "5", "5"); !strings.HasPrefix(got, "[[5 [key-count 1 memory-bytes ") || strings.Contains(got, "cpu") {
+		t.Fatalf("SLOT-STATS with mem net: %s", got)
+	}
+	c.str("CONFIG", "SET", "cluster-slot-stats-enabled", "yes")
+	c.str("CONFIG", "RESETSTAT")
+	if m := memory(5); m != memBefore {
+		t.Fatalf("memory-bytes after RESETSTAT: %d, want %d", m, memBefore)
 	}
 	c.str("SET", k, "abc")
 	c.str("GET", k)
@@ -164,7 +214,7 @@ func TestClusterSlotStatsReplicationBytes(t *testing.T) {
 	k := keyInSlot(t, "k", 7)
 	master.c.str("SET", k, "v")
 	v := master.c.do("CLUSTER", "SLOT-STATS", "SLOTSRANGE", "7", "7")
-	out := v.Array[0].Array[1].Array[7].Int
+	out := v.Array[0].Array[1].Array[9].Int
 	if want := int64(len("+OK\r\n")) + reqLen("SET", k, "v"); out != want {
 		t.Fatalf("bytes out %d, want %d", out, want)
 	}
