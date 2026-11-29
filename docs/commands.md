@@ -211,6 +211,7 @@ SETBIT key offset value
 GETBIT key offset
 BITCOUNT key [start end [BYTE|BIT]]
 BITPOS key bit [start [end [BYTE|BIT]]]
+BITRANGEINTARRAY key start end [BIT|BYTE] [LIMIT count] [ZEROS]   # Redis 8.12: offsets of the set (ZEROS: clear) bits in the range
 BITOP AND|OR|XOR|NOT|DIFF|DIFF1|ANDOR|ONE destkey key [key ...]
 BITFIELD key [GET type offset] [SET type offset value] [INCRBY type offset increment] [OVERFLOW WRAP|SAT|FAIL]
 BITFIELD_RO key [GET type offset ...]

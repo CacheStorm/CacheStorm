@@ -89,3 +89,26 @@ func TestZMOVE(t *testing.T) {
 	stopReplServer(master)
 	check(dialRepl(t, startReplServerCfg(t, cfg)))
 }
+
+// Redis 8.12's BITRANGEINTARRAY: offsets of the set (or ZEROS: clear) bits
+// in a BITCOUNT-style range; LIMIT in BYTE units finishes the byte. The
+// replies are Redis 8.12.0's.
+func TestBITRANGEINTARRAY(t *testing.T) {
+	c := dialRepl(t, startReplServer(t, nil))
+	expect := func(want string, args ...string) {
+		t.Helper()
+		if got := c.str(args...); got != want {
+			t.Fatalf("%v = %q, want %q", args, got, want)
+		}
+	}
+	expect("OK", "SET", "bk", "\x80\x0f\xff\x01")
+	expect("[0 12 13 14 15 16 17 18 19 20 21 22 23 31]", "BITRANGEINTARRAY", "bk", "0", "-1")
+	expect("[0 12 13 14 15]", "BITRANGEINTARRAY", "bk", "0", "-1", "LIMIT", "2")
+	expect("[0 12]", "BITRANGEINTARRAY", "bk", "0", "-1", "BIT", "LIMIT", "2")
+	expect("[8 9 10 11]", "BITRANGEINTARRAY", "bk", "1", "1", "ZEROS")
+	expect("[31]", "BITRANGEINTARRAY", "bk", "-1", "-1")
+	expect("[5 6 7 8 9]", "BITRANGEINTARRAY", "bk", "5", "9", "BIT", "ZEROS")
+	expect("[]", "BITRANGEINTARRAY", "nokey", "0", "-1")
+	expect("ERR:ERR LIMIT can't be negative", "BITRANGEINTARRAY", "bk", "0", "1", "LIMIT", "-1")
+	expect("ERR:ERR syntax error", "BITRANGEINTARRAY", "bk", "0", "1", "FOO")
+}
