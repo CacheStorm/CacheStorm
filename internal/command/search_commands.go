@@ -270,14 +270,37 @@ func cmdFTMGET(ctx *Context) error {
 	return ctx.WriteArray(out)
 }
 
+// cmdFTLIST is FT._LIST [WITHCLUSTERSTATE]. RediSearch 8.10's
+// WITHCLUSTERSTATE answers each index with its state (always "ok" outside a
+// cluster) and refuses any other argument.
 func cmdFTLIST(ctx *Context) error {
+	if ctx.ArgCount() > 1 {
+		return ctx.WriteError(arityError(ctx.Command))
+	}
 	names := searchIndexesFor(ctx).List()
+	if ctx.ArgCount() == 1 {
+		if !strings.EqualFold(ctx.ArgString(0), "WITHCLUSTERSTATE") {
+			return ctx.WriteError(errFTUnknownArgument)
+		}
+		out := make([]*resp.Value, len(names))
+		for i, n := range names {
+			out[i] = resp.PairsValue([]*resp.Value{
+				resp.SimpleString("index"), resp.BulkString(n),
+				resp.SimpleString("status"), resp.SimpleString("ok"),
+			})
+		}
+		return ctx.WriteArray(out)
+	}
 	out := make([]*resp.Value, len(names))
 	for i, n := range names {
 		out[i] = resp.SimpleString(n)
 	}
 	return ctx.WriteValue(resp.SetValue(out))
 }
+
+// errFTUnknownArgument is RediSearch 8.10's error for an argument a command
+// does not take.
+var errFTUnknownArgument = errors.New("SEARCH_ARG_UNRECOGNIZED Unknown argument")
 
 func cmdFTINFO(ctx *Context) error {
 	if ctx.ArgCount() != 1 {

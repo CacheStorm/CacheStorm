@@ -150,3 +150,23 @@ func TestTSNRANGE(t *testing.T) {
 		}
 	}
 }
+
+// RediSearch 8.10's FT._LIST WITHCLUSTERSTATE: each index with its state
+// ("ok" outside a cluster). Other arguments are refused; Redis 8.2 ignored
+// one and refused two.
+func TestFTLISTWithClusterState(t *testing.T) {
+	c := dialRepl(t, startReplServer(t, nil))
+	expect := func(want string, args ...string) {
+		t.Helper()
+		if got := c.str(args...); got != want {
+			t.Fatalf("%v = %q, want %q", args, got, want)
+		}
+	}
+	expect("OK", "FT.CREATE", "lstate", "PREFIX", "1", "ls:", "SCHEMA", "t", "TEXT")
+	expect("[[index lstate status ok]]", "FT._LIST", "WITHCLUSTERSTATE")
+	expect("[[index lstate status ok]]", "FT._LIST", "withclusterstate")
+	expect("ERR:SEARCH_ARG_UNRECOGNIZED Unknown argument", "FT._LIST", "x")
+	expect("ERR:ERR wrong number of arguments for 'FT._LIST' command", "FT._LIST", "WITHCLUSTERSTATE", "x")
+	c.do("HELLO", "3")
+	expect("[{index:lstate status:ok}]", "FT._LIST", "WITHCLUSTERSTATE")
+}
