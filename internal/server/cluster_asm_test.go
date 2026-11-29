@@ -168,6 +168,18 @@ func TestClusterAtomicSlotMigration(t *testing.T) {
 	if p, err := strconv.Atoi(ms["write_pause_ms"]); err != nil || p < 0 || p > 10000 {
 		t.Fatalf("write_pause_ms: %v", ms)
 	}
+	// Redis 8.12's progress: both sides finished both phases, and agree on
+	// the snapshot's keys.
+	for _, st := range []map[string]string{st, ms} {
+		if total, err := strconv.Atoi(st["snapshot_total_keys"]); err != nil || total < len(keys) || st["phase"] != "incremental" ||
+			st["snapshot_progress_perc"] != "100" || st["incremental_progress_perc"] != "100" ||
+			st["snapshot_processed_keys"] != st["snapshot_total_keys"] || st["incremental_lag_bytes"] != "0" {
+			t.Fatalf("progress of the %s side: %v", st["operation"], st)
+		}
+	}
+	if st["snapshot_total_keys"] != ms["snapshot_total_keys"] {
+		t.Fatalf("snapshot keys: import %s, migrate %s", st["snapshot_total_keys"], ms["snapshot_total_keys"])
+	}
 
 	// Every node sends the slots to the destination.
 	for _, n := range append(sc.masters, sc.replicas...) {
@@ -316,6 +328,20 @@ func TestClusterMigrationCancel(t *testing.T) {
 	st := migrationStatus(dst, id)
 	if st["state"] != "canceled" || st["last_error"] != "Cancelled due to user request (state: handshake-reply, rdb_channel_state: none)" || st["end_time"] == "-1" {
 		t.Fatalf("cancelled task: %v", st)
+	}
+	// The fields are Redis 8.12.0's, in its order; nothing was copied.
+	var fields []string
+	pairs := dst.c.do("CLUSTER", "MIGRATION", "STATUS", "ID", id).Array[0].Array
+	for i := 0; i < len(pairs); i += 2 {
+		fields = append(fields, str(pairs[i]))
+	}
+	if got := strings.Join(fields, " "); got != "id slots source dest operation state last_error retries create_time start_time end_time write_pause_ms "+
+		"phase snapshot_progress_perc incremental_progress_perc snapshot_total_keys snapshot_processed_keys incremental_lag_bytes" {
+		t.Fatalf("STATUS fields: %s", got)
+	}
+	if st["phase"] != "snapshot" || st["snapshot_progress_perc"] != "0" || st["incremental_progress_perc"] != "0" ||
+		st["snapshot_total_keys"] != "0" || st["snapshot_processed_keys"] != "0" || st["incremental_lag_bytes"] != "0" {
+		t.Fatalf("progress of the cancelled task: %v", st)
 	}
 	if got := src.c.str("CLIENT", "UNPAUSE"); got != "OK" {
 		t.Fatalf("CLIENT UNPAUSE: %s", got)

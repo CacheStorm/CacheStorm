@@ -17,6 +17,12 @@ import (
 type SlotMigrationStatus struct {
 	ID, Slots, Source, Dest, Operation, State, LastError  string
 	Retries, CreateTime, StartTime, EndTime, WritePauseMs int64
+	// Redis 8.12's progress: the phase (snapshot or incremental), the
+	// percentages done of each, the snapshot's keys and the bytes of
+	// writes not yet applied.
+	Phase                              string
+	SnapshotPerc, IncrementalPerc      float64
+	TotalKeys, ProcessedKeys, LagBytes int64
 }
 
 // SlotMigrationController runs Redis 8.4's atomic slot migration; the
@@ -224,6 +230,12 @@ func clusterMigration(ctx *Context, args [][]byte) error {
 				resp.BulkString("start_time"), resp.IntegerValue(t.StartTime),
 				resp.BulkString("end_time"), resp.IntegerValue(t.EndTime),
 				resp.BulkString("write_pause_ms"), resp.IntegerValue(t.WritePauseMs),
+				resp.BulkString("phase"), resp.BulkString(t.Phase),
+				resp.BulkString("snapshot_progress_perc"), resp.DoubleValue(formatReplyDouble(t.SnapshotPerc)),
+				resp.BulkString("incremental_progress_perc"), resp.DoubleValue(formatReplyDouble(t.IncrementalPerc)),
+				resp.BulkString("snapshot_total_keys"), resp.IntegerValue(t.TotalKeys),
+				resp.BulkString("snapshot_processed_keys"), resp.IntegerValue(t.ProcessedKeys),
+				resp.BulkString("incremental_lag_bytes"), resp.IntegerValue(t.LagBytes),
 			})
 		}
 		return ctx.WriteArray(out)

@@ -108,6 +108,14 @@ type asmTask struct {
 	crossSlot    bool
 	rdbConn      net.Conn
 	streamDone   bool
+
+	// Redis 8.12's progress figures. incremental is set once the snapshot
+	// is through (or the handoff begins); totalKeys is the snapshot's keys
+	// (the source counts them, the destination learns them from SYNCSLOTS
+	// CONF SNAPSHOT-INFO) and migratedKeys how many the source has sent, or
+	// the destination had when its attempt failed.
+	incremental             bool
+	totalKeys, migratedKeys int64
 }
 
 type asmQueued struct {
@@ -374,14 +382,53 @@ func (m *asmManager) CancelNode(id, reason string) {
 	}
 }
 
+// statusOf is replyTaskStatus; the caller holds m.mu.
 func (m *asmManager) statusOf(t *asmTask) command.SlotMigrationStatus {
 	pause := int64(0)
 	if t.op == asmMigrate && t.state == asmCompleted {
 		pause = t.end - t.paused
 	}
-	return command.SlotMigrationStatus{ID: t.id, Slots: command.SlotRangesString(t.ranges), Source: t.source, Dest: t.dest,
+	st := command.SlotMigrationStatus{ID: t.id, Slots: command.SlotRangesString(t.ranges), Source: t.source, Dest: t.dest,
 		Operation: t.op, State: t.state, LastError: t.lastErr, Retries: t.retries,
-		CreateTime: t.create, StartTime: t.start, EndTime: t.end, WritePauseMs: pause}
+		CreateTime: t.create, StartTime: t.start, EndTime: t.end, WritePauseMs: pause,
+		Phase: "snapshot", TotalKeys: t.totalKeys}
+	migrated := t.migratedKeys
+	// The importing slots start empty, so their keys are the progress.
+	if t.op == asmImport && t.state == asmAccumulateBuf {
+		migrated = m.keysInRanges(t.ranges)
+	}
+	if t.incremental {
+		st.Phase, st.SnapshotPerc, st.ProcessedKeys = "incremental", 100, t.totalKeys
+		progress := 0.0
+		if t.sourceOffset != 0 {
+			progress = float64(t.destOffset) / float64(t.sourceOffset) * 100
+		}
+		st.IncrementalPerc = min(progress, 99.99)
+		if t.state == asmCompleted {
+			st.IncrementalPerc = 100
+		}
+	} else {
+		st.ProcessedKeys = migrated
+		if t.totalKeys != 0 {
+			st.SnapshotPerc = float64(migrated) / float64(t.totalKeys) * 100
+		}
+	}
+	if t.state != asmCompleted && t.sourceOffset > t.destOffset {
+		st.LagBytes = t.sourceOffset - t.destOffset
+	}
+	return st
+}
+
+// keysInRanges counts the keys of the slots, as getKeyCountInSlotRangeArray.
+func (m *asmManager) keysInRanges(ranges []cluster.SlotRange) int64 {
+	db := m.s.dbs.DB(0)
+	var n int64
+	for _, r := range ranges {
+		for slot := r.Start; slot <= r.End; slot++ {
+			n += int64(db.CountKeysInSlot(slot))
+		}
+	}
+	return n
 }
 
 // Status is CLUSTER MIGRATION STATUS.
@@ -432,11 +479,16 @@ func (m *asmManager) resetLocked(t *asmTask) {
 	t.stream, t.streamDone, t.crossSlot = nil, false, false
 	t.rdbConn = nil
 	t.paused, t.destSnapshotTime, t.destAccumApplied = 0, 0, 0
+	t.incremental, t.totalKeys, t.migratedKeys = false, 0, 0
 }
 
 // failLocked is asmTaskSetFailed. It reports whether writes paused for the
 // task's handoff must resume.
 func (m *asmManager) failLocked(t *asmTask, reason string) bool {
+	// Keep an import's progress before its keys are trimmed.
+	if t.op == asmImport && t.state == asmAccumulateBuf {
+		t.migratedKeys = m.keysInRanges(t.ranges)
+	}
 	t.lastErr = fmt.Sprintf("%s (state: %s, rdb_channel_state: %s)", reason, t.state, t.rdbState)
 	logger.Warn().Str("task", t.id).Str("operation", t.op).Str("slots", command.SlotRangesString(t.ranges)).Str("error", t.lastErr).Msg("ASM: task failed")
 	if t.state == asmFailed {
@@ -798,7 +850,17 @@ func (m *asmManager) runImport(t *asmTask, gen int) {
 		if isSyncSlots(name, args, "SNAPSHOT-EOF") {
 			break
 		}
-		if isSyncSlots(name, args, "CONF") || strings.EqualFold(name, "SELECT") {
+		if isSyncSlots(name, args, "CONF") {
+			if total, ok := snapshotInfo(args[2:]); ok {
+				m.mu.Lock()
+				if t.gen == gen {
+					t.totalKeys = total
+				}
+				m.mu.Unlock()
+			}
+			continue
+		}
+		if strings.EqualFold(name, "SELECT") {
 			continue
 		}
 		if !m.apply(t, gen, name, args) {
@@ -809,6 +871,11 @@ func (m *asmManager) runImport(t *asmTask, gen int) {
 	if !m.setState(t, gen, asmCompleted, true) || !m.setState(t, gen, asmReadyToStream, false) {
 		return
 	}
+	m.mu.Lock()
+	if t.gen == gen {
+		t.incremental = true
+	}
+	m.mu.Unlock()
 	logger.Info().Str("task", t.id).Msg("ASM: slots snapshot applied, streaming the accumulated buffer")
 	m.setState(t, gen, asmStreamingBuf, false)
 
@@ -880,6 +947,10 @@ func (m *asmManager) readMain(t *asmTask, gen int, c *asmClient) {
 		if t.gen != gen {
 			m.mu.Unlock()
 			return
+		}
+		if err == nil && !q.eof {
+			// The bytes received, against which the applied ones are progress.
+			t.sourceOffset += q.size
 		}
 		t.queue = append(t.queue, q)
 		m.signalQueue(t)
@@ -1011,6 +1082,10 @@ func (m *asmManager) confCommand(ctx *command.Context, args [][]byte) error {
 			if !valid {
 				return ctx.WriteError(fmt.Errorf("ERR Invalid slot info: %s", value))
 			}
+		case "snapshot-info":
+			if _, ok := snapshotInfo([][]byte{args[j], args[j+1]}); !ok {
+				return ctx.WriteError(fmt.Errorf("ERR Invalid snapshot info: %s", value))
+			}
 		case "asm-task":
 			if !m.cluster().IsReplica() {
 				return ctx.WriteError(errors.New("ERR CLUSTER SYNCSLOTS CONF ASM-TASK only allowed on replica"))
@@ -1026,6 +1101,24 @@ func (m *asmManager) confCommand(ctx *command.Context, args [][]byte) error {
 		}
 	}
 	return ctx.WriteOK()
+}
+
+// snapshotInfo reads SYNCSLOTS CONF's SNAPSHOT-INFO key_count[:...] from
+// option/value pairs; fields after the count are for later versions.
+func snapshotInfo(pairs [][]byte) (int64, bool) {
+	for j := 0; j+1 < len(pairs); j += 2 {
+		if !strings.EqualFold(string(pairs[j]), "snapshot-info") {
+			continue
+		}
+		// string2ll: digits only, no leading zero.
+		count, _, _ := strings.Cut(string(pairs[j+1]), ":")
+		if count == "" || count[0] < '0' || count[0] > '9' || (len(count) > 1 && count[0] == '0') {
+			return 0, false
+		}
+		n, err := strconv.ParseInt(count, 10, 64)
+		return n, err == nil
+	}
+	return 0, false
 }
 
 func (m *asmManager) syncCommand(ctx *command.Context, id string, rangeArgs [][]byte) error {
@@ -1155,7 +1248,9 @@ func (m *asmManager) sendSnapshot(t *asmTask, gen int, conn net.Conn) {
 	}
 	ranges, restoreTags := t.ranges, t.restoreTags
 	m.mu.Unlock()
-	snapshot := m.slotSnapshot(ranges, restoreTags)
+	// Counted as the snapshot is taken, as Redis counts just before fork.
+	total := m.keysInRanges(ranges)
+	snapshot, marks := m.slotSnapshot(ranges, restoreTags)
 	m.mu.Lock()
 	if t.gen != gen {
 		m.mu.Unlock()
@@ -1164,14 +1259,34 @@ func (m *asmManager) sendSnapshot(t *asmTask, gen int, conn net.Conn) {
 	}
 	t.state, t.rdbState, t.destState = asmSendBulkAndStream, asmRDBTransfer, asmAccumulateBuf
 	t.destSnapshotTime = nowMilli()
+	t.totalKeys = total
 	m.recording.Store(true)
 	s.repl.SetTap(m.tap)
 	m.mu.Unlock()
 	s.UnlockWrites()
 	logger.Info().Str("task", t.id).Int("bytes", len(snapshot)).Msg("ASM: sending the slots snapshot")
 
+	// The key count goes first, as Redis 8.12 sends it, then the snapshot
+	// in pieces, so that STATUS shows the keys sent so far.
+	head := append([]byte("+SLOTSSNAPSHOT\r\n"), asmCommand("CLUSTER", "SYNCSLOTS", "CONF", "SNAPSHOT-INFO", strconv.FormatInt(total, 10))...)
 	_ = conn.SetWriteDeadline(time.Now().Add(m.replTimeout()))
-	_, err := conn.Write(append([]byte("+SLOTSSNAPSHOT\r\n"), snapshot...))
+	_, err := conn.Write(head)
+	sent := 0
+	for i := 0; err == nil && i < len(marks); i++ {
+		mk := marks[i]
+		if i+1 < len(marks) && mk.end-sent < asmSnapshotPiece {
+			continue
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(m.replTimeout()))
+		if _, err = conn.Write(snapshot[sent:mk.end]); err == nil {
+			sent = mk.end
+			m.mu.Lock()
+			if t.gen == gen {
+				t.migratedKeys = mk.keys
+			}
+			m.mu.Unlock()
+		}
+	}
 	if err == nil {
 		_, err = conn.Write(asmCommand("CLUSTER", "SYNCSLOTS", "SNAPSHOT-EOF"))
 	}
@@ -1190,20 +1305,34 @@ func (m *asmManager) sendSnapshot(t *asmTask, gen int, conn net.Conn) {
 	_ = conn.Close()
 	if t.state == asmSendBulkAndStream {
 		t.state, t.rdbState = asmSendStream, asmCompleted
+		t.incremental = true
 		t.lastAck = nowMilli()
 	}
 }
 
+// asmSnapshotPiece is about how much of the snapshot goes out between
+// updates of the keys sent.
+const asmSnapshotPiece = 64 << 10
+
+// snapshotMark is where a slot's keys end in the snapshot, and how many keys
+// the snapshot holds up to there.
+type snapshotMark struct {
+	end  int
+	keys int64
+}
+
 // slotSnapshot is slotSnapshotSaveRio: the function libraries, then every
 // key of the slots as a RESTORE with its absolute expiry.
-func (m *asmManager) slotSnapshot(ranges []cluster.SlotRange, withTags bool) []byte {
+func (m *asmManager) slotSnapshot(ranges []cluster.SlotRange, withTags bool) ([]byte, []snapshotMark) {
 	var out []byte
+	var marks []snapshotMark
+	var keysSent int64
 	if reg := m.s.router.FunctionRegistry(); reg != nil {
 		out = asmAppendCommand(out, []byte("FUNCTION"), [][]byte{[]byte("RESTORE"), reg.DumpPayload(), []byte("REPLACE")})
 	}
 	db := m.s.dbs.DB(0)
 	if db.KeyCount() == 0 {
-		return out
+		return out, []snapshotMark{{end: len(out)}}
 	}
 	out = asmAppendCommand(out, []byte("SELECT"), [][]byte{[]byte("0")})
 	now := nowMilli()
@@ -1250,9 +1379,11 @@ func (m *asmManager) slotSnapshot(ranges []cluster.SlotRange, withTags bool) []b
 			info := fmt.Sprintf("%d:%d:%d", slot, count, expires)
 			out = asmAppendCommand(out, []byte("CLUSTER"), [][]byte{[]byte("SYNCSLOTS"), []byte("CONF"), []byte("SLOT-INFO"), []byte(info)})
 			out = append(out, body...)
+			keysSent += int64(count)
+			marks = append(marks, snapshotMark{end: len(out), keys: keysSent})
 		}
 	}
-	return out
+	return out, append(marks, snapshotMark{end: len(out), keys: keysSent})
 }
 
 // tap is asmFeedMigrationClient: the writes to the migrating slots go to
@@ -1387,6 +1518,7 @@ func (h *asmMainHandler) Command(cmd string, args [][]byte) {
 	if prep {
 		logger.Info().Str("task", t.id).Int64("lag", t.sourceOffset-t.destOffset).Msg("ASM: pausing writes for slot handoff")
 		t.state = asmHandoffPrep
+		t.incremental = true
 		m.paused = true
 	}
 	m.mu.Unlock()
