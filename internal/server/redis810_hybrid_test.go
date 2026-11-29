@@ -1,0 +1,445 @@
+package server
+
+import (
+	"encoding/binary"
+	"math"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/cachestorm/cachestorm/internal/resp"
+)
+
+// typedReply renders a reply with its RESP types, execution_time masked:
+// FT.HYBRID's is wall time.
+func typedReply(v *resp.Value) string {
+	switch v.Type {
+	case resp.TypeSimpleString:
+		return "+" + v.Str
+	case resp.TypeError:
+		return "-" + v.Err
+	case resp.TypeInteger:
+		return ":" + strconv.FormatInt(v.Int, 10)
+	case resp.TypeBulkString:
+		if v.IsNull {
+			return "$-1"
+		}
+		return "$" + string(v.Bulk)
+	case resp.TypeDouble:
+		return "," + v.Str
+	case resp.TypeNull:
+		return "_"
+	case resp.TypeMap:
+		parts := make([]string, 0, len(v.Array)/2)
+		for i := 0; i+1 < len(v.Array); i += 2 {
+			k := typedReply(v.Array[i])
+			if k == "+execution_time" {
+				parts = append(parts, k+":<t>")
+				continue
+			}
+			parts = append(parts, k+":"+typedReply(v.Array[i+1]))
+		}
+		return "{" + strings.Join(parts, " ") + "}"
+	case resp.TypeArray:
+		parts := make([]string, len(v.Array))
+		for i, e := range v.Array {
+			if i > 0 && typedReply(v.Array[i-1]) == "+execution_time" {
+				parts[i] = "<t>"
+				continue
+			}
+			parts[i] = typedReply(e)
+		}
+		return "[" + strings.Join(parts, " ") + "]"
+	}
+	return "?"
+}
+
+func hybridVec(x, y float32) string {
+	b := make([]byte, 8)
+	binary.LittleEndian.PutUint32(b, math.Float32bits(x))
+	binary.LittleEndian.PutUint32(b[4:], math.Float32bits(y))
+	return string(b)
+}
+
+// TestFTHYBRID checks RediSearch 8.10's FT.HYBRID: the fused results of a
+// text and a vector subquery (RRF and LINEAR), the vector clause's KNN,
+// RANGE and FILTER, the steps after it, EXPLAINSCORE, and the errors, in
+// RESP2 and RESP3. The replies are Redis 8.10.3's.
+func TestFTHYBRID(t *testing.T) {
+	s := startReplServer(t, nil)
+	for _, proto := range []int{2, 3} {
+		c := dialRepl(t, s)
+		if proto == 3 {
+			c.do("HELLO", "3")
+		}
+		c.do("FT.DROPINDEX", "hyb_t")
+		c.do("FT.CREATE", "hyb_t", "PREFIX", "1", "hyb_t:", "SKIPINITIALSCAN", "SCHEMA", "t", "TEXT", "n", "NUMERIC", "SORTABLE",
+			"g", "TAG", "v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2")
+		docs := [][]string{
+			{"t", "red apple", "n", "1", "g", "a", "v", hybridVec(0, 0)},
+			{"t", "green apple", "n", "2", "g", "b", "v", hybridVec(1, 0)},
+			{"t", "red car", "n", "3", "g", "a", "v", hybridVec(0, 1)},
+			{"t", "blue sky", "n", "4", "g", "c", "v", hybridVec(5, 5)},
+			{"t", "apple pie", "n", "5", "g", "b", "v", hybridVec(.5, .5)},
+			{"t", "green car", "n", "0", "g", "c", "v", hybridVec(1, 0)},
+		}
+		for i, d := range docs {
+			c.do(append([]string{"HSET", "hyb_t:" + strconv.Itoa(i+1)}, d...)...)
+		}
+		for _, tc := range hybridCases {
+			if tc.proto != proto {
+				continue
+			}
+			if got := typedReply(c.do(tc.args...)); got != tc.want {
+				t.Errorf("RESP%d %q\n got %q\nwant %q", proto, tc.args, got, tc.want)
+			}
+		}
+	}
+}
+
+// TestFTHYBRIDCursors checks WITHCURSOR: a cursor on each subquery's
+// rows, which FT.CURSOR READ sends as FT.AGGREGATE rows. The replies are
+// Redis 8.10.3's.
+func TestFTHYBRIDCursors(t *testing.T) {
+	c := dialRepl(t, startReplServer(t, nil))
+	c.do("FT.CREATE", "hyb_t", "PREFIX", "1", "hyb_t:", "SCHEMA", "t", "TEXT", "v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2")
+	c.do("HSET", "hyb_t:1", "t", "red apple", "v", hybridVec(0, 0))
+	c.do("HSET", "hyb_t:2", "t", "green apple", "v", hybridVec(1, 0))
+	c.do("HSET", "hyb_t:3", "t", "apple pie", "v", hybridVec(.5, .5))
+	r := c.do("FT.HYBRID", "hyb_t", "SEARCH", "apple", "YIELD_SCORE_AS", "ts", "VSIM", "@v", "$q", "KNN", "2", "K", "2", "WITHCURSOR", "COUNT", "2", "PARAMS", "2", "q", hybridVec(0, 0))
+	if len(r.Array) != 6 || typedReply(r.Array[0]) != "+SEARCH" || typedReply(r.Array[2]) != "+VSIM" || typedReply(r.Array[4]) != "+warnings" {
+		t.Fatalf("WITHCURSOR = %s", typedReply(r))
+	}
+	read := func(id int64) string {
+		v := c.do("FT.CURSOR", "READ", "hyb_t", strconv.FormatInt(id, 10))
+		if len(v.Array) == 2 && v.Array[1].Int != 0 {
+			v.Array[1] = resp.IntegerValue(-1)
+		}
+		return typedReply(v)
+	}
+	want := []string{
+		"[[:3 [$ts $0.267062785249 $__key $hyb_t:1] [$ts $0.267062785249 $__key $hyb_t:2]] :-1]",
+		"[[:0 [$ts $0.267062785249 $__key $hyb_t:3]] :0]",
+		"[[:2 [$__key $hyb_t:1] [$__key $hyb_t:3]] :-1]",
+		"[[:0] :0]",
+	}
+	got := []string{read(r.Array[1].Int), read(r.Array[1].Int), read(r.Array[3].Int), read(r.Array[3].Int)}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("read %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+var hybridCases = []struct {
+	proto int
+	args  []string
+	want  string
+}{
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[$__key $hyb_t:1 $__score $0.0327868852459] [$__key $hyb_t:2 $__score $0.0320020481311] [$__key $hyb_t:5 $__score $0.0320020481311] [$__key $hyb_t:3 $__score $0.015625] [$__key $hyb_t:6 $__score $0.0153846153846] [$__key $hyb_t:4 $__score $0.0151515151515]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "2", "SEARCH", "apple", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[$__key $hyb_t:1 $__score $0.0327868852459] [$__key $hyb_t:2 $__score $0.0320020481311] [$__key $hyb_t:5 $__score $0.0320020481311] [$__key $hyb_t:3 $__score $0.015625] [$__key $hyb_t:6 $__score $0.0153846153846] [$__key $hyb_t:4 $__score $0.0151515151515]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "2", "K", "3", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :3 +results [[$__key $hyb_t:1 $__score $0.0327868852459] [$__key $hyb_t:2 $__score $0.0320020481311] [$__key $hyb_t:5 $__score $0.0320020481311]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "RANGE", "2", "RADIUS", "1.5", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :5 +results [[$__key $hyb_t:1 $__score $0.0327868852459] [$__key $hyb_t:2 $__score $0.0320020481311] [$__key $hyb_t:5 $__score $0.0320020481311] [$__key $hyb_t:3 $__score $0.015625] [$__key $hyb_t:6 $__score $0.0153846153846]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "RANGE", "2", "RADIUS", "1.5", "FILTER", "@n:[2 5]", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :4 +results [[$__key $hyb_t:2 $__score $0.032522474881] [$__key $hyb_t:5 $__score $0.031746031746] [$__key $hyb_t:1 $__score $0.016393442623] [$__key $hyb_t:3 $__score $0.0161290322581]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "3", "@n:[1 3]", "POLICY", "ADHOC", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :4 +results [[$__key $hyb_t:1 $__score $0.0327868852459] [$__key $hyb_t:2 $__score $0.0320020481311] [$__key $hyb_t:3 $__score $0.0161290322581] [$__key $hyb_t:5 $__score $0.015873015873]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "-@t:red", "YIELD_SCORE_AS", "d", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :5 +results [[$__key $hyb_t:5 $__score $0.032266458496 $d $0.666666666667] [$__key $hyb_t:2 $__score $0.0320020481311 $d $0.5] [$__key $hyb_t:1 $__score $0.016393442623] [$__key $hyb_t:6 $__score $0.0161290322581 $d $0.5] [$__key $hyb_t:4 $__score $0.015625 $d $0.0196078431373]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "YIELD_SCORE_AS", "ts", "VSIM", "@v", "$q", "YIELD_SCORE_AS", "vs", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[$ts $1.38629436112 $__key $hyb_t:1 $__score $0.0327868852459 $vs $1] [$ts $1.38629436112 $__key $hyb_t:2 $__score $0.0320020481311 $vs $0.5] [$ts $1.38629436112 $__key $hyb_t:5 $__score $0.0320020481311 $vs $0.666666666667] [$__key $hyb_t:3 $__score $0.015625 $vs $0.5] [$__key $hyb_t:6 $__score $0.0153846153846 $vs $0.5] [$__key $hyb_t:4 $__score $0.0151515151515 $vs $0.0196078431373]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "SCORER", "TFIDF", "YIELD_SCORE_AS", "s", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[$s $2 $__key $hyb_t:1 $__score $0.0327868852459] [$s $2 $__key $hyb_t:2 $__score $0.0320020481311] [$s $2 $__key $hyb_t:5 $__score $0.0320020481311] [$__key $hyb_t:3 $__score $0.015625] [$__key $hyb_t:6 $__score $0.0153846153846] [$__key $hyb_t:4 $__score $0.0151515151515]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "@g:{a}", "YIELD_SCORE_AS", "s", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[$s $0 $__key $hyb_t:1 $__score $0.0327868852459] [$s $0 $__key $hyb_t:3 $__score $0.0317540322581] [$__key $hyb_t:5 $__score $0.0161290322581] [$__key $hyb_t:2 $__score $0.015873015873] [$__key $hyb_t:6 $__score $0.0153846153846] [$__key $hyb_t:4 $__score $0.0151515151515]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "RRF", "4", "CONSTANT", "1", "WINDOW", "3", "YIELD_SCORE_AS", "rrf", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :3 +results [[$__key $hyb_t:1 $rrf $1] [$__key $hyb_t:2 $rrf $0.583333333333] [$__key $hyb_t:5 $rrf $0.583333333333]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "LINEAR", "4", "ALPHA", "0.5", "BETA", "0.5", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[$__key $hyb_t:1 $__score $1.19314718056] [$__key $hyb_t:5 $__score $1.02648051389] [$__key $hyb_t:2 $__score $0.94314718056] [$__key $hyb_t:3 $__score $0.25] [$__key $hyb_t:6 $__score $0.25] [$__key $hyb_t:4 $__score $0.00980392156863]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "LINEAR", "0", "YIELD_SCORE_AS", "lin", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[$__key $hyb_t:1 $lin $1.11588830834] [$__key $hyb_t:5 $lin $0.882554975003] [$__key $hyb_t:2 $lin $0.765888308336] [$__key $hyb_t:3 $lin $0.35] [$__key $hyb_t:6 $lin $0.35] [$__key $hyb_t:4 $lin $0.0137254901961]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "NOSORT", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[$__key $hyb_t:3 $__score $0.015625] [$__key $hyb_t:4 $__score $0.0151515151515] [$__key $hyb_t:6 $__score $0.0153846153846] [$__key $hyb_t:5 $__score $0.0320020481311] [$__key $hyb_t:1 $__score $0.0327868852459] [$__key $hyb_t:2 $__score $0.0320020481311]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LIMIT", "1", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[$__key $hyb_t:2 $__score $0.0320020481311] [$__key $hyb_t:5 $__score $0.0320020481311]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LIMIT", "0", "0", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LOAD", "3", "@t", "AS", "title", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[$title $red apple] [$title $green apple] [$title $apple pie] [$title $red car] [$title $green car] [$title $blue sky]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LOAD", "*", "LIMIT", "0", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[$t $red apple $n $1 $g $a $v $\x00\x00\x00\x00\x00\x00\x00\x00] [$t $green apple $n $2 $g $b $v $\x00\x00\x80?\x00\x00\x00\x00]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "SORTBY", "2", "@n", "DESC", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[$__key $hyb_t:6 $__score $0.0153846153846] [$__key $hyb_t:5 $__score $0.0320020481311] [$__key $hyb_t:4 $__score $0.0151515151515] [$__key $hyb_t:3 $__score $0.015625] [$__key $hyb_t:2 $__score $0.0320020481311] [$__key $hyb_t:1 $__score $0.0327868852459]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "SORTBY", "2", "@t", "ASC", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[$__key $hyb_t:5 $__score $0.0320020481311 $t $apple pie] [$__key $hyb_t:4 $__score $0.0151515151515 $t $blue sky] [$__key $hyb_t:2 $__score $0.0320020481311 $t $green apple] [$__key $hyb_t:6 $__score $0.0153846153846 $t $green car] [$__key $hyb_t:1 $__score $0.0327868852459 $t $red apple] [$__key $hyb_t:3 $__score $0.015625 $t $red car]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "APPLY", "@__score*100", "AS", "x", "FILTER", "@x>2", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :3 +results [[$__key $hyb_t:1 $__score $0.0327868852459 $x $3.27868852459] [$__key $hyb_t:2 $__score $0.0320020481311 $x $3.20020481311] [$__key $hyb_t:5 $__score $0.0320020481311 $x $3.20020481311]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "APPLY", "upper(@__key)", "AS", "__key", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[$__key $HYB_T:1 $__score $0.0327868852459] [$__key $HYB_T:2 $__score $0.0320020481311] [$__key $HYB_T:5 $__score $0.0320020481311] [$__key $HYB_T:3 $__score $0.015625] [$__key $HYB_T:6 $__score $0.0153846153846] [$__key $HYB_T:4 $__score $0.0151515151515]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "APPLY", "@n*2", "AS", "x", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [] +warnings [+SEARCH_VALUE_NOT_FOUND Could not find the value for a parameter name, consider using EXISTS if applicable for n (POST PROCESSING)] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "APPLY", "@__key+1", "AS", "x", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_EXPR Syntax error at offset 6 near '+1'"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "GROUPBY", "1", "@g", "REDUCE", "COUNT", "0", "AS", "c", "SORTBY", "2", "@g", "ASC", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :3 +results [[$g $a $c $2] [$g $b $c $2] [$g $c $c $2]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LOAD", "1", "@n", "FORMAT", "EXPAND", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[$n :1] [$n :2] [$n :5] [$n :3] [$n :0] [$n :4]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "zzz", "VSIM", "@v", "$q", "KNN", "2", "K", "2", "EXPLAINSCORE", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :2 +results [[+score [$0.01639344262295082 [+final score: 0 [text: no match] + 1 / (constant 60.00 + rank 1) = 0.016393442622950821 [[+Hybrid score (RRF: window=20, constant=60.00) [+text rank = <no match> [+vector branch (KNN) [+vector rank = 1]]]]]]] $__key $hyb_t:1 $__score $0.016393442623] [+score [$0.016129032258064516 [+final score: 0 [text: no match] + 1 / (constant 60.00 + rank 2) = 0.016129032258064516 [[+Hybrid score (RRF: window=20, constant=60.00) [+text rank = <no match> [+vector branch (KNN) [+vector rank = 2]]]]]]] $__key $hyb_t:5 $__score $0.0161290322581]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "zzz", "VSIM", "@v", "$q", "COMBINE", "LINEAR", "0", "EXPLAINSCORE", "LIMIT", "0", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"[+total_results :6 +results [[+score [$0.7 [+final score: 0 [text: no match] + 0.7000 * 1.0000 = 0.69999999999999996 [[+Hybrid score (LINEAR: alpha=0.3000, beta=0.7000, window=20) [+text contribution = <no match> [+vector branch (KNN) [+vector contribution = 0.7000 * 1.0000 = 0.7000 +normalized vector score = 1.0000]]]]]]] $__key $hyb_t:1 $__score $0.7] [+score [$0.4666666666666666 [+final score: 0 [text: no match] + 0.7000 * 0.6667 = 0.46666666666666662 [[+Hybrid score (LINEAR: alpha=0.3000, beta=0.7000, window=20) [+text contribution = <no match> [+vector branch (KNN) [+vector contribution = 0.7000 * 0.6667 = 0.4667 +normalized vector score = 0.6667]]]]]]] $__key $hyb_t:5 $__score $0.466666666667]] +warnings [] +execution_time <t>]"},
+	{2, []string{"FT.HYBRID", "hyb_nosuch", "SEARCH", "a", "VSIM", "@v", "$q"},
+		"-SEARCH_INDEX_NOT_FOUND Index not found: hyb_nosuch"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v"},
+		"-ERR wrong number of arguments for 'FT.HYBRID' command"},
+	{2, []string{"FT.HYBRID", "hyb_t", "3", "SEARCH", "apple", "VSIM", "@v", "$q"},
+		"-SEARCH_PARSE_ARGS FT.HYBRID currently supports only two subqueries"},
+	{2, []string{"FT.HYBRID", "hyb_t", "x", "SEARCH", "apple", "VSIM", "@v", "$q"},
+		"-SEARCH_SYNTAX Invalid subqueries count: expected an unsigned integer"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "FOO", "VSIM", "@v", "$q"},
+		"-SEARCH_ARG_UNRECOGNIZED Unknown argument `FOO` in SEARCH"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "DIALECT", "2", "VSIM", "@v", "$q"},
+		"-SEARCH_PARSE_ARGS DIALECT is not supported in FT.HYBRID or any of its subqueries. Please check the documentation on search-default-dialect configuration."},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_SYNTAX Missing @ prefix for vector field name"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_SYNTAX Invalid vector argument, expected a parameter name starting with $"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q"},
+		"-SEARCH_PARAM_NOT_FOUND Parameter not found `q`"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@t", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_SYNTAX Expected a VECTOR field `t`"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@nosuch", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_SYNTAX Unknown field `nosuch`"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "PARAMS", "2", "q", "abc"},
+		"-SEARCH_QUERY_BAD Error parsing vector similarity query: query vector blob size (3) does not match index's expected size (8)."},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "3", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_SYNTAX Invalid argument count: 3 (must be a positive even number for key/value pairs)"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "2", "EF_RUNTIME", "5", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS Missing required argument K"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "4", "K", "2", "EF_RUNTIME", "5", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_OPTION_INVALID Invalid option (Error parsing vector similarity parameters)"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "4", "K", "2", "K", "3", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARAM_DUP Duplicate K argument"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "4", "K", "2", "SHARD_K_RATIO", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_QUERY_BAD Invalid shard k ratio value: Shard k ratio must be greater than 0 and at most 1 (got 2)"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "RANGE", "2", "EPSILON", "1", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS Missing required argument RADIUS"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "RANGE", "2", "RADIUS", "1", "FILTER", "3", "*", "POLICY", "ADHOC", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_HYBRID_ATTR_NON_HYBRID hybrid query attributes were sent for a non-hybrid query (Error parsing vector similarity parameters)"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "3", "*", "POLICY", "NOPE", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS POLICY: Invalid value for argument"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "5", "*", "POLICY", "ADHOC", "BATCH_SIZE", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_ADHOC_BATCH_SIZE_IRRELEVANT 'batch size' is irrelevant for the selected policy (Error parsing vector similarity parameters)"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "@t:red=>{$weight:2}", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_WEIGHT_NOT_ALLOWED Weight attributes are not allowed in FT.HYBRID VSIM FILTER"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "YIELD_SCORE_AS", "t", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_INDEX_EXISTS Property `t` already exists in schema"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "*=>[KNN 2 @v $q]", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_VECTOR_NOT_ALLOWED Vector expressions are not allowed in FT.HYBRID SEARCH"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "@t:(", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_SYNTAX Syntax error at offset 3 near t"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "SCORER", "NOPE", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_QUERY_BAD No such scorer NOPE"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "FOO", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS COMBINE: Invalid value for argument"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "RRF", "1", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS RRF expects pairs of key value arguments, argument count must be an even number"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "RRF", "2", "WINDOW", "0", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS WINDOW: Value below minimum"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "LINEAR", "2", "ALPHA", "1", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_SYNTAX Missing value for BETA"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "RRF", "2", "YIELD_SCORE_AS", "a", "YIELD_SCORE_AS", "b", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS YIELD_SCORE_AS specified more than once"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "RRF", "0", "YIELD_SCORE_AS", "__key", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_FIELD_DUP Could not create score alias, name already exists in query, score alias: __key"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LIMIT", "1", "0", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_LIMIT_OVER The `offset` of the LIMIT must be 0 when `num` is 0"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LIMIT", "0", "2", "LIMIT", "0", "1", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS LIMIT: Argument specified multiple times"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "SORTBY", "1", "n", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS Missing prefix: name requires '@' prefix, JSON path require '$' prefix, got: n in SORTBY"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "SORTBY", "1", "@nosuch", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PROP_NOT_FOUND Property `nosuch` not loaded nor in schema"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "SORTBY", "1", "@n", "NOSORT", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS NOSORT is not allowed with SORTBY"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LOAD", "x", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS Bad arguments for LOAD: Expected number of fields or `*`"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LOAD", "1", "t", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS Missing prefix: name requires '@' prefix, JSON path require '$' prefix, got: t in LOAD"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "APPLY", "@t", "AS", "x", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PROP_NOT_FOUND Property not loaded nor in pipeline: `t`"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "APPLY", "1+", "AS", "x", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_EXPR Syntax error at offset 1 near '1'"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "GROUPBY", "1", "g", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS Bad arguments for GROUPBY: Unknown property `g`. Did you mean `@g`?"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "GROUPBY", "1", "@g", "REDUCE", "NOPE", "0", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_REDUCER_NOT_FOUND No such reducer: NOPE"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "GROUPBY", "1", "@g", "EXPLAINSCORE", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS EXPLAINSCORE is not supported with GROUPBY"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "DIALECT", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS DIALECT is not supported in FT.HYBRID or any of its subqueries. Please check the documentation on search-default-dialect configuration."},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FORMAT", "x", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS FORMAT: Invalid value for argument"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "WITHSCORES", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS WITHSCORES: Unknown argument"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "PARAMS", "1", "q"},
+		"-SEARCH_ADD_ARGS Parameters must be specified in PARAM VALUE pairs"},
+	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "PARAMS", "4", "q", hybridVec(0, 0), "q", hybridVec(0, 0)},
+		"-SEARCH_ADD_ARGS Duplicate parameter `q`"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{$__key:$hyb_t:1 $__score:$0.0327868852459} {$__key:$hyb_t:2 $__score:$0.0320020481311} {$__key:$hyb_t:5 $__score:$0.0320020481311} {$__key:$hyb_t:3 $__score:$0.015625} {$__key:$hyb_t:6 $__score:$0.0153846153846} {$__key:$hyb_t:4 $__score:$0.0151515151515}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "2", "SEARCH", "apple", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{$__key:$hyb_t:1 $__score:$0.0327868852459} {$__key:$hyb_t:2 $__score:$0.0320020481311} {$__key:$hyb_t:5 $__score:$0.0320020481311} {$__key:$hyb_t:3 $__score:$0.015625} {$__key:$hyb_t:6 $__score:$0.0153846153846} {$__key:$hyb_t:4 $__score:$0.0151515151515}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "2", "K", "3", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::3 +results:[{$__key:$hyb_t:1 $__score:$0.0327868852459} {$__key:$hyb_t:2 $__score:$0.0320020481311} {$__key:$hyb_t:5 $__score:$0.0320020481311}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "RANGE", "2", "RADIUS", "1.5", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::5 +results:[{$__key:$hyb_t:1 $__score:$0.0327868852459} {$__key:$hyb_t:2 $__score:$0.0320020481311} {$__key:$hyb_t:5 $__score:$0.0320020481311} {$__key:$hyb_t:3 $__score:$0.015625} {$__key:$hyb_t:6 $__score:$0.0153846153846}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "RANGE", "2", "RADIUS", "1.5", "FILTER", "@n:[2 5]", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::4 +results:[{$__key:$hyb_t:2 $__score:$0.032522474881} {$__key:$hyb_t:5 $__score:$0.031746031746} {$__key:$hyb_t:1 $__score:$0.016393442623} {$__key:$hyb_t:3 $__score:$0.0161290322581}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "3", "@n:[1 3]", "POLICY", "ADHOC", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::4 +results:[{$__key:$hyb_t:1 $__score:$0.0327868852459} {$__key:$hyb_t:2 $__score:$0.0320020481311} {$__key:$hyb_t:3 $__score:$0.0161290322581} {$__key:$hyb_t:5 $__score:$0.015873015873}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "-@t:red", "YIELD_SCORE_AS", "d", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::5 +results:[{$__key:$hyb_t:5 $__score:$0.032266458496 $d:$0.666666666667} {$__key:$hyb_t:2 $__score:$0.0320020481311 $d:$0.5} {$__key:$hyb_t:1 $__score:$0.016393442623} {$__key:$hyb_t:6 $__score:$0.0161290322581 $d:$0.5} {$__key:$hyb_t:4 $__score:$0.015625 $d:$0.0196078431373}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "YIELD_SCORE_AS", "ts", "VSIM", "@v", "$q", "YIELD_SCORE_AS", "vs", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{$ts:$1.38629436112 $__key:$hyb_t:1 $__score:$0.0327868852459 $vs:$1} {$ts:$1.38629436112 $__key:$hyb_t:2 $__score:$0.0320020481311 $vs:$0.5} {$ts:$1.38629436112 $__key:$hyb_t:5 $__score:$0.0320020481311 $vs:$0.666666666667} {$__key:$hyb_t:3 $__score:$0.015625 $vs:$0.5} {$__key:$hyb_t:6 $__score:$0.0153846153846 $vs:$0.5} {$__key:$hyb_t:4 $__score:$0.0151515151515 $vs:$0.0196078431373}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "SCORER", "TFIDF", "YIELD_SCORE_AS", "s", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{$s:$2 $__key:$hyb_t:1 $__score:$0.0327868852459} {$s:$2 $__key:$hyb_t:2 $__score:$0.0320020481311} {$s:$2 $__key:$hyb_t:5 $__score:$0.0320020481311} {$__key:$hyb_t:3 $__score:$0.015625} {$__key:$hyb_t:6 $__score:$0.0153846153846} {$__key:$hyb_t:4 $__score:$0.0151515151515}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "@g:{a}", "YIELD_SCORE_AS", "s", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{$s:$0 $__key:$hyb_t:1 $__score:$0.0327868852459} {$s:$0 $__key:$hyb_t:3 $__score:$0.0317540322581} {$__key:$hyb_t:5 $__score:$0.0161290322581} {$__key:$hyb_t:2 $__score:$0.015873015873} {$__key:$hyb_t:6 $__score:$0.0153846153846} {$__key:$hyb_t:4 $__score:$0.0151515151515}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "RRF", "4", "CONSTANT", "1", "WINDOW", "3", "YIELD_SCORE_AS", "rrf", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::3 +results:[{$__key:$hyb_t:1 $rrf:$1} {$__key:$hyb_t:2 $rrf:$0.583333333333} {$__key:$hyb_t:5 $rrf:$0.583333333333}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "LINEAR", "4", "ALPHA", "0.5", "BETA", "0.5", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{$__key:$hyb_t:1 $__score:$1.19314718056} {$__key:$hyb_t:5 $__score:$1.02648051389} {$__key:$hyb_t:2 $__score:$0.94314718056} {$__key:$hyb_t:3 $__score:$0.25} {$__key:$hyb_t:6 $__score:$0.25} {$__key:$hyb_t:4 $__score:$0.00980392156863}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "LINEAR", "0", "YIELD_SCORE_AS", "lin", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{$__key:$hyb_t:1 $lin:$1.11588830834} {$__key:$hyb_t:5 $lin:$0.882554975003} {$__key:$hyb_t:2 $lin:$0.765888308336} {$__key:$hyb_t:3 $lin:$0.35} {$__key:$hyb_t:6 $lin:$0.35} {$__key:$hyb_t:4 $lin:$0.0137254901961}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "NOSORT", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{$__key:$hyb_t:3 $__score:$0.015625} {$__key:$hyb_t:4 $__score:$0.0151515151515} {$__key:$hyb_t:6 $__score:$0.0153846153846} {$__key:$hyb_t:5 $__score:$0.0320020481311} {$__key:$hyb_t:1 $__score:$0.0327868852459} {$__key:$hyb_t:2 $__score:$0.0320020481311}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LIMIT", "1", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{$__key:$hyb_t:2 $__score:$0.0320020481311} {$__key:$hyb_t:5 $__score:$0.0320020481311}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LIMIT", "0", "0", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LOAD", "3", "@t", "AS", "title", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{$title:$red apple} {$title:$green apple} {$title:$apple pie} {$title:$red car} {$title:$green car} {$title:$blue sky}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LOAD", "*", "LIMIT", "0", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{$t:$red apple $n:$1 $g:$a $v:$\x00\x00\x00\x00\x00\x00\x00\x00} {$t:$green apple $n:$2 $g:$b $v:$\x00\x00\x80?\x00\x00\x00\x00}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "SORTBY", "2", "@n", "DESC", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{$__key:$hyb_t:6 $__score:$0.0153846153846} {$__key:$hyb_t:5 $__score:$0.0320020481311} {$__key:$hyb_t:4 $__score:$0.0151515151515} {$__key:$hyb_t:3 $__score:$0.015625} {$__key:$hyb_t:2 $__score:$0.0320020481311} {$__key:$hyb_t:1 $__score:$0.0327868852459}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "SORTBY", "2", "@t", "ASC", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{$__key:$hyb_t:5 $__score:$0.0320020481311 $t:$apple pie} {$__key:$hyb_t:4 $__score:$0.0151515151515 $t:$blue sky} {$__key:$hyb_t:2 $__score:$0.0320020481311 $t:$green apple} {$__key:$hyb_t:6 $__score:$0.0153846153846 $t:$green car} {$__key:$hyb_t:1 $__score:$0.0327868852459 $t:$red apple} {$__key:$hyb_t:3 $__score:$0.015625 $t:$red car}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "APPLY", "@__score*100", "AS", "x", "FILTER", "@x>2", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::3 +results:[{$__key:$hyb_t:1 $__score:$0.0327868852459 $x:$3.27868852459} {$__key:$hyb_t:2 $__score:$0.0320020481311 $x:$3.20020481311} {$__key:$hyb_t:5 $__score:$0.0320020481311 $x:$3.20020481311}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "APPLY", "upper(@__key)", "AS", "__key", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{$__key:$HYB_T:1 $__score:$0.0327868852459} {$__key:$HYB_T:2 $__score:$0.0320020481311} {$__key:$HYB_T:5 $__score:$0.0320020481311} {$__key:$HYB_T:3 $__score:$0.015625} {$__key:$HYB_T:6 $__score:$0.0153846153846} {$__key:$HYB_T:4 $__score:$0.0151515151515}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "APPLY", "@n*2", "AS", "x", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[] +warnings:[+SEARCH_VALUE_NOT_FOUND Could not find the value for a parameter name, consider using EXISTS if applicable for n (POST PROCESSING)] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "APPLY", "@__key+1", "AS", "x", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_EXPR Syntax error at offset 6 near '+1'"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "GROUPBY", "1", "@g", "REDUCE", "COUNT", "0", "AS", "c", "SORTBY", "2", "@g", "ASC", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::3 +results:[{$g:$a $c:$2} {$g:$b $c:$2} {$g:$c $c:$2}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LOAD", "1", "@n", "FORMAT", "EXPAND", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{$n::1} {$n::2} {$n::5} {$n::3} {$n::0} {$n::4}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "zzz", "VSIM", "@v", "$q", "KNN", "2", "K", "2", "EXPLAINSCORE", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::2 +results:[{+score:[,0.01639344262295082 [+final score: 0 [text: no match] + 1 / (constant 60.00 + rank 1) = 0.016393442622950821 [[+Hybrid score (RRF: window=20, constant=60.00) [+text rank = <no match> [+vector branch (KNN) [+vector rank = 1]]]]]]] $__key:$hyb_t:1 $__score:$0.016393442623} {+score:[,0.016129032258064516 [+final score: 0 [text: no match] + 1 / (constant 60.00 + rank 2) = 0.016129032258064516 [[+Hybrid score (RRF: window=20, constant=60.00) [+text rank = <no match> [+vector branch (KNN) [+vector rank = 2]]]]]]] $__key:$hyb_t:5 $__score:$0.0161290322581}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "zzz", "VSIM", "@v", "$q", "COMBINE", "LINEAR", "0", "EXPLAINSCORE", "LIMIT", "0", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"{+total_results::6 +results:[{+score:[,0.7 [+final score: 0 [text: no match] + 0.7000 * 1.0000 = 0.69999999999999996 [[+Hybrid score (LINEAR: alpha=0.3000, beta=0.7000, window=20) [+text contribution = <no match> [+vector branch (KNN) [+vector contribution = 0.7000 * 1.0000 = 0.7000 +normalized vector score = 1.0000]]]]]]] $__key:$hyb_t:1 $__score:$0.7} {+score:[,0.4666666666666666 [+final score: 0 [text: no match] + 0.7000 * 0.6667 = 0.46666666666666662 [[+Hybrid score (LINEAR: alpha=0.3000, beta=0.7000, window=20) [+text contribution = <no match> [+vector branch (KNN) [+vector contribution = 0.7000 * 0.6667 = 0.4667 +normalized vector score = 0.6667]]]]]]] $__key:$hyb_t:5 $__score:$0.466666666667}] +warnings:[] +execution_time:<t>}"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v"},
+		"-ERR wrong number of arguments for 'FT.HYBRID' command"},
+	{3, []string{"FT.HYBRID", "hyb_t", "3", "SEARCH", "apple", "VSIM", "@v", "$q"},
+		"-SEARCH_PARSE_ARGS FT.HYBRID currently supports only two subqueries"},
+	{3, []string{"FT.HYBRID", "hyb_t", "x", "SEARCH", "apple", "VSIM", "@v", "$q"},
+		"-SEARCH_SYNTAX Invalid subqueries count: expected an unsigned integer"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "FOO", "VSIM", "@v", "$q"},
+		"-SEARCH_ARG_UNRECOGNIZED Unknown argument `FOO` in SEARCH"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "DIALECT", "2", "VSIM", "@v", "$q"},
+		"-SEARCH_PARSE_ARGS DIALECT is not supported in FT.HYBRID or any of its subqueries. Please check the documentation on search-default-dialect configuration."},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_SYNTAX Missing @ prefix for vector field name"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_SYNTAX Invalid vector argument, expected a parameter name starting with $"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q"},
+		"-SEARCH_PARAM_NOT_FOUND Parameter not found `q`"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@t", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_SYNTAX Expected a VECTOR field `t`"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@nosuch", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_SYNTAX Unknown field `nosuch`"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "PARAMS", "2", "q", "abc"},
+		"-SEARCH_QUERY_BAD Error parsing vector similarity query: query vector blob size (3) does not match index's expected size (8)."},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "3", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_SYNTAX Invalid argument count: 3 (must be a positive even number for key/value pairs)"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "2", "EF_RUNTIME", "5", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS Missing required argument K"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "4", "K", "2", "EF_RUNTIME", "5", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_OPTION_INVALID Invalid option (Error parsing vector similarity parameters)"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "4", "K", "2", "K", "3", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARAM_DUP Duplicate K argument"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "4", "K", "2", "SHARD_K_RATIO", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_QUERY_BAD Invalid shard k ratio value: Shard k ratio must be greater than 0 and at most 1 (got 2)"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "RANGE", "2", "EPSILON", "1", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS Missing required argument RADIUS"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "RANGE", "2", "RADIUS", "1", "FILTER", "3", "*", "POLICY", "ADHOC", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_HYBRID_ATTR_NON_HYBRID hybrid query attributes were sent for a non-hybrid query (Error parsing vector similarity parameters)"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "3", "*", "POLICY", "NOPE", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS POLICY: Invalid value for argument"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "5", "*", "POLICY", "ADHOC", "BATCH_SIZE", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_ADHOC_BATCH_SIZE_IRRELEVANT 'batch size' is irrelevant for the selected policy (Error parsing vector similarity parameters)"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "@t:red=>{$weight:2}", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_WEIGHT_NOT_ALLOWED Weight attributes are not allowed in FT.HYBRID VSIM FILTER"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "YIELD_SCORE_AS", "t", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_INDEX_EXISTS Property `t` already exists in schema"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "*=>[KNN 2 @v $q]", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_VECTOR_NOT_ALLOWED Vector expressions are not allowed in FT.HYBRID SEARCH"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "@t:(", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_SYNTAX Syntax error at offset 3 near t"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "SCORER", "NOPE", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_QUERY_BAD No such scorer NOPE"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "FOO", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS COMBINE: Invalid value for argument"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "RRF", "1", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS RRF expects pairs of key value arguments, argument count must be an even number"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "RRF", "2", "WINDOW", "0", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS WINDOW: Value below minimum"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "LINEAR", "2", "ALPHA", "1", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_SYNTAX Missing value for BETA"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "RRF", "2", "YIELD_SCORE_AS", "a", "YIELD_SCORE_AS", "b", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS YIELD_SCORE_AS specified more than once"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "RRF", "0", "YIELD_SCORE_AS", "__key", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_FIELD_DUP Could not create score alias, name already exists in query, score alias: __key"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LIMIT", "1", "0", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_LIMIT_OVER The `offset` of the LIMIT must be 0 when `num` is 0"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LIMIT", "0", "2", "LIMIT", "0", "1", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS LIMIT: Argument specified multiple times"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "SORTBY", "1", "n", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS Missing prefix: name requires '@' prefix, JSON path require '$' prefix, got: n in SORTBY"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "SORTBY", "1", "@nosuch", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PROP_NOT_FOUND Property `nosuch` not loaded nor in schema"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "SORTBY", "1", "@n", "NOSORT", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS NOSORT is not allowed with SORTBY"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LOAD", "x", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS Bad arguments for LOAD: Expected number of fields or `*`"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LOAD", "1", "t", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS Missing prefix: name requires '@' prefix, JSON path require '$' prefix, got: t in LOAD"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "APPLY", "@t", "AS", "x", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PROP_NOT_FOUND Property not loaded nor in pipeline: `t`"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "APPLY", "1+", "AS", "x", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_EXPR Syntax error at offset 1 near '1'"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "GROUPBY", "1", "g", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS Bad arguments for GROUPBY: Unknown property `g`. Did you mean `@g`?"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "GROUPBY", "1", "@g", "REDUCE", "NOPE", "0", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_REDUCER_NOT_FOUND No such reducer: NOPE"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "GROUPBY", "1", "@g", "EXPLAINSCORE", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS EXPLAINSCORE is not supported with GROUPBY"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "DIALECT", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS DIALECT is not supported in FT.HYBRID or any of its subqueries. Please check the documentation on search-default-dialect configuration."},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FORMAT", "x", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS FORMAT: Invalid value for argument"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "WITHSCORES", "PARAMS", "2", "q", hybridVec(0, 0)},
+		"-SEARCH_PARSE_ARGS WITHSCORES: Unknown argument"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "PARAMS", "1", "q"},
+		"-SEARCH_ADD_ARGS Parameters must be specified in PARAM VALUE pairs"},
+	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "PARAMS", "4", "q", hybridVec(0, 0), "q", hybridVec(0, 0)},
+		"-SEARCH_ADD_ARGS Duplicate parameter `q`"},
+}

@@ -195,8 +195,11 @@ type unionIter struct {
 	heap      []rsIter
 	minDocID  int64
 	quick     bool
-	expected  int
-	weight    float64
+	// all keeps, when a skip finds no child at the id, every child at
+	// the next one (RediSearch 8.10) rather than the first.
+	all      bool
+	expected int
+	weight   float64
 }
 
 func newUnionIter(its []rsIter, quick bool, weight float64) *unionIter {
@@ -333,7 +336,13 @@ func (u *unionIter) skipTo(id int64) (int, *rsResult) {
 	if found > 0 {
 		return readOK, u.cur
 	}
-	if minResult != nil {
+	if u.all && !u.quick {
+		for _, it := range u.its {
+			if it.base().minID == minDocID {
+				u.cur.addChild(it.base().cur)
+			}
+		}
+	} else if minResult != nil {
 		u.cur.addChild(minResult)
 	}
 	u.minDocID = minDocID

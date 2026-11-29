@@ -43,6 +43,8 @@ type qnode struct {
 	children []*qnode
 	mask     uint64
 	weight   float64
+	// weighted marks a node with a $weight attribute.
+	weighted bool
 	verbatim bool
 	// exact marks a quoted phrase, whose words must follow each other.
 	exact bool
@@ -526,7 +528,9 @@ func (idx *Index) matchTag(n *qnode, doc *Document, stats *Stats) (bool, float64
 		}
 		if found {
 			matched = true
-			total += stats.bm25(stats.idf(stats.tagDocs(f.pos, best)), 1, doc)
+			if !stats.noTagScore {
+				total += stats.bm25(stats.idf(stats.tagDocs(f.pos, best)), 1, doc)
+			}
 		}
 	}
 	return matched, total * n.weight

@@ -365,6 +365,8 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 	}
 	c.fillTerms(root)
 	c.stats.vectors = qs
+	c.stats.v810, c.stats.noTagScore = opts.RediSearch810, opts.NoTagScore
+	defer func() { c.stats.v810, c.stats.noTagScore = false, false }()
 	defer func() { c.stats.vectors = nil }()
 	var hits []Hit
 	match := func(d *Document) {

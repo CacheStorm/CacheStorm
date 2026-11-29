@@ -979,7 +979,7 @@ func (p *parser2) applyAttributes(n *qnode, attrs [][2]string) {
 		switch {
 		case name == "weight":
 			if w, err := strconv.ParseFloat(a[1], 64); err == nil && w >= 0 {
-				n.weight = w
+				n.weight, n.weighted = w, true
 				continue
 			}
 			p.fail(errAttribute)

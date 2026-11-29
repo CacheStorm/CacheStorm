@@ -357,6 +357,12 @@ type QueryOptions struct {
 	MatchedTerms bool
 	// Scorer is the SCORER, "" for the default (see scorers.go).
 	Scorer string
+	// RediSearch810 scores as RediSearch 8.10 does (FT.HYBRID): BM25's
+	// IDF in double precision, and unions keep every child a skip stops
+	// on.
+	RediSearch810 bool
+	// NoTagScore scores tags as 0, as FT.HYBRID's text subquery does.
+	NoTagScore bool
 	// Slop (with HasSlop) and InOrder are SLOP and INORDER: the terms of
 	// every intersection lie within Slop other terms, in the query's order.
 	Slop    int
@@ -695,6 +701,13 @@ type Stats struct {
 	score float64
 	// vectors are the query vectors of a query's vector ranges.
 	vectors map[*qnode][]float64
+	// v810 scores as RediSearch 8.10 does: BM25's IDF in double
+	// precision, and a union a skip passed keeps every child at the
+	// document it stopped on.
+	v810 bool
+	// noTagScore leaves tags out of scores, as RediSearch 8.10's tag
+	// readers do when they skip rich results (FT.HYBRID's text subquery).
+	noTagScore bool
 }
 
 func (s *Stats) add(d *Document, sign int) {
@@ -717,6 +730,9 @@ func (s *Stats) avgLen() float64 {
 // computed in single precision as RediSearch does.
 func (s *Stats) idf(n int) float64 {
 	total := max(s.Docs, n)
+	if s.v810 {
+		return cmath.Log(1 + (float64(total-n)+0.5)/(float64(n)+0.5))
+	}
 	return logF32(1 + (float32(total-n)+0.5)/(float32(n)+0.5))
 }
 

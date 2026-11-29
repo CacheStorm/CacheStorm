@@ -26,6 +26,9 @@ func ParseScorer(name string) (string, error) {
 	return up, nil
 }
 
+// DefaultScorer is the scorer a query without SCORER uses.
+func DefaultScorer() string { return scorerOf(QueryOptions{}) }
+
 // scorerOf is the scorer a query uses: its SCORER, else the default.
 func scorerOf(opts QueryOptions) string {
 	if opts.Scorer != "" {
@@ -98,6 +101,10 @@ func (e *scoreEngine) bm25Legacy(r *rsResult) float64 {
 	denom := func() float64 { return f + float64(k1)*(float64(1-b)+float64(b)*e.stats.avgLen()) }
 	switch {
 	case r.typ == resTerm:
+		// RediSearch 8.10 weighs the term itself too.
+		if e.stats.v810 {
+			return r.weight * e.tfidfIDF(r.term) * f / denom()
+		}
 		return e.tfidfIDF(r.term) * f / denom()
 	case r.typ&(resUnion|resIntersect) != 0:
 		ret := 0.0
