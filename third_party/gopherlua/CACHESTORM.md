@@ -18,4 +18,9 @@ Changes from upstream:
   give them, and variable names from a port of `getobjname` (`varinfo.go`).
 - Tables can be made readonly, as Redis' `lua_enablereadonlytable` does.
 - `string.rep` and concatenation refuse results over 512 MB.
+- `string.find`, `match`, `gmatch` and `gsub` are a port of Lua 5.1's
+  `lstrlib.c` matcher (`lstrlib.go`) in place of gopher-lua's pattern
+  compiler (`pm`, removed), with Redis 8.12's patches: a recursion limit
+  (`pattern too complex`) and a check for a killed script every 100,000
+  steps of a match.
 - `go vet` fixes: constant format strings, unreachable code, self-assignments.

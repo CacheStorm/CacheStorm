@@ -94,3 +94,52 @@ func TestLua51Semantics(t *testing.T) {
 		t.Errorf("FCALL writing a library table: %q", got)
 	}
 }
+
+// TestLua51Patterns: string.find, match, gmatch and gsub are a port of Lua
+// 5.1's lstrlib.c matcher, with Redis 8.12's recursion limit ("pattern too
+// complex"). The replies are Redis 8.12.0's; gopher-lua's own matcher missed
+// frontiers, had no capture limit and other error texts.
+func TestLua51Patterns(t *testing.T) {
+	h := newLuaHarness(t)
+	for _, c := range []struct {
+		script, want string
+	}{
+		{"return string.match('aaa', '%f[a]')", "$0\r\n\r\n"},
+		{"return {string.find('THE (quick) fox', '%f[%a]%a+%f[%A]', 5)}", "*2\r\n:6\r\n:10\r\n"},
+		{"return {string.find('abc', '', 10)}", "*2\r\n:4\r\n:3\r\n"},
+		{"return {string.find('a.c', '.', 2, 1)}", "*2\r\n:2\r\n:2\r\n"},
+		{"return {string.find('a\\0b.', '\\0.')}", "*0\r\n"}, // the pattern ends at its NUL for the specials test only
+		{"return {string.find('a\\0b.', '\\0b')}", "*2\r\n:2\r\n:3\r\n"},
+		{"return string.gsub('abc', 'b', '%1x')", "$4\r\nabxc\r\n"},
+		{"return {string.match('abc', '()b()')}", "*2\r\n:2\r\n:3\r\n"},
+		{"return {string.gsub('abc', '', '-')}", "*2\r\n$7\r\n-a-b-c-\r\n:4\r\n"},
+		{"return {string.gsub('abc', 'b', '%')}", "*2\r\n$3\r\na\x00c\r\n:1\r\n"},
+		{"return {string.gsub('abc', '()', {[1]='one', [2]='two'})}", "*2\r\n$9\r\noneatwobc\r\n:4\r\n"},
+		{"local t={} for k in string.gmatch('a,b,,c', '([^,]*)') do t[#t+1]=k end return #t", ":7\r\n"},
+		{"return {string.find(string.rep('a', 10), string.rep('(a)', 32))}", "*0\r\n"},
+	} {
+		if got := h.do("EVAL", c.script, "0"); got != c.want {
+			t.Errorf("%s\n got: %q\nwant: %q", c.script, got, c.want)
+		}
+	}
+	for _, c := range []struct {
+		script, want string
+	}{
+		{"return string.find(string.rep('a', 500), string.rep('a?', 250) .. string.rep('a', 250))", "ERR user_script:1: pattern too complex"},
+		{"return string.match('x', string.rep('()', 33))", "ERR user_script:1: too many captures"},
+		{"return string.match('x', string.rep('(', 31))", "ERR user_script:1: unfinished capture"},
+		{"return string.match('x', '%f')", "ERR user_script:1: missing '[' after '%f' in pattern"},
+		{"return string.match('x', '%')", "ERR user_script:1: malformed pattern (ends with '%')"},
+		{"return string.match('x', '[a')", "ERR user_script:1: malformed pattern (missing ']')"},
+		{"return string.match('x', '%b')", "ERR user_script:1: unbalanced pattern"},
+		{"return string.match('x', 'x)')", "ERR user_script:1: invalid pattern capture"},
+		{"return string.gsub('abc', '(b)', '%2x')", "ERR user_script:1: invalid capture index"},
+		{"return string.gsub('abc', '(b)', function() return {} end)", "ERR user_script:1: invalid replacement value (a table)"},
+		{"return string.gsub('abc', 'b', true, 'y')", "ERR user_script:1: bad argument #4 to 'gsub' (number expected, got string)"},
+		{"return string.gsub('abc', 'b', true)", "ERR user_script:1: bad argument #3 to 'gsub' (string/function/table expected)"},
+	} {
+		if got := h.do("EVAL", c.script, "0"); !strings.HasPrefix(got, "-"+c.want+" script: ") {
+			t.Errorf("%s\n got: %q\nwant: -%s script: ...", c.script, got, c.want)
+		}
+	}
+}
