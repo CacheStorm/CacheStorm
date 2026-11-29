@@ -891,7 +891,7 @@ func (h *hybridRequest) prepare(ctx *Context, idx *search.Index) (*hybridRun, er
 		params = map[string]string{}
 	}
 	// The text subquery.
-	opts := search.QueryOptions{Dialect: h.dialect(), Params: params, RediSearch810: true, NoTagScore: true}
+	opts := search.QueryOptions{Dialect: h.dialect(), Params: params, RediSearch810: true, NoTagScore: true, ExplainScore: h.explain}
 	if h.scorer != "" {
 		s, err := search.ParseScorer(h.scorer)
 		if err != nil {
@@ -1374,6 +1374,8 @@ type mergedDoc struct {
 	rows [2]*search.Row
 	has  [2]bool
 	vals [2]float64
+	// textExplain is the text scorer's explanation, with EXPLAINSCORE.
+	textExplain *search.ScoreExplain
 }
 
 // execute merges the subqueries' results, runs the tail and replies.
@@ -1423,6 +1425,9 @@ func (run *hybridRun) execute(ctx *Context, start time.Time) error {
 				order = append(order, hit.Doc.Key)
 			}
 			m.rows[s], m.has[s] = r, true
+			if s == 0 {
+				m.textExplain = hit.Explain
+			}
 			if h.linear {
 				if s == 0 {
 					m.vals[s] = hit.Score
@@ -1872,9 +1877,18 @@ func (n *explainNode) reply() *resp.Value {
 	return resp.ArrayValue([]*resp.Value{resp.SimpleString(n.str), resp.ArrayValue(out)})
 }
 
+// explainNodeOf converts a search scorer's explanation.
+func explainNodeOf(x *search.ScoreExplain) *explainNode {
+	n := &explainNode{str: x.Str}
+	for _, c := range x.Children {
+		n.children = append(n.children, explainNodeOf(c))
+	}
+	return n
+}
+
 // explainScore is EXPLAINSCORE's tree for a fused document: the formula,
-// the fusion, and each branch. The text scorer's own explanation, which
-// RediSearch nests under its name, is left out.
+// the fusion, and each branch, the text scorer's own explanation nested
+// under its name.
 func (run *hybridRun) explainScore(m *mergedDoc, score float64) func(resp3 bool) *resp.Value {
 	h := run.h
 	var terms []string
@@ -1916,6 +1930,11 @@ func (run *hybridRun) explainScore(m *mergedDoc, score float64) func(resp3 bool)
 	default:
 		text.str = fmt.Sprintf("text rank = %.0f", m.vals[0])
 		text.children = []*explainNode{{str: "Text scorer: " + scorer}}
+	}
+	if m.has[0] && m.textExplain != nil {
+		// The scorer's own explanation, under its name.
+		ts := text.children[0]
+		ts.children = append(ts.children, explainNodeOf(m.textExplain))
 	}
 	vec := &explainNode{str: "vector branch (KNN)"}
 	if h.isRange {

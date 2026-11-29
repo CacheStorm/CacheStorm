@@ -2,6 +2,7 @@ package search
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"sort"
 	"strconv"
@@ -44,94 +45,179 @@ func scorerOf(opts QueryOptions) string {
 // normalisations, which the plain match scores.
 func bm25stdFamily(scorer string) bool { return strings.HasPrefix(scorer, "BM25STD") }
 
-// score is scorer's score of document d, which the root returned as r.
-func (e *scoreEngine) score(scorer string, r *rsResult, d *Document) float64 {
+// ScoreExplain is a node of EXPLAINSCORE's score explanation, RediSearch's
+// RSScoreExplain: a line of text and the lines it is made of.
+type ScoreExplain struct {
+	Str      string
+	Children []*ScoreExplain
+}
+
+// explain sets the node's text; a nil node, when no explanation is asked
+// for, takes none.
+func (x *ScoreExplain) explain(format string, args ...any) {
+	if x != nil {
+		x.Str = fmt.Sprintf(format, args...)
+	}
+}
+
+// split gives the node n children to explain an aggregate's.
+func (x *ScoreExplain) split(n int) {
+	if x != nil {
+		x.Children = make([]*ScoreExplain, n)
+		for i := range x.Children {
+			x.Children[i] = &ScoreExplain{}
+		}
+	}
+}
+
+func (x *ScoreExplain) child(i int) *ScoreExplain {
+	if x == nil {
+		return nil
+	}
+	return x.Children[i]
+}
+
+// explainParent is RediSearch's strExpCreateParent: a node above x, for
+// the scorer's final line.
+func explainParent(x *ScoreExplain) *ScoreExplain {
+	if x == nil {
+		return nil
+	}
+	return &ScoreExplain{Children: []*ScoreExplain{x}}
+}
+
+// score is scorer's score of document d, which the root returned as r,
+// and, when x is not nil, the explanation EXPLAINSCORE gives for it, built
+// as RediSearch 8.2's ext/default.c builds it.
+func (e *scoreEngine) score(scorer string, r *rsResult, d *Document, x *ScoreExplain) (float64, *ScoreExplain) {
 	switch scorer {
 	case "TFIDF", "TFIDF.DOCNORM":
-		norm := float64(d.maxFreq())
+		norm, what := d.maxFreq(), "max frequency"
 		if scorer == "TFIDF.DOCNORM" {
-			norm = float64(d.length)
+			norm, what = d.length, "length"
 		}
-		if e.stats.score == 0 || norm == 0 {
-			return 0
+		if e.stats.score == 0 {
+			x.explain("Document score is 0")
+			return 0, x
 		}
-		return e.stats.score * e.tfidf(r) / norm / float64(e.slop(r, d))
+		if norm == 0 {
+			x.explain("Document %s is 0", what)
+			return 0, x
+		}
+		raw := e.tfidf(r, x)
+		x = explainParent(x)
+		slop := e.slop(r, d)
+		x.explain("Final TFIDF : words TFIDF %.2f * document score %.2f / norm %d / slop %d", raw, e.stats.score, norm, slop)
+		return e.stats.score * raw / float64(norm) / float64(slop), x
 	case "BM25":
-		return e.stats.score * e.bm25Legacy(r) / float64(e.slop(r, d))
+		raw := e.bm25Legacy(r, x)
+		x = explainParent(x)
+		slop := e.slop(r, d)
+		x.explain("Final BM25 : words BM25 %.2f * document score %.2f / slop %d", raw, e.stats.score, slop)
+		return e.stats.score * raw / float64(slop), x
 	case "DISMAX":
-		return e.stats.score * e.dismax(r)
+		// RediSearch's DISMAX leaves the document score out.
+		return e.dismax(r, x), x
 	case "DOCSCORE":
-		return e.stats.score
+		x.explain("Document's score is %.2f", e.stats.score)
+		return e.stats.score, x
 	case "HAMMING":
 		// Hamming distance between payloads; CacheStorm keeps none.
-		return 0
+		x.explain("Payloads provided to scorer vary in length")
+		return 0, x
 	}
-	return e.stats.score * e.bm25(r, d)
+	raw := e.bm25(r, d, x)
+	x = explainParent(x)
+	x.explain("Final BM25 : words BM25 %.2f * document score %.2f", raw, e.stats.score)
+	return e.stats.score * raw, x
 }
 
 // tfidfIDF is the IDF TFIDF and BM25 use: logb(1 + N/n), N being the
-// size of RediSearch's document table, one more than the documents.
-func (e *scoreEngine) tfidfIDF(term string) float64 {
-	n := e.stats.termDocs(term)
+// size of RediSearch's document table, one more than the documents, and n
+// the documents with the term or tag value.
+func (e *scoreEngine) tfidfIDF(r *rsResult) float64 {
+	n := r.tagDocs
+	if n == 0 {
+		n = e.stats.termDocs(r.term)
+	}
 	if n == 0 {
 		n = 1
 	}
 	return math.Logb(float64(float32(1)) + float64(e.stats.Docs+1)/float64(n))
 }
 
-func (e *scoreEngine) tfidf(r *rsResult) float64 {
+func (e *scoreEngine) tfidf(r *rsResult, x *ScoreExplain) float64 {
 	switch {
 	case r.typ == resTerm:
-		return r.weight * float64(r.freq) * e.tfidfIDF(r.term)
+		idf := e.tfidfIDF(r)
+		res := r.weight * float64(r.freq) * idf
+		x.explain("(TFIDF %.2f = Weight %.2f * TF %d * IDF %.2f)", res, r.weight, r.freq, idf)
+		return res
 	case r.typ&(resUnion|resIntersect) != 0:
 		ret := 0.0
-		for _, c := range r.children {
-			ret += e.tfidf(c)
+		x.split(len(r.children))
+		for i, c := range r.children {
+			ret += e.tfidf(c, x.child(i))
 		}
+		x.explain("(Weight %.2f * total children TFIDF %.2f)", r.weight, ret)
 		return r.weight * ret
 	}
+	x.explain("(TFIDF %.2f = Weight %.2f * Frequency %d)", r.weight*float64(r.freq), r.weight, r.freq)
 	return r.weight * float64(r.freq)
 }
 
 // bm25Legacy is the BM25 scorer RediSearch kept beside BM25STD: b 0.5, and
 // the average document length where the document's own belongs.
-func (e *scoreEngine) bm25Legacy(r *rsResult) float64 {
+func (e *scoreEngine) bm25Legacy(r *rsResult, x *ScoreExplain) float64 {
 	const k1, b = float32(1.2), float32(0.5)
 	f := float64(r.freq)
-	denom := func() float64 { return f + float64(k1)*(float64(1-b)+float64(b)*e.stats.avgLen()) }
+	avg := e.stats.avgLen()
+	denom := func() float64 { return f + float64(k1)*(float64(1-b)+float64(b)*avg) }
 	switch {
 	case r.typ == resTerm:
+		idf := e.tfidfIDF(r)
+		ret := idf * f / denom()
 		// RediSearch 8.10 weighs the term itself too.
 		if e.stats.v810 {
-			return r.weight * e.tfidfIDF(r.term) * f / denom()
+			ret = r.weight * idf * f / denom()
 		}
-		return e.tfidfIDF(r.term) * f / denom()
+		x.explain("(%.2f = Weight %.2f * IDF %.2f * F %d / (F %d + k1 1.2 * (1 - b 0.5 + b 0.5 * Average Len %.2f)))", ret, r.weight, idf, r.freq, r.freq, avg)
+		return ret
 	case r.typ&(resUnion|resIntersect) != 0:
 		ret := 0.0
-		for _, c := range r.children {
-			ret += e.bm25Legacy(c)
+		x.split(len(r.children))
+		for i, c := range r.children {
+			ret += e.bm25Legacy(c, x.child(i))
 		}
+		x.explain("(Weight %.2f * children BM25 %.2f)", r.weight, ret)
 		return ret * r.weight
 	case f != 0:
-		return r.weight * f / denom()
+		ret := r.weight * f / denom()
+		x.explain("(%.2f = Weight %.2f * F %d / (F %d + k1 1.2 * (1 - b 0.5 + b 0.5 * Average Len %.2f)))", ret, r.weight, r.freq, r.freq, avg)
+		return ret
 	}
+	x.explain("Frequency 0 -> value 0")
 	return 0
 }
 
 // dismax sums an intersection's children and takes a union's best.
-func (e *scoreEngine) dismax(r *rsResult) float64 {
+func (e *scoreEngine) dismax(r *rsResult, x *ScoreExplain) float64 {
 	ret := 0.0
 	switch {
-	case r.typ&resIntersect != 0:
-		for _, c := range r.children {
-			ret += e.dismax(c)
+	case r.typ&(resIntersect|resUnion) != 0:
+		x.split(len(r.children))
+		for i, c := range r.children {
+			v := e.dismax(c, x.child(i))
+			if r.typ&resIntersect != 0 {
+				ret += v
+			} else {
+				ret = max(ret, v)
+			}
 		}
-	case r.typ&resUnion != 0:
-		for _, c := range r.children {
-			ret = max(ret, e.dismax(c))
-		}
+		x.explain("%.2f = Weight %.2f * children DISMAX %.2f", r.weight*ret, r.weight, ret)
 	default:
 		ret = float64(r.freq)
+		x.explain("DISMAX %.2f = Weight %.2f * Frequency %d", r.weight*ret, r.weight, r.freq)
 	}
 	return r.weight * ret
 }
@@ -240,10 +326,12 @@ func normalizeScores(scorer string, hits []Hit) {
 		for _, h := range hits {
 			top = max(top, h.Score)
 		}
-		if top > 0 {
-			for i := range hits {
+		for i := range hits {
+			orig := hits[i].Score
+			if top > 0 {
 				hits[i].Score /= top
 			}
+			hits[i].Explain.explain("Final BM25STD.NORM: %.2f = Original Score: %.2f / Max Score: %.2f", hits[i].Score, orig, top)
 		}
 	case "BM25STD.TANH":
 		factor := 4.0
@@ -253,6 +341,10 @@ func normalizeScores(scorer string, hits []Hit) {
 			}
 		}
 		for i := range hits {
+			if x := explainParent(hits[i].Explain); x != nil {
+				x.explain("Final Normalized BM25 : tanh(stretch factor 1/%d * Final BM25 %.2f)", int(factor), hits[i].Score)
+				hits[i].Explain = x
+			}
 			hits[i].Score = cTanh(hits[i].Score / factor)
 		}
 	}

@@ -29,11 +29,14 @@ const (
 
 type rsResult struct {
 	// term is a term reader's term, which matched_terms() lists.
-	term      string
-	children  []*rsResult
-	docID     int64
-	weight    float64
-	idf       float64
+	term     string
+	children []*rsResult
+	docID    int64
+	weight   float64
+	idf      float64
+	// tagDocs is a tag reader's document count, the n of the IDF TFIDF
+	// and BM25 take (a text term's comes from the index's term stats).
+	tagDocs   int
 	fieldMask uint64
 	freq      uint32
 	typ       int

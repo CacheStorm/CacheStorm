@@ -335,6 +335,8 @@ type Hit struct {
 	Yields   [][2]string
 	// Terms are the query terms the document matched, when asked for.
 	Terms []string
+	// Explain is the explanation of Score, with EXPLAINSCORE.
+	Explain *ScoreExplain
 }
 
 // Search runs a query over the index's documents in st: the postings give
@@ -396,11 +398,11 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 		}
 	}
 	scorer := scorerOf(opts)
-	if (needsEngine(root) || !bm25stdFamily(scorer)) && len(hits) > 0 {
-		scores := newScoreEngine(idx, c, c.stats).scores(root, scorer)
+	if (needsEngine(root) || !bm25stdFamily(scorer) || opts.ExplainScore) && len(hits) > 0 {
+		scores := newScoreEngine(idx, c, c.stats).scores(root, scorer, opts.ExplainScore)
 		for i := range hits {
 			if s, ok := scores[hits[i].Doc]; ok {
-				hits[i].Score = s
+				hits[i].Score, hits[i].Explain = s.score, s.explain
 			}
 		}
 	}

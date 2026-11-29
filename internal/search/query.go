@@ -355,6 +355,8 @@ type QueryOptions struct {
 	Params      map[string]string
 	// MatchedTerms has Search list each hit's matched terms.
 	MatchedTerms bool
+	// ExplainScore asks for each hit's score explanation (EXPLAINSCORE).
+	ExplainScore bool
 	// Scorer is the SCORER, "" for the default (see scorers.go).
 	Scorer string
 	// RediSearch810 scores as RediSearch 8.10 does (FT.HYBRID): BM25's

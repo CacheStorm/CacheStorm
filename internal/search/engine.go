@@ -155,6 +155,7 @@ func (e *scoreEngine) tagReader(f *Field, value string, weight float64) rsIter {
 	}
 	r := newTermReader(e.entries(docs, value, true), math.MaxUint64, weight, e.stats.idf(len(docs)))
 	r.profType, r.profTerm, r.cur.term = "TAG", value, value
+	r.cur.tagDocs = len(docs)
 	return e.wrap(r)
 }
 
@@ -373,10 +374,17 @@ func (e *scoreEngine) matchedTerms(root *qnode) map[*Document][]string {
 	}
 }
 
-// scores reads the root to its end and scores each document it returns.
-func (e *scoreEngine) scores(root *qnode, scorer string) map[*Document]float64 {
+// scored is a document's score and, when asked for, its explanation.
+type scored struct {
+	score   float64
+	explain *ScoreExplain
+}
+
+// scores reads the root to its end and scores each document it returns,
+// explaining each score when explain is set.
+func (e *scoreEngine) scores(root *qnode, scorer string, explain bool) map[*Document]scored {
 	it := e.build(root, allFields)
-	out := make(map[*Document]float64)
+	out := make(map[*Document]scored)
 	if it == nil {
 		return out
 	}
@@ -393,29 +401,42 @@ func (e *scoreEngine) scores(root *qnode, scorer string) map[*Document]float64 {
 			continue
 		}
 		if _, seen := out[d]; !seen {
-			out[d] = e.score(scorer, r, d)
+			var x *ScoreExplain
+			if explain {
+				x = &ScoreExplain{}
+			}
+			var s scored
+			s.score, s.explain = e.score(scorer, r, d, x)
+			out[d] = s
 		}
 	}
 }
 
-func (e *scoreEngine) bm25(r *rsResult, d *Document) float64 {
+func (e *scoreEngine) bm25(r *rsResult, d *Document, x *ScoreExplain) float64 {
 	switch {
 	case r.typ == resTerm:
-		return e.term(r.weight, r.idf, float64(r.freq), d)
+		return e.term(r.weight, r.idf, float64(r.freq), d, x, r.term)
 	case r.typ&(resUnion|resIntersect) != 0:
 		ret := 0.0
-		for _, c := range r.children {
-			ret += e.bm25(c, d)
+		x.split(len(r.children))
+		for i, c := range r.children {
+			ret += e.bm25(c, d, x.child(i))
 		}
+		x.explain("(Weight %.2f * children BM25 %.2f)", r.weight, ret)
 		return ret * r.weight
 	case r.typ == resVirtual && r.freq != 0 && r.weight != 0:
-		return e.term(r.weight, 1, 1, d)
+		return e.term(r.weight, 1, 1, d, x, "*")
 	}
+	x.explain("Irrelevant token -> score is 0")
 	return 0
 }
 
-func (e *scoreEngine) term(weight, idf, f float64, d *Document) float64 {
+func (e *scoreEngine) term(weight, idf, f float64, d *Document, x *ScoreExplain, term string) float64 {
 	const k1, b = float32(1.2), float32(0.75)
-	norm := float64(1-b) + float64(b*float32(d.length))/e.stats.avgLen()
-	return weight * idf * f * float64(k1+1) / (f + float64(k1)*norm)
+	avg := e.stats.avgLen()
+	norm := float64(1-b) + float64(b*float32(d.length))/avg
+	ret := weight * idf * f * float64(k1+1) / (f + float64(k1)*norm)
+	x.explain("%s: (%.2f = Weight %.2f * IDF %.2f * (F %.2f * (k1 1.2 + 1)) / (F %.2f + k1 1.2 * (1 - b 0.75 + b 0.75 * Doc Len %d / Average Doc Len %.2f)))",
+		term, ret, weight, idf, f, f, d.length, avg)
+	return ret
 }

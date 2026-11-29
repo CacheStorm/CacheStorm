@@ -582,6 +582,7 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 		case "INORDER":
 			r.opts.InOrder = true
 		case "EXPLAINSCORE":
+			r.opts.ExplainScore = true
 		case "FILTER":
 			if i+3 >= n {
 				return nil, errors.New("Bad arguments for FILTER: Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
@@ -723,6 +724,9 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			i++
 		}
 	}
+	if r.opts.ExplainScore && !r.withScores {
+		return nil, errors.New("EXPLAINSCORE must be accompanied with WITHSCORES") //nolint:staticcheck // RediSearch's reply text
+	}
 	return r, nil
 }
 
@@ -754,6 +758,7 @@ func cmdFTSEARCH(ctx *Context) error {
 	type hit struct {
 		doc     *search.Document
 		score   float64
+		explain *search.ScoreExplain
 		yields  [][2]string
 		sortKey string
 		sortNum float64
@@ -767,7 +772,7 @@ func cmdFTSEARCH(ctx *Context) error {
 	var hits []hit
 	for _, h := range found {
 		if req.inKeys == nil || req.inKeys[h.Doc.Key] {
-			hits = append(hits, hit{doc: h.Doc, score: h.Score, yields: h.Yields})
+			hits = append(hits, hit{doc: h.Doc, score: h.Score, explain: h.Explain, yields: h.Yields})
 		}
 	}
 	if req.sortBy != "" {
@@ -848,7 +853,15 @@ func cmdFTSEARCH(ctx *Context) error {
 				// RediSearch's NaN scores print as "nan".
 				score = math.NaN()
 			}
-			add("score", resp.DoubleValue(fpconvDtoa(score)))
+			v := resp.DoubleValue(fpconvDtoa(score))
+			if req.opts.ExplainScore {
+				// [score, explanation]; a score nothing explains has none.
+				v = resp.ArrayValue([]*resp.Value{v})
+				if h.explain != nil {
+					v.Array = append(v.Array, explainNodeOf(h.explain).reply())
+				}
+			}
+			add("score", v)
 		}
 		if req.withPayloads {
 			add("payload", resp.NullBulkString())
