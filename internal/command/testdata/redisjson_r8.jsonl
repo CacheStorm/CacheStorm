@@ -381,16 +381,16 @@
 {"cmd": ["JSON.GET", "k3"], "want": "$176\r\n{\"a\":12345678901234567890,\"b\":{},\"c\":{\"b\":false,\"a\":12345678901234567890,\"c\":{\"c\":[\"s6\"],\"e\":12345678901234567890,\"f\":{\"f\":12345678901234567890,\"e\":7.0,\"d\":1.5e300}},\"d\":\"s6\"}}\r\n"}
 {"cmd": ["FLUSHALL"], "want": null}
 {"cmd": ["JSON.SET", "k", "$", "{\"a\":90,\"b\":[1,5,9],\"c\":{\"x\":4,\"y\":1},\"s\":\"str\"}"], "want": "+OK\r\n"}
-{"cmd": ["JSON.GET", "k", "$.a[?@>3]"], "want": "$4\r\n[90]\r\n"}
+{"cmd": ["JSON.GET", "k", "$.a[?@>3]"], "want": "$2\r\n[]\r\n"}
 {"cmd": ["JSON.GET", "k", "$.a[?@<3]"], "want": "$2\r\n[]\r\n"}
 {"cmd": ["JSON.GET", "k", "$.b[?@>3]"], "want": "$5\r\n[5,9]\r\n"}
 {"cmd": ["JSON.GET", "k", "$.c[?@>3]"], "want": "$3\r\n[4]\r\n"}
-{"cmd": ["JSON.GET", "k", "$.s[?@==\"str\"]"], "want": "$7\r\n[\"str\"]\r\n"}
+{"cmd": ["JSON.GET", "k", "$.s[?@==\"str\"]"], "want": "$2\r\n[]\r\n"}
 {"cmd": ["JSON.GET", "k", "$[?@.x>3]"], "want": "$15\r\n[{\"x\":4,\"y\":1}]\r\n"}
 {"cmd": ["JSON.GET", "k", "$.a[*]"], "want": "$2\r\n[]\r\n"}
 {"cmd": ["JSON.GET", "k", "$.a[0]"], "want": "$2\r\n[]\r\n"}
 {"cmd": ["JSON.GET", "k", "$.c[0]"], "want": "$2\r\n[]\r\n"}
-{"cmd": ["JSON.GET", "k", "$..[?@>3]"], "want": "$19\r\n[90,90,5,9,5,9,4,4]\r\n"}
+{"cmd": ["JSON.GET", "k", "$..[?@>3]"], "want": "$10\r\n[90,5,9,4]\r\n"}
 {"cmd": ["JSON.SET", "k", "$[0]", "1"], "want": "-ERR array index out of range\r\n"}
 {"cmd": ["JSON.SET", "k", "$.b[5]", "1"], "want": "-ERR array index out of range\r\n"}
 {"cmd": ["JSON.SET", "k", "$.b[-9]", "1"], "want": "+OK\r\n"}
@@ -411,7 +411,7 @@
 {"cmd": ["JSON.MERGE", "k", "$..yy", "1"], "want": "-Err wrong static path\r\n"}
 {"cmd": ["JSON.MERGE", "k", "$[0]", "1"], "want": "-ERR array index out of range\r\n"}
 {"cmd": ["JSON.MSET", "k", "$.ww", "1"], "want": "+OK\r\n"}
-{"cmd": ["JSON.MSET", "k", "$.ww.q", "1"], "want": "+OK\r\n"}
+{"cmd": ["JSON.MSET", "k", "$.ww.q", "1"], "want": "_\r\n"}
 {"cmd": ["JSON.MSET", "k", "$..ww", "1"], "want": "+OK\r\n"}
 {"cmd": ["JSON.GET", "k"], "want": "$70\r\n{\"a\":90,\"b\":[7,5,9],\"c\":{\"x\":1,\"y\":1,\"new\":1},\"s\":\"str\",\"zz\":1,\"ww\":1}\r\n"}
 {"cmd": ["FLUSHALL"], "want": null}

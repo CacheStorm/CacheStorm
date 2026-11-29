@@ -1,0 +1,207 @@
+"""Differential fuzzer for the JSON commands: runs the same random JSON.*
+sequence against CacheStorm and Redis (8.2 or 8.10, with RedisJSON) and
+stops at the first reply that differs. After every command each document
+is compared too.
+
+    CACHESTORM_PORT=6420 REDIS_PORT=6413 python3 scripts/diff-fuzz-json.py SEED COUNT
+
+FUZZ_RESP3=1 speaks RESP3 to both (JSON.GET and JSON.ARRPOP then also send
+FORMAT EXPAND and EXPAND1). Both servers are flushed first.
+
+JSON.GET with several paths answers with an object whose key order is a
+hash map's in RedisJSON, so those replies are compared as parsed JSON.
+"""
+import importlib.util
+import json
+import os
+import random
+import sys
+
+_spec = importlib.util.spec_from_file_location("df", os.path.join(os.path.dirname(os.path.abspath(__file__)), "diff-fuzz.py"))
+df = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(df)
+
+KEYS = ["j1", "j2", "j3"]
+RESP3 = bool(os.environ.get("FUZZ_RESP3"))
+
+# Floats here need a double: RedisJSON 8.10 keeps an array of floats that
+# all fit a half or single float as that type and rounds arithmetic on it
+# (a precision loss CacheStorm does not copy), so 3.5, 1e3 or -0.0 would
+# make it diverge on purpose.
+SCALARS = ["1", "-2", "0", "3.7", "1e300", "2.5e-3", "120.00000000465661", "9007199254740993.0",
+           "18446744073709551615", '"x"', '""', '"a\\"b"', '"\\u00e9"', "true", "false", "null"]
+PATHS = ["$", "$.a", "$.b", "$..a", "$.a[0]", "$.a[*]", "$[*]", "$..*", "$.c.d", "$.a[-1]", "$.a[1:3]",
+         ".", ".a", "a", ".c.d", "a[0]", "$.missing", "$['a','b']", "$..[0]", "$.a[?(@>1)]"]
+FIELDS = ["a", "b", "c", "d"]
+
+
+def value(depth=0):
+    r = random.random()
+    if depth > 2 or r < 0.45:
+        return random.choice(SCALARS)
+    if r < 0.75:
+        return "[" + ",".join(value(depth + 1) for _ in range(random.randint(0, 4))) + "]"
+    keys = random.sample(FIELDS, random.randint(0, 3))
+    return "{" + ",".join('"%s":%s' % (k, value(depth + 1)) for k in keys) + "}"
+
+
+def k():
+    return random.choice(KEYS)
+
+
+def p():
+    return random.choice(PATHS)
+
+
+def get_cmd():
+    cmd = ["JSON.GET", k()]
+    if random.random() < 0.2:
+        cmd += random.choice([["INDENT", "\t"], ["NEWLINE", "\n"], ["SPACE", " "]])
+    cmd += [p() for _ in range(random.choice([0, 1, 1, 1, 2, 3]))]
+    if RESP3 and random.random() < 0.4:
+        cmd += ["FORMAT", random.choice(["EXPAND", "EXPAND1", "STRING"])]
+    return cmd
+
+
+def arrpop_cmd():
+    cmd = ["JSON.ARRPOP", k()]
+    if RESP3 and random.random() < 0.3:
+        cmd += ["FORMAT", random.choice(["EXPAND", "EXPAND1", "STRINGS"])]
+    if random.random() < 0.8:
+        cmd.append(p())
+        if random.random() < 0.6:
+            cmd.append(random.choice(["0", "-1", "1", "5", "x"]))
+    return cmd
+
+
+GENS = [
+    lambda: ["JSON.SET", k(), "$", value()],
+    lambda: ["JSON.SET", k(), p(), value()] + random.choice([[], [], ["NX"], ["XX"], ["FORMAT", "JSON"], ["FORMAT", "STRING"], ["XX", "FORMAT", "JSON"]]),
+    lambda: ["JSON.MERGE", k(), p(), value()] + random.choice([[], [], ["FORMAT", "JSON"]]),
+    get_cmd, get_cmd,
+    lambda: ["JSON.MGET"] + random.sample(KEYS, 2) + [p()],
+    # Distinct keys: RedisJSON 8.10.3 panics (and takes Redis down) on
+    # JSON.MSET j $ [[1,[3.5]]] j $..[0] '"x"', two writes to one key.
+    lambda: (lambda a, b: ["JSON.MSET", a, p(), value(), b, p(), value()])(*random.sample(KEYS, 2)),
+    lambda: [random.choice(["JSON.DEL", "JSON.FORGET"]), k()] + random.choice([[], [p()]]),
+    lambda: [random.choice(["JSON.NUMINCRBY", "JSON.NUMMULTBY", "JSON.NUMPOWBY"]), k(), p(),
+             random.choice(["1", "-2", "0.5", "1e2", "x", '"s"', "0", "2", "9223372036854775807", "18446744073709551615", "1e308"])],
+    lambda: ["JSON.STRAPPEND", k()] + random.choice([[], [p()]]) + [random.choice(['"z"', '""', "1", "x"])],
+    lambda: [random.choice(["JSON.STRLEN", "JSON.ARRLEN", "JSON.OBJLEN", "JSON.OBJKEYS", "JSON.TYPE", "JSON.RESP"]), k()] + random.choice([[], [p()]]),
+    lambda: ["JSON.ARRAPPEND", k(), p()] + [value(2) for _ in range(random.randint(1, 2))],
+    lambda: ["JSON.ARRINSERT", k(), p(), random.choice(["0", "-1", "1", "9", "x"]), value(2)],
+    lambda: ["JSON.ARRINDEX", k(), p(), random.choice(SCALARS)] + random.choice([[], ["0"], ["1", "-1"], ["-2", "0"]]),
+    lambda: ["JSON.ARRTRIM", k(), p(), random.choice(["0", "1", "-1", "-3"]), random.choice(["0", "2", "-1", "9"])],
+    arrpop_cmd,
+    lambda: [random.choice(["JSON.TOGGLE", "JSON.CLEAR"]), k()] + random.choice([[p()], [p()], []]),
+]
+
+
+def canon(cmd, r):
+    """Parses JSON text replies, so key order in multi-path JSON.GET and
+    number spelling do not count; everything else compares as is."""
+    if isinstance(r, bytes) and cmd[0] == "JSON.GET" and sum(1 for a in cmd[2:] if a.startswith(("$", ".")) or a[:1].isalpha()) > 1:
+        try:
+            return ("json", json.loads(r))
+        except ValueError:
+            return r
+    if isinstance(r, list):
+        return [canon(cmd, x) for x in r]
+    if isinstance(r, tuple) and r and r[0] == "map":
+        return ("map", sorted((repr(canon(cmd, a)), repr(canon(cmd, b))) for a, b in r[1]))
+    return r
+
+
+# Replies of RedisJSON 8.10 bugs CacheStorm does not copy. When Redis gives
+# one, the fuzzer copies Redis's documents to CacheStorm and goes on.
+REDIS_BUGS = [
+    # JSON.CLEAR of a number inside an all-float array (8.10's typed arrays).
+    "ERR bad object type",
+]
+
+
+def half_float_close(ra, rb):
+    """RedisJSON 8.10 stores an array of floats that all fit a half or
+    single float as that type, so arithmetic there rounds to it (2.5 + 0.1
+    is 2.599609375). CacheStorm keeps doubles: replies within that rounding
+    are taken as equal."""
+    try:
+        a, b = json.loads(ra), json.loads(rb)
+    except (TypeError, ValueError):
+        return False
+    a, b = (a if isinstance(a, list) else [a]), (b if isinstance(b, list) else [b])
+    if len(a) != len(b):
+        return False
+    for x, y in zip(a, b):
+        if x == y:
+            continue
+        if not (isinstance(x, (int, float)) and isinstance(y, (int, float))) or abs(x - y) > 1e-2 * max(abs(x), abs(y)):
+            return False
+    return True
+
+
+def state(conn):
+    return [conn.cmd("JSON.GET", key) for key in KEYS]
+
+
+def main():
+    seed, count = int(sys.argv[1]), int(sys.argv[2])
+    random.seed(seed)
+    a = df.Conn(int(os.environ.get("CACHESTORM_PORT", "6420")))
+    b = df.Conn(int(os.environ.get("REDIS_PORT", "6413")))
+    for c in (a, b):
+        c.cmd("FLUSHALL")
+        if RESP3:
+            c.cmd("HELLO", "3")
+    history = []
+    for i in range(count):
+        cmd = random.choice(GENS)()
+        before = {key: b.cmd("JSON.GET", key) for key in KEYS if key in cmd}
+        ra = a.cmd(*cmd)
+        try:
+            rb = b.cmd(*cmd)
+        except (RuntimeError, OSError):
+            print("seed", seed, "step", i, "REDIS DIED:", " ".join(cmd))
+            for key, doc in before.items():
+                print("  %s before:" % key, doc)
+            return 2
+        history.append(cmd)
+        # RedisJSON keeps an array untyped once it held a non-number, even
+        # after that element is gone (until it empties, or a restart
+        # rebuilds it): integer arithmetic there overflows at the i64 limit
+        # where CacheStorm, going by the content, lets an all-integer array
+        # grow into a u64.
+        numop = cmd[0] in ("JSON.NUMINCRBY", "JSON.NUMMULTBY", "JSON.NUMPOWBY")
+        overflow = ("-", "ERR numeric overflow")
+        sticky = numop and ((overflow in (ra, rb) and ra != rb) or (ra != rb and half_float_close(ra, rb)))
+        if sticky or (isinstance(rb, tuple) and rb[0] == "-" and rb[1] in REDIS_BUGS):
+            for key in KEYS:
+                doc = b.cmd("JSON.GET", key)
+                a.cmd("DEL", key)
+                if doc is not None:
+                    a.cmd("JSON.SET", key, "$", doc)
+            continue
+        # CacheStorm keeps Redis 8.2's text for a float result that is not
+        # finite; 8.10 says "ERR result is not a number", or "ERR numeric
+        # overflow" inside an array of floats.
+        if ra == ("-", "result is not a number") and rb in (("-", "ERR result is not a number"), ("-", "ERR numeric overflow")):
+            rb = ra
+        na, nb = canon(cmd, ra), canon(cmd, rb)
+        what = "reply"
+        if na == nb:
+            na, nb = state(a), state(b)
+            what = "state"
+        if na != nb:
+            print("seed", seed, "step", i, "DIVERGE (%s):" % what, " ".join(cmd))
+            print("  cachestorm:", ra if what == "reply" else na)
+            print("  redis     :", rb if what == "reply" else nb)
+            for key, doc in before.items():
+                print("  %s before:" % key, doc)
+            for h in history[-int(os.environ.get("FUZZ_HISTORY", "8")):-1]:
+                print("    prev:", " ".join(h))
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

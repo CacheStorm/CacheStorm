@@ -28,8 +28,11 @@ func TestSketchesReplayRedisBloomCorpus(t *testing.T) {
 
 // testdata/redisjson_r8.jsonl holds random JSON commands, and probes of
 // paths that select nothing, overlap or name missing keys, with Redis 8.2's
-// (RedisJSON 8.2.9) replies. JSON.GET with several paths is left out: its
-// object's key order is a hash order that varies between Redis calls.
+// (RedisJSON 8.2.9) replies, except four where Redis 8.10 (RedisJSON
+// 8.10.0) changed and CacheStorm follows it: a filter tests only the
+// children of an array or object, and JSON.MSET replies nil when a path
+// selects nothing. JSON.GET with several paths is left out: its object's
+// key order is a hash order that varies between Redis calls.
 func TestJSONReplaysRedisJSONCorpus(t *testing.T) {
 	router := NewRouter()
 	RegisterJSONCommands(router)

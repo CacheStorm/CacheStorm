@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -579,8 +580,9 @@ func deepApply(root *JNode, m JSONMatch, step jpStep, out []JSONMatch) []JSONMat
 }
 
 // applyStep applies step to the value m holds. As in RedisJSON, an index
-// below the start of an array selects its first element, and a filter on a
-// value that is not a container tests the value itself.
+// below the start of an array selects its first element. A filter tests
+// the children of an array or object only: Redis 8.2 tested a scalar
+// itself (so $..[?(...)] matched values twice), Redis 8.10 no longer does.
 func applyStep(root *JNode, m JSONMatch, step jpStep, out []JSONMatch) []JSONMatch {
 	n := m.Node
 	switch step.kind {
@@ -612,12 +614,6 @@ func applyStep(root *JNode, m JSONMatch, step jpStep, out []JSONMatch) []JSONMat
 			}
 		}
 	case jpFilter:
-		if n.Kind != JArray && n.Kind != JObject {
-			if evalFilter(root, n, step.filter) {
-				out = append(out, m)
-			}
-			break
-		}
 		out = appendChildren(m, out, func(c *JNode) bool { return evalFilter(root, c, step.filter) })
 	}
 	return out
@@ -793,4 +789,60 @@ func (path *JSONPath) UpdateTargets(root *JNode, nx, xx bool) ([]JSONMatch, erro
 		out = append(out, JSONMatch{Parent: p.Node, Key: last.keys[0]})
 	}
 	return out, nil
+}
+
+// MutationOrder is the order RedisJSON 8.10 edits matches in for the
+// commands that move array elements (ARRINSERT, ARRPOP, ARRTRIM), so that
+// every path stays valid while the others are edited: paths compare step by
+// step, object keys ascending and before indexes, higher indexes first, and
+// a path before any path it is a prefix of. It returns indexes into
+// matches.
+func MutationOrder(matches []JSONMatch) []int {
+	order := make([]int, len(matches))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool {
+		return compareMutationPaths(matches[order[a]].Path, matches[order[b]].Path) < 0
+	})
+	return order
+}
+
+func compareMutationPaths(p1, p2 []JSONStep) int {
+	for i := 0; i < len(p1) || i < len(p2); i++ {
+		switch {
+		case i >= len(p2):
+			return -1 // the longer path first
+		case i >= len(p1):
+			return 1
+		}
+		n1, ok1 := p1[i].mutationIndex()
+		n2, ok2 := p2[i].mutationIndex()
+		switch {
+		case !ok1 && !ok2:
+			if c := strings.Compare(p1[i].Key, p2[i].Key); c != 0 {
+				return c
+			}
+		case ok1 && !ok2:
+			return 1 // keys before indexes
+		case !ok1 && ok2:
+			return -1
+		case n1 != n2:
+			if n1 > n2 {
+				return -1 // higher indexes first
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+// mutationIndex is the step as RedisJSON compares it: an index, or a key
+// that reads as an unsigned number (Rust's usize parse) counts as one.
+func (s JSONStep) mutationIndex() (uint64, bool) {
+	if s.IsIndex {
+		return uint64(s.Index), true
+	}
+	n, err := strconv.ParseUint(strings.TrimPrefix(s.Key, "+"), 10, 64)
+	return n, err == nil
 }

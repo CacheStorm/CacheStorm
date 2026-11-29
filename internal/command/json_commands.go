@@ -2,8 +2,10 @@ package command
 
 import (
 	"errors"
+	"math"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/cachestorm/cachestorm/internal/resp"
 	"github.com/cachestorm/cachestorm/internal/store"
@@ -38,17 +40,71 @@ var (
 
 func RegisterJSONCommands(router *Router) {
 	for name, handler := range map[string]func(*Context) error{
-		"JSON.GET": cmdJSONGET, "JSON.SET": cmdJSONSET, "JSON.MGET": cmdJSONMGET, "JSON.MSET": cmdJSONMSET,
-		"JSON.MERGE": cmdJSONMERGE, "JSON.DEL": cmdJSONDEL, "JSON.FORGET": cmdJSONDEL, "JSON.TYPE": cmdJSONTYPE,
-		"JSON.NUMINCRBY": cmdJSONNUMINCRBY, "JSON.NUMMULTBY": cmdJSONNUMMULTBY, "JSON.NUMPOWBY": cmdJSONNUMPOWBY,
-		"JSON.STRAPPEND": cmdJSONSTRAPPEND, "JSON.STRLEN": cmdJSONSTRLEN,
-		"JSON.ARRAPPEND": cmdJSONARRAPPEND, "JSON.ARRINDEX": cmdJSONARRINDEX, "JSON.ARRINSERT": cmdJSONARRINSERT,
-		"JSON.ARRLEN": cmdJSONARRLEN, "JSON.ARRPOP": cmdJSONARRPOP, "JSON.ARRTRIM": cmdJSONARRTRIM,
-		"JSON.OBJKEYS": cmdJSONOBJKEYS, "JSON.OBJLEN": cmdJSONOBJLEN, "JSON.TOGGLE": cmdJSONTOGGLE,
-		"JSON.CLEAR": cmdJSONCLEAR, "JSON.RESP": cmdJSONRESP, "JSON.DEBUG": cmdJSONDEBUG,
+		"JSON.GET": cmdJSONGET, "JSON.SET": cmdJSONSET,
+		"JSON.MGET":  jsonTextArgs(cmdJSONMGET, func(n int) []int { return []int{n - 1} }),
+		"JSON.MSET":  jsonTextArgs(cmdJSONMSET, jsonMSETTextArgs),
+		"JSON.MERGE": cmdJSONMERGE, "JSON.TYPE": cmdJSONTYPE,
+		"JSON.DEL":    jsonTextArgs(cmdJSONDEL, jsonArgsFrom(1, 2)),
+		"JSON.FORGET": jsonTextArgs(cmdJSONDEL, jsonArgsFrom(1, 2)),
+		// The numeric operations, ARRINDEX and STRAPPEND read the path and
+		// the JSON value after it as text.
+		"JSON.NUMINCRBY": jsonTextArgs(cmdJSONNUMINCRBY, jsonArgsFrom(1, 3)),
+		"JSON.NUMMULTBY": jsonTextArgs(cmdJSONNUMMULTBY, jsonArgsFrom(1, 3)),
+		"JSON.NUMPOWBY":  jsonTextArgs(cmdJSONNUMPOWBY, jsonArgsFrom(1, 3)),
+		"JSON.STRAPPEND": jsonTextArgs(cmdJSONSTRAPPEND, jsonArgsFrom(1, 3)),
+		"JSON.STRLEN":    cmdJSONSTRLEN,
+		"JSON.ARRAPPEND": jsonTextArgs(cmdJSONARRAPPEND, jsonArgsFrom(1, -1)),
+		"JSON.ARRINDEX":  jsonTextArgs(cmdJSONARRINDEX, jsonArgsFrom(1, 3)),
+		"JSON.ARRINSERT": jsonTextArgs(cmdJSONARRINSERT, func(n int) []int { return append([]int{1}, jsonArgsFrom(3, -1)(n)...) }),
+		"JSON.ARRLEN":    cmdJSONARRLEN, "JSON.ARRPOP": cmdJSONARRPOP,
+		"JSON.ARRTRIM": jsonTextArgs(cmdJSONARRTRIM, jsonArgsFrom(1, 2)),
+		"JSON.OBJKEYS": cmdJSONOBJKEYS, "JSON.OBJLEN": cmdJSONOBJLEN,
+		"JSON.TOGGLE": jsonTextArgs(cmdJSONTOGGLE, jsonArgsFrom(1, 2)),
+		"JSON.CLEAR":  cmdJSONCLEAR,
+		"JSON.RESP":   jsonTextArgs(cmdJSONRESP, jsonArgsFrom(1, 2)),
+		"JSON.DEBUG":  cmdJSONDEBUG,
 	} {
 		router.Register(&CommandDef{Name: name, Handler: handler})
 	}
+}
+
+// jsonTextArgs refuses, before anything else, a command whose arguments at
+// the given positions are not UTF-8: RedisJSON reads those as text and
+// fails with "Couldn't parse as UTF-8 string".
+func jsonTextArgs(h func(*Context) error, positions func(n int) []int) func(*Context) error {
+	return func(ctx *Context) error {
+		n := ctx.ArgCount()
+		for _, i := range positions(n) {
+			if i >= 0 && i < n && !utf8.Valid(ctx.Arg(i)) {
+				return ctx.WriteError(errJSONNotUTF8)
+			}
+		}
+		return h(ctx)
+	}
+}
+
+// jsonArgsFrom lists positions from to end (exclusive; -1 for all).
+func jsonArgsFrom(from, end int) func(n int) []int {
+	return func(n int) []int {
+		last := end
+		if last < 0 || last > n {
+			last = n
+		}
+		var out []int
+		for i := from; i < last; i++ {
+			out = append(out, i)
+		}
+		return out
+	}
+}
+
+// jsonMSETTextArgs lists each triple's path and value.
+func jsonMSETTextArgs(n int) []int {
+	var out []int
+	for i := 0; i+2 < n; i += 3 {
+		out = append(out, i+1, i+2)
+	}
+	return out
 }
 
 // getJSON returns the document at key, nil when the key is absent.
@@ -65,7 +121,9 @@ func getJSON(ctx *Context, key string) (*store.JSONValue, error) {
 }
 
 func parseJSONPathArg(ctx *Context, i int) (*store.JSONPath, error) {
-	if i >= ctx.ArgCount() {
+	// RedisJSON's read commands take a path that is not UTF-8 for no path
+	// at all; the others refuse it first (jsonTextArgs).
+	if i >= ctx.ArgCount() || !utf8.Valid(ctx.Arg(i)) {
 		return store.RootJSONPath(), nil
 	}
 	return store.ParseJSONPath(ctx.ArgString(i))
@@ -105,7 +163,13 @@ func jsonArrayBulk(nodes []*store.JNode) *resp.Value {
 // dict_add does, and skipping a value an earlier target removed; it
 // reports whether anything changed.
 func jsonApplyTargets(jv *store.JSONValue, targets []store.JSONMatch, value func(old *store.JNode) *store.JNode) bool {
-	changed := false
+	return jsonApplyCount(jv, targets, value) > 0
+}
+
+// jsonApplyCount writes value at each target and returns how many it
+// wrote (a new key under a value that is not an object is skipped).
+func jsonApplyCount(jv *store.JSONValue, targets []store.JSONMatch, value func(old *store.JNode) *store.JNode) int {
+	applied := 0
 	for _, m := range targets {
 		if m.Node == nil && m.Parent != nil {
 			if m.Parent.Kind != store.JObject || m.Parent.Get(m.Key) != nil {
@@ -119,9 +183,9 @@ func jsonApplyTargets(jv *store.JSONValue, targets []store.JSONMatch, value func
 			m = cur
 		}
 		jv.Root = replaceMatch(jv.Root, m, value(m.Node))
-		changed = true
+		applied++
 	}
-	return changed
+	return applied
 }
 
 // jsonWrongType is RedisJSON's error for a value an earlier write in the
@@ -191,47 +255,60 @@ func perMatch(ctx *Context, path *store.JSONPath, matches []store.JSONMatch, fn 
 }
 
 func cmdJSONSET(ctx *Context) error {
-	if ctx.ArgCount() != 3 && ctx.ArgCount() != 4 {
+	n := ctx.ArgCount()
+	if n < 3 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
+	if !utf8.Valid(ctx.Arg(1)) || !utf8.Valid(ctx.Arg(2)) {
+		return ctx.WriteError(errJSONNotUTF8)
+	}
 	nx, xx := false, false
-	if ctx.ArgCount() == 4 {
-		switch strings.ToUpper(ctx.ArgString(3)) {
-		case "NX":
+	bson := false
+	for i := 3; i < n; i++ {
+		arg := ctx.Arg(i)
+		if !utf8.Valid(arg) {
+			return ctx.WriteError(errJSONNotUTF8)
+		}
+		switch opt := string(arg); {
+		case strings.EqualFold(opt, "NX") && !nx && !xx:
 			nx = true
-		case "XX":
+		case strings.EqualFold(opt, "XX") && !nx && !xx:
 			xx = true
+		case strings.EqualFold(opt, "FORMAT"):
+			f, err := jsonFormatArg(ctx, &i)
+			if err != nil {
+				return ctx.WriteError(err)
+			}
+			bson = f
 		default:
 			return ctx.WriteError(ErrSyntaxError)
 		}
 	}
 	key := ctx.ArgString(0)
-	path, err := store.ParseJSONPath(ctx.ArgString(1))
-	if err != nil {
-		return ctx.WriteError(err)
-	}
-	value, err := parseJSONArg(ctx.Arg(2), false)
-	if err != nil {
-		return ctx.WriteError(err)
-	}
-	if path.Legacy && !path.Static() {
-		return ctx.WriteError(errJSONStaticPath)
-	}
 	jv, err := getJSON(ctx, key)
 	if err != nil {
 		return ctx.WriteError(err)
 	}
+	value, err := parseJSONInput(ctx.Arg(2), bson)
+	if err != nil {
+		return ctx.WriteError(err)
+	}
+	pathText := ctx.ArgString(1)
 	if jv == nil {
 		if xx {
 			return ctx.WriteNullBulkString()
 		}
-		if err := jsonRootOnly(path); err != nil {
-			return ctx.WriteError(err)
+		if !jsonRootText(pathText) {
+			return ctx.WriteError(errJSONRootOnly)
 		}
 		if err := ctx.Store.Set(key, &store.JSONValue{Root: value}, store.SetOptions{}); err != nil {
 			return ctx.WriteError(err)
 		}
 		return ctx.WriteOK()
+	}
+	path, err := parseJSONWritePath(pathText)
+	if err != nil {
+		return ctx.WriteError(err)
 	}
 	var reply *resp.Value
 	jsonWrite(ctx, key, jv, func() bool {
@@ -250,6 +327,62 @@ func cmdJSONSET(ctx *Context) error {
 	return ctx.WriteValue(reply)
 }
 
+//nolint:staticcheck // RedisJSON's reply text
+var errJSONNotUTF8 = errors.New("Couldn't parse as UTF-8 string")
+
+var errJSONWrongFormat = errors.New("ERR wrong format")
+
+// jsonFormatArg reads the value of JSON.SET and JSON.MERGE's FORMAT option
+// (JSON and STRING both mean JSON text, BSON a BSON document, matched
+// exactly) and moves *i past it; it reports whether the input is BSON.
+func jsonFormatArg(ctx *Context, i *int) (bool, error) {
+	*i++
+	if *i >= ctx.ArgCount() {
+		return false, arityError(ctx.Command)
+	}
+	arg := ctx.Arg(*i)
+	if !utf8.Valid(arg) {
+		return false, errJSONNotUTF8
+	}
+	switch string(arg) {
+	case "JSON", "STRING":
+		return false, nil
+	case "BSON":
+		return true, nil
+	}
+	return false, errJSONWrongFormat
+}
+
+// parseJSONInput parses a JSON.SET or JSON.MERGE value: JSON text, or with
+// FORMAT BSON the first value of a BSON document.
+func parseJSONInput(b []byte, bson bool) (*store.JNode, error) {
+	if bson {
+		text, err := bsonFirstValueJSON(b)
+		if err != nil {
+			return nil, err
+		}
+		b = text
+	}
+	return parseJSONArg(b, false)
+}
+
+// jsonRootText reports whether a path argument is the document root, the
+// only place RedisJSON creates a document at ("$" or the legacy ".").
+func jsonRootText(s string) bool { return s == "$" || s == "." }
+
+// parseJSONWritePath parses the path of a write into an existing document,
+// refusing a legacy path that could match more than one place.
+func parseJSONWritePath(s string) (*store.JSONPath, error) {
+	path, err := store.ParseJSONPath(s)
+	if err != nil {
+		return nil, err
+	}
+	if path.Legacy && !path.Static() {
+		return nil, errJSONStaticPath
+	}
+	return path, nil
+}
+
 // jsonRootOnly refuses to create a document anywhere but at the root.
 func jsonRootOnly(path *store.JSONPath) error {
 	if path.IsRoot() {
@@ -263,31 +396,148 @@ func jsonRootOnly(path *store.JSONPath) error {
 
 // parseJSONGetOptions reads JSON.GET's formatting options; it returns the
 // format (nil for compact output) and the index of the first path.
-func parseJSONGetOptions(ctx *Context, from int) (*store.JSONFormat, int) {
+// jsonReplyFormat is RedisJSON's ReplyFormat: STRING (JSON text, the
+// default), EXPAND1 (a RESP3 array of the matches, scalars native and
+// strings, arrays and objects as JSON text) or EXPAND (everything native).
+type jsonReplyFormat uint8
+
+const (
+	jsonReplyString jsonReplyFormat = iota
+	jsonReplyStrings
+	jsonReplyExpand1
+	jsonReplyExpand
+)
+
+var errJSONReplyFormat = errors.New("ERR wrong reply format")
+var errJSONFormatRESP2 = errors.New("ERR FORMAT argument is not supported on RESP2")
+
+//nolint:staticcheck // RedisJSON's reply text
+var errJSONLegacyFormat = errors.New("Legacy paths are supported only with FORMAT STRINGS")
+
+func parseJSONReplyFormat(s string) (jsonReplyFormat, error) {
+	// RedisJSON matches the FORMAT word in any case but its value exactly.
+	switch s {
+	case "STRING":
+		return jsonReplyString, nil
+	case "STRINGS":
+		return jsonReplyStrings, nil
+	case "EXPAND1":
+		return jsonReplyExpand1, nil
+	case "EXPAND":
+		return jsonReplyExpand, nil
+	}
+	return 0, errJSONReplyFormat
+}
+
+// jsonGetMaxOption is the length of JSON.GET's longest option word
+// (NOESCAPE): RedisJSON takes any longer argument for a path at once.
+const jsonGetMaxOption = 8
+
+// parseJSONGetArgs reads JSON.GET's arguments after the key as RedisJSON
+// does: options and paths in any order, INDENT, NEWLINE and SPACE taking
+// a value, FORMAT a reply format (refused on RESP2 before any path),
+// NOESCAPE ignored, and anything else a path.
+func parseJSONGetArgs(ctx *Context) (*store.JSONFormat, jsonReplyFormat, []string, error) {
 	var format *store.JSONFormat
-	i := from
-	for ; i < ctx.ArgCount(); i++ {
-		word := strings.ToUpper(ctx.ArgString(i))
-		if word == "NOESCAPE" {
-			continue
-		}
-		if word != "INDENT" && word != "NEWLINE" && word != "SPACE" || i+1 >= ctx.ArgCount() {
+	reply := jsonReplyString
+	var paths []string
+	n := ctx.ArgCount()
+	for i := 1; i < n; i++ {
+		if !utf8.Valid(ctx.Arg(i)) {
+			// RedisJSON stops reading arguments at the first one that is
+			// not text.
 			break
 		}
-		if format == nil {
-			format = &store.JSONFormat{}
+		arg := ctx.ArgString(i)
+		if len(arg) > jsonGetMaxOption {
+			paths = append(paths, arg)
+			continue
 		}
-		i++
-		switch word {
-		case "INDENT":
-			format.Indent = ctx.ArgString(i)
-		case "NEWLINE":
-			format.Newline = ctx.ArgString(i)
-		case "SPACE":
-			format.Space = ctx.ArgString(i)
+		switch strings.ToUpper(arg) {
+		case "FORMAT":
+			if !ctx.Writer.IsRESP3() && len(paths) == 0 {
+				return nil, 0, nil, errJSONFormatRESP2
+			}
+			if i+1 >= n {
+				return nil, 0, nil, arityError(ctx.Command)
+			}
+			i++
+			if !utf8.Valid(ctx.Arg(i)) {
+				return nil, 0, nil, errJSONNotUTF8
+			}
+			if strings.EqualFold(ctx.ArgString(i), "STRINGS") {
+				return nil, 0, nil, errJSONReplyFormat
+			}
+			f, err := parseJSONReplyFormat(ctx.ArgString(i))
+			if err != nil {
+				return nil, 0, nil, err
+			}
+			reply = f
+		case "INDENT", "NEWLINE", "SPACE":
+			if i+1 >= n {
+				return nil, 0, nil, arityError(ctx.Command)
+			}
+			if format == nil {
+				format = &store.JSONFormat{}
+			}
+			i++
+			if !utf8.Valid(ctx.Arg(i)) {
+				return nil, 0, nil, errJSONNotUTF8
+			}
+			switch strings.ToUpper(arg) {
+			case "INDENT":
+				format.Indent = ctx.ArgString(i)
+			case "NEWLINE":
+				format.Newline = ctx.ArgString(i)
+			case "SPACE":
+				format.Space = ctx.ArgString(i)
+			}
+		case "NOESCAPE":
+		default:
+			paths = append(paths, arg)
 		}
 	}
-	return format, i
+	if !ctx.Writer.IsRESP3() {
+		reply = jsonReplyString
+	}
+	return format, reply, paths, nil
+}
+
+// jsonRESP3 is RedisJSON's value_to_resp3 for EXPAND1 and EXPAND.
+func jsonRESP3(n *store.JNode, reply jsonReplyFormat, format *store.JSONFormat) *resp.Value {
+	switch n.Kind {
+	case store.JNull:
+		return resp.NullValue()
+	case store.JBool:
+		return resp.BooleanValue(n.Bool)
+	case store.JInt:
+		return resp.IntegerValue(n.Int)
+	case store.JUint:
+		if n.Uint > math.MaxInt64 {
+			return resp.DoubleValue(formatZScore(float64(n.Uint)))
+		}
+		return resp.IntegerValue(int64(n.Uint))
+	case store.JFloat:
+		return resp.DoubleValue(formatZScore(n.Float))
+	}
+	if reply != jsonReplyExpand {
+		return resp.BulkBytes(appendJSONOut(nil, n, format))
+	}
+	switch n.Kind {
+	case store.JString:
+		return resp.BulkString(n.Str)
+	case store.JArray:
+		out := make([]*resp.Value, len(n.Arr))
+		for i, e := range n.Arr {
+			out[i] = jsonRESP3(e, reply, format)
+		}
+		return resp.ArrayValue(out)
+	}
+	pairs := make([]*resp.Value, 0, 2*len(n.Keys))
+	for i, k := range n.Keys {
+		pairs = append(pairs, resp.BulkString(k), jsonRESP3(n.Vals[i], reply, format))
+	}
+	return resp.PairsValue(pairs)
 }
 
 func appendJSONOut(dst []byte, n *store.JNode, format *store.JSONFormat) []byte {
@@ -356,17 +606,45 @@ func cmdJSONGET(ctx *Context) error {
 	if ctx.ArgCount() < 1 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
-	format, first := parseJSONGetOptions(ctx, 1)
-	paths, err := parseJSONPaths(ctx, first, ctx.ArgCount())
+	format, reply, texts, err := parseJSONGetArgs(ctx)
 	if err != nil {
 		return ctx.WriteError(err)
+	}
+	var paths []*store.JSONPath
+	for _, t := range texts {
+		p, err := store.ParseJSONPath(t)
+		if err != nil {
+			return ctx.WriteError(err)
+		}
+		paths = append(paths, p)
+	}
+	if len(paths) == 0 {
+		paths = append(paths, store.RootJSONPath())
 	}
 	jv, err := getJSON(ctx, ctx.ArgString(0))
 	if err != nil {
 		return ctx.WriteError(err)
 	}
 	if jv == nil {
+		if reply >= jsonReplyExpand1 {
+			return ctx.WriteValue(resp.NullValue())
+		}
 		return ctx.WriteNullBulkString()
+	}
+	if reply >= jsonReplyExpand1 {
+		// An array for each path of its matches (a legacy path too).
+		jv.RLock()
+		out := make([]*resp.Value, len(paths))
+		for i, p := range paths {
+			matches := p.Eval(jv.Root)
+			vals := make([]*resp.Value, len(matches))
+			for j, m := range matches {
+				vals[j] = jsonRESP3(m.Node, reply, format)
+			}
+			out[i] = resp.ArrayValue(vals)
+		}
+		jv.RUnlock()
+		return ctx.WriteArray(out)
 	}
 	jv.RLock()
 	out, err := jsonGet(jv.Root, paths, format)
@@ -413,33 +691,40 @@ func cmdJSONMSET(ctx *Context) error {
 		jv    *store.JSONValue
 	}
 	var triples []triple
+	// Each triple is checked as RedisJSON does, the key's type first, then
+	// the path, then the value, before anything is written.
 	for i := 0; i < ctx.ArgCount(); i += 3 {
-		path, err := store.ParseJSONPath(ctx.ArgString(i + 1))
+		key := ctx.ArgString(i)
+		jv, err := getJSON(ctx, key)
 		if err != nil {
 			return ctx.WriteError(err)
 		}
-		value, err := parseJSONArg(ctx.Arg(i+2), false)
-		if err != nil {
-			return ctx.WriteError(err)
-		}
-		jv, err := getJSON(ctx, ctx.ArgString(i))
-		if err != nil {
-			return ctx.WriteError(err)
-		}
-		if jv == nil {
-			if err := jsonRootOnly(path); err != nil {
+		var path *store.JSONPath
+		pathText := ctx.ArgString(i + 1)
+		switch {
+		case jsonRootText(pathText):
+			path = store.RootJSONPath()
+		case jv == nil:
+			return ctx.WriteError(errJSONRootOnly)
+		default:
+			if path, err = parseJSONWritePath(pathText); err != nil {
 				return ctx.WriteError(err)
 			}
-		} else if !path.IsRoot() {
 			jv.RLock()
-			_, err := path.UpdateTargets(jv.Root, false, false)
+			_, err = path.UpdateTargets(jv.Root, false, false)
 			jv.RUnlock()
 			if err != nil {
 				return ctx.WriteError(err)
 			}
 		}
-		triples = append(triples, triple{ctx.ArgString(i), path, value, jv})
+		value, err := parseJSONArg(ctx.Arg(i+2), false)
+		if err != nil {
+			return ctx.WriteError(err)
+		}
+		triples = append(triples, triple{key, path, value, jv})
 	}
+	// Redis 8.10 replies nil unless every triple wrote something.
+	allUpdated := true
 	for _, t := range triples {
 		jv, err := getJSON(ctx, t.key)
 		if err != nil {
@@ -451,13 +736,21 @@ func cmdJSONMSET(ctx *Context) error {
 			}
 			continue
 		}
+		updated := false
 		jsonWrite(ctx, t.key, jv, func() bool {
 			targets, err := t.path.UpdateTargets(jv.Root, false, false)
 			if err != nil {
 				return false
 			}
-			return jsonApplyTargets(jv, store.TopLevel(targets), jsonOnceThenClones(t.value))
+			targets = store.TopLevel(targets)
+			n := jsonApplyCount(jv, targets, jsonOnceThenClones(t.value))
+			updated = n > 0 && n == len(targets)
+			return n > 0
 		})
+		allUpdated = allUpdated && updated
+	}
+	if !allUpdated {
+		return ctx.WriteNullBulkString()
 	}
 	return ctx.WriteOK()
 }
@@ -482,30 +775,52 @@ func mergePatch(target, patch *store.JNode) *store.JNode {
 }
 
 func cmdJSONMERGE(ctx *Context) error {
-	if ctx.ArgCount() != 3 {
+	n := ctx.ArgCount()
+	if n < 3 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
+	if !utf8.Valid(ctx.Arg(1)) || !utf8.Valid(ctx.Arg(2)) {
+		return ctx.WriteError(errJSONNotUTF8)
+	}
+	bson := false
+	for i := 3; i < n; i++ {
+		arg := ctx.Arg(i)
+		if !utf8.Valid(arg) {
+			return ctx.WriteError(errJSONNotUTF8)
+		}
+		if !strings.EqualFold(string(arg), "FORMAT") {
+			return ctx.WriteError(ErrSyntaxError)
+		}
+		f, err := jsonFormatArg(ctx, &i)
+		if err != nil {
+			return ctx.WriteError(err)
+		}
+		bson = f
+	}
 	key := ctx.ArgString(0)
-	path, err := store.ParseJSONPath(ctx.ArgString(1))
-	if err != nil {
-		return ctx.WriteError(err)
-	}
-	patch, err := parseJSONArg(ctx.Arg(2), false)
-	if err != nil {
-		return ctx.WriteError(err)
-	}
 	jv, err := getJSON(ctx, key)
 	if err != nil {
 		return ctx.WriteError(err)
 	}
+	patch, err := parseJSONInput(ctx.Arg(2), bson)
+	if err != nil {
+		return ctx.WriteError(err)
+	}
+	pathText := ctx.ArgString(1)
 	if jv == nil {
-		if err := jsonRootOnly(path); err != nil {
-			return ctx.WriteError(err)
+		if !jsonRootText(pathText) {
+			return ctx.WriteError(errJSONRootOnly)
 		}
-		if err := ctx.Store.Set(key, &store.JSONValue{Root: mergePatch(nil, patch)}, store.SetOptions{}); err != nil {
+		// A new document is the value as given: RedisJSON does not apply
+		// it as a patch, so its nulls stay.
+		if err := ctx.Store.Set(key, &store.JSONValue{Root: patch}, store.SetOptions{}); err != nil {
 			return ctx.WriteError(err)
 		}
 		return ctx.WriteOK()
+	}
+	path, err := store.ParseJSONPath(pathText)
+	if err != nil {
+		return ctx.WriteError(err)
 	}
 	var reply *resp.Value
 	jsonWrite(ctx, key, jv, func() bool {
@@ -644,7 +959,7 @@ func jsonWriteTargets(ctx *Context, pathArg int) (*store.JSONValue, *store.JSONP
 	return jv, path, nil
 }
 
-func jsonNumOp(ctx *Context, op func(n, by *store.JNode) (*store.JNode, error)) error {
+func jsonNumOp(ctx *Context, op store.JSONNumOpKind) error {
 	if ctx.ArgCount() != 3 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
@@ -683,9 +998,13 @@ func jsonNumOp(ctx *Context, op func(n, by *store.JNode) (*store.JNode, error)) 
 				opErr = errJSONNotNumber
 				return changed
 			}
-			n, err := op(m.Node, by)
+			inIntArray := m.Parent != nil && m.Parent.Kind == store.JArray && store.JSONIntArray(m.Parent.Arr)
+			n, err := store.JSONNumOp(m.Node, by, op, inIntArray)
 			if err != nil {
 				opErr = errJSONNotFinite
+				if errors.Is(err, store.ErrJSONIntOverflow) {
+					opErr = err
+				}
 				return changed
 			}
 			jv.Root = replaceMatch(jv.Root, m, n)
@@ -719,16 +1038,12 @@ func jsonNumOp(ctx *Context, op func(n, by *store.JNode) (*store.JNode, error)) 
 	return ctx.WriteError(errJSONNotNumber)
 }
 
-func cmdJSONNUMINCRBY(ctx *Context) error {
-	return jsonNumOp(ctx, func(n, by *store.JNode) (*store.JNode, error) { return store.JSONArith(n, by, false) })
-}
-func cmdJSONNUMMULTBY(ctx *Context) error {
-	return jsonNumOp(ctx, func(n, by *store.JNode) (*store.JNode, error) { return store.JSONArith(n, by, true) })
-}
+func cmdJSONNUMINCRBY(ctx *Context) error { return jsonNumOp(ctx, store.JSONIncr) }
+func cmdJSONNUMMULTBY(ctx *Context) error { return jsonNumOp(ctx, store.JSONMult) }
 
 // cmdJSONNUMPOWBY is RedisJSON's deprecated NUMPOWBY, still registered by
 // Redis 8.2.
-func cmdJSONNUMPOWBY(ctx *Context) error { return jsonNumOp(ctx, store.JSONPow) }
+func cmdJSONNUMPOWBY(ctx *Context) error { return jsonNumOp(ctx, store.JSONPowOp) }
 
 func cmdJSONSTRAPPEND(ctx *Context) error {
 	if ctx.ArgCount() != 2 && ctx.ArgCount() != 3 {
@@ -738,16 +1053,21 @@ func cmdJSONSTRAPPEND(ctx *Context) error {
 	if ctx.ArgCount() == 2 {
 		pathArg, valueArg = 2, 1
 	}
-	suffix, err := parseJSONArg(ctx.Arg(valueArg), true)
-	if err != nil {
-		return ctx.WriteError(err)
-	}
-	if suffix.Kind != store.JString {
-		return ctx.WriteError(errJSONNotString)
-	}
+	// RedisJSON parses the suffix only once a path matches a string.
+	var suffix *store.JNode
 	return jsonModify(ctx, pathArg, errJSONNotString, store.JString, func(_ *store.JSONValue, m store.JSONMatch) *resp.Value {
 		if m.Node.Kind != store.JString {
 			return nil
+		}
+		if suffix == nil {
+			s, err := parseJSONArg(ctx.Arg(valueArg), true)
+			if err == nil && s.Kind != store.JString {
+				err = jsonWrongType(store.JString)
+			}
+			if err != nil {
+				return resp.ErrorValue(err.Error())
+			}
+			suffix = s
 		}
 		m.Node.Str += suffix.Str
 		return resp.IntegerValue(int64(len(m.Node.Str)))
@@ -871,9 +1191,9 @@ func jsonNumber(resp3 bool, n *store.JNode) *resp.Value {
 		f = float64(n.Uint)
 	}
 	if resp3 {
-		return resp.DoubleValue(fpconvDtoa(f))
+		return resp.DoubleValue(formatZScore(f))
 	}
-	return resp.BulkString(fpconvDtoa(f))
+	return resp.BulkString(formatZScore(f))
 }
 
 func jsonResp(resp3 bool, n *store.JNode) *resp.Value {
@@ -949,11 +1269,15 @@ func jsonModify(ctx *Context, pathArg int, legacyErr error, want store.JKind, fn
 	}
 	var matches []store.JSONMatch
 	var replies []*resp.Value
+	var lastDone *resp.Value
 	var opErr error
 	jsonWrite(ctx, key, jv, func() bool {
 		matches = path.EvalPaths(jv.Root)
+		replies = make([]*resp.Value, len(matches))
+		order := jsonEditOrder(ctx, matches)
 		changed := false
-		for _, m := range matches {
+		for _, i := range order {
+			m := matches[i]
 			var r *resp.Value
 			if m.Node.Kind == want {
 				cur, ok := m.Follow(jv.Root)
@@ -974,16 +1298,40 @@ func jsonModify(ctx *Context, pathArg int, legacyErr error, want store.JKind, fn
 				r = resp.NullBulkString()
 			} else {
 				changed = true
+				lastDone = r
 			}
-			replies = append(replies, r)
+			replies[i] = r
 		}
 		return changed
 	})
 	if opErr != nil {
 		return ctx.WriteError(opErr)
 	}
+	if path.Legacy && jsonMutationOrdered[ctx.Command] {
+		// A legacy path answers with the last edit made.
+		if lastDone == nil {
+			return ctx.WriteError(legacyErr)
+		}
+		return ctx.WriteValue(lastDone)
+	}
 	i := 0
 	return perMatch(ctx, path, matches, func(store.JSONMatch) *resp.Value { i++; return replies[i-1] }, legacyErr)
+}
+
+// jsonMutationOrdered lists the commands RedisJSON (8.10) applies in
+// store.MutationOrder, so that moving array elements leaves the other
+// matched paths valid; the rest go in match order.
+var jsonMutationOrdered = map[string]bool{"JSON.ARRINSERT": true, "JSON.ARRPOP": true, "JSON.ARRTRIM": true}
+
+func jsonEditOrder(ctx *Context, matches []store.JSONMatch) []int {
+	if jsonMutationOrdered[ctx.Command] {
+		return store.MutationOrder(matches)
+	}
+	order := make([]int, len(matches))
+	for i := range order {
+		order[i] = i
+	}
+	return order
 }
 
 func parseJSONValues(ctx *Context, from int, prefixed bool) ([]*store.JNode, error) {
@@ -1106,20 +1454,78 @@ func jsonStrictEqual(a, b *store.JNode) bool {
 	return a.Equal(b)
 }
 
+// cmdJSONARRPOP is JSON.ARRPOP key [FORMAT STRINGS|EXPAND1|EXPAND] [path
+// [index]]. FORMAT alone is taken for the path, as RedisJSON takes it.
 func cmdJSONARRPOP(ctx *Context) error {
-	if ctx.ArgCount() < 1 || ctx.ArgCount() > 3 {
+	n := ctx.ArgCount()
+	if n < 1 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
+	reply := jsonReplyStrings
+	pathAt := 1
+	if n >= 2 && !utf8.Valid(ctx.Arg(1)) {
+		return ctx.WriteError(errJSONNotUTF8)
+	}
+	if n >= 3 && strings.EqualFold(ctx.ArgString(1), "FORMAT") && !utf8.Valid(ctx.Arg(2)) {
+		// The FORMAT value is not text: FORMAT is the path and the index
+		// follows the skipped argument.
+		index := -1
+		if n > 3 {
+			if v, err := strconv.Atoi(ctx.ArgString(3)); err == nil {
+				index = v
+			}
+		}
+		return jsonArrPopAt(ctx, reply, 1, index)
+	}
+	if n >= 3 && strings.EqualFold(ctx.ArgString(1), "FORMAT") {
+		f, err := parseJSONReplyFormat(ctx.ArgString(2))
+		if err == nil && f == jsonReplyString {
+			err = errJSONReplyFormat
+		}
+		if err != nil {
+			return ctx.WriteError(err)
+		}
+		if !ctx.Writer.IsRESP3() {
+			return ctx.WriteError(errJSONFormatRESP2)
+		}
+		reply, pathAt = f, 3
+	}
 	index := -1
-	if ctx.ArgCount() == 3 {
-		if n, err := strconv.Atoi(ctx.ArgString(2)); err == nil {
-			index = n
+	if pathAt+1 < n {
+		if v, err := strconv.Atoi(ctx.ArgString(pathAt + 1)); err == nil {
+			index = v
 		}
 	}
+	return jsonArrPopAt(ctx, reply, pathAt, index)
+}
+
+// jsonArrPopAt runs JSON.ARRPOP with the path at argument pathAt.
+func jsonArrPopAt(ctx *Context, reply jsonReplyFormat, pathAt, index int) error {
+	if pathAt < ctx.ArgCount() && !utf8.Valid(ctx.Arg(pathAt)) {
+		return ctx.WriteError(errJSONNotUTF8)
+	}
 	key := ctx.ArgString(0)
-	jv, path, err := jsonWriteTargets(ctx, 1)
+	if reply != jsonReplyStrings {
+		path, err := parseJSONPathArg(ctx, pathAt)
+		if err != nil {
+			return ctx.WriteError(err)
+		}
+		if path.Legacy {
+			if _, err := getJSON(ctx, key); err != nil {
+				return ctx.WriteError(err)
+			}
+			return ctx.WriteError(errJSONLegacyFormat)
+		}
+	}
+	jv, path, err := jsonWriteTargets(ctx, pathAt)
 	if err != nil {
 		return ctx.WriteError(err)
+	}
+	popped := func(n *store.JNode) *resp.Value {
+		if reply == jsonReplyStrings {
+			return jsonBulk(n)
+		}
+		return jsonRESP3(n, reply, nil)
 	}
 	var replies []*resp.Value
 	// last is the reply of the last array matched, which a legacy path
@@ -1128,9 +1534,14 @@ func cmdJSONARRPOP(ctx *Context) error {
 	var opErr error
 	jsonWrite(ctx, key, jv, func() bool {
 		changed := false
-		for _, m := range path.EvalPaths(jv.Root) {
+		matches := path.EvalPaths(jv.Root)
+		replies = make([]*resp.Value, len(matches))
+		for i := range replies {
+			replies[i] = resp.NullBulkString()
+		}
+		for _, i := range jsonEditOrder(ctx, matches) {
+			m := matches[i]
 			if m.Node.Kind != store.JArray {
-				replies = append(replies, resp.NullBulkString())
 				continue
 			}
 			cur, ok := m.Follow(jv.Root)
@@ -1139,13 +1550,11 @@ func cmdJSONARRPOP(ctx *Context) error {
 				return changed
 			}
 			if m = cur; m.Node.Kind != store.JArray {
-				replies = append(replies, resp.NullBulkString())
 				continue
 			}
 			arr := m.Node.Arr
 			if len(arr) == 0 {
 				last = resp.NullBulkString()
-				replies = append(replies, last)
 				continue
 			}
 			at := index
@@ -1153,8 +1562,8 @@ func cmdJSONARRPOP(ctx *Context) error {
 				at += len(arr)
 			}
 			at = min(max(at, 0), len(arr)-1)
-			last = jsonBulk(arr[at])
-			replies = append(replies, last)
+			last = popped(arr[at])
+			replies[i] = last
 			copy(arr[at:], arr[at+1:])
 			m.Node.Arr = arr[:len(arr)-1]
 			changed = true

@@ -98,6 +98,8 @@ func formatScanScore(f float64) string {
 	return strconv.FormatFloat(f, 'g', 17, 64)
 }
 
+// formatZScore is Redis' d2string, how addReplyDouble writes a double: an
+// integral value within ±LLONG_MAX/2 as an integer, others by fpconv_dtoa.
 func formatZScore(f float64) string {
 	switch {
 	case math.IsNaN(f):

@@ -393,20 +393,26 @@ Redis 8's module parameters are there too: `search-*` (the RediSearch settings `
 
 ## JSON Commands
 
-These follow RedisJSON, the JSON module built into Redis 8, and were checked against Redis 8.2. A document is a key of type `ReJSON-RL`, saved, replicated and expired like any key.
+These follow RedisJSON, the JSON module built into Redis 8, and were checked against Redis 8.2 and 8.10 (`scripts/diff-fuzz-json.py` compares random command sequences). Where RedisJSON 8.10 changed behaviour, CacheStorm follows 8.10; error texts stay 8.2's. A document is a key of type `ReJSON-RL`, saved, replicated and expired like any key.
 
-A path that starts with `$` is JSONPath: `.key`, `['key']`, `["a","b"]`, `*`, `..` (descendants), `[n]` and negative indexes, `[n,m]`, slices `[start:end:step]`, and filters such as `[?(@.price < 10 && @.tag == 'x')]` with `==`, `!=`, `<`, `<=`, `>`, `>=`, `=~` (regular expression), `&&` and `||`. Such a path answers per match: JSON.GET returns a JSON array of the matches, other commands an array with one reply per match (nil for a match of the wrong type). Any other path is the legacy syntax (`.a.b[0]`, `a.b`, `.` for the document) and answers for its first match, with an error when nothing matches. As in RedisJSON, an index before the start of an array selects its first element, and a filter applied to a value that is not an array or object tests the value itself.
+A path that starts with `$` is JSONPath: `.key`, `['key']`, `["a","b"]`, `*`, `..` (descendants), `[n]` and negative indexes, `[n,m]`, slices `[start:end:step]`, and filters such as `[?(@.price < 10 && @.tag == 'x')]` with `==`, `!=`, `<`, `<=`, `>`, `>=`, `=~` (regular expression), `&&` and `||`. Such a path answers per match: JSON.GET returns a JSON array of the matches, other commands an array with one reply per match (nil for a match of the wrong type). Any other path is the legacy syntax (`.a.b[0]`, `a.b`, `.` for the document) and answers for its first match, with an error when nothing matches. As in RedisJSON, an index before the start of an array selects its first element. A filter tests the children of an array or object, never a scalar itself (Redis 8.10; 8.2 tested the scalar, so `$..[?(...)]` matched values twice).
 
-Writes follow RedisJSON's rules. `JSON.SET`, `JSON.MERGE` and `JSON.MSET` on a path that selects nothing create the value only when the path is static (keys and single indexes) and ends in a key of an existing object; a path with wildcards, descent, slices or filters fails with `Err wrong static path`, one ending in an index with `ERR array index out of range`, and `XX` simply replies nil. A command writing several matches reaches each one again from the document root, so when an earlier match's change removed or retyped a later one it stops with `ERR Path does not exist` or `WRONGTYPE`, keeping the changes already made. `JSON.DEL` counts only the outermost of nested matches, and a deletion that leaves the document an empty object or array deletes the key. `JSON.CLEAR` counts only non-empty containers and non-zero numbers.
+Writes follow RedisJSON's rules. `JSON.SET`, `JSON.MERGE` and `JSON.MSET` on a path that selects nothing create the value only when the path is static (keys and single indexes) and ends in a key of an existing object; a path with wildcards, descent, slices or filters fails with `Err wrong static path`, one ending in an index with `ERR array index out of range`, and `XX` simply replies nil. A command writing several matches reaches each one again from the document root, so when an earlier match's change removed or retyped a later one it stops with `ERR Path does not exist` or `WRONGTYPE`, keeping the changes already made. `JSON.ARRINSERT`, `JSON.ARRPOP` and `JSON.ARRTRIM` edit overlapping matches in RedisJSON 8.10's order (deeper paths and higher indexes first), so each path stays valid; the replies stay in match order. `JSON.MSET` replies nil unless every path wrote something (8.10; 8.2 replied OK), and a document `JSON.MERGE` creates is the value as given, nulls included. `JSON.DEL` counts only the outermost of nested matches, and a deletion that leaves the document an empty object or array deletes the key. `JSON.CLEAR` counts only non-empty containers and non-zero numbers.
 
-Documents keep their keys in insertion order; deleting a key moves the last key into its place, as RedisJSON does. Integers and floats stay distinct (`1` and `1.0`), integer arithmetic wraps at 64 bits like RedisJSON's, and floats print as RedisJSON prints them (`1e16`, `0.000015`, `1e-6`). Values nest at most 128 levels.
+Documents keep their keys in insertion order; deleting a key moves the last key into its place, as RedisJSON does. Integers and floats stay distinct (`1` and `1.0`, and `-0` is the float `-0.0`), and floats print as RedisJSON prints them (`1e16`, `0.000015`, `1e-6`). Numbers are read as serde_json, which RedisJSON uses, reads them: at most 19 or 20 significant digits, scaled by a power of ten, so a 17-digit number can land one unit off the nearest double (`120.00000000465661` is stored as `120.0000000046566`). Integer arithmetic is exact, as in RedisJSON 8.10: a result past the 64-bit range is refused with `ERR numeric overflow` (8.2 wrapped around), inside an array of integers only it may grow into an unsigned 64-bit value, and an integer `NUMPOWBY` with a negative exponent is refused the same way. Values nest at most 128 levels.
+
+Arguments RedisJSON reads as text must be UTF-8 (`Couldn't parse as UTF-8 string` otherwise); a read command's path that is not counts as no path, and `JSON.GET` stops reading its arguments at the first one that is not.
+
+`FORMAT` on `JSON.SET` and `JSON.MERGE` names the value's encoding: `JSON` or `STRING` (JSON text, the default) or `BSON`, a BSON document whose first value is stored, as relaxed extended JSON for the BSON types JSON lacks (`{"$oid": ...}`, `{"$date": ...}`, `{"$binary": ...}`, `{"$numberDecimal": ...}` ...), the way RedisJSON's bson crate converts it; a subdocument holding an extended JSON key (`{"$numberLong": "5"}`) is read as the value it describes, and malformed input gets bson's error. `FORMAT` on `JSON.GET` (RESP3) and `JSON.ARRPOP` picks the reply: `STRING` (JSON text), `STRINGS` (one per match, `JSON.ARRPOP`'s default), `EXPAND1` (an array per match, nested values as JSON text) or `EXPAND` (native RESP3 values).
+
+Not followed: RedisJSON 8.10 keeps an array of numbers of one kind as a typed array, which shows in arithmetic on it. It stores an array of floats that all fit a half or single float as that type and rounds results to it (`[2.5]` plus `0.1` gives `2.599609375`), and it keeps an array untyped once it held a non-number, so integer arithmetic there stops at the signed 64-bit range. CacheStorm keeps doubles and decides by the array's current content. `JSON.SET ... FPHA` (8.10) and the computed JSONPath expressions of RedisJSON 8.10's `JSON.GET` are not supported.
 
 ```
-JSON.SET key path value [NX|XX]
-JSON.GET key [INDENT indent] [NEWLINE newline] [SPACE space] [path [path ...]]
+JSON.SET key path value [NX|XX] [FORMAT JSON|STRING|BSON]
+JSON.GET key [INDENT indent] [NEWLINE newline] [SPACE space] [FORMAT STRING|EXPAND1|EXPAND] [path [path ...]]
 JSON.MGET key [key ...] path
 JSON.MSET key path value [key path value ...]
-JSON.MERGE key path value                # RFC 7386 merge patch
+JSON.MERGE key path value [FORMAT JSON|STRING|BSON]   # RFC 7386 merge patch
 JSON.DEL key [path]
 JSON.FORGET key [path]
 JSON.TYPE key [path]
@@ -419,7 +425,7 @@ JSON.ARRAPPEND key path value [value ...]
 JSON.ARRINDEX key path value [start [stop]]
 JSON.ARRINSERT key path index value [value ...]
 JSON.ARRLEN key [path]
-JSON.ARRPOP key [path [index]]
+JSON.ARRPOP key [FORMAT STRINGS|EXPAND1|EXPAND] [path [index]]
 JSON.ARRTRIM key path start stop
 JSON.OBJKEYS key [path]
 JSON.OBJLEN key [path]

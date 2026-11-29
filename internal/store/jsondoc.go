@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -527,9 +528,7 @@ func (p *jsonParser) number() (*JNode, error) {
 	} else if digits() == 0 {
 		return nil, p.errAt("invalid number", p.pos+1)
 	}
-	isFloat := false
 	if p.pos < len(p.s) && p.s[p.pos] == '.' {
-		isFloat = true
 		p.pos++
 		if p.pos >= len(p.s) {
 			return nil, p.eof("a value")
@@ -539,7 +538,6 @@ func (p *jsonParser) number() (*JNode, error) {
 		}
 	}
 	if p.pos < len(p.s) && (p.s[p.pos] == 'e' || p.s[p.pos] == 'E') {
-		isFloat = true
 		p.pos++
 		if p.pos < len(p.s) && (p.s[p.pos] == '+' || p.s[p.pos] == '-') {
 			p.pos++
@@ -551,24 +549,161 @@ func (p *jsonParser) number() (*JNode, error) {
 			return nil, p.errAt("invalid number", p.pos+1)
 		}
 	}
-	text := p.s[start:p.pos]
+	n, errAt := serdeNumber(p.s[start:p.pos])
+	if errAt > 0 {
+		return nil, p.errAt("number out of range", start+errAt)
+	}
+	return n, nil
+}
+
+// serdePow10 holds 1e0 to 1e308, serde_json's POW10 table.
+var serdePow10 = func() (t [309]float64) {
+	for i := range t {
+		f, err := strconv.ParseFloat("1e"+strconv.Itoa(i), 64)
+		if err != nil {
+			panic(err)
+		}
+		t[i] = f
+	}
+	return t
+}()
+
+// serdeNumber computes the value serde_json gives a JSON number (text is
+// already known to be well formed). serde_json, as RedisJSON builds it,
+// does not round floats exactly: it collects at most 19 or 20 significant
+// digits into a u64, drops the rest, and multiplies or divides by a power
+// of ten, so a 17-digit number can land one unit off the nearest double.
+// A negative zero integer is a float. errAt, when not zero, is how many
+// bytes in serde_json finds the number out of range.
+func serdeNumber(text string) (*JNode, int) {
+	i := 0
+	positive := true
+	if text[0] == '-' {
+		positive = false
+		i++
+	}
+	digit := func(i int) bool { return i < len(text) && text[i] >= '0' && text[i] <= '9' }
+	var sig uint64
+	exp := int32(0)
+	if text[i] == '0' {
+		i++
+	} else {
+		for digit(i) {
+			d := uint64(text[i] - '0')
+			if sig >= math.MaxUint64/10 && (sig > math.MaxUint64/10 || d > math.MaxUint64%10) {
+				// Too long for a u64: the remaining integer digits only
+				// scale it.
+				for digit(i) {
+					i++
+					exp++
+				}
+				break
+			}
+			sig = sig*10 + d
+			i++
+		}
+	}
+	isFloat := exp != 0
+	if i < len(text) && text[i] == '.' {
+		isFloat = true
+		i++
+		for digit(i) {
+			d := uint64(text[i] - '0')
+			if sig >= math.MaxUint64/10 && (sig > math.MaxUint64/10 || d > math.MaxUint64%10) {
+				for digit(i) {
+					i++
+				}
+				break
+			}
+			sig = sig*10 + d
+			exp--
+			i++
+		}
+	}
+	if i < len(text) && (text[i] == 'e' || text[i] == 'E') {
+		isFloat = true
+		i++
+		positiveExp := true
+		if text[i] == '+' || text[i] == '-' {
+			positiveExp = text[i] == '+'
+			i++
+		}
+		e := int32(text[i] - '0')
+		i++
+		for digit(i) {
+			d := int32(text[i] - '0')
+			i++
+			if e >= math.MaxInt32/10 && (e > math.MaxInt32/10 || d > math.MaxInt32%10) {
+				if sig != 0 && positiveExp {
+					return nil, i
+				}
+				return &JNode{Kind: JFloat, Float: serdeSign(positive, 0)}, 0
+			}
+			e = e*10 + d
+		}
+		if positiveExp {
+			exp = saturatingAdd32(exp, e)
+		} else {
+			exp = saturatingAdd32(exp, -e)
+		}
+	}
 	if !isFloat {
-		if i, err := strconv.ParseInt(text, 10, 64); err == nil {
-			return &JNode{Kind: JInt, Int: i}, nil
+		if positive {
+			if sig <= math.MaxInt64 {
+				return &JNode{Kind: JInt, Int: int64(sig)}, 0
+			}
+			return &JNode{Kind: JUint, Uint: sig}, 0
 		}
-		if u, err := strconv.ParseUint(text, 10, 64); err == nil {
-			return &JNode{Kind: JUint, Uint: u}, nil
+		if neg := -int64(sig); neg < 0 {
+			return &JNode{Kind: JInt, Int: neg}, 0
 		}
+		return &JNode{Kind: JFloat, Float: -float64(sig)}, 0
 	}
-	f, err := strconv.ParseFloat(text, 64)
-	if err != nil && !isFloat {
-		// An integer beyond 64 bits becomes a float, as in serde_json.
-		err = nil
+	f := float64(sig)
+	for {
+		abs := int64(exp)
+		if abs < 0 {
+			abs = -abs
+		}
+		if abs < int64(len(serdePow10)) {
+			if exp >= 0 {
+				f *= serdePow10[abs]
+				if math.IsInf(f, 0) {
+					return nil, len(text)
+				}
+			} else {
+				f /= serdePow10[abs]
+			}
+			break
+		}
+		if f == 0 {
+			break
+		}
+		if exp >= 0 {
+			return nil, len(text)
+		}
+		f /= 1e308
+		exp += 308
 	}
-	if err != nil || math.IsInf(f, 0) {
-		return nil, p.errAt("number out of range", p.pos)
+	return &JNode{Kind: JFloat, Float: serdeSign(positive, f)}, 0
+}
+
+func serdeSign(positive bool, f float64) float64 {
+	if positive {
+		return f
 	}
-	return &JNode{Kind: JFloat, Float: f}, nil
+	return -f
+}
+
+func saturatingAdd32(a, b int32) int32 {
+	s := int64(a) + int64(b)
+	if s > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if s < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(s)
 }
 
 // FormatJSONFloat prints f as serde_json does (ryu): plain decimal notation
@@ -708,45 +843,223 @@ func AppendJSONString(dst []byte, s string) []byte {
 // errJSONNumberOverflow is returned when arithmetic leaves no finite result.
 var errJSONNumberOverflow = errors.New("ERR result is not a finite number")
 
-// JSONPow is RedisJSON's NUMPOWBY: an integer to an integer power is Rust's
-// release-build i64::pow, wrapping, of the exponent cast to u32; otherwise
-// libm's pow, refused when not finite.
-func JSONPow(n, by *JNode) (*JNode, error) {
-	if n.Kind == JInt && by.Kind == JInt {
-		base, exp, r := n.Int, uint32(by.Int), int64(1)
-		for ; exp > 0; exp >>= 1 {
-			if exp&1 == 1 {
-				r *= base
-			}
-			base *= base
+// JSONNumOpKind is the arithmetic of JSON.NUMINCRBY, NUMMULTBY or NUMPOWBY.
+type JSONNumOpKind uint8
+
+const (
+	JSONIncr JSONNumOpKind = iota
+	JSONMult
+	JSONPowOp
+)
+
+// ErrJSONIntOverflow is Redis 8.10's reply to integer arithmetic whose
+// result does not fit (Redis 8.2 wrapped around instead).
+var ErrJSONIntOverflow = errors.New("ERR numeric overflow")
+
+// JSONNumOp applies a numeric operation to n as RedisJSON 8.10 does. Two
+// integers are added, multiplied or raised exactly; inIntArray (n is an
+// element of an array of integers only, which RedisJSON keeps as a typed
+// array) lets the result grow into a u64, otherwise it must fit an i64,
+// and a result that does not fit is ErrJSONIntOverflow. A negative integer
+// exponent is that error too (Rust's checked_pow). Anything else is
+// computed in floats and must be finite.
+func JSONNumOp(n, by *JNode, op JSONNumOpKind, inIntArray bool) (*JNode, error) {
+	intLike := func(x *JNode) bool { return x.Kind == JInt || (inIntArray && x.Kind == JUint) }
+	if intLike(n) && intLike(by) {
+		r, ok := jsonExactIntOp(jsonBigInt(n), jsonBigInt(by), op)
+		if !ok {
+			return nil, ErrJSONIntOverflow
 		}
-		return &JNode{Kind: JInt, Int: r}, nil
+		if r.IsInt64() {
+			return &JNode{Kind: JInt, Int: r.Int64()}, nil
+		}
+		if inIntArray && r.IsUint64() {
+			return &JNode{Kind: JUint, Uint: r.Uint64()}, nil
+		}
+		return nil, ErrJSONIntOverflow
 	}
-	f := cmath.Pow(n.Number(), by.Number())
+	a, b := n.Number(), by.Number()
+	var f float64
+	switch op {
+	case JSONIncr:
+		f = a + b
+	case JSONMult:
+		f = a * b
+	default:
+		f = cmath.Pow(a, b)
+	}
 	if math.IsInf(f, 0) || math.IsNaN(f) {
 		return nil, errJSONNumberOverflow
 	}
 	return &JNode{Kind: JFloat, Float: f}, nil
 }
 
-// JSONArith applies JSON.NUMINCRBY (mult false) or JSON.NUMMULTBY to n:
-// integers stay integers (wrapping as RedisJSON's i64 arithmetic does),
-// anything with a float becomes a float.
-func JSONArith(n, by *JNode, mult bool) (*JNode, error) {
-	if n.Kind == JInt && by.Kind == JInt {
-		if mult {
-			return &JNode{Kind: JInt, Int: n.Int * by.Int}, nil
+func jsonBigInt(x *JNode) *big.Int {
+	if x.Kind == JUint {
+		return new(big.Int).SetUint64(x.Uint)
+	}
+	return big.NewInt(x.Int)
+}
+
+// jsonExactIntOp is i128 checked arithmetic: false when the result passes
+// 128 bits (it cannot fit a u64 then anyway) or the exponent is not a u32.
+func jsonExactIntOp(a, b *big.Int, op JSONNumOpKind) (*big.Int, bool) {
+	r := new(big.Int)
+	switch op {
+	case JSONIncr:
+		r.Add(a, b)
+	case JSONMult:
+		r.Mul(a, b)
+	default:
+		if b.Sign() < 0 || !b.IsUint64() || b.Uint64() > math.MaxUint32 {
+			return nil, false
 		}
-		return &JNode{Kind: JInt, Int: n.Int + by.Int}, nil
+		r.SetInt64(1)
+		base := new(big.Int).Set(a)
+		for e := b.Uint64(); e > 0; e >>= 1 {
+			if e&1 == 1 {
+				r.Mul(r, base)
+				if r.BitLen() > 127 {
+					return nil, false
+				}
+			}
+			if e > 1 {
+				base.Mul(base, base)
+				if base.BitLen() > 127 {
+					// Squaring further only grows it, and it is still
+					// needed unless the remaining bits are zero.
+					return nil, false
+				}
+			}
+		}
 	}
-	var f float64
-	if mult {
-		f = n.Number() * by.Number()
-	} else {
-		f = n.Number() + by.Number()
+	return r, r.BitLen() <= 127
+}
+
+// JSONIntArray reports whether arr is what RedisJSON (8.10, ijson) keeps
+// as a typed integer array: its elements, pushed in order, are integers
+// that share an integer type (a u64 past the i64 range mixed with negative
+// numbers, or any non-integer, makes it a plain array).
+func JSONIntArray(arr []*JNode) bool {
+	if len(arr) == 0 {
+		return false
 	}
-	if math.IsInf(f, 0) || math.IsNaN(f) {
-		return nil, errJSONNumberOverflow
+	tag := jsonIntTag(arr[0])
+	for _, x := range arr[1:] {
+		if tag == jsonTagNone {
+			return false
+		}
+		t := jsonIntTag(x)
+		if t == jsonTagNone {
+			return false
+		}
+		if !jsonIntFits(x, tag) {
+			tag = jsonPromoteInt(tag, t)
+		}
 	}
-	return &JNode{Kind: JFloat, Float: f}, nil
+	return tag != jsonTagNone
+}
+
+type jsonIntTagKind uint8
+
+const (
+	jsonTagNone jsonIntTagKind = iota
+	jsonTagI8
+	jsonTagU8
+	jsonTagI16
+	jsonTagU16
+	jsonTagI32
+	jsonTagU32
+	jsonTagI64
+	jsonTagU64
+)
+
+// jsonIntTag is ijson's ArrayTag::from_ivalue for an integer: the
+// smallest type, signed before unsigned.
+func jsonIntTag(x *JNode) jsonIntTagKind {
+	switch x.Kind {
+	case JUint:
+		return jsonTagU64
+	case JInt:
+		v := x.Int
+		switch {
+		case v >= math.MinInt8 && v <= math.MaxInt8:
+			return jsonTagI8
+		case v >= 0 && v <= math.MaxUint8:
+			return jsonTagU8
+		case v >= math.MinInt16 && v <= math.MaxInt16:
+			return jsonTagI16
+		case v >= 0 && v <= math.MaxUint16:
+			return jsonTagU16
+		case v >= math.MinInt32 && v <= math.MaxInt32:
+			return jsonTagI32
+		case v >= 0 && v <= math.MaxUint32:
+			return jsonTagU32
+		}
+		return jsonTagI64
+	}
+	return jsonTagNone
+}
+
+func jsonIntFits(x *JNode, tag jsonIntTagKind) bool {
+	if x.Kind == JUint {
+		return tag == jsonTagU64
+	}
+	v := x.Int
+	switch tag {
+	case jsonTagI8:
+		return v >= math.MinInt8 && v <= math.MaxInt8
+	case jsonTagU8:
+		return v >= 0 && v <= math.MaxUint8
+	case jsonTagI16:
+		return v >= math.MinInt16 && v <= math.MaxInt16
+	case jsonTagU16:
+		return v >= 0 && v <= math.MaxUint16
+	case jsonTagI32:
+		return v >= math.MinInt32 && v <= math.MaxInt32
+	case jsonTagU32:
+		return v >= 0 && v <= math.MaxUint32
+	case jsonTagI64:
+		return true
+	case jsonTagU64:
+		return v >= 0
+	}
+	return false
+}
+
+func jsonSignedTag(t jsonIntTagKind) bool {
+	return t == jsonTagI8 || t == jsonTagI16 || t == jsonTagI32 || t == jsonTagI64
+}
+
+// jsonPromoteInt is ijson's ArrayTag::promote_with for two integer tags.
+func jsonPromoteInt(a, b jsonIntTagKind) jsonIntTagKind {
+	if a == b {
+		return a
+	}
+	as, bs := jsonSignedTag(a), jsonSignedTag(b)
+	if as == bs {
+		return max(a, b) // the wider of two signed or two unsigned types
+	}
+	u, s := a, b
+	if as {
+		u, s = b, a
+	}
+	switch u {
+	case jsonTagU8:
+		if s == jsonTagI8 {
+			return jsonTagI16
+		}
+		return s
+	case jsonTagU16:
+		if s == jsonTagI8 || s == jsonTagI16 {
+			return jsonTagI32
+		}
+		return s
+	case jsonTagU32:
+		if s == jsonTagI64 {
+			return s
+		}
+		return jsonTagI64
+	}
+	return jsonTagNone // a u64 with any signed type
 }

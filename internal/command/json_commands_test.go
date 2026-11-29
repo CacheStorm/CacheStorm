@@ -118,8 +118,9 @@ func TestJSONRepliesMatchRedisJSON(t *testing.T) {
 		{[]string{"json.get", "nn"}, "$4\r\n15.0\r\n"},
 		{[]string{"json.numincrby", "nn", "$", "9223372036854775807"}, "$22\r\n[9.223372036854776e18]\r\n"},
 		{[]string{"json.set", "big", "$", "9223372036854775807"}, "+OK\r\n"},
-		{[]string{"json.numincrby", "big", "$", "1"}, "$22\r\n[-9223372036854775808]\r\n"},
-		{[]string{"json.get", "big"}, "$20\r\n-9223372036854775808\r\n"},
+		// Redis 8.2 wrapped around to -9223372036854775808; 8.10 refuses.
+		{[]string{"json.numincrby", "big", "$", "1"}, "-ERR numeric overflow\r\n"},
+		{[]string{"json.get", "big"}, "$19\r\n9223372036854775807\r\n"},
 		{[]string{"json.set", "k", "$", "1", "NX"}, "+OK\r\n"},
 		{[]string{"json.set", "k", "$", "2", "NX"}, "$-1\r\n"},
 		{[]string{"json.set", "k", "$", "3", "XX"}, "+OK\r\n"},
@@ -138,7 +139,8 @@ func TestJSONRepliesMatchRedisJSON(t *testing.T) {
 		{[]string{"json.mset", "k", "$.c", "1", "k3", "$", "2"}, "+OK\r\n"},
 		{[]string{"json.mset", "k", "$.c"}, "-ERR wrong number of arguments for 'json.mset' command\r\n"},
 		{[]string{"json.mset", "k", "$.c", "bad"}, "-expected value at line 1 column 1\r\n"},
-		{[]string{"json.mset", "k", "$.z.y", "1"}, "+OK\r\n"},
+		// Redis 8.10 replies nil when a path selects nothing (8.2: OK).
+		{[]string{"json.mset", "k", "$.z.y", "1"}, "$-1\r\n"},
 		{[]string{"json.get", "k"}, "$19\r\n{\"a\":1,\"b\":3,\"c\":1}\r\n"},
 		{[]string{"json.set", "str", "$", "\"x\""}, "+OK\r\n"},
 		{[]string{"json.get", "str", "$.a"}, "$2\r\n[]\r\n"},

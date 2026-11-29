@@ -137,6 +137,18 @@ func str(v *resp.Value) string {
 		return "<null>"
 	case resp.TypeVerbatim:
 		return string(v.Bulk)
+	case resp.TypeDouble:
+		return "," + v.Str
+	case resp.TypeBoolean:
+		return strconv.FormatBool(v.Int == 1)
+	case resp.TypeMap:
+		if v.Map == nil {
+			parts := make([]string, 0, len(v.Array)/2)
+			for i := 0; i+1 < len(v.Array); i += 2 {
+				parts = append(parts, str(v.Array[i])+":"+str(v.Array[i+1]))
+			}
+			return "{" + strings.Join(parts, " ") + "}"
+		}
 	}
 	return fmt.Sprintf("%#v", v)
 }
