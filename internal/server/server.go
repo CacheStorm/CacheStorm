@@ -58,7 +58,7 @@ var writeCommands = map[string]bool{
 	"SADD": true, "SREM": true, "SPOP": true, "SMOVE": true,
 	"SDIFFSTORE": true, "SINTERSTORE": true, "SUNIONSTORE": true,
 	"ZADD": true, "ZREM": true, "ZINCRBY": true, "ZRANGESTORE": true,
-	"ZPOPMIN": true, "ZPOPMAX": true, "ZMPOP": true,
+	"ZPOPMIN": true, "ZPOPMAX": true, "ZMPOP": true, "ZMOVE": true, "ZMOVEMEMBER": true, "BZMOVE": true,
 	"ZDIFFSTORE": true, "ZINTERSTORE": true, "ZUNIONSTORE": true,
 	"ZREMRANGEBYSCORE": true, "ZREMRANGEBYRANK": true, "ZREMRANGEBYLEX": true,
 	"BZPOPMIN": true, "BZPOPMAX": true,

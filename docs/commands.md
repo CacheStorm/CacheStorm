@@ -187,6 +187,9 @@ ZPOPMAX key [count]
 BZPOPMIN key [key ...] timeout
 BZPOPMAX key [key ...] timeout
 ZMPOP numkeys key [key ...] MIN|MAX [COUNT count]
+ZMOVE source destination MIN|MAX|BYSCORE min max [COUNT count]   # Redis 8.12: moves members with their scores; nil when nothing moved
+BZMOVE source destination MIN|MAX timeout [COUNT count]          # waits for the source; recorded as the ZMOVE it made
+ZMOVEMEMBER source destination [NX|XX] MEMBERS num-members member [member ...]   # NX/XX on the destination; a member left out stays
 ZMSCORE key member [member ...]
 ZRANK key member [WITHSCORE]
 ZREVRANK key member [WITHSCORE]

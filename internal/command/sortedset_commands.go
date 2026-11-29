@@ -64,6 +64,7 @@ func RegisterSortedSetCommands(router *Router) {
 	router.Register(&CommandDef{Name: "BZPOPMIN", Handler: cmdBZPOPMIN})
 	router.Register(&CommandDef{Name: "BZPOPMAX", Handler: cmdBZPOPMAX})
 	router.Register(&CommandDef{Name: "BZMPOP", Handler: cmdBZMPOP})
+	registerZMoveCommands(router)
 	router.Register(&CommandDef{Name: "ZREVRANGEBYLEX", Handler: cmdZREVRANGEBYLEX})
 }
 

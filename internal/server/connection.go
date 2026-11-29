@@ -1270,7 +1270,7 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 // forever with a zero timeout.
 var blockingCommands = map[string]bool{
 	"BLPOP": true, "BRPOP": true, "BLMOVE": true, "BLMOVEM": true, "BRPOPLPUSH": true, "BLMPOP": true,
-	"BZPOPMIN": true, "BZPOPMAX": true, "BZMPOP": true,
+	"BZPOPMIN": true, "BZPOPMAX": true, "BZMPOP": true, "BZMOVE": true,
 	"XREAD": true, "XREADGROUP": true, "WAIT": true,
 	"PROMISE.AWAIT": true, "FUTURE.GET": true, "RATELIMITER.WAIT": true, "BULKHEAD.ACQUIRE": true,
 	"SEM.ACQUIRE": true, "LOCK.ACQUIRE": true,
