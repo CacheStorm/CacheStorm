@@ -139,7 +139,7 @@ func parseIncrexArgs(ctx *Context) (*increxArgs, error) {
 		return nil, errors.New("ERR ENX flag requires an expiration")
 	}
 	if expire != nil {
-		ms, err := stringExpireMs(expire, a.flags&(increxEX|increxEXAT) != 0, a.flags&(increxEX|increxPX) != 0, "increx", ctx.nowMS())
+		ms, err := stringExpireMs(expire, a.flags&(increxEX|increxEXAT) != 0, a.flags&(increxEX|increxPX) != 0, "increx", ctx.commandNow())
 		if err != nil {
 			return nil, err
 		}

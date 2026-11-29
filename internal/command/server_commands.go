@@ -324,11 +324,11 @@ func cmdTIME(ctx *Context) error {
 }
 
 func cmdEXPIRE(ctx *Context) error {
-	return expireGeneric(ctx, ctx.nowMS(), true, "expire")
+	return expireGeneric(ctx, ctx.commandNow(), true, "expire")
 }
 
 func cmdPEXPIRE(ctx *Context) error {
-	return expireGeneric(ctx, ctx.nowMS(), false, "pexpire")
+	return expireGeneric(ctx, ctx.commandNow(), false, "pexpire")
 }
 
 func cmdEXPIREAT(ctx *Context) error {

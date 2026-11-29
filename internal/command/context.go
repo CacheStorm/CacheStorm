@@ -303,13 +303,30 @@ func ResetConnectionContext(ctx *Context, cmd string, args [][]byte, s *store.St
 // holds the whole write gate, while it stands every key's expiry still.
 func (ctx *Context) SetCommandTime(ms int64) { ctx.timeSnapshot = ms }
 
+// commandNow fixes the command's time at the clock's, unless a transaction
+// or script fixed it, and returns it: Redis' commandTimeSnapshot, for a
+// command that computes an expiry from the time and then checks whether it
+// has passed. Read twice, the clock could tick between, and a PX 1 would
+// count as already expired. The Context is the command's own, so the time
+// is fixed for this command only.
+func (ctx *Context) commandNow() int64 {
+	if ctx.timeSnapshot == 0 {
+		ctx.timeSnapshot = clockMS()
+	}
+	return ctx.timeSnapshot
+}
+
+// clockMS reads the clock in unix milliseconds; tests stand a clock in
+// that ticks on every read.
+var clockMS = func() int64 { return time.Now().UnixMilli() }
+
 // nowMS is the command's time in unix milliseconds: the snapshot of the
 // transaction or script it runs in, or the clock.
 func (ctx *Context) nowMS() int64 {
 	if ctx.timeSnapshot != 0 {
 		return ctx.timeSnapshot
 	}
-	return time.Now().UnixMilli()
+	return clockMS()
 }
 
 // userName is the ACL user the connection runs as.

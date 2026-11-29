@@ -109,7 +109,7 @@ func cmdSET(ctx *Context) error {
 	}
 	var whenMs int64
 	if expireArg != nil {
-		if whenMs, err = stringOptionsExpireMs(flags, expireArg, "set", ctx.nowMS()); err != nil {
+		if whenMs, err = stringOptionsExpireMs(flags, expireArg, "set", ctx.commandNow()); err != nil {
 			return ctx.WriteError(err)
 		}
 	}
@@ -641,7 +641,7 @@ func setExpireGeneric(ctx *Context, seconds bool, cmd string) error {
 	if ctx.ArgCount() != 3 {
 		return ctx.WriteError(ErrWrongArgCount)
 	}
-	whenMs, err := stringExpireMs(ctx.Arg(1), seconds, true, cmd, ctx.nowMS())
+	whenMs, err := stringExpireMs(ctx.Arg(1), seconds, true, cmd, ctx.commandNow())
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -753,7 +753,7 @@ func cmdGETEX(ctx *Context) error {
 	}
 	var whenMs int64
 	if expireArg != nil {
-		if whenMs, err = stringOptionsExpireMs(flags, expireArg, "getex", ctx.nowMS()); err != nil {
+		if whenMs, err = stringOptionsExpireMs(flags, expireArg, "getex", ctx.commandNow()); err != nil {
 			return ctx.WriteError(err)
 		}
 	}
