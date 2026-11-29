@@ -329,6 +329,37 @@ func plus(f pfn) pfn {
 	}
 }
 
+// and is &f: a positive lookahead, which consumes nothing.
+func and(f pfn) pfn {
+	return func(p *peg) bool {
+		saved := p.look
+		if p.look == lookNone {
+			p.look = lookPositive
+		}
+		pos, n := p.pos, len(p.out)
+		ok := f(p)
+		p.pos, p.out, p.look = pos, p.out[:n], saved
+		return ok
+	}
+}
+
+// group runs a silent rule (_{...}), which tracks nothing, and puts what it
+// matched under one node r when it made more than one, so the evaluator
+// sees the tree the rule had when it was not silent.
+func group(r pegRule, f pfn) pfn {
+	return func(p *peg) bool {
+		start, n := p.pos, len(p.out)
+		if !f(p) {
+			return false
+		}
+		if kids := p.out[n:]; len(kids) > 1 && p.look == lookNone && !p.atomic {
+			node := &pnode{rule: r, start: start, end: p.pos, kids: append([]*pnode(nil), kids...), text: p.s[start:p.pos]}
+			p.out = append(p.out[:n], node)
+		}
+		return true
+	}
+}
+
 // star is f*: in a non-atomic rule, (f ~ (skip ~ f)*)?.
 func star(f pfn) pfn { return opt(plus(f)) }
 
@@ -561,23 +592,36 @@ func init() {
 	// postfix_method = {"." ~ function_name ~ "(" ~ (arith_expr ~ ("," ~ arith_expr)*)? ~ ")"}
 	expr := ref(&gArithExpr)
 	gPostfixMethod = rule(rPostfixMethod, seq(lit("."), gFunctionName, lit("("), opt(seq(expr, star(seq(lit(","), expr)))), lit(")")))
-	// method_chain = {term ~ get_keys_op | term ~ postfix_method+}
-	gMethodChain = rule(rMethodChain, choice(seq(gTerm, rule(rGetKeysOp, lit("~"))), seq(gTerm, plus(gPostfixMethod))))
-	// arith_primary = _{"(" ~ arith_expr ~ ")" | method_chain | term}
+	// method_chain = _{term ~ (get_keys_op | postfix_method+)?}
+	gMethodChain = group(rMethodChain, seq(gTerm, opt(choice(rule(rGetKeysOp, lit("~")), plus(gPostfixMethod)))))
+	// arith_primary = _{"(" ~ arith_expr ~ ")" | method_chain}
 	// arith_factor = {unary_op? ~ arith_primary}
 	// arith_term = {arith_factor ~ (mul_op ~ arith_factor)*}
 	// arith_expr = {arith_term ~ (add_op ~ arith_term)*}
-	primary := choice(seq(lit("("), expr, lit(")")), gMethodChain, gTerm)
+	primary := choice(seq(lit("("), expr, lit(")")), gMethodChain)
 	factor := rule(rArithFactor, seq(opt(choice(symbol(rNeg, "-"), symbol(rPos, "+"))), primary))
 	arithTerm := rule(rArithTerm, seq(factor, star(seq(choice(symbol(rMul, "*"), symbol(rDiv, "/"), symbol(rRem, "%")), factor))))
 	gArithExpr = rule(rArithExpr, seq(arithTerm, star(seq(choice(symbol(rAdd, "+"), symbol(rSub, "-")), arithTerm))))
-	// single_filter = {arith_expr ~ op ~ arith_expr | arith_expr}
-	gSingleFilter = rule(rSingleFilter, choice(seq(gArithExpr, gOp, gArithExpr), gArithExpr))
+	// single_filter = {arith_expr ~ (op ~ arith_expr)?}
+	gSingleFilter = rule(rSingleFilter, seq(gArithExpr, opt(seq(gOp, gArithExpr))))
+	// filter_parentheses = _{"(" ~ (string | filter_parentheses | !("(" | ")" | "'" | "\"") ~ ANY)* ~ ")"}
+	// grouped_filter = _{&(filter_parentheses ~ !(op | add_op | mul_op)) ~ "(" ~ filter ~ ")"}
 	// negation = {"!" ~ inner_filter}
-	// inner_filter = _{negation | single_filter | "(" ~ filter ~ ")"}
+	// inner_filter = _{negation | grouped_filter | single_filter}
 	// filter = {inner_filter ~ (filter_relation ~ inner_filter)*}
+	var filterParens pfn
+	anyByte := func(p *peg) bool {
+		if p.pos < len(p.s) {
+			p.pos++
+			return true
+		}
+		return false
+	}
+	filterParens = seq(lit("("), star(choice(gStr, ref(&filterParens), seq(not(choice(lit("("), lit(")"), lit("'"), lit(`"`))), anyByte))), lit(")"))
+	arithOp := choice(symbol(rAdd, "+"), symbol(rSub, "-"), symbol(rMul, "*"), symbol(rDiv, "/"), symbol(rRem, "%"))
+	grouped := seq(and(seq(filterParens, not(choice(gOp, arithOp)))), lit("("), ref(&gFilter), lit(")"))
 	inner := ref(&gInnerFilter)
-	gInnerFilter = choice(rule(rNegation, seq(lit("!"), inner)), gSingleFilter, seq(lit("("), ref(&gFilter), lit(")")))
+	gInnerFilter = choice(rule(rNegation, seq(lit("!"), inner)), grouped, gSingleFilter)
 	relation := choice(rule(rAnd, lit("&&")), rule(rOr, lit("||")))
 	gFilter = rule(rFilter, seq(gInnerFilter, star(seq(relation, gInnerFilter))))
 	// all = {"*"}

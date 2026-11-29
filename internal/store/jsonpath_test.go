@@ -29,7 +29,8 @@ func jsonPathGet(t *testing.T, root *JNode, text string) string {
 	return string(AppendJSON(nil, arr))
 }
 
-// The replies are Redis 8.10.3's (RedisJSON 8.10) to JSON.GET k <path>: its
+// The replies are Redis 8.10.3's (RedisJSON 8.10), or 8.12.0's where its
+// grammar changed an error, to JSON.GET k <path>: its
 // pest grammar (charset, spacing, word operators, literals, negation,
 // functions, methods, ~ and computed expressions) and its error texts.
 func TestJSONPathMatchesRedisJSON810(t *testing.T) {
@@ -76,7 +77,8 @@ func TestJSONPathMatchesRedisJSON810(t *testing.T) {
 		{"$['k\\'q']", "[2]"},
 		{"$[\"k\\\"q\"]", "[1]"},
 		{"$[?", "-Error occurred at position 3, Error at position 3: expected one of the following: '[?(filter_expression)]'"},
-		{"$[?(@.a>", "-Error occurred at position 8, Error at position 8: expected one of the following: arith_factor"},
+		// RedisJSON 8.12's grammar (8.10 said position 8, "arith_factor").
+		{"$[?(@.a>", "-Error occurred at position 7, Error at position 7: expected one of the following: add, sub, mul, div, rem, postfix_method, get_keys_op, '..'"},
 		{"$.in", "[5]"},
 		{"$in", "-ERR Path does not exist"},
 		{"in", "5"},
