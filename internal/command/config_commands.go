@@ -559,7 +559,7 @@ func (c *Config) setLocked(ctx *Context, param, value string) error {
 	case "notify-keyspace-events":
 		flags, ok := store.ParseNotifyFlags(value)
 		if !ok {
-			return ConfigSetError(param, "Invalid event class character. Use 'Ag$lshzxeKEtmdn'.")
+			return ConfigSetError(param, "Invalid event class character. Use 'Ag$lshzxeKEtmdnocaSTIV'.")
 		}
 		if ctx.Store != nil {
 			ctx.Store.SetNotifyFlags(flags)

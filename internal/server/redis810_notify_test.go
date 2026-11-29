@@ -35,8 +35,10 @@ func TestKeyspaceOverwrittenAndTypeChanged(t *testing.T) {
 		t.Fatalf("CONFIG GET: %s", got)
 	}
 	c.do("CONFIG", "SET", "notify-keyspace-events", "AEoc")
-	if got := c.str("CONFIG", "GET", "notify-keyspace-events"); got != "[notify-keyspace-events AE]" {
-		t.Fatalf("A hides o and c in CONFIG GET? %s", got)
+	// Redis 8.10 left o and c out here, so a CONFIG REWRITE lost them;
+	// 8.12 fixed it (#16142).
+	if got := c.str("CONFIG", "GET", "notify-keyspace-events"); got != "[notify-keyspace-events AocE]" {
+		t.Fatalf("A with o and c in CONFIG GET: %s", got)
 	}
 	c.do("CONFIG", "SET", "notify-keyspace-events", "Egoc$")
 	sub := dialRepl(t, s)

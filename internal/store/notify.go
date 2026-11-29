@@ -26,6 +26,10 @@ const (
 	// wholesale, as Redis' setKey, RENAME, COPY REPLACE and RESTORE REPLACE do.
 	NotifyOverwritten = 1 << 15
 	NotifyTypeChanged = 1 << 16
+	// NotifyBitmap is Redis 8.12's 'b': its roaring bitmaps announce
+	// writes in this class. CacheStorm keeps bitmaps as strings, whose
+	// events stay '$', so nothing is sent in it.
+	NotifyBitmap = 1 << 18
 	// The subkey channels of Redis 8.10: hash events also name the fields.
 	NotifySubkeyspace      = 1 << 19
 	NotifySubkeyevent      = 1 << 20
@@ -35,7 +39,7 @@ const (
 
 	notifySubkeyChannels = NotifySubkeyspace | NotifySubkeyevent | NotifySubkeyspaceItem | NotifySubkeyspaceEvent
 
-	NotifyAll = NotifyGeneric | NotifyString | NotifyList | NotifySet | NotifyHash | NotifyZSet | NotifyExpired | NotifyEvicted | NotifyStream | NotifyModule | NotifyArray
+	NotifyAll = NotifyGeneric | NotifyString | NotifyList | NotifySet | NotifyHash | NotifyZSet | NotifyExpired | NotifyEvicted | NotifyStream | NotifyModule | NotifyBitmap | NotifyArray
 )
 
 // ParseNotifyFlags parses a notify-keyspace-events value as Redis'
@@ -74,6 +78,8 @@ func ParseNotifyFlags(s string) (flags int, ok bool) {
 			flags |= NotifyModule
 		case 'a':
 			flags |= NotifyArray
+		case 'b':
+			flags |= NotifyBitmap
 		case 'n':
 			flags |= NotifyNew
 		case 'o':
@@ -108,12 +114,21 @@ func FormatNotifyFlags(flags int) string {
 		}{
 			{NotifyGeneric, 'g'}, {NotifyString, '$'}, {NotifyList, 'l'}, {NotifySet, 's'},
 			{NotifyHash, 'h'}, {NotifyZSet, 'z'}, {NotifyExpired, 'x'}, {NotifyEvicted, 'e'},
-			{NotifyStream, 't'}, {NotifyModule, 'd'}, {NotifyArray, 'a'}, {NotifyNew, 'n'},
-			{NotifyOverwritten, 'o'}, {NotifyTypeChanged, 'c'},
+			{NotifyStream, 't'}, {NotifyModule, 'd'}, {NotifyBitmap, 'b'}, {NotifyArray, 'a'},
 		} {
 			if flags&f.flag != 0 {
 				b = append(b, f.c)
 			}
+		}
+	}
+	// n, o and c are not in A; with A they were left out, so that a CONFIG
+	// REWRITE lost them (Redis 8.12 fixed the same).
+	for _, f := range []struct {
+		flag int
+		c    byte
+	}{{NotifyNew, 'n'}, {NotifyOverwritten, 'o'}, {NotifyTypeChanged, 'c'}} {
+		if flags&f.flag != 0 {
+			b = append(b, f.c)
 		}
 	}
 	if flags&NotifyKeyspace != 0 {
