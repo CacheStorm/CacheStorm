@@ -36,8 +36,10 @@ func TestHashFieldExpireArgsAnyOrder(t *testing.T) {
 }
 
 // The listpack keeps fields given an expiry ahead of the others, soonest
-// first, and a field (re)given an expiry goes ahead of those expiring at the
-// same time; HSETEX sets its fields in argument order. Redis 8.10.3's order.
+// first; HSETEX sets its fields in argument order, and a field given the
+// expiry it has, or one that keeps the order, stays where it is (Redis
+// 8.12; 8.10 moved it ahead of the fields expiring at the same time).
+// Redis 8.12.0's order.
 func TestHashFieldExpiryListpackOrder(t *testing.T) {
 	c := dialRepl(t, startReplServer(t, nil))
 	expect := func(want string, args ...string) {
@@ -49,13 +51,13 @@ func TestHashFieldExpiryListpackOrder(t *testing.T) {
 	at := "4000000000000"
 	c.do("HSET", "h", "f1", "a", "f2", "b", "f3", "c")
 	expect("1", "HSETEX", "h", "PXAT", at, "FIELDS", "2", "f3", "x", "f1", "y")
-	expect("[f1 y f3 x f2 b]", "HGETALL", "h")
+	expect("[f3 x f1 y f2 b]", "HGETALL", "h")
 	expect("[1]", "HPEXPIREAT", "h", at, "FIELDS", "1", "f3")
 	expect("[f3 x f1 y f2 b]", "HGETALL", "h")
 	expect("[1 1 1]", "HPEXPIREAT", "h", at, "FIELDS", "3", "f1", "f2", "f3")
-	expect("[f3 x f2 b f1 y]", "HGETALL", "h")
+	expect("[f3 x f1 y f2 b]", "HGETALL", "h")
 	expect("[1]", "HPEXPIREAT", "h", at, "FIELDS", "1", "f2")
-	expect("[f2 b f3 x f1 y]", "HGETALL", "h")
+	expect("[f3 x f1 y f2 b]", "HGETALL", "h")
 }
 
 // EXISTS that expires a key counts it in expired_keys, as a GET or the

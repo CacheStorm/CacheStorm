@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/binary"
 	"iter"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"unsafe"
@@ -350,11 +351,39 @@ func (v *HashValue) orderRemoveLocked(field string) {
 	}
 }
 
-// orderPlaceLocked moves field to where the listpack keeps a field expiring
-// at at: before the first field that expires no sooner or never, or last
-// when at is 0.
-func (v *HashValue) orderPlaceLocked(field string, at int64) {
-	if v.big {
+// orderPlaceLocked puts field, whose expiry changes from old to at (0 for
+// none), where the listpack keeps it, as Redis 8.12's
+// listpackExUpdateExpiry does: an unchanged expiry leaves the field where
+// it is, and so does one that keeps the order sorted against the neighbor
+// in the direction of the change (the next field for a later expiry or
+// none, the previous one for an earlier expiry); otherwise the field goes
+// before the first field that expires no sooner or never, or last when at
+// is 0. ttlOf gives the other fields' expiries.
+func (v *HashValue) orderPlaceLocked(field string, old, at int64, ttlOf func(string) int64) {
+	if v.big || old == at {
+		return
+	}
+	fields := v.orderedFieldsLocked()
+	i := slices.Index(fields, field)
+	if i < 0 {
+		return
+	}
+	later := at == 0 || (old != 0 && at > old)
+	inPlace := false
+	if later {
+		inPlace = i+1 == len(fields)
+		if !inPlace {
+			next := ttlOf(fields[i+1])
+			inPlace = next == 0 || (at != 0 && at <= next)
+		}
+	} else {
+		inPlace = i == 0
+		if !inPlace {
+			prev := ttlOf(fields[i-1])
+			inPlace = prev != 0 && at >= prev
+		}
+	}
+	if inPlace {
 		return
 	}
 	if v.dict == nil {
@@ -370,7 +399,7 @@ func (v *HashValue) orderPlaceLocked(field string, at int64) {
 		pos := len(v.lp)
 		if at != 0 {
 			v.lpEach(func(o lpEntry) bool {
-				if t := v.FieldExpireAt(v.lpField(o)); t == 0 || t >= at {
+				if t := ttlOf(v.lpField(o)); t == 0 || t >= at {
 					pos = o.start
 					return false
 				}
@@ -388,15 +417,28 @@ func (v *HashValue) orderPlaceLocked(field string, at int64) {
 		v.order = append(v.order, field)
 		return
 	}
-	i := 0
-	for ; i < len(v.order); i++ {
-		if t := v.FieldExpireAt(v.order[i]); t == 0 || t >= at {
+	j := 0
+	for ; j < len(v.order); j++ {
+		if t := ttlOf(v.order[j]); t == 0 || t >= at {
 			break
 		}
 	}
 	v.order = append(v.order, "")
-	copy(v.order[i+1:], v.order[i:])
-	v.order[i] = field
+	copy(v.order[j+1:], v.order[j:])
+	v.order[j] = field
+}
+
+// orderedFieldsLocked lists the fields of a listpack-form hash in order.
+func (v *HashValue) orderedFieldsLocked() []string {
+	if v.dict != nil {
+		return v.order
+	}
+	var out []string
+	v.lpEach(func(o lpEntry) bool {
+		out = append(out, v.lpField(o))
+		return true
+	})
+	return out
 }
 
 // NewLoadedHash builds a hash from fields and values loaded in order, items

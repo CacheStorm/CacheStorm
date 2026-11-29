@@ -165,11 +165,11 @@ func (v *HashValue) SizeOf() int64 {
 // HSET does, and reports whether the field is new. The caller holds the
 // value's write lock.
 func (v *HashValue) SetField(field string, val []byte) bool {
-	hadTTL := v.FieldExpireAt(field) != 0
+	old := v.FieldExpireAt(field)
 	v.clearFieldTTL(field)
 	added := v.SetFieldKeepTTL(field, val)
-	if hadTTL && !added {
-		v.orderPlaceLocked(field, 0)
+	if old != 0 && !added {
+		v.orderPlaceLocked(field, old, 0, v.FieldExpireAt)
 	}
 	return added
 }

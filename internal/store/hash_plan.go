@@ -184,7 +184,14 @@ func (op *hashSetOp) apply() Value {
 			}
 			seen[field] = true
 			if exists {
-				hash.orderPlaceLocked(field, 0)
+				// The expiries are cleared after this loop; to the
+				// listpack the fields placed already have none.
+				hash.orderPlaceLocked(field, hash.FieldExpireAt(field), 0, func(f string) int64 {
+					if seen[f] {
+						return 0
+					}
+					return hash.FieldExpireAt(f)
+				})
 			} else {
 				hash.put(field, nil)
 			}
@@ -286,14 +293,18 @@ func (s *Store) ApplyHashSetEx(key string, args [][]byte, o HashSetExOptions) (b
 				if seen[field] != i {
 					continue
 				}
-				if o.KeepTTL {
+				switch {
+				case o.KeepTTL:
 					hash.dropExpiredTTL(field, now)
 					hash.SetFieldKeepTTL(field, args[i+1])
-				} else {
-					hash.SetField(field, args[i+1])
-				}
-				if o.ExpireAt > 0 {
+				case o.ExpireAt > 0:
+					// As Redis: the value keeps its expiry, which the
+					// new one then replaces, so an unchanged expiry
+					// leaves the field where it is.
+					hash.SetFieldKeepTTL(field, args[i+1])
 					hash.SetFieldExpireAt(field, o.ExpireAt)
+				default:
+					hash.SetField(field, args[i+1])
 				}
 			}
 			return hash
