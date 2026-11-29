@@ -77,6 +77,7 @@ func jsonSetNewDocument(ctx *Context, key, pathText string, value *store.JNode) 
 	if err := ctx.Store.Set(key, &store.JSONValue{Root: doc}, store.SetOptions{}); err != nil {
 		return ctx.WriteError(err)
 	}
+	jsonNotify(ctx, key)
 	return ctx.WriteOK()
 }
 
@@ -319,6 +320,7 @@ func cmdJSONMSETAutoCreate(ctx *Context) error {
 			if err := ctx.Store.Set(t.key, &store.JSONValue{Root: doc}, store.SetOptions{}); err != nil {
 				return ctx.WriteError(err)
 			}
+			jsonNotify(ctx, t.key)
 			updated, any = true, true
 		}
 		allUpdated = allUpdated && updated

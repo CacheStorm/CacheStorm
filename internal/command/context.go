@@ -79,7 +79,12 @@ type Context struct {
 	// commands it runs reply in RESP3.
 	scriptRESP3 bool
 
-	FromMaster   bool
+	FromMaster bool
+	// jsonEvents are the keys a JSON command announces when it ends
+	// without an error, and jsonMatched marks a write RedisJSON announces
+	// although it changed nothing (see jsonWrite).
+	jsonEvents   []string
+	jsonMatched  bool
 	Replaying    bool
 	LegacyReplay bool
 	// DeferSync is set when more pipelined commands of the connection

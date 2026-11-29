@@ -64,7 +64,7 @@ func RegisterJSONCommands(router *Router) {
 		"JSON.RESP":   jsonTextArgs(cmdJSONRESP, jsonArgsFrom(1, 2)),
 		"JSON.DEBUG":  cmdJSONDEBUG,
 	} {
-		router.Register(&CommandDef{Name: name, Handler: handler})
+		router.Register(&CommandDef{Name: name, Handler: jsonEventsAfter(handler)})
 	}
 }
 
@@ -241,11 +241,44 @@ func replaceMatch(root *store.JNode, m store.JSONMatch, v *store.JNode) *store.J
 // jsonWrite runs fn on the document at key under its write lock and, when
 // fn reports a change, accounts for it.
 func jsonWrite(ctx *Context, key string, jv *store.JSONValue, fn func() bool) {
+	ctx.jsonMatched = false
 	jv.Lock()
 	changed := fn()
 	jv.Unlock()
 	if changed {
 		valueWritten(ctx, key)
+	}
+	if changed || ctx.jsonMatched {
+		jsonNotify(ctx, key)
+	}
+}
+
+// jsonNotify notes RedisJSON's keyspace event for a write to key: "json."
+// and the command's name (JSON.FORGET is JSON.DEL), in the module class
+// (d). jsonEventsAfter sends it once the command ends, unless it ends with
+// an error: RedisJSON returns before it notifies, also after a partial
+// write (JSON.CLEAR $..* failing on a path the first clear removed).
+func jsonNotify(ctx *Context, key string) {
+	ctx.jsonEvents = append(ctx.jsonEvents, key)
+}
+
+// jsonEventsAfter runs a JSON command and sends the events it noted.
+func jsonEventsAfter(h func(*Context) error) func(*Context) error {
+	return func(ctx *Context) error {
+		ctx.jsonEvents = nil
+		before := ctx.Writer.Errors()
+		err := h(ctx)
+		if len(ctx.jsonEvents) > 0 && ctx.Writer.Errors() == before {
+			name := strings.ToLower(ctx.Command)
+			if name == "json.forget" {
+				name = "json.del"
+			}
+			for _, key := range ctx.jsonEvents {
+				ctx.notify(store.NotifyModule, name, key)
+			}
+		}
+		ctx.jsonEvents = nil
+		return err
 	}
 }
 
@@ -742,6 +775,7 @@ func cmdJSONMSET(ctx *Context) error {
 			if err := ctx.Store.Set(t.key, &store.JSONValue{Root: t.value}, store.SetOptions{}); err != nil {
 				return ctx.WriteError(err)
 			}
+			jsonNotify(ctx, t.key)
 			continue
 		}
 		updated := false
@@ -869,6 +903,7 @@ func cmdJSONDEL(ctx *Context) error {
 	// as "($)", deletes nothing.
 	if ctx.ArgCount() < 2 || !utf8.Valid(ctx.Arg(1)) || jsonRootText(ctx.ArgString(1)) {
 		ctx.Store.Delete(key)
+		jsonNotify(ctx, key)
 		return ctx.WriteInteger(1)
 	}
 	deleted := 0
@@ -1652,6 +1687,11 @@ func jsonArrPopAt(ctx *Context, reply jsonReplyFormat, pathAt, index int) error 
 			}
 			if m = cur; m.Node.Kind != store.JArray {
 				continue
+			}
+			// A legacy path announces the pop of any array it finds,
+			// an empty one too.
+			if path.Legacy {
+				ctx.jsonMatched = true
 			}
 			arr := m.Node.Arr
 			if len(arr) == 0 {

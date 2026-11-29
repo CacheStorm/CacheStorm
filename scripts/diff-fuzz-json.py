@@ -255,11 +255,27 @@ def main():
             c.cmd("HELLO", "3")
         if AUTOCREATE is not None:
             c.cmd("CONFIG", "SET", "json-auto-create-deep-paths", "yes" if AUTOCREATE == "1" else "no")
+    # FUZZ_NOTIFY compares keyspace events too (RedisJSON's json.* events
+    # and the generic ones): each subscriber is drained after each command.
+    subs = None
+    if os.environ.get("FUZZ_NOTIFY"):
+        subs = []
+        db = os.environ.get("FUZZ_DB", "0")
+        for c, port in ((a, os.environ.get("CACHESTORM_PORT", "6420")), (b, os.environ.get("REDIS_PORT", "6413"))):
+            c.cmd("CONFIG", "SET", "notify-keyspace-events", "KEA")
+            sc = df.Conn(int(port))
+            sc.cmd("PSUBSCRIBE", "__keyevent@%s__:*" % db)
+            subs.append(sc)
+
+    def events():
+        return [df.drain(sc) for sc in subs] if subs else [[], []]
+
     history = []
     for i in range(count):
         cmd = random.choice(GENS)()
         if crashes_redis(b, cmd):
             continue
+        events()
         before = {key: b.cmd("JSON.GET", key) for key in KEYS if key in cmd}
         ra = a.cmd(*cmd)
         try:
@@ -270,6 +286,7 @@ def main():
                 print("  %s before:" % key, doc)
             return 2
         history.append(cmd)
+        ea, eb = events()
         # Redis 8.12's JSON.CLEAR counts a value a union names twice
         # ($['b','b']) twice; CacheStorm counts it once.
         if cmd[0] == "JSON.CLEAR" and "['b','b']" in " ".join(cmd) and ra != rb:
@@ -306,6 +323,8 @@ def main():
         if na == nb:
             na, nb = state(a), state(b)
             what = "state"
+        if na == nb and ea != eb:
+            na, nb, what = ea, eb, "events"
         if na != nb:
             print("seed", seed, "step", i, "DIVERGE (%s):" % what, " ".join(cmd))
             print("  cachestorm:", ra if what == "reply" else na)
