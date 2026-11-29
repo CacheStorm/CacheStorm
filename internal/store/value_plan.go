@@ -29,6 +29,9 @@ func (s *Store) ApplyValuePlan(key string, prepare func(Value) (ValuePlan, error
 func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry, prepare func(Value) (ValuePlan, error)) error {
 	shard := s.shards[s.shardIndex(key)]
 	remaining := -1
+	// overshoot: eviction met only blessed keys, so the write may take
+	// memory up to 1.25 times the limit.
+	overshoot := false
 	for {
 		shard.mu.Lock()
 		previous := shard.data[key]
@@ -117,7 +120,7 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 		}
 		delta := newMem - oldMem
 		reserved := s.memTracker != nil && !s.clock.loading.Load()
-		if reserved && !s.memTracker.TryReserve(delta) {
+		if reserved && !s.memTracker.TryReserve(delta) && (!overshoot || !s.memTracker.TryReserveBlessed(delta)) {
 			tooLarge := !s.memTracker.withinLimit(newMem)
 			unlock()
 			if tooLarge || !s.evictor.evicts() {
@@ -127,6 +130,10 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 				return ErrMemoryLimit
 			}
 			if !s.evictor.evictOne(key, false) {
+				if !overshoot && s.evictor.BlessedBlocked() {
+					overshoot = true
+					continue
+				}
 				return ErrMemoryLimit
 			}
 			continue

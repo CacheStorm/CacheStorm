@@ -36,6 +36,11 @@ type RedisRDBInfo struct {
 	// IdleTimes saves each key's idle time, LFU its LFU counter, as Redis
 	// does under an LRU or LFU maxmemory policy.
 	IdleTimes, LFU bool
+	// NoEvict reports a key blessed NO-EVICT (BLESS), saved as an aux field
+	// before the key: Redis 8.12 writes opcode 241 there, which Redis before
+	// 8.12 would refuse, while every Redis ignores an aux field it does not
+	// know.
+	NoEvict func(db int, key string) bool
 }
 
 // The module types CacheStorm's extension values are saved as. A module type
@@ -59,6 +64,7 @@ const (
 	rdbModuleOpcodeEOF   = 0
 	rdbModuleOpcodeStr   = 5
 	rdbTagsAux           = "cachestorm-tags"
+	rdbNoEvictAux        = "cachestorm-noevict"
 	rdbModuleIDAlphabet  = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 	redisRDBHeader       = "REDIS0011"
 	redisRDBTrailerBytes = 9
@@ -226,7 +232,7 @@ func encodeRDBSerial(out []byte, src EntryStreamer, info *RedisRDBInfo) ([]byte,
 		var v uint16
 		var skip bool
 		var err error
-		out, scratch, v, skip, err = appendRDBEntry(out, scratch, key, entry, info)
+		out, scratch, v, skip, err = appendRDBEntry(out, scratch, db, key, entry, info)
 		if err != nil {
 			return err
 		}
@@ -283,7 +289,7 @@ func encodeRDBShards(parts *RDBParts, shards []EntryShard, info *RedisRDBInfo) (
 					var v uint16
 					var skip bool
 					var err error
-					chunk, scratch, v, skip, err = appendRDBEntry(chunk, scratch, key, entry, info)
+					chunk, scratch, v, skip, err = appendRDBEntry(chunk, scratch, shards[i].DB, key, entry, info)
 					if err != nil {
 						return err
 					}
@@ -338,7 +344,7 @@ func encodeRDBShards(parts *RDBParts, shards []EntryShard, info *RedisRDBInfo) (
 // the value. skip reports a key the RDB leaves out: an empty collection, or
 // a value Redis has no type for without info.Extensions; out may then hold a
 // partial record the caller drops.
-func appendRDBEntry(out, scratch []byte, key string, entry *store.Entry, info *RedisRDBInfo) (_, _ []byte, version uint16, skip bool, err error) {
+func appendRDBEntry(out, scratch []byte, db int, key string, entry *store.Entry, info *RedisRDBInfo) (_, _ []byte, version uint16, skip bool, err error) {
 	ts, isSeries := entry.Value.(*store.TimeSeriesValue)
 	if isSeries {
 		// Saved whole, with its source key and rules, as RedisTimeSeries
@@ -373,6 +379,11 @@ func appendRDBEntry(out, scratch []byte, key string, entry *store.Entry, info *R
 		out = append(out, 0xFA)
 		out = appendRDBString(out, rdbTagsAux)
 		out = appendRDBString(out, string(enc))
+	}
+	if info.NoEvict != nil && info.NoEvict(db, key) {
+		out = append(out, 0xFA)
+		out = appendRDBString(out, rdbNoEvictAux)
+		out = appendRDBString(out, "")
 	}
 	if at := entry.ExpiresAt.Load(); at > 0 {
 		out = append(out, 0xFC)

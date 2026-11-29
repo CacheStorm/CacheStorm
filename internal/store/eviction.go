@@ -96,6 +96,9 @@ type EvictionController struct {
 	onEvictMu  sync.RWMutex
 	rnd        *rand.Rand
 	rndMu      sync.Mutex
+	// blessedOnly is set when the last search for a victim met only keys
+	// blessed NO-EVICT, as Redis' blessed_blocked.
+	blessedOnly atomic.Bool
 }
 
 func NewEvictionController(policy EvictionPolicy, maxMemory int64, s *Store, mt *MemoryTracker, sampleSize int) *EvictionController {
@@ -345,16 +348,25 @@ func (ec *EvictionController) visitShards(fn func(*Shard) bool) {
 func (ec *EvictionController) selectRandom() (string, bool) {
 	// A random key of a random shard, without materializing all keys.
 	var victim string
-	found := false
+	found, blessedSeen := false, false
 	ec.visitShards(func(shard *Shard) bool {
 		shard.mu.RLock()
 		defer shard.mu.RUnlock()
+		skipped := 0
 		for key := range shard.data {
+			if shard.blessedLocked(key) {
+				blessedSeen = true
+				if skipped++; skipped > blessedSkip {
+					break
+				}
+				continue
+			}
 			victim, found = key, true
 			return false
 		}
 		return true
 	})
+	ec.blessedOnly.Store(!found && blessedSeen)
 	return victim, found
 }
 
@@ -381,12 +393,23 @@ func candidateOf(key string, entry *Entry) candidate {
 func (ec *EvictionController) sample(volatile bool) []candidate {
 	sampleSize := ec.SampleSize()
 	candidates := make([]candidate, 0, sampleSize)
+	blessedSeen := false
 	ec.visitShards(func(shard *Shard) bool {
 		shard.mu.RLock()
+		// Blessed (NO-EVICT) keys are never candidates: a shard gives its
+		// first key that is not, passing over at most blessedSkip of them.
+		skipped := 0
 		if volatile {
 			// The shard's keys with an expiry, not a walk of all its keys
 			// for one that has one.
 			for key := range shard.vol {
+				if shard.blessedLocked(key) {
+					blessedSeen = true
+					if skipped++; skipped > blessedSkip {
+						break
+					}
+					continue
+				}
 				if entry := shard.data[key]; entry != nil {
 					candidates = append(candidates, candidateOf(key, entry))
 				}
@@ -394,6 +417,13 @@ func (ec *EvictionController) sample(volatile bool) []candidate {
 			}
 		} else {
 			for key, entry := range shard.data {
+				if shard.blessedLocked(key) {
+					blessedSeen = true
+					if skipped++; skipped > blessedSkip {
+						break
+					}
+					continue
+				}
 				candidates = append(candidates, candidateOf(key, entry))
 				break
 			}
@@ -401,8 +431,17 @@ func (ec *EvictionController) sample(volatile bool) []candidate {
 		shard.mu.RUnlock()
 		return len(candidates) < sampleSize
 	})
+	ec.blessedOnly.Store(len(candidates) == 0 && blessedSeen)
 	return candidates
 }
+
+// blessedSkip bounds how many blessed keys a shard passes over looking for
+// a candidate.
+const blessedSkip = 16
+
+// BlessedBlocked reports whether the last search for a victim found only
+// blessed keys.
+func (ec *EvictionController) BlessedBlocked() bool { return ec.blessedOnly.Load() }
 
 func (ec *EvictionController) ForceEvict(n int) int {
 	evicted := 0

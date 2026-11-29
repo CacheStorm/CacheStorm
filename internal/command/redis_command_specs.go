@@ -37,6 +37,7 @@ var redisNativeCommandSpecs = map[string]commandSpec{
 	"BITFIELD_RO":          {Arity: -2, Flags: []string{"readonly", "fast"}, FirstKey: 1, LastKey: 1, KeyStep: 1, Categories: []string{"read", "bitmap", "fast"}},
 	"BITOP":                {Arity: -4, Flags: []string{"write", "denyoom"}, FirstKey: 2, LastKey: -1, KeyStep: 1, Categories: []string{"write", "bitmap", "slow"}},
 	"BITPOS":               {Arity: -3, Flags: []string{"readonly"}, FirstKey: 1, LastKey: 1, KeyStep: 1, Categories: []string{"read", "bitmap", "slow"}},
+	"BLESS":                {Arity: -2, Flags: []string{}, FirstKey: 0, LastKey: 0, KeyStep: 0, Categories: []string{"slow"}},
 	"BLMOVE":               {Arity: 6, Flags: []string{"write", "denyoom", "blocking"}, FirstKey: 1, LastKey: 2, KeyStep: 1, Categories: []string{"write", "list", "slow", "blocking"}},
 	"BLMOVEM":              {Arity: -6, Flags: []string{"write", "denyoom", "blocking"}, FirstKey: 1, LastKey: 2, KeyStep: 1, Categories: []string{"write", "list", "slow", "blocking"}},
 	"BLMPOP":               {Arity: -5, Flags: []string{"write", "blocking", "movablekeys"}, FirstKey: 0, LastKey: 0, KeyStep: 0, Categories: []string{"write", "list", "slow", "blocking"}},

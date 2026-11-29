@@ -85,6 +85,9 @@ func freshMembers(set *SetValue, members []string) []string {
 
 func (s *Store) moveSetMember(srcKey, dstKey, member string) (bool, error) {
 	remaining := -1
+	// overshoot: eviction met only blessed keys, so the write may take
+	// memory up to 1.25 times the limit.
+	overshoot := false
 	for {
 		s.setOpsMu.Lock()
 		unlockShards := lockTransferShards(s, srcKey, s, dstKey)
@@ -186,7 +189,7 @@ func (s *Store) moveSetMember(srcKey, dstKey, member string) (bool, error) {
 		}
 		delta := newMem - oldMem
 		reserved := s.memTracker != nil && !s.clock.loading.Load()
-		if reserved && !s.memTracker.TryReserve(delta) {
+		if reserved && !s.memTracker.TryReserve(delta) && (!overshoot || !s.memTracker.TryReserveBlessed(delta)) {
 			tooLarge := !s.memTracker.withinLimit(newMem)
 			unlock()
 			if tooLarge || !s.evictor.evicts() {
@@ -196,6 +199,10 @@ func (s *Store) moveSetMember(srcKey, dstKey, member string) (bool, error) {
 				return false, ErrMemoryLimit
 			}
 			if !s.evictor.evictOne(dstKey, false) {
+				if !overshoot && s.evictor.BlessedBlocked() {
+					overshoot = true
+					continue
+				}
 				return false, ErrMemoryLimit
 			}
 			continue

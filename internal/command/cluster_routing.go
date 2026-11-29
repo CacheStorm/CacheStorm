@@ -154,6 +154,10 @@ func clusterContainerKeys(cmd string, args [][]byte) []string {
 		case "CREATE", "CREATECONSUMER", "DELCONSUMER", "DESTROY", "SETID":
 			return []string{string(args[1])}
 		}
+	case "BLESS":
+		if sub != "SCAN" {
+			return []string{string(args[1])}
+		}
 	}
 	return nil
 }
@@ -169,7 +173,7 @@ func clusterHasKeys(cmd string) bool {
 		return true
 	}
 	switch cmd {
-	case "OBJECT", "MEMORY", "XINFO", "XGROUP":
+	case "OBJECT", "MEMORY", "XINFO", "XGROUP", "BLESS":
 		return true
 	}
 	for _, f := range spec.Flags {
@@ -188,7 +192,7 @@ func clusterKeys(cmd string, args [][]byte) []string {
 		return CommandKeys(cmd, args)
 	}
 	switch cmd {
-	case "OBJECT", "MEMORY", "XINFO", "XGROUP":
+	case "OBJECT", "MEMORY", "XINFO", "XGROUP", "BLESS":
 		return clusterContainerKeys(cmd, args)
 	case "SORT", "SORT_RO":
 		if len(args) == 0 {

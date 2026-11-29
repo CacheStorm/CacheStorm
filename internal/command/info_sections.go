@@ -292,6 +292,27 @@ func infoThreads(w *infoWriter, st *ServerStatus) {
 	w.end()
 }
 
+// blessedKeys counts the keys blessed NO-EVICT in every database, Redis
+// 8.12's INFO blessed_keys.
+func blessedKeys(ctx *Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	if ctx.DBs == nil {
+		if ctx.Store == nil {
+			return 0
+		}
+		return ctx.Store.BlessedCount()
+	}
+	var n int64
+	for i := 0; i < ctx.DBs.Count(); i++ {
+		if s := ctx.DBs.Existing(i); s != nil {
+			n += s.BlessedCount()
+		}
+	}
+	return n
+}
+
 func infoStats(w *infoWriter, st *ServerStatus, ctx *Context) {
 	m := store.GlobalMetrics
 	channels, patterns, shards, _ := ctx.Store.GetPubSub().Counts()
@@ -321,6 +342,7 @@ func infoStats(w *infoWriter, st *ServerStatus, ctx *Context) {
 	w.int("expired_time_cap_reached_count", m.ExpireCycleTimeCap.Load())
 	w.int("expire_cycle_cpu_milliseconds", m.ExpireCycleNanos.Load()/int64(time.Millisecond))
 	w.int("evicted_keys", m.TotalEvictions.Load())
+	w.int("blessed_keys", blessedKeys(ctx))
 	zero("evicted_clients", "evicted_scripts", "total_eviction_exceeded_time", "current_eviction_exceeded_time")
 	w.int("keyspace_hits", m.TotalHits.Load())
 	w.int("keyspace_misses", m.TotalMisses.Load())

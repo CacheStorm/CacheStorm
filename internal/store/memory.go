@@ -175,6 +175,24 @@ func (mt *MemoryTracker) withinLimit(usage int64) bool {
 	return maxMemory <= 0 || float64(usage)/float64(maxMemory) < mt.emergencyPct
 }
 
+// TryReserveBlessed reserves delta when usage stays within 1.25 times the
+// limit: the overshoot Redis 8.12 tolerates when eviction could free
+// nothing because every key it sampled was blessed NO-EVICT.
+func (mt *MemoryTracker) TryReserveBlessed(delta int64) bool {
+	ceiling := mt.limit()
+	ceiling += ceiling / 4
+	for {
+		current := mt.currentUsage.Load()
+		if delta > 0 && current > ceiling-delta {
+			return false
+		}
+		if mt.currentUsage.CompareAndSwap(current, current+delta) {
+			mt.notePeak(current + delta)
+			return true
+		}
+	}
+}
+
 func (mt *MemoryTracker) TryReserve(delta int64) bool {
 	if delta == 0 {
 		return true

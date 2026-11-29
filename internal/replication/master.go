@@ -319,7 +319,8 @@ func (m *Manager) snapshotFor(r *replica, snap *bytes.Buffer) (string, int64, er
 		return replid, offset, nil
 	}
 	skipped, err := persistence.WriteRedisRDB(snap, DBSource{DBs: m.dbs}, persistence.RedisRDBInfo{
-		Functions: persistence.FunctionCodes(functions), StreamDB: db, ReplID: replid, Offset: offset})
+		Functions: persistence.FunctionCodes(functions), StreamDB: db, ReplID: replid, Offset: offset,
+		NoEvict: DBSource{DBs: m.dbs}.NoEvict})
 	if skipped > 0 {
 		logger.Warn().Int("keys", skipped).Str("replica", r.addr).Msg("keys Redis has no type for were left out of the RDB")
 	}
@@ -362,6 +363,16 @@ func (d DBSource) ForEachEntry(fn func(db int, key string, entry interface{}) er
 		}
 	}
 	return nil
+}
+
+// NoEvict reports whether key of database db is blessed NO-EVICT.
+func (d DBSource) NoEvict(db int, key string) bool {
+	s := d.DBs.Existing(db)
+	if s == nil {
+		return false
+	}
+	blessed, _ := s.NoEvict(key)
+	return blessed
 }
 
 // EntryShards implements persistence.ShardedEntrySource: each database's

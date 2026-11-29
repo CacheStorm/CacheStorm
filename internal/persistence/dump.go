@@ -370,15 +370,19 @@ func decodeDumpLZF(input []byte, size int) ([]byte, error) {
 	return out, nil
 }
 
-// maxRDBVersion is the newest RDB format CacheStorm reads: Redis 8.10's.
+// maxRDBVersion is the newest RDB format CacheStorm reads: Redis 8.12's.
 // Versions 13 to 15 added stream IDMP state and NACK zones (read), key
 // metadata (skipped), and the array type and hash templates, which CacheStorm
-// refuses by name.
-const maxRDBVersion = 15
+// refuses by name; 16 and 17 (Redis 8.12) add BLESS NO-EVICT (read), sets
+// with member expirations and roaring bitmaps.
+const maxRDBVersion = 17
 
 // rdbOpcodeKeyMeta precedes a value's type when modules attached metadata
 // to its key (Redis 8.6).
 const rdbOpcodeKeyMeta = 243
+
+// rdbOpcodeKeyNoEvict is Redis 8.12's BLESS NO-EVICT of the next key.
+const rdbOpcodeKeyNoEvict = 241
 
 // skipKeyMeta skips a key's module metadata: each class is a 4-byte spec
 // followed by module-encoded data up to its EOF opcode.

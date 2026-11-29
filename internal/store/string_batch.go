@@ -86,6 +86,9 @@ func (s *Store) SetStringBatchOpts(pairs []StringPair, opts BatchSetOptions) (bo
 		}
 	}
 	remaining := -1
+	// overshoot: eviction met only blessed keys, so the write may take
+	// memory up to 1.25 times the limit.
+	overshoot := false
 	for {
 		for _, index := range indices {
 			s.shards[index].mu.Lock()
@@ -120,7 +123,7 @@ func (s *Store) SetStringBatchOpts(pairs []StringPair, opts BatchSetOptions) (bo
 		}
 		delta := newMem - oldMem
 		reserved := s.memTracker != nil && !s.clock.loading.Load()
-		if reserved && !s.memTracker.TryReserve(delta) {
+		if reserved && !s.memTracker.TryReserve(delta) && (!overshoot || !s.memTracker.TryReserveBlessed(delta)) {
 			tooLarge := !s.memTracker.withinLimit(newMem)
 			unlock()
 			if tooLarge || !s.evictor.evicts() {
@@ -130,6 +133,10 @@ func (s *Store) SetStringBatchOpts(pairs []StringPair, opts BatchSetOptions) (bo
 				return false, ErrMemoryLimit
 			}
 			if !s.evictor.evictOne(pairs[0].Key, false) {
+				if !overshoot && s.evictor.BlessedBlocked() {
+					overshoot = true
+					continue
+				}
 				return false, ErrMemoryLimit
 			}
 			continue

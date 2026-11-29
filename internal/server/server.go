@@ -234,7 +234,7 @@ func persistedCommand(cmd string, args [][]byte) bool {
 // scriptPersisted reports whether a SCRIPT or FUNCTION subcommand changes
 // what is persisted.
 func scriptPersisted(cmd string, args [][]byte) bool {
-	if len(args) == 0 || (cmd != "SCRIPT" && cmd != "FUNCTION" && cmd != "HIMPORT") {
+	if len(args) == 0 || (cmd != "SCRIPT" && cmd != "FUNCTION" && cmd != "HIMPORT" && cmd != "BLESS") {
 		return false
 	}
 	sub := strings.ToUpper(string(args[0]))
@@ -243,6 +243,9 @@ func scriptPersisted(cmd string, args [][]byte) bool {
 		// HIMPORT SET writes a key (and goes out as RESTORE); the other
 		// subcommands change only the connection's fieldsets.
 		return sub == "SET"
+	case "BLESS":
+		// BLESS SET and CLEAR change a key's flag; GET and SCAN read.
+		return sub == "SET" || sub == "CLEAR"
 	case "SCRIPT":
 		return sub == "LOAD" || sub == "FLUSH"
 	case "FUNCTION":

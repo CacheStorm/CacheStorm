@@ -45,6 +45,9 @@ func (s *Store) Transfer(srcKey string, dst *Store, dstKey string, options Trans
 	}
 	srcShard, dstShard := s.shards[s.shardIndex(srcKey)], dst.shards[dst.shardIndex(dstKey)]
 	remaining := -1
+	// overshoot: eviction met only blessed keys, so the write may take
+	// memory up to 1.25 times the limit.
+	overshoot := false
 	for {
 		unlock := lockTransferShards(s, srcKey, dst, dstKey)
 		source := srcShard.data[srcKey]
@@ -89,7 +92,7 @@ func (s *Store) Transfer(srcKey string, dst *Store, dstKey string, options Trans
 			delta -= source.charged()
 		}
 		reserved := dst.memTracker != nil && !dst.clock.loading.Load()
-		if reserved && !dst.memTracker.TryReserve(delta) {
+		if reserved && !dst.memTracker.TryReserve(delta) && (!overshoot || !dst.memTracker.TryReserveBlessed(delta)) {
 			minimum := newMem
 			tooLarge := false
 			if options.Copy && shared {
@@ -113,6 +116,10 @@ func (s *Store) Transfer(srcKey string, dst *Store, dstKey string, options Trans
 			}
 			remaining--
 			if !dst.evictor.evictOne(dstKey, false) {
+				if !overshoot && dst.evictor.BlessedBlocked() {
+					overshoot = true
+					continue
+				}
 				return false, ErrMemoryLimit
 			}
 			continue
@@ -130,7 +137,11 @@ func (s *Store) Transfer(srcKey string, dst *Store, dstKey string, options Trans
 			entry.ExpiresAt.Store(source.ExpiresAt.Load())
 			entry.SetTags(append([]string(nil), source.TagList()...))
 		}
+		// The blessing goes with the key, as Redis moves the object with
+		// its flags; the destination's own is replaced.
+		blessed := srcShard.blessedLocked(srcKey)
 		dstDelta, _ := dstShard.setLocked(dstKey, entry)
+		dstShard.setBlessedLocked(dstKey, blessed)
 		srcDelta := int64(0)
 		if !options.Copy {
 			srcDelta = -srcShard.deleteLocked(srcKey, source)

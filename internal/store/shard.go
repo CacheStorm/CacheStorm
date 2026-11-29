@@ -33,6 +33,8 @@ type Shard struct {
 	keysizes *KeysizeHist
 	// subexpiry counts the shard's hashes with field expiries.
 	subexpiry int64
+	// blessed holds the shard's keys blessed NO-EVICT (BLESS SET).
+	blessed map[string]struct{}
 }
 
 func NewShard() *Shard {
@@ -126,6 +128,7 @@ func (s *Shard) deleteLocked(key string, entry *Entry) int64 {
 	s.keyCount--
 	s.subExpiry(key, entry.ExpiresAt.Load())
 	delete(s.data, key)
+	delete(s.blessed, key)
 	if s.slots != nil {
 		s.slots.remove(key)
 	}
@@ -255,6 +258,7 @@ func (s *Shard) Flush() int64 {
 	s.expiring, s.expSumHi, s.expSumLo = 0, 0, 0
 	s.vol = nil
 	s.keysizes, s.subexpiry = nil, 0
+	s.blessed = nil
 	return freed
 }
 

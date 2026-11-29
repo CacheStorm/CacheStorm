@@ -465,6 +465,8 @@ func (w *RDBWriter) writeString(f io.Writer, s string) error {
 
 type RDBReader struct {
 	AuxFields map[string]string
+	// pendingNoEvict blesses the next key read NO-EVICT.
+	pendingNoEvict bool
 	// SkippedModuleAux names the modules whose aux data a Redis file held
 	// and the load skipped.
 	SkippedModuleAux []string
@@ -662,6 +664,10 @@ func (r *RDBReader) readRDB(f io.Reader) error {
 				if err != nil {
 					return err
 				}
+				if key == rdbNoEvictAux {
+					r.pendingNoEvict = true
+					continue
+				}
 				if key != rdbTagsAux {
 					r.AuxFields[key] = value
 					continue
@@ -679,6 +685,10 @@ func (r *RDBReader) readRDB(f io.Reader) error {
 				if len(r.functions) > 0 {
 					r.AuxFields["cachestorm-functions"] = string(EncodeFunctionDump(r.functions))
 				}
+			case rdbOpcodeKeyNoEvict:
+				// Redis 8.12's BLESS NO-EVICT of the next key; no payload.
+				r.pendingNoEvict = true
+				continue
 			case rdbOpcodeHashTemplate:
 				if err := r.readHashTemplate(f); err != nil {
 					return fmt.Errorf("RDB hash template: %w", err)
@@ -1129,6 +1139,8 @@ func readPlainString(br *bytes.Reader) (string, error) {
 // readRedisEntry loads a key of a Redis file: its value is in Redis' RDB
 // encoding, which the DUMP payload decoder reads in place.
 func (r *RDBReader) readRedisEntry(f io.Reader, valueType byte, expiresAtMS, idle int64, freq int, tags []string) error {
+	noEvict := r.pendingNoEvict
+	r.pendingNoEvict = false
 	br, ok := f.(*bytes.Reader)
 	if !ok || r.body == nil {
 		return fmt.Errorf("a Redis RDB file must be loaded with Load")
@@ -1176,6 +1188,9 @@ func (r *RDBReader) readRedisEntry(f io.Reader, valueType byte, expiresAtMS, idl
 	}
 	if err := r.store.Set(key, value, opts); err != nil {
 		return err
+	}
+	if noEvict {
+		r.store.SetNoEvict(key, true)
 	}
 	if entry, ok := r.store.GetShard(key).Get(key); ok {
 		if freq >= 0 && r.store.UsesLFU() {

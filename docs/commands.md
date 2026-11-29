@@ -286,6 +286,9 @@ RENAME key newkey
 RENAMENX key newkey
 MOVE key db
 COPY source destination [DB db] [REPLACE]
+BLESS SET|CLEAR key NO-EVICT                 # Redis 8.12: protect a key from eviction (1 if the flag changed)
+BLESS GET key                                # [NO-EVICT] or []
+BLESS SCAN cursor NO-EVICT [COUNT count]     # the database's blessed keys
 OBJECT subcommand key [arguments ...]
 TOUCH key [key ...]
 UNLINK key [key ...]

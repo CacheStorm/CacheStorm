@@ -64,6 +64,7 @@ func RegisterClientCommands(router *Router) {
 }
 
 func RegisterKeyCommands(router *Router) {
+	registerBlessCommands(router)
 	router.Register(&CommandDef{Name: "EXPIRE", Handler: cmdEXPIRE})
 	router.Register(&CommandDef{Name: "PEXPIRE", Handler: cmdPEXPIRE})
 	router.Register(&CommandDef{Name: "EXPIREAT", Handler: cmdEXPIREAT})

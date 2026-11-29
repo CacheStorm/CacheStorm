@@ -330,6 +330,7 @@ func (s *Server) saveSnapshot(background bool) error {
 	db0 := s.dbs.DB(0)
 	encoded, _, err := persistence.EncodeRedisRDBParts(replication.DBSource{DBs: s.dbs}, persistence.RedisRDBInfo{
 		Functions:  persistence.FunctionCodes(functions),
+		NoEvict:    replication.DBSource{DBs: s.dbs}.NoEvict,
 		Extensions: true,
 		Aux:        aux,
 		IdleTimes:  db0.UsesLRU(),

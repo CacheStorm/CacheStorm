@@ -218,6 +218,11 @@ func (s *Store) CheckWriteMemoryFor(writing string) error {
 		}
 	}
 	if mt.Usage() > mt.Limit() {
+		// Every key eviction sampled was blessed NO-EVICT: Redis lets the
+		// command run while used memory is within 1.25 times the limit.
+		if s.evictor.BlessedBlocked() && mt.Usage()-mt.Limit() <= mt.Limit()/4 {
+			return nil
+		}
 		return ErrMemoryLimit
 	}
 	return nil
