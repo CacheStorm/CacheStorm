@@ -501,3 +501,20 @@ func TestMaxmemoryRefusesGrowingExtensionCommands(t *testing.T) {
 	}
 	memAcctRun(r, s, nil, "QUEUE.CLEAR", "memq")
 }
+
+// Without maxmemory (a limit of 0) memory is never over the limit, so a
+// write does not look up its keys for an eviction that cannot happen.
+func TestFirstKeyOfWithoutLimit(t *testing.T) {
+	s := store.NewStore()
+	s.ConfigureMemory(0, store.EvictionNoEviction, 80, 90, 5)
+	if err := s.Set("big", &store.StringValue{Data: make([]byte, 4096)}, store.SetOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if s.MemoryTracker().Usage() <= 0 {
+		t.Fatal("no memory counted")
+	}
+	ctx := NewContext("SET", [][]byte{[]byte("k"), []byte("v")}, s, nil)
+	if got := firstKeyOf(ctx); got != "" {
+		t.Fatalf("firstKeyOf with no limit = %q, want none", got)
+	}
+}

@@ -121,7 +121,12 @@ func (t *commandTraits) overMemory(ctx *Context) bool {
 // makes room with may take without asking for the key's lock: the command
 // holds it. It is looked up only when memory is over the limit.
 func firstKeyOf(ctx *Context) string {
-	if ctx.Store.MemoryTracker() == nil || ctx.Store.MemoryTracker().Usage() <= ctx.Store.MemoryTracker().Limit() {
+	// A limit of 0 is no limit: memory is never over it.
+	mt := ctx.Store.MemoryTracker()
+	if mt == nil {
+		return ""
+	}
+	if limit := mt.Limit(); limit <= 0 || mt.Usage() <= limit {
 		return ""
 	}
 	if keys := ctx.CommandKeys(); len(keys) > 0 {
