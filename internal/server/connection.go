@@ -1153,7 +1153,9 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 		// sending endless made-up names cannot grow those tables.
 		if !errors.Is(err, command.ErrUnknownCommand) {
 			store.GlobalMetrics.RecordCommandIn(&c.metricSlot, cmd, elapsed.Nanoseconds())
-			store.GlobalSlowLog.AddIfSlow(elapsed, cmd, ctx.Args, ctx.RemoteAddr, ctx.ClientName)
+			if store.GlobalSlowLog.AddIfSlow(elapsed, cmd, ctx.Args, ctx.RemoteAddr, ctx.ClientName) {
+				command.RecordSlowlogEntry(cmd, ctx.Args, elapsed)
+			}
 			if c.traits(cmd).has(ntWrite) {
 				store.GlobalMetrics.RecordWrite()
 			} else {

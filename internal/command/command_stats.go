@@ -122,6 +122,9 @@ type commandStat struct {
 	usec     atomic.Int64
 	rejected atomic.Int64
 	failed   atomic.Int64
+	// The command's runs the slow log kept: how many, and their total and
+	// longest time in microseconds.
+	slowCount, slowUsecSum, slowUsecMax atomic.Int64
 	// hist is allocated on the first call, as Redis allocates a command's
 	// histogram.
 	hist atomic.Pointer[latencyHistogram]
@@ -309,6 +312,9 @@ func resetCommandStats() {
 	commandStats.errors = make(map[string]int64)
 	commandStats.errMu.Unlock()
 	commandStats.totalErrors.Store(0)
+	slowlogStats.count.Store(0)
+	slowlogStats.usecSum.Store(0)
+	slowlogStats.usecMax.Store(0)
 }
 
 func sortedCommandStats() []*commandStat {
@@ -321,6 +327,39 @@ func sortedCommandStats() []*commandStat {
 	return out
 }
 
+// slowlogStats are INFO's slowlog_commands_count, _time_ms_sum and
+// _time_ms_max: the commands the slow log kept (Redis 8.10).
+var slowlogStats struct {
+	count, usecSum, usecMax atomic.Int64
+}
+
+func atomicMax(v *atomic.Int64, n int64) {
+	for {
+		cur := v.Load()
+		if n <= cur || v.CompareAndSwap(cur, n) {
+			return
+		}
+	}
+}
+
+// RecordSlowlogEntry counts a command the slow log kept, for INFO's
+// slowlog_commands_* and its command's cmdstat slowlog_* fields.
+func RecordSlowlogEntry(cmd string, args [][]byte, elapsed time.Duration) {
+	us := elapsed.Microseconds()
+	slowlogStats.count.Add(1)
+	slowlogStats.usecSum.Add(us)
+	atomicMax(&slowlogStats.usecMax, us)
+	if st := commandStatFor(cmd, args); st != nil {
+		st.slowCount.Add(1)
+		st.slowUsecSum.Add(us)
+		atomicMax(&st.slowUsecMax, us)
+	}
+}
+
+func msString(us int64) string {
+	return strconv.FormatFloat(float64(us)/1000, 'f', 2, 64)
+}
+
 func infoCommandStats(w *infoWriter) {
 	w.section("Commandstats")
 	for _, st := range sortedCommandStats() {
@@ -329,11 +368,18 @@ func infoCommandStats(w *infoWriter) {
 		if calls > 0 {
 			perCall = float64(usec) / float64(calls)
 		}
-		w.field("cmdstat_"+st.name, "calls="+strconv.FormatInt(calls, 10)+
-			",usec="+strconv.FormatInt(usec, 10)+
-			",usec_per_call="+strconv.FormatFloat(perCall, 'f', 2, 64)+
-			",rejected_calls="+strconv.FormatInt(st.rejected.Load(), 10)+
-			",failed_calls="+strconv.FormatInt(st.failed.Load(), 10))
+		line := "calls=" + strconv.FormatInt(calls, 10) +
+			",usec=" + strconv.FormatInt(usec, 10) +
+			",usec_per_call=" + strconv.FormatFloat(perCall, 'f', 2, 64) +
+			",rejected_calls=" + strconv.FormatInt(st.rejected.Load(), 10) +
+			",failed_calls=" + strconv.FormatInt(st.failed.Load(), 10)
+		// Redis 8.10 adds the slow log's figures for a command it kept.
+		if n := st.slowCount.Load(); n > 0 {
+			line += ",slowlog_count=" + strconv.FormatInt(n, 10) +
+				",slowlog_time_ms_sum=" + msString(st.slowUsecSum.Load()) +
+				",slowlog_time_ms_max=" + msString(st.slowUsecMax.Load())
+		}
+		w.field("cmdstat_"+st.name, line)
 	}
 	w.end()
 }

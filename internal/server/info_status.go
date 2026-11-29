@@ -79,6 +79,7 @@ func (s *Server) serverStatus() command.ServerStatus {
 		Started:          s.startedAt,
 		ConfigFile:       s.cfg.SourceFile,
 		ConnectedClients: s.connCount.Load(),
+		ActiveClients:    s.activeClients(),
 		BlockedClients:   s.blockedClients(),
 		MaxClients:       s.maxClients.Load(),
 		OpsPerSec:        ops,
@@ -94,6 +95,25 @@ func (s *Server) serverStatus() command.ServerStatus {
 		st.SyncFull, st.SyncPartialOK, st.SyncPartialErr = s.repl.SyncStats()
 	}
 	return st
+}
+
+// activeClients is INFO's active_clients: the clients that ran a command in
+// the last 512 milliseconds, the window Redis 8.10 counts them over.
+func (s *Server) activeClients() int64 {
+	since := time.Now().Add(-512 * time.Millisecond)
+	var n int64
+	s.conns.Range(func(_, v any) bool {
+		if c, ok := v.(*Connection); ok {
+			c.info.mu.Lock()
+			used := c.info.lastUsed
+			c.info.mu.Unlock()
+			if used.After(since) {
+				n++
+			}
+		}
+		return true
+	})
+	return n
 }
 
 func (s *Server) blockedClients() int64 {

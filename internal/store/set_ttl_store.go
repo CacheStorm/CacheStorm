@@ -137,5 +137,6 @@ func (s *Store) expireSetMembersOf(shard *Shard, key string, entry *Entry, set *
 	removed, deleted, delta := s.reapSetMembersLocked(shard, key, entry, set, now, nil, limit)
 	shard.mu.Unlock()
 	s.finishSetReap(key, entry, removed, deleted, delta, false)
+	GlobalMetrics.ExpiredSubkeysActive.Add(int64(len(removed)))
 	return len(removed)
 }

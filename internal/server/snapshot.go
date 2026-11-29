@@ -243,6 +243,7 @@ func (s *Server) snapshotInfo() string {
 	field("rdb_last_bgsave_time_sec", seconds(s.snapshotTook))
 	field("rdb_current_bgsave_time_sec", current(s.snapshotRunning, s.snapshotStarted))
 	field("rdb_saves", s.rdbSaves)
+	field("rdb_saves_consecutive_failures", s.rdbConsecutiveFailures)
 	field("rdb_last_cow_size", 0)
 	field("rdb_last_load_keys_expired", 0)
 	field("rdb_last_load_keys_loaded", 0)
@@ -300,7 +301,10 @@ func (s *Server) saveSnapshot(background bool) error {
 			s.snapshotLastAt = s.snapshotStarted
 			s.snapshotLastTime = time.Now().Unix()
 			s.rdbSaves++
+			s.rdbConsecutiveFailures = 0
 			command.SaveDone(covered)
+		} else {
+			s.rdbConsecutiveFailures++
 		}
 		s.snapshotMu.Unlock()
 		s.snapshotWG.Done()

@@ -313,6 +313,9 @@ type Server struct {
 	snapshotStarted time.Time
 	snapshotTook    time.Duration
 	rdbSaves        int64
+	// rdbConsecutiveFailures is INFO's rdb_saves_consecutive_failures: the
+	// snapshots that failed since the last that succeeded.
+	rdbConsecutiveFailures int64
 	// snapshotLastAt is when the last successful save started, which the
 	// save rules measure from.
 	snapshotLastAt time.Time

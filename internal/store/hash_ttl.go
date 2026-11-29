@@ -520,6 +520,7 @@ func (s *Store) expireHashFieldsOf(key string, now int64, limit int) int {
 	fields, deleted, delta := s.reapHashFieldsLocked(shard, key, entry, h, now, limit)
 	shard.mu.Unlock()
 	s.finishHashReap(key, entry, fields, deleted, delta)
+	GlobalMetrics.ExpiredSubkeysActive.Add(int64(len(fields)))
 	return len(fields)
 }
 

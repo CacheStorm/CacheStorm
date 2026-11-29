@@ -19,6 +19,11 @@ type Metrics struct {
 	TotalEvictions    atomic.Int64
 	TotalExpirations  atomic.Int64
 	ExpiredSubkeys    atomic.Int64
+	// ExpiredKeysActive and ExpiredSubkeysActive are the part of the two
+	// counters above the active expire cycle removed (INFO's
+	// expired_keys_active and expired_subkeys_active).
+	ExpiredKeysActive    atomic.Int64
+	ExpiredSubkeysActive atomic.Int64
 	// ExpireCycleTimeCap counts the active expire cycles that stopped at
 	// their time budget and ExpireCycleNanos the time the cycles took.
 	ExpireCycleTimeCap atomic.Int64
@@ -283,6 +288,8 @@ func (m *Metrics) Reset() {
 	m.TotalEvictions.Store(0)
 	m.TotalExpirations.Store(0)
 	m.ExpiredSubkeys.Store(0)
+	m.ExpiredKeysActive.Store(0)
+	m.ExpiredSubkeysActive.Store(0)
 	m.ExpireCycleTimeCap.Store(0)
 	m.ExpireCycleNanos.Store(0)
 	m.TotalErrors.Store(0)
@@ -352,14 +359,16 @@ func (sl *SlowLog) Add(duration time.Duration, cmd string, args [][]byte, client
 }
 
 // AddIfSlow records the command only when recording is enabled and its
-// duration reached the configured threshold. Safe for concurrent use.
-func (sl *SlowLog) AddIfSlow(duration time.Duration, cmd string, args [][]byte, clientIP, clientName string) {
+// duration reached the configured threshold, and reports whether it did.
+// Safe for concurrent use.
+func (sl *SlowLog) AddIfSlow(duration time.Duration, cmd string, args [][]byte, clientIP, clientName string) bool {
 	sl.mu.Lock()
 	defer sl.mu.Unlock()
 	if !sl.enabled || duration < sl.threshold {
-		return
+		return false
 	}
 	sl.addLocked(duration, cmd, args, clientIP, clientName)
+	return true
 }
 
 // SetThreshold sets the minimum command duration AddIfSlow records.

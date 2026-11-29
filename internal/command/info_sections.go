@@ -22,6 +22,7 @@ type ServerStatus struct {
 	Started          time.Time
 	ConfigFile       string
 	ConnectedClients int64
+	ActiveClients    int64
 	BlockedClients   int64
 	MaxClients       int64
 	OpsPerSec        int64
@@ -167,6 +168,7 @@ func infoClients(w *infoWriter, st *ServerStatus, ctx *Context) {
 	w.int("pubsub_clients", int64(pubsubClients))
 	w.int("watching_clients", watchingClients.Load())
 	w.field("clients_in_timeout_table", "0")
+	w.int("active_clients", st.ActiveClients)
 	w.int("total_watched_keys", watched)
 	w.int("total_blocking_keys", blockingKeys)
 	w.field("total_blocking_keys_on_nokey", "0")
@@ -225,6 +227,7 @@ func infoMemory(w *infoWriter, ctx *Context) {
 	w.field("used_memory_vm_total", "0")
 	w.field("used_memory_vm_total_human", "0B")
 	w.int("used_memory_functions", functionBytes)
+	w.field("used_memory_hash_templates", "0")
 	w.int("used_memory_scripts", evalBytes+functionBytes)
 	w.field("used_memory_scripts_human", humanBytes(evalBytes+functionBytes))
 	w.int("maxmemory", limit)
@@ -244,6 +247,11 @@ func infoMemory(w *infoWriter, ctx *Context) {
 	w.field("mem_replica_full_sync_buffer", "0")
 	w.field("mem_clients_slaves", "0")
 	w.field("mem_clients_normal", "0")
+	w.field("mem_clients_normal_shared", "0")
+	w.field("mem_clients_normal_unshared", "0")
+	w.field("mem_cluster_slot_migration_output_buffer", "0")
+	w.field("mem_cluster_slot_migration_input_buffer", "0")
+	w.field("mem_cluster_slot_migration_input_buffer_peak", "0")
 	w.field("mem_cluster_links", "0")
 	w.field("mem_aof_buffer", "0")
 	w.field("mem_allocator", "go")
@@ -337,7 +345,9 @@ func infoStats(w *infoWriter, st *ServerStatus, ctx *Context) {
 	w.int("sync_partial_ok", st.SyncPartialOK)
 	w.int("sync_partial_err", st.SyncPartialErr)
 	w.int("expired_subkeys", m.ExpiredSubkeys.Load())
+	w.int("expired_subkeys_active", m.ExpiredSubkeysActive.Load())
 	w.int("expired_keys", m.TotalExpirations.Load())
+	w.int("expired_keys_active", m.ExpiredKeysActive.Load())
 	w.field("expired_stale_perc", "0.00")
 	w.int("expired_time_cap_reached_count", m.ExpireCycleTimeCap.Load())
 	w.int("expire_cycle_cpu_milliseconds", m.ExpireCycleNanos.Load()/int64(time.Millisecond))
@@ -364,11 +374,29 @@ func infoStats(w *infoWriter, st *ServerStatus, ctx *Context) {
 		"io_threaded_total_prefetch_batches", "io_threaded_total_prefetch_entries",
 		"client_query_buffer_limit_disconnections", "client_output_buffer_limit_disconnections",
 		"reply_buffer_shrinks", "reply_buffer_expands", "eventloop_cycles", "eventloop_duration_sum",
-		"eventloop_duration_cmd_sum", "instantaneous_eventloop_cycles_per_sec", "instantaneous_eventloop_duration_usec")
+		"eventloop_duration_cmd_sum", "instantaneous_eventloop_cycles_per_sec", "instantaneous_eventloop_duration_usec",
+		"eventloop_cycles_with_clients_processing")
+	// Redis 8.10 counts its input-buffer passes and the commands each
+	// parsed; CacheStorm's nearest are the socket reads that brought data
+	// and the commands run.
+	reads, cmds := m.ReadEvents.Load(), m.TotalCommands.Load()
+	w.int("total_client_processing_events", reads)
+	w.int("avg_pipeline_length_sum", cmds)
+	w.int("avg_pipeline_length_cnt", reads)
+	avg := 0.0
+	if reads > 0 {
+		avg = float64(cmds) / float64(reads)
+	}
+	w.field("avg_pipeline_length", strconv.FormatFloat(avg, 'f', 2, 64))
+	w.int("slowlog_commands_count", slowlogStats.count.Load())
+	w.field("slowlog_commands_time_ms_max", msString(slowlogStats.usecMax.Load()))
+	w.field("slowlog_commands_time_ms_sum", msString(slowlogStats.usecSum.Load()))
+	zero("slow_command_off_cpu_events", "eventloop_off_cpu_events", "hash_templates", "hash_template_keys")
 	w.int("acl_access_denied_auth", aclDenied.auth.Load())
 	w.int("acl_access_denied_cmd", aclDenied.cmd.Load())
 	w.int("acl_access_denied_key", aclDenied.key.Load())
 	w.int("acl_access_denied_channel", aclDenied.channel.Load())
+	w.field("acl_access_denied_tls_cert", "0")
 	if ctx.clusterCompatSampling() {
 		w.int("cluster_incompatible_ops", clusterIncompatibleOps.Load())
 	}

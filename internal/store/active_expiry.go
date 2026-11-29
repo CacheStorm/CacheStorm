@@ -128,5 +128,7 @@ func (a *activeExpiry) expireKey(key string) {
 	// expiration (not a client miss).
 	release := a.store.expiryGuard(key)
 	defer release()
-	a.store.DeleteIfExpired(key)
+	if a.store.DeleteIfExpired(key) {
+		GlobalMetrics.ExpiredKeysActive.Add(1)
+	}
 }
