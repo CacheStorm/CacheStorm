@@ -316,16 +316,13 @@ func cmdJSONSET(ctx *Context) error {
 		if xx {
 			return ctx.WriteNullBulkString()
 		}
-		if !jsonRootText(pathText) {
-			return ctx.WriteError(errJSONRootOnly)
-		}
-		if err := ctx.Store.Set(key, &store.JSONValue{Root: value}, store.SetOptions{}); err != nil {
-			return ctx.WriteError(err)
-		}
-		return ctx.WriteOK()
+		return jsonSetNewDocument(ctx, key, pathText, value)
 	}
 	if nx && jsonRootText(pathText) {
 		return ctx.WriteNullBulkString()
+	}
+	if !jsonRootText(pathText) && jsonAutoCreate.Load() {
+		return jsonSetAutoCreate(ctx, key, jv, pathText, value, nx, xx)
 	}
 	path, err := parseJSONWritePath(pathText)
 	if err != nil {
@@ -692,6 +689,9 @@ func cmdJSONMSET(ctx *Context) error {
 	if ctx.ArgCount() < 3 || ctx.ArgCount()%3 != 0 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
+	if jsonAutoCreate.Load() {
+		return cmdJSONMSETAutoCreate(ctx)
+	}
 	type triple struct {
 		key   string
 		path  *store.JSONPath
@@ -816,19 +816,16 @@ func cmdJSONMERGE(ctx *Context) error {
 	}
 	pathText := ctx.ArgString(1)
 	if jv == nil {
-		if !jsonRootText(pathText) {
-			return ctx.WriteError(errJSONRootOnly)
-		}
 		// A new document is the value as given: RedisJSON does not apply
 		// it as a patch, so its nulls stay.
-		if err := ctx.Store.Set(key, &store.JSONValue{Root: patch}, store.SetOptions{}); err != nil {
-			return ctx.WriteError(err)
-		}
-		return ctx.WriteOK()
+		return jsonSetNewDocument(ctx, key, pathText, patch)
 	}
 	path, err := store.ParseJSONPathNoProjection(pathText)
 	if err != nil {
 		return ctx.WriteError(err)
+	}
+	if !path.IsRoot() && jsonAutoCreate.Load() {
+		return jsonMergeAutoCreate(ctx, key, jv, path, patch)
 	}
 	var reply *resp.Value
 	jsonWrite(ctx, key, jv, func() bool {
@@ -997,19 +994,40 @@ func jsonNumOp(ctx *Context, op store.JSONNumOpKind) error {
 	// RedisJSON parses the number only on reaching a numeric target, so a
 	// path with none replies without looking at it.
 	var by *store.JNode
+	parseBy := func() (*store.JNode, error) {
+		n, err := parseJSONArg(ctx.Arg(2), true)
+		if err == nil && !n.IsNumber() {
+			err = errJSONBadNumber
+		}
+		return n, err
+	}
 	jsonWrite(ctx, key, jv, func() bool {
 		changed := false
-		for _, m := range path.EvalPaths(jv.Root) {
+		var matches []store.JSONMatch
+		// Only NUMINCRBY has a value to start a created number at: 0 * n
+		// or 0 ^ n would make up an answer.
+		if op == store.JSONIncr && jsonAutoCreate.Load() {
+			seed := &jsonSeed{leaf: &store.JNode{Kind: store.JInt}, accepts: (*store.JNode).IsNumber, insertDepth: -1, increment: parseBy}
+			seed.check = func() error { _, err := parseBy(); return err }
+			var created bool
+			matches, created, opErr = jsonSeedTargets(jv, path, seed)
+			if created {
+				changed = true
+				defer func() { jsonPropagateDoc(ctx, key, jv.Root) }()
+			}
+			if opErr != nil {
+				return changed
+			}
+		} else {
+			matches = path.EvalPaths(jv.Root)
+		}
+		for _, m := range matches {
 			if !m.Node.IsNumber() {
 				results = append(results, nil)
 				continue
 			}
 			if by == nil {
-				if by, opErr = parseJSONArg(ctx.Arg(2), true); opErr != nil {
-					return changed
-				}
-				if !by.IsNumber() {
-					opErr = errJSONBadNumber
+				if by, opErr = parseBy(); opErr != nil {
 					return changed
 				}
 			}
@@ -1079,15 +1097,21 @@ func cmdJSONSTRAPPEND(ctx *Context) error {
 	}
 	// RedisJSON parses the suffix only once a path matches a string.
 	var suffix *store.JNode
-	return jsonModify(ctx, pathArg, errJSONNotString, store.JString, func(_ *store.JSONValue, m store.JSONMatch) *resp.Value {
+	parseSuffix := func() (*store.JNode, error) {
+		s, err := parseJSONArg(ctx.Arg(valueArg), true)
+		if err == nil && s.Kind != store.JString {
+			err = jsonWrongType(store.JString)
+		}
+		return s, err
+	}
+	seed := &jsonSeed{leaf: &store.JNode{Kind: store.JString}, accepts: jsonKindIs(store.JString), insertDepth: -1,
+		check: func() error { _, err := parseSuffix(); return err }}
+	return jsonModify(ctx, pathArg, errJSONNotString, store.JString, seed, func(_ *store.JSONValue, m store.JSONMatch) *resp.Value {
 		if m.Node.Kind != store.JString {
 			return nil
 		}
 		if suffix == nil {
-			s, err := parseJSONArg(ctx.Arg(valueArg), true)
-			if err == nil && s.Kind != store.JString {
-				err = jsonWrongType(store.JString)
-			}
+			s, err := parseSuffix()
 			if err != nil {
 				return resp.ErrorValue(err.Error())
 			}
@@ -1319,7 +1343,10 @@ func cmdJSONDEBUG(ctx *Context) error {
 
 // jsonModify runs a per-match write command: fn changes one match and
 // replies for it, nil for a match of the wrong kind.
-func jsonModify(ctx *Context, pathArg int, legacyErr error, want store.JKind, fn func(jv *store.JSONValue, m store.JSONMatch) *resp.Value) error {
+//
+// With auto-creation on, a command given a seed (jsonSeed) first creates
+// its missing targets, each holding the seed.
+func jsonModify(ctx *Context, pathArg int, legacyErr error, want store.JKind, seed *jsonSeed, fn func(jv *store.JSONValue, m store.JSONMatch) *resp.Value) error {
 	key := ctx.ArgString(0)
 	jv, path, err := jsonWriteTargets(ctx, pathArg)
 	if err != nil {
@@ -1330,10 +1357,22 @@ func jsonModify(ctx *Context, pathArg int, legacyErr error, want store.JKind, fn
 	var lastDone *resp.Value
 	var opErr error
 	jsonWrite(ctx, key, jv, func() bool {
-		matches = path.EvalPaths(jv.Root)
+		changed := false
+		if seed != nil && jsonAutoCreate.Load() {
+			var created bool
+			matches, created, opErr = jsonSeedTargets(jv, path, seed)
+			if created {
+				changed = true
+				defer func() { jsonPropagateDoc(ctx, key, jv.Root) }()
+			}
+			if opErr != nil {
+				return changed
+			}
+		} else {
+			matches = path.EvalPaths(jv.Root)
+		}
 		replies = make([]*resp.Value, len(matches))
 		order := jsonEditOrder(ctx, matches)
-		changed := false
 		for _, i := range order {
 			m := matches[i]
 			var r *resp.Value
@@ -1412,7 +1451,8 @@ func cmdJSONARRAPPEND(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	return jsonModify(ctx, 1, errJSONNotArray, store.JArray, func(_ *store.JSONValue, m store.JSONMatch) *resp.Value {
+	seed := &jsonSeed{leaf: jsonEmptyArray(), accepts: jsonKindIs(store.JArray), items: values, insertDepth: -1}
+	return jsonModify(ctx, 1, errJSONNotArray, store.JArray, seed, func(_ *store.JSONValue, m store.JSONMatch) *resp.Value {
 		if m.Node.Kind != store.JArray {
 			return nil
 		}
@@ -1442,7 +1482,16 @@ func cmdJSONARRINSERT(ctx *Context) error {
 		}
 		return at, at >= 0 && at <= len(n.Arr)
 	}
-	return jsonModify(ctx, 1, errJSONNotArray, store.JArray, func(_ *store.JSONValue, m store.JSONMatch) *resp.Value {
+	// Index 0 is valid in every array, a created one included.
+	var seed *jsonSeed
+	if index == 0 {
+		depth := 0
+		for _, v := range values {
+			depth = max(depth, store.JSONValueDepth(v))
+		}
+		seed = &jsonSeed{leaf: jsonEmptyArray(), accepts: jsonKindIs(store.JArray), insertDepth: depth}
+	}
+	return jsonModify(ctx, 1, errJSONNotArray, store.JArray, seed, func(_ *store.JSONValue, m store.JSONMatch) *resp.Value {
 		if m.Node.Kind != store.JArray {
 			return nil
 		}
@@ -1643,7 +1692,7 @@ func cmdJSONARRTRIM(ctx *Context) error {
 	if err1 != nil || err2 != nil {
 		return ctx.WriteError(errJSONParseInteger)
 	}
-	return jsonModify(ctx, 1, errJSONNotArray, store.JArray, func(_ *store.JSONValue, m store.JSONMatch) *resp.Value {
+	return jsonModify(ctx, 1, errJSONNotArray, store.JArray, nil, func(_ *store.JSONValue, m store.JSONMatch) *resp.Value {
 		if m.Node.Kind != store.JArray {
 			return nil
 		}
