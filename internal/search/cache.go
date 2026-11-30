@@ -22,6 +22,9 @@ type docCache struct {
 	// that hold a shard lock, while a query holds mu and reads the store.
 	dirtyMu sync.Mutex
 	built   bool
+	// overflowed marks a rebuild that too many writes asked for: they
+	// counted their documents' failures, so it counts none.
+	overflowed bool
 	// dirty holds the keys written since the last query, each with the
 	// sequence number of its last write: the document id it takes.
 	dirty map[string]int64
@@ -210,6 +213,7 @@ func (idx *Index) Touch(st *store.Store, key string) {
 	c.dirtyMu.Lock()
 	if len(c.dirty) >= maxDirty {
 		c.built = false
+		c.overflowed = true
 		clear(c.dirty)
 	} else {
 		c.seq++
@@ -273,6 +277,10 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 	c.dirtyMu.Lock()
 	built := c.built
 	dirty := c.dirty
+	// A rebuild RediSearch would run (FT.CREATE's scan, a load, FT.ALTER)
+	// counts the documents that fail.
+	count := !c.overflowed
+	c.overflowed = false
 	c.dirty = make(map[string]int64)
 	c.built = true
 	c.dirtyMu.Unlock()
@@ -285,7 +293,14 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 		var rest []*Document
 		st.ForEachLive(func(key string, entry *store.Entry) error { //nolint:errcheck // the callback never fails
 			if idx.Covers(key) {
-				if doc, ok := idx.Load(key, entry, false); ok {
+				doc, f := idx.load(key, entry, false, false)
+				if count {
+					idx.countLoad(key, f)
+				}
+				if f != nil && !f.kept {
+					doc = nil
+				}
+				if doc != nil {
 					if seq, ok := dirty[key]; ok {
 						doc.id = seq
 					} else {

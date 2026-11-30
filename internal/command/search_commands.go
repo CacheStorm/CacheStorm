@@ -432,17 +432,21 @@ func cmdFTINFO(ctx *Context) error {
 	for d := 1; d <= 4; d++ {
 		dialects = append(dialects, ss("dialect_"+strconv.Itoa(d)), resp.IntegerValue(int64(in.Dialects>>(d-1)&1)))
 	}
-	indexErrors := func(withStatus bool) *resp.Value {
-		e := []*resp.Value{ss("indexing failures"), resp.IntegerValue(0), ss("last indexing error"), ss("N/A"),
-			ss("last indexing error key"), resp.BulkString("N/A")}
+	indexErrors := func(es search.IndexErrorStats, withStatus bool) *resp.Value {
+		last, lastKey := "N/A", "N/A"
+		if es.Count > 0 {
+			last, lastKey = es.Last, es.LastKey
+		}
+		e := []*resp.Value{ss("indexing failures"), resp.IntegerValue(es.Count), ss("last indexing error"), ss(last),
+			ss("last indexing error key"), resp.BulkString(lastKey)}
 		if withStatus {
 			e = append(e, ss("background indexing status"), ss("OK"))
 		}
 		return resp.PairsValue(e)
 	}
 	fieldStats := make([]*resp.Value, 0, len(idx.Fields))
-	for _, f := range idx.Fields {
-		st := []*resp.Value{ss("identifier"), ss(f.Identifier), ss("attribute"), ss(f.Name), ss("Index Errors"), indexErrors(false)}
+	for i, f := range idx.Fields {
+		st := []*resp.Value{ss("identifier"), ss(f.Identifier), ss("attribute"), ss(f.Name), ss("Index Errors"), indexErrors(idx.FieldErrors(i), false)}
 		if f.Type == search.FieldVector {
 			// A vector field's memory: its vectors and their graph.
 			st = append(st, ss("memory"), resp.IntegerValue(int64(in.Docs*f.Vector.Dim*8)), ss("marked_deleted"), resp.IntegerValue(0))
@@ -473,7 +477,7 @@ func cmdFTINFO(ctx *Context) error {
 		ss("bytes_per_record_avg"), ratio(inverted, float64(records)),
 		ss("offsets_per_term_avg"), ratio(offsets, float64(records)),
 		ss("offset_bits_per_record_avg"), ratio(offsets*8, float64(in.TextRecords)),
-		ss("hash_indexing_failures"), resp.IntegerValue(0),
+		ss("hash_indexing_failures"), resp.IntegerValue(idx.IndexErrors().Count),
 		ss("total_indexing_time"), num(0),
 		ss("indexing"), resp.IntegerValue(0),
 		ss("percent_indexed"), num(1),
@@ -491,7 +495,7 @@ func cmdFTINFO(ctx *Context) error {
 			ss("index_total"), resp.IntegerValue(int64(own)),
 		}),
 		ss("dialect_stats"), resp.PairsValue(dialects),
-		ss("Index Errors"), indexErrors(true),
+		ss("Index Errors"), indexErrors(idx.IndexErrors(), true),
 		ss("field statistics"), resp.ArrayValue(fieldStats),
 	}))
 }
@@ -2734,10 +2738,12 @@ func cmdFTGET(ctx *Context) error {
 	return ctx.WriteValue(documentReply(idx, doc, &searchRequest{}, nil, nil, nil))
 }
 
-// touchSearchKey marks key changed for every index of the server.
+// touchSearchKey marks key changed for every index of the server, which
+// reindexes it (FT.ADD) or drops it (FT.DEL).
 func touchSearchKey(ctx *Context, key string) {
 	for _, idx := range searchIndexesFor(ctx).All() {
 		idx.Touch(ctx.Store, key)
+		idx.Indexed(ctx.Store, key)
 	}
 }
 

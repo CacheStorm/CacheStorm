@@ -91,6 +91,27 @@ func stemWeight(w float64) uint32 {
 // Load reads key's value as idx indexes it; ok is false when the value is
 // not of the index's type. full keeps the content for replies.
 func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bool) {
+	doc, f := idx.load(key, entry, full, false)
+	if f != nil && !f.kept {
+		return nil, false
+	}
+	return doc, doc != nil
+}
+
+// loadFailure is why RediSearch fails to index a document: the schema
+// field it failed on (by position) and RediSearch's error text.
+type loadFailure struct {
+	field int
+	msg   string
+	// kept marks a failure that leaves the document indexed (a GEOSHAPE
+	// value RediSearch cannot read).
+	kept bool
+}
+
+// load is Load that also reports why a document fails. check only checks
+// the values, without tokenizing the text.
+func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Document, *loadFailure) {
+	var kept *loadFailure
 	value := entry.Value
 	doc := &Document{Key: key, entry: entry, value: value, full: full, fields: make([]docField, len(idx.Fields))}
 	values := make([][]string, len(idx.Fields))
@@ -100,7 +121,7 @@ func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bo
 	switch v := value.(type) {
 	case *store.HashValue:
 		if idx.JSON {
-			return nil, false
+			return nil, nil
 		}
 		v.RLock()
 		if full {
@@ -137,11 +158,11 @@ func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bo
 		}
 		v.RUnlock()
 		if !keep {
-			return nil, false
+			return nil, nil
 		}
 	case *store.JSONValue:
 		if !idx.JSON {
-			return nil, false
+			return nil, nil
 		}
 		v.RLock()
 		root := v.Root
@@ -154,17 +175,17 @@ func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bo
 				}
 				continue
 			}
-			vals, ok := jsonFieldValues(f.Type, ms)
+			vals, msg := jsonFieldValues(f.Type, ms)
 			// A SORTABLE field's sorting vector keeps an array's first
 			// value, which an empty array lacks: RediSearch fails it.
-			if ok && f.Sortable && len(ms) == 1 && ms[0].Node.Kind == store.JArray && len(ms[0].Node.Arr) == 0 {
-				ok = false
+			if msg == "" && f.Sortable && len(ms) == 1 && ms[0].Node.Kind == store.JArray && len(ms[0].Node.Arr) == 0 {
+				msg = "Failed to get value from iterator"
 			}
-			if !ok {
+			if msg != "" {
 				// RediSearch fails a document whose value the field's
 				// type cannot hold, and leaves it out of the index.
 				v.RUnlock()
-				return nil, false
+				return nil, &loadFailure{field: i, msg: msg}
 			}
 			values[i] = vals
 		}
@@ -208,10 +229,10 @@ func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bo
 		}
 		v.RUnlock()
 		if !keep {
-			return nil, false
+			return nil, nil
 		}
 	default:
-		return nil, false
+		return nil, nil
 	}
 	stemming := language == "english"
 	for i := range idx.Fields {
@@ -227,16 +248,20 @@ func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bo
 			for _, raw := range values[i] {
 				n, err := parseIndexNumber(raw)
 				if err != nil {
-					return nil, false
+					return nil, &loadFailure{field: i, msg: "Invalid numeric value: '" + raw + "'"}
 				}
 				df.nums = append(df.nums, n)
 			}
 		case FieldVector:
 			if jsonVecs != nil {
 				for _, n := range jsonVecs[i] {
-					vec, ok := f.Vector.jsonVector(n)
-					if !ok {
-						return nil, false
+					if n.Kind == store.JNull {
+						// A null leaves the document without a vector.
+						continue
+					}
+					vec, msg := f.Vector.jsonVectorErr(n)
+					if msg != "" {
+						return nil, &loadFailure{field: i, msg: msg}
 					}
 					df.vec = vec
 				}
@@ -245,7 +270,7 @@ func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bo
 			for _, raw := range values[i] {
 				vec, ok := f.Vector.decode([]byte(raw))
 				if !ok {
-					return nil, false
+					return nil, &loadFailure{field: i, msg: "Could not add vector with blob size " + strconv.Itoa(len(raw)) + " (expected size " + strconv.Itoa(f.Vector.blobSize()) + ")"}
 				}
 				df.vec = vec
 			}
@@ -253,7 +278,13 @@ func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bo
 			if len(values[i]) > 0 {
 				// An invalid shape is an indexing failure: the document
 				// has none, as in RediSearch.
-				if s, err := parseWKT(values[i][0]); err == nil {
+				if msg := wktTypeError(values[i][0]); msg != "" {
+					// RediSearch counts the failure and keeps the document,
+					// without the shape.
+					if kept == nil {
+						kept = &loadFailure{field: i, msg: msg, kept: true}
+					}
+				} else if s, err := parseWKT(values[i][0]); err == nil {
 					if s.sph = f.CoordSystem == "SPHERICAL"; s.valid() {
 						df.shape = s
 					}
@@ -261,12 +292,13 @@ func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bo
 			}
 		case FieldGeo:
 			for _, raw := range values[i] {
-				lonText, latText, ok := strings.Cut(raw, ",")
-				lon, err1 := strconv.ParseFloat(strings.TrimSpace(lonText), 64)
-				lat, err2 := strconv.ParseFloat(strings.TrimSpace(latText), 64)
-				if ok && err1 == nil && err2 == nil {
-					df.nums = append(df.nums, lon, lat)
+				// A value RediSearch's parseGeo cannot read, or out of the
+				// geohash's range, fails the document.
+				lon, lat, msg := parseGeoValue(raw)
+				if msg != "" {
+					return nil, &loadFailure{field: i, msg: msg}
 				}
+				df.nums = append(df.nums, lon, lat)
 			}
 		case FieldTag:
 			for _, raw := range values[i] {
@@ -283,7 +315,7 @@ func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bo
 				}
 			}
 		case FieldText:
-			if f.NoIndex {
+			if f.NoIndex || check {
 				continue
 			}
 			bit, w, sw := fieldBit(i), termWeight(f.Weight), stemWeight(f.Weight)
@@ -317,15 +349,163 @@ func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bo
 			}
 		}
 	}
-	return doc, true
+	return doc, kept
 }
 
-// parseIndexNumber reads a NUMERIC field's value as RediSearch does.
+// parseIndexNumber reads a NUMERIC field's value as RediSearch does, with
+// Redis' strtod: hex and inf too, not NaN, spaces or a value out of range.
 func parseIndexNumber(s string) (float64, error) {
-	if strings.HasPrefix(strings.TrimLeft(s, "+-"), "0x") || strings.HasPrefix(strings.TrimLeft(s, "+-"), "0X") || strings.Contains(s, "_") {
+	f, ok := RedisString2d(s)
+	if !ok {
 		return 0, strconv.ErrSyntax
 	}
-	return strconv.ParseFloat(s, 64)
+	return f, nil
+}
+
+// parseGeoValue is RediSearch's parseGeo and its geohash range check:
+// longitude and latitude split at the first space or comma, each read
+// whole by fast_float.
+func parseGeoValue(s string) (lon, lat float64, msg string) {
+	if len(s) > 128 {
+		return 0, 0, "Geo string cannot be longer than 128 bytes"
+	}
+	i := strings.IndexAny(s, " ,")
+	if i < 0 {
+		return 0, 0, "Invalid geo string"
+	}
+	lon, ok1 := FastFloatWhole(s[:i])
+	lat, ok2 := FastFloatWhole(s[i+1:])
+	if !ok1 || !ok2 {
+		return 0, 0, "Invalid geo string"
+	}
+	if lon > 180 || lon < -180 || lat > 85.05112878 || lat < -85.05112878 {
+		return 0, 0, "Invalid geo coordinates: " + cFormatF(lon) + ", " + cFormatF(lat)
+	}
+	return lon, lat, ""
+}
+
+// cFormatF is C's %f.
+func cFormatF(f float64) string {
+	switch {
+	case math.IsInf(f, 1):
+		return "inf"
+	case math.IsInf(f, -1):
+		return "-inf"
+	case f != f:
+		return "nan"
+	}
+	return strconv.FormatFloat(f, 'f', 6, 64)
+}
+
+// wktTypeError is the error RediSearch's WKT reader (boost.geometry's)
+// gives a GEOSHAPE value it reads no point or polygon from, or "". It
+// names the errors of boost's reader (its tokens split at spaces, with
+// "(", ")" and "," tokens of their own) but for a polygon's validity
+// beyond its ring sizes.
+func wktTypeError(s string) string {
+	const prefix = "Error indexing geoshape: "
+	var keyword string
+	switch {
+	case strings.HasPrefix(s, "POINT"):
+		keyword = "POINT"
+	case strings.HasPrefix(s, "POLYGON"):
+		keyword = "POLYGON"
+	default:
+		return prefix + "unknown geometry type"
+	}
+	var toks []string
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case ' ', '\n', '\t', '\r':
+			i++
+		case '(', ')', ',':
+			toks = append(toks, s[i:i+1])
+			i++
+		default:
+			j := i
+			for j < len(s) && !strings.ContainsRune(" \n\t\r(),", rune(s[j])) {
+				j++
+			}
+			toks = append(toks, s[i:j])
+			i = j
+		}
+	}
+	if toks[0] != keyword {
+		return prefix + "Should start with '" + keyword + "'' in (" + s + ")"
+	}
+	pos := 1
+	at := func() string {
+		if pos < len(toks) {
+			return " at '" + toks[pos] + "'"
+		}
+		return ""
+	}
+	expect := func(tok string) string {
+		if pos < len(toks) && toks[pos] == tok {
+			pos++
+			return ""
+		}
+		return prefix + "Expected '" + tok + "'" + at() + " in '" + s + "'"
+	}
+	// coords reads a point's coordinates: two numbers, or fewer before a
+	// closing token.
+	coords := func() string {
+		for n := 0; n < 2 && pos < len(toks) && toks[pos] != ")" && toks[pos] != ","; n++ {
+			if _, err := strconv.ParseFloat(toks[pos], 64); err != nil {
+				return prefix + "bad lexical cast: source type value could not be interpreted as target" + at() + " in '" + s + "'"
+			}
+			pos++
+		}
+		return ""
+	}
+	if pos < len(toks) && strings.EqualFold(toks[pos], "EMPTY") {
+		pos++
+	} else {
+		if msg := expect("("); msg != "" {
+			return msg
+		}
+		if keyword == "POINT" {
+			if msg := coords(); msg != "" {
+				return msg
+			}
+		} else {
+			for {
+				if msg := expect("("); msg != "" {
+					return msg
+				}
+				points := 0
+				for {
+					if msg := coords(); msg != "" {
+						return msg
+					}
+					points++
+					if pos < len(toks) && toks[pos] == "," {
+						pos++
+						continue
+					}
+					break
+				}
+				if msg := expect(")"); msg != "" {
+					return msg
+				}
+				if points < 4 {
+					return prefix + "invalid geometry: Geometry has too few points"
+				}
+				if pos < len(toks) && toks[pos] == "," {
+					pos++
+					continue
+				}
+				break
+			}
+		}
+		if msg := expect(")"); msg != "" {
+			return msg
+		}
+	}
+	if pos < len(toks) {
+		return prefix + "Too many tokens" + at() + " in '" + s + "'"
+	}
+	return ""
 }
 
 func (d *Document) addTerm(t string, freq uint32, bit uint64) {
@@ -338,71 +518,125 @@ func (d *Document) addTerm(t string, freq uint32, bit uint64) {
 	d.terms[t] = tf
 }
 
-// jsonScalars are the indexable values of a JSON match: a scalar, or the
-// scalars of an array (for TAG fields over arrays).
-// jsonFieldValues are the values a JSON field's matches give it, checked
-// as RediSearch's JSON_LoadDocumentField checks them: a single match of a
-// type the field can hold (a string for TEXT, TAG and GEO, a number for
-// NUMERIC, a boolean for TAG, an array of those or nulls, a null); several
-// matches each a string (or number, for NUMERIC) or null. False for a
-// value the field cannot hold, which fails the document.
-func jsonFieldValues(t FieldType, ms []store.JSONMatch) ([]string, bool) {
+// JSON type errors RediSearch's FieldSpec_CheckJsonType gives a value of
+// a type the field cannot hold.
+const (
+	jsonErrString  = "Invalid JSON type: String type can represent only TEXT, TAG, GEO or GEOMETRY field"
+	jsonErrNumeric = "Invalid JSON type: Numeric type can represent only NUMERIC field"
+	jsonErrBool    = "Invalid JSON type: Boolean type can be represent only TAG field"
+	jsonErrArray   = "Invalid JSON type: Array type cannot represent GEOMETRY field"
+	jsonErrObject  = "Invalid JSON type: Object type can represent only GEOMETRY fields"
+	jsonErrText    = "TEXT/TAG fields can only contain strings or nulls"
+	jsonErrNums    = "NUMERIC fields can only contain numeric or nulls"
+)
+
+// jsonTypeError is FieldSpec_CheckJsonType: "" when a field of type t can
+// hold a value of n's type.
+func jsonTypeError(t FieldType, n *store.JNode) string {
+	switch n.Kind {
+	case store.JString:
+		if t == FieldText || t == FieldTag || t == FieldGeo || t == FieldGeoShape {
+			return ""
+		}
+		return jsonErrString
+	case store.JInt, store.JUint, store.JFloat:
+		if t == FieldNumeric {
+			return ""
+		}
+		return jsonErrNumeric
+	case store.JBool:
+		if t == FieldTag {
+			return ""
+		}
+		return jsonErrBool
+	case store.JArray:
+		if t == FieldGeoShape {
+			return jsonErrArray
+		}
+		return ""
+	case store.JObject:
+		if t == FieldGeoShape {
+			return ""
+		}
+		return jsonErrObject
+	}
+	return ""
+}
+
+// jsonFieldValues returns the values a JSON field's matches give: one
+// value of a type the field can hold (a string for TEXT, TAG and GEO, a
+// number for NUMERIC, a boolean for TAG, an array of those or nulls, a
+// null); several matches each a string (or number, for NUMERIC) or null.
+// For a value the field cannot hold, which fails the document, it returns
+// RediSearch's error text.
+func jsonFieldValues(t FieldType, ms []store.JSONMatch) ([]string, string) {
 	textual := t == FieldText || t == FieldTag || t == FieldGeo
-	item := func(n *store.JNode) ([]string, bool) {
+	// item is a value of an array or of several matches.
+	item := func(n *store.JNode) ([]string, string) {
 		switch n.Kind {
 		case store.JNull:
-			return nil, true
+			return nil, ""
 		case store.JString:
-			return []string{n.Str}, textual
+			if textual {
+				return []string{n.Str}, ""
+			}
 		case store.JInt, store.JUint, store.JFloat:
-			return []string{string(store.AppendJSON(nil, n))}, t == FieldNumeric
+			if t == FieldNumeric {
+				return []string{string(store.AppendJSON(nil, n))}, ""
+			}
 		}
-		return nil, false
+		if t == FieldNumeric {
+			return nil, jsonErrNums
+		}
+		return nil, jsonErrText
 	}
 	if len(ms) == 1 {
 		n := ms[0].Node
+		if msg := jsonTypeError(t, n); msg != "" {
+			return nil, msg
+		}
 		switch n.Kind {
 		case store.JNull:
-			return nil, true
+			return nil, ""
 		case store.JString:
-			return []string{n.Str}, textual || t == FieldGeoShape
+			return []string{n.Str}, ""
 		case store.JInt, store.JUint, store.JFloat:
-			return []string{string(store.AppendJSON(nil, n))}, t == FieldNumeric
+			return []string{string(store.AppendJSON(nil, n))}, ""
 		case store.JBool:
 			if n.Bool {
-				return []string{"true"}, t == FieldTag
+				return []string{"true"}, ""
 			}
-			return []string{"false"}, t == FieldTag
+			return []string{"false"}, ""
 		case store.JObject:
-			return nil, t == FieldGeoShape
+			return nil, ""
 		case store.JArray:
-			if !textual && t != FieldNumeric {
-				return nil, false
-			}
 			var out []string
 			for _, e := range n.Arr {
-				v, ok := item(e)
-				if !ok {
-					return nil, false
+				v, msg := item(e)
+				if msg != "" {
+					return nil, msg
 				}
 				out = append(out, v...)
 			}
-			return out, true
+			return out, ""
 		}
-		return nil, false
+		return nil, ""
 	}
 	if !textual && t != FieldNumeric {
-		return nil, len(ms) == 0
+		if len(ms) == 0 {
+			return nil, ""
+		}
+		return nil, jsonErrArray
 	}
 	var out []string
 	for _, m := range ms {
-		v, ok := item(m.Node)
-		if !ok {
-			return nil, false
+		v, msg := item(m.Node)
+		if msg != "" {
+			return nil, msg
 		}
 		out = append(out, v...)
 	}
-	return out, true
+	return out, ""
 }
 
 // HashField returns a hash field of a full document.

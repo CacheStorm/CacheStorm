@@ -189,10 +189,22 @@ func infoSearch(w *infoWriter, ctx *Context) {
 		w.int("search_total_active_queries", 0)
 		w.end()
 
-		zeros("search_warnings_and_errors", "search_errors_indexing_failures", "search_errors_for_index_with_max_failures",
-			"search_OOM_indexing_failures_indexes_count", "search_shard_total_query_errors_syntax",
+		// Indexing failures: of all indexes, and of the index with most.
+		var failures, maxFailures int64
+		for _, idx := range indexes {
+			n := idx.IndexErrors().Count
+			failures += n
+			maxFailures = max(maxFailures, n)
+		}
+		w.section("search_warnings_and_errors")
+		w.int("search_errors_indexing_failures", failures)
+		w.int("search_errors_for_index_with_max_failures", maxFailures)
+		for _, n := range []string{"search_OOM_indexing_failures_indexes_count", "search_shard_total_query_errors_syntax",
 			"search_shard_total_query_errors_arguments", "search_shard_total_query_errors_timeout",
-			"search_shard_total_query_warnings_timeout", "search_shard_total_query_warnings_max_prefix_expansions")
+			"search_shard_total_query_warnings_timeout", "search_shard_total_query_warnings_max_prefix_expansions"} {
+			w.int(n, 0)
+		}
+		w.end()
 		w.section("search_coordinator_warnings_and_errors")
 		w.int("search_coord_total_query_errors_syntax", st.syntaxErrors.Load())
 		w.int("search_coord_total_query_errors_arguments", st.argErrors.Load())
@@ -252,12 +264,13 @@ func infoSearch(w *infoWriter, ctx *Context) {
 // infoSearchFields is RediSearch's fields_statistics section: the fields of
 // every index by type, and the field values indexed.
 func infoSearchFields(w *infoWriter, indexes []*search.Index) {
-	type counts struct{ n, sortable, noIndex, caseSensitive, flat, hnsw int64 }
+	type counts struct{ n, sortable, noIndex, caseSensitive, flat, hnsw, errors int64 }
 	var by [search.FieldGeoShape + 1]counts
 	for _, idx := range indexes {
-		for _, f := range idx.Fields {
+		for i, f := range idx.Fields {
 			c := &by[f.Type]
 			c.n++
+			c.errors += idx.FieldErrors(i).Count
 			if f.Sortable {
 				c.sortable++
 			}
@@ -309,7 +322,7 @@ func infoSearchFields(w *infoWriter, indexes []*search.Index) {
 				add("CaseSensitive", c.caseSensitive)
 			}
 		}
-		parts = append(parts, "IndexErrors=0")
+		parts = append(parts, "IndexErrors="+strconv.FormatInt(c.errors, 10))
 		w.field(t.field, strings.Join(parts, ","))
 	}
 	for _, t := range []struct {

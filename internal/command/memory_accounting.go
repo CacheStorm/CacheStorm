@@ -81,11 +81,28 @@ func (t *commandTraits) reaccountWrittenKeys(ctx *Context, failed bool) {
 	if failed {
 		return
 	}
+	upper := strings.ToUpper(ctx.Command)
+	reindexes := !noReindexCommands[upper]
 	for _, idx := range indexes {
-		for _, k := range keys {
+		for i, k := range keys {
 			idx.Touch(ctx.Store, k)
+			// COPY reindexes its destination only.
+			if reindexes && (upper != "COPY" || i == 1) {
+				idx.Indexed(ctx.Store, k)
+			}
 		}
 	}
+}
+
+// noReindexCommands write keys without RediSearch reindexing them: it
+// reindexes a document on its hash and JSON events, RESTORE and COPY,
+// but only updates an expiry (EXPIRE, PERSIST) or moves a document
+// (RENAME), and CacheStorm's tags are no part of a document. Their
+// documents' failures are not counted again.
+var noReindexCommands = map[string]bool{
+	"EXPIRE": true, "PEXPIRE": true, "EXPIREAT": true, "PEXPIREAT": true, "PERSIST": true,
+	"RENAME": true, "RENAMENX": true, "MOVE": true,
+	"SETTAG": true, "ADDTAG": true, "REMTAG": true, "TAGLINK": true, "TAGUNLINK": true,
 }
 
 // overMemoryFor reports whether cmd must be refused because used memory is

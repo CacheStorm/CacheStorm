@@ -91,6 +91,8 @@ type Index struct {
 	// usage counts the commands that named the index and the dialects
 	// its queries used, for FT.INFO; an altered index keeps them.
 	usage *indexUsage
+	// errs counts the documents that failed to index.
+	errs *indexErrors
 }
 
 //nolint:staticcheck // RediSearch's reply texts
@@ -118,7 +120,7 @@ func stopwordSet(words []string) map[string]bool {
 // ParseIndex reads an FT.CREATE definition: the arguments after the index
 // name.
 func ParseIndex(name string, args []string) (*Index, error) {
-	idx := &Index{Name: name, Score: 1, Language: "english", Stopwords: stopwordSet(DefaultStopwords), Args: append([]string(nil), args...), cacheSet: &cacheSet{}, syn: &synonyms{}, usage: &indexUsage{}}
+	idx := &Index{Name: name, Score: 1, Language: "english", Stopwords: stopwordSet(DefaultStopwords), Args: append([]string(nil), args...), cacheSet: &cacheSet{}, syn: &synonyms{}, usage: &indexUsage{}, errs: &indexErrors{}}
 	i := 0
 	for ; i < len(args); i++ {
 		switch strings.ToUpper(args[i]) {
