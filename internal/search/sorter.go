@@ -5,9 +5,9 @@ import (
 )
 
 // sortItem is a result in RediSearch's sorter: its row and document id.
-// Grouped rows have no document; the first to reach the sorter keeps the
-// id of the last document the grouper read, the others 0, and a result
-// the sorter drops lends its id to the next.
+// Grouped rows have no document: the first keeps the id the grouper's
+// result held (that of the last row it read), the others set none, so a
+// fresh result's 0 stays, or the id a result the sorter dropped lends.
 type sortItem struct {
 	row   *Row
 	docID int64
@@ -26,13 +26,10 @@ func sortRowsTop(rows []*Row, keep int, cmp func(a, b *sortItem) int) []*Row {
 	}
 	h := &minMaxHeap{cmp: cmp, data: make([]*sortItem, 1, min(keep, len(rows))+1)}
 	pooled := &sortItem{}
-	for i, r := range rows {
+	for _, r := range rows {
 		pooled.row = r
-		switch {
-		case r.docID != 0:
+		if !r.noDocID {
 			pooled.docID = r.docID
-		case i == 0:
-			pooled.docID = 1
 		}
 		if h.count() < keep {
 			h.insert(pooled)
@@ -45,11 +42,27 @@ func sortRowsTop(rows []*Row, keep int, cmp func(a, b *sortItem) int) []*Row {
 	}
 	out := make([]*Row, 0, h.count())
 	for h.count() > 0 {
-		r := h.popMax().row
+		item := h.popMax()
+		r := item.row
 		r.terms, r.hasTerms = nil, false
+		// The sorter copies its result out, document id and all.
+		r.docID, r.noDocID = item.docID, false
 		out = append(out, r)
 	}
 	return out
+}
+
+// bufferDocID is the document id a result RediSearch passes along holds
+// after these rows went through it: each row's own, but a grouped row's,
+// which sets none.
+func bufferDocID(rows []*Row) int64 {
+	var id int64
+	for _, r := range rows {
+		if !r.noDocID {
+			id = r.docID
+		}
+	}
+	return id
 }
 
 // cmpByFields is RediSearch's: a row lacking a key loses either way, then
@@ -306,4 +319,27 @@ func (h *minMaxHeap) popMax() *sortItem {
 	d := h.data[1]
 	h.data = h.data[:1]
 	return d
+}
+
+// DocIDCarry follows the document id a FILTER's dropped rows leave in
+// the result RediSearch passes along: a grouped row after them, which sets
+// none, takes it.
+type DocIDCarry struct {
+	id  int64
+	set bool
+}
+
+// Take gives r the id a dropped row left, if r sets none.
+func (c *DocIDCarry) Take(r *Row) {
+	if r.noDocID && c.set {
+		r.docID, r.noDocID = c.id, false
+	}
+	c.set = false
+}
+
+// Drop notes the id a dropped row leaves.
+func (c *DocIDCarry) Drop(r *Row) {
+	if !r.noDocID {
+		c.id, c.set = r.docID, true
+	}
 }

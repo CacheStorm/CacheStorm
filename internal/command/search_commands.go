@@ -1217,7 +1217,9 @@ func cmdFTAGGREGATE(ctx *Context) error {
 						as = fields[j+2]
 						j += 2
 					}
-					pipeline.add(as)
+					if !pipeline.loadKey(as) {
+						continue
+					}
 					for _, r := range rows {
 						r.LoadAs(name, as)
 					}
@@ -1416,8 +1418,9 @@ func cmdFTAGGREGATE(ctx *Context) error {
 								as = fields[k+2]
 								k += 2
 							}
-							pipeline.add(as)
-							op.loads = append(op.loads, [2]string{name, as})
+							if pipeline.loadKey(as) {
+								op.loads = append(op.loads, [2]string{name, as})
+							}
 						}
 						ops = append(ops, op)
 					case "LIMIT":
@@ -1467,6 +1470,9 @@ func cmdFTAGGREGATE(ctx *Context) error {
 					}
 				}
 				kept := rows[:0]
+				// A row a FILTER drops leaves its document id in the result
+				// RediSearch passes on, which a grouped row after it keeps.
+				var carry search.DocIDCarry
 			stream:
 				for ri, r := range rows {
 					// Rows a LIMIT the reply applies at its end drops, and
@@ -1475,6 +1481,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 						kept = append(kept, r)
 						continue
 					}
+					carry.Take(r)
 					if _, ok := failed[r]; ok {
 						for _, op := range ops {
 							if op.filter && op.trace.failAt < 0 {
@@ -1523,6 +1530,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 							}
 							statusAt[r] = state.Err()
 							if !keep {
+								carry.Drop(r)
 								// The page counted the row: it goes once the
 								// page is cut.
 								if afterPage {

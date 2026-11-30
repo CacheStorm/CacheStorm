@@ -26,6 +26,9 @@ type pipelineKeys struct {
 	// come, after every key the steps made.
 	loaded    []string
 	loadedSet map[string]bool
+	// loadedKeys are the names a LOAD loaded: a later LOAD of the same name
+	// leaves it, as one of a name a step wrote.
+	loadedKeys map[string]bool
 }
 
 // streamOp is a step of a streamed run: an APPLY or FILTER, a LOAD, or the
@@ -50,6 +53,21 @@ const (
 
 func newPipelineKeys(idx *search.Index) *pipelineKeys {
 	return &pipelineKeys{idx: idx, root: true, known: make(map[string]bool), written: make(map[string]bool)}
+}
+
+// loadKey adds a key a LOAD names and reports whether the LOAD reads it:
+// not when a step wrote the name or a LOAD already read it (RediSearch
+// keeps the first value).
+func (p *pipelineKeys) loadKey(name string) bool {
+	p.add(name)
+	if p.written[name] || p.loadedKeys[name] {
+		return false
+	}
+	if p.loadedKeys == nil {
+		p.loadedKeys = make(map[string]bool)
+	}
+	p.loadedKeys[name] = true
+	return true
 }
 
 // write adds a key a step of the query writes.
@@ -202,7 +220,7 @@ func (p *pipelineKeys) group(rows []*search.Row, props []string, reducers []sear
 		}
 	}
 	p.root, p.all = false, false
-	p.known, p.order, p.loaded, p.loadedSet = known, order, nil, nil
+	p.known, p.order, p.loaded, p.loadedSet, p.loadedKeys = known, order, nil, nil, nil
 	p.written = make(map[string]bool, len(known))
 	for name := range known {
 		p.written[name] = true

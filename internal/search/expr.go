@@ -1500,7 +1500,8 @@ func mathFunc(f func(float64) float64) func(*exprEval, []xval) (xval, int) {
 	return func(_ *exprEval, a []xval) (xval, int) {
 		d, ok := a[0].toNumber()
 		if !ok {
-			return xnum(math.NaN()), evalOK
+			// C's NAN, positive.
+			return xnum(math.Float64frombits(cNaN)), evalOK
 		}
 		return xnum(f(d)), evalOK
 	}

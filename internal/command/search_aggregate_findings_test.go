@@ -99,3 +99,24 @@ func TestAggregateErrorBeforeThePage(t *testing.T) {
 	h.expect(":2\r\n", "HSET", "a:4", "title", "runs", "tag", "blue,42")
 	h.expect("-Error converting string 'a' to number\r\n", "FT.AGGREGATE", "ag", "*", "FILTER", "(exists(@s)) && (month(86399) < @s)", "LIMIT", "2", "100", "GROUPBY", "2", "@u", "@s", "REDUCE", "COUNT_DISTINCTISH", "1", "@s", "AS", "r1", "DIALECT", "2")
 }
+
+// A LOAD of a name already loaded, or written by a step, leaves it (the
+// first value stays). Group rows set no document id: the first keeps the
+// one RediSearch's result held, the last row its grouper read, which a
+// SORTBY's ties then compare (the second GROUPBY here reads a sorter's
+// rows, and the result it lends holds 0). NaN group keys hash by their
+// sign as C makes them: log of a non-number is NAN, of a negative -nan.
+func TestAggregateLoadTwiceAndGroupTies(t *testing.T) {
+	h := newSearchHarness(t)
+	h.expect("+OK\r\n", "FT.CREATE", "ag", "ON", "HASH", "PREFIX", "1", "a:", "SCHEMA", "title", "TEXT", "SORTABLE", "tag", "TAG", "SORTABLE", "n", "NUMERIC", "SORTABLE", "m", "NUMERIC", "s", "TAG", "SORTABLE")
+	h.expect(":4\r\n", "HSET", "a:9", "title", "brown", "tag", "red,a", "n", "1", "s", "c")
+	h.expect(":5\r\n", "HSET", "a:20", "title", "Apple", "tag", "new york,a", "n", "10", "m", "1e3", "s", "c")
+	h.expect(":4\r\n", "HSET", "a:3", "title", "x", "tag", "b", "n", "-3", "m", "4")
+	h.expect("*4\r\n:1\r\n*2\r\n$2\r\nla\r\n$5\r\nbrown\r\n*2\r\n$2\r\nla\r\n$5\r\nApple\r\n*2\r\n$2\r\nla\r\n$1\r\nx\r\n", "FT.AGGREGATE", "ag", "*", "LOAD", "6", "@title", "AS", "la", "@m", "AS", "la")
+	h.expect("*4\r\n:1\r\n*2\r\n$2\r\nla\r\n$1\r\n1\r\n*2\r\n$2\r\nla\r\n$1\r\n1\r\n*2\r\n$2\r\nla\r\n$1\r\n1\r\n", "FT.AGGREGATE", "ag", "*", "APPLY", "1", "AS", "la", "LOAD", "3", "@title", "AS", "la")
+	h.expect("*3\r\n:2\r\n*4\r\n$3\r\ntag\r\n$5\r\nred,a\r\n$2\r\nr1\r\n$3\r\nnan\r\n*4\r\n$3\r\ntag\r\n$10\r\nnew york,a\r\n$2\r\nr1\r\n$3\r\nnan\r\n", "FT.AGGREGATE", "ag", "@tag:{a}", "LOAD", "2", "@s", "@tag", "GROUPBY", "2", "@title", "@tag", "REDUCE", "AVG", "1", "@s", "AS", "r2", "SORTBY", "1", "@title", "GROUPBY", "1", "@tag", "REDUCE", "AVG", "1", "@r2", "AS", "r1", "SORTBY", "1", "@r1")
+	h.expect("*3\r\n:2\r\n*4\r\n$3\r\ntag\r\n$10\r\nnew york,a\r\n$2\r\nr1\r\n$3\r\nnan\r\n*4\r\n$3\r\ntag\r\n$5\r\nred,a\r\n$2\r\nr1\r\n$3\r\nnan\r\n", "FT.AGGREGATE", "ag", "@tag:{a}", "LOAD", "2", "@s", "@tag", "GROUPBY", "2", "@title", "@tag", "REDUCE", "AVG", "1", "@s", "AS", "r2", "SORTBY", "1", "@title", "GROUPBY", "1", "@tag", "REDUCE", "AVG", "1", "@r2", "AS", "r1", "SORTBY", "2", "@r1", "DESC")
+	h.expect("*4\r\n:3\r\n*4\r\n$1\r\nx\r\n$1\r\n0\r\n$1\r\nc\r\n$1\r\n1\r\n*4\r\n$1\r\nx\r\n$13\r\n2.30258509299\r\n$1\r\nc\r\n$1\r\n1\r\n*4\r\n$1\r\nx\r\n$4\r\n-nan\r\n$1\r\nc\r\n$1\r\n1\r\n", "FT.AGGREGATE", "ag", "*", "APPLY", "log(@n)", "AS", "x", "GROUPBY", "1", "@x", "REDUCE", "COUNT", "0", "AS", "c")
+	h.expect("*4\r\n:3\r\n*6\r\n$1\r\nx\r\n$4\r\n-nan\r\n$1\r\ny\r\n$4\r\n-nan\r\n$1\r\nc\r\n$1\r\n1\r\n*6\r\n$1\r\nx\r\n$4\r\n-nan\r\n$1\r\ny\r\n$1\r\n1\r\n$1\r\nc\r\n$1\r\n1\r\n*6\r\n$1\r\nx\r\n$13\r\n2.58496250072\r\n$1\r\ny\r\n$13\r\n3.16227766017\r\n$1\r\nc\r\n$1\r\n1\r\n", "FT.AGGREGATE", "ag", "*", "APPLY", "log2(@n - 4)", "AS", "x", "APPLY", "sqrt(@n)", "AS", "y", "GROUPBY", "2", "@x", "@y", "REDUCE", "COUNT", "0", "AS", "c")
+	h.expect("*2\r\n:1\r\n*6\r\n$1\r\nx\r\n$3\r\nnan\r\n$1\r\ny\r\n$4\r\n-nan\r\n$1\r\nc\r\n$1\r\n3\r\n", "FT.AGGREGATE", "ag", "*", "APPLY", "log(\"x\")", "AS", "x", "APPLY", "log(-1)", "AS", "y", "GROUPBY", "2", "@x", "@y", "REDUCE", "COUNT", "0", "AS", "c")
+}

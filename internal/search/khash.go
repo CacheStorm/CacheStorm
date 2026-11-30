@@ -15,7 +15,10 @@ func groupHash(h uint64, v string, f float64, isNum, null bool) uint64 {
 	case isNum:
 		bits := math.Float64bits(f)
 		if f != f {
-			bits = cNaN
+			// C's NaNs here are quiet, with no payload: NAN, or the -nan
+			// an invalid operation makes on x86. Their sign tells them
+			// apart (Go's math.NaN() has a payload).
+			bits = cNaN | bits&(1<<63)
 		}
 		var b [8]byte
 		binary.LittleEndian.PutUint64(b[:], bits)

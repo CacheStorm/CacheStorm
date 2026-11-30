@@ -31,6 +31,9 @@ type Row struct {
 	numv map[string]float64
 	// docID orders a document's row as RediSearch's document id does.
 	docID int64
+	// noDocID marks a grouped row that sets no document id: RediSearch's
+	// result keeps the one it held, which a sorter's ties then compare.
+	noDocID bool
 	// terms are the query terms the row's document matched; a sorter
 	// drops them with the rest of its index result.
 	terms    []string
@@ -416,7 +419,13 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 				row.Set(name, v.v)
 			}
 		}
+		row.noDocID = true
 		out = append(out, row)
+	}
+	// A grouper yields into the result its downstream lends it, which still
+	// holds the document id of the last row it read; it sets none itself.
+	if len(out) > 0 {
+		out[0].docID, out[0].noDocID = bufferDocID(rows), false
 	}
 	return out, nil
 }

@@ -13,7 +13,10 @@ the value" error names is not compared (RediSearch names a property a later
 step wrote over "(null)"). FUZZ_ROWSETS=1 compares the rows
 of a reply as a multiset instead. FUZZ_DUMP=file writes the commands run, up
 to the one that diverged, as JSON. FUZZ_ERRORS=0 leaves out pipelines that
-refer to fields that are not loaded.
+refer to fields that are not loaded. FUZZ_RESP3=1 speaks RESP3.
+FUZZ_NOUPDATE=1 writes each document once and deletes none, and then
+adds ADDSCORES to some pipelines (scores compared exactly). A
+WITHCURSOR aggregation is read to its end with FT.CURSOR READ.
 """
 import importlib.util
 import json
@@ -42,8 +45,15 @@ SORTABLE = ["title", "tag", "n", "s", "u"]
 ALL = ["title", "body", "tag", "n", "m", "t", "s", "u"]
 
 
+_next = [0]
+
+
 def doc():
-    k = "a:%d" % random.randint(1, 30)
+    if os.environ.get("FUZZ_NOUPDATE"):
+        _next[0] += 1
+        k = "a:%d" % _next[0]
+    else:
+        k = "a:%d" % random.randint(1, 30)
     f = []
     if random.random() < 0.8:
         f += ["title", " ".join(random.choice(WORDS) for _ in range(random.randint(1, 3)))]
@@ -123,7 +133,10 @@ class Gen:
                                             [random.choice([self.str(depth + 1), self.num(depth + 1)])
                                              for _ in range(random.randint(1, 2))])
         if r < 0.85:
-            return "to_str(%s)" % self.num(depth + 1)
+            # to_str of a loaded string reads freed memory after a GROUPBY
+            # in RediSearch 8.2 (garbage bytes): only of a computed number.
+            n = self.num(depth + 1)
+            return "to_str(%s)" % (n if not n.startswith("@") else "(%s * 1)" % n)
         if r < 0.92:
             return "timefmt(%s%s)" % (self.time(), random.choice(["", ', "%Y-%m-%d"', ', "%H:%M:%S %a"']))
         return "case(%s, %s, %s)" % (self.cond(depth + 1), self.str(depth + 1), self.str(depth + 1))
@@ -184,8 +197,16 @@ class Gen:
                 self.fields = list(ALL)
             else:
                 load = random.sample(ALL, random.randint(1, 3))
-                args += ["LOAD", str(len(load))] + ["@" + x for x in load]
-                self.fields = sorted(set(self.fields) | set(load))
+                words = []
+                for x in load:
+                    words.append("@" + x)
+                    if random.random() < 0.2:
+                        # LOAD ... AS: the field under another name.
+                        alias = random.choice(["la", "lb", x])
+                        words += ["AS", alias]
+                        x = alias
+                    self.fields = sorted(set(self.fields) | {x})
+                args += ["LOAD", str(len(words))] + words
         for _ in range(random.randint(1, 4)):
             r = random.random()
             if r < 0.35:
@@ -245,16 +266,49 @@ def query():
     else:
         q = "@n:[%s %s]" % (random.choice(["-inf", "0", "(1", "2"]), random.choice(["inf", "10", "(100", "3"]))
     g = Gen()
-    args = ["FT.AGGREGATE", "ag", q] + g.pipeline()
+    opts = []
     if random.random() < 0.15:
-        args = args[:3] + ["VERBATIM"] + args[3:]
+        opts.append("VERBATIM")
+    if os.environ.get("FUZZ_NOUPDATE") and random.random() < 0.1:
+        # Scores are exact against Redis 8.2 when no document is written
+        # twice: RediSearch counts a rewritten or deleted document's
+        # statistics until its garbage collector runs, and 8.2 even after.
+        opts.append("ADDSCORES")
+        g.fields.append("__score")
+    args = ["FT.AGGREGATE", "ag", q] + opts + g.pipeline()
+    if random.random() < 0.12:
+        args += ["WITHCURSOR", "COUNT", random.choice(["1", "2", "5"])]
     return args + ["DIALECT", random.choice(["1", "2"])]
+
+
+def run(c, cmd):
+    """A command's reply; a WITHCURSOR aggregation's replies, read to the
+    end, with the cursor id as whether one is left."""
+    r = norm(c.cmd(*cmd))
+    if "WITHCURSOR" not in cmd:
+        return r
+    out = []
+    for _ in range(100):
+        if not isinstance(r, list) or len(r) != 2 or not isinstance(r[1], int):
+            out.append(r)
+            break
+        out.append([r[0], r[1] != 0])
+        if r[1] == 0:
+            break
+        r = norm(c.cmd("FT.CURSOR", "READ", "ag", str(r[1])))
+    return out
 
 
 MISSING = re.compile(r"(consider using EXISTS if applicable for) \S+$")
 
 
 def norm(v):
+    if isinstance(v, tuple) and v[0] == "+" and "EXISTS" in v[1]:
+        return ("+", MISSING.sub(r"\1 <name>", v[1]))
+    if isinstance(v, tuple) and v[0] in ("map", "set", "push"):
+        return (v[0], norm(v[1]))
+    if isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], tuple):
+        return (norm(v[0]), norm(v[1]))
     if isinstance(v, tuple) and v[0] == "-":
         # An expression that reads a property a later APPLY or LOAD writes
         # over names it "(null)" in RediSearch's error (the old lookup key
@@ -276,6 +330,9 @@ def main():
     random.seed(seed)
     a = df.Conn(int(os.environ.get("CACHESTORM_PORT", "6420")))
     b = df.Conn(int(os.environ.get("REDIS_PORT", "6412")))
+    if os.environ.get("FUZZ_RESP3"):
+        for c in (a, b):
+            c.cmd("HELLO", "3")
     for c in (a, b):
         c.cmd("FLUSHALL")
         c.cmd("FT.DROPINDEX", "ag")
@@ -293,11 +350,11 @@ def main():
         r = random.random()
         if r < 0.08:
             cmd = doc()
-        elif r < 0.1:
+        elif r < 0.1 and not os.environ.get("FUZZ_NOUPDATE"):
             cmd = ["DEL", "a:%d" % random.randint(1, 30)]
         else:
             cmd = query()
-        ra, rb = rowsets(cmd, norm(a.cmd(*cmd))), rowsets(cmd, norm(b.cmd(*cmd)))
+        ra, rb = rowsets(cmd, run(a, cmd)), rowsets(cmd, run(b, cmd))
         history.append(cmd)
         if ra != rb:
             print("seed", seed, "step", i, "DIVERGE:", cmd)
