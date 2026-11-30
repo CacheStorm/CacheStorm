@@ -321,8 +321,17 @@ func TestSetMemberActiveExpiry(t *testing.T) {
 	if s.Subexpiry() != 32 {
 		t.Fatalf("subexpiry %d", s.Subexpiry())
 	}
+	// The active cycle visits the keys in no set order: wait for all.
+	done := func() bool {
+		for i := 0; i < 30; i++ {
+			if rec.get(fmt.Sprint("s", i)) != "[gone]" {
+				return false
+			}
+		}
+		return rec.get("all") == "[x y]" && s.KeyCount() == 31
+	}
 	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && (rec.get("s29") == "[]" || s.KeyCount() != 31) {
+	for time.Now().Before(deadline) && !done() {
 		time.Sleep(20 * time.Millisecond)
 	}
 	for i := 0; i < 30; i++ {
