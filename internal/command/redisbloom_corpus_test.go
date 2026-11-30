@@ -182,10 +182,10 @@ func TestSuggestReplaysCorpus(t *testing.T) {
 }
 
 // searchDialect1 runs a test whose replies were recorded from a Redis 8.2
-// set to search-default-dialect 1; Redis 8's default is 2.
+// with search-default-dialect 1, Redis' default, whatever another test left.
 func searchDialect1(t *testing.T) {
 	search.SetConfigValue("DEFAULT_DIALECT", "1")
-	t.Cleanup(func() { search.SetConfigValue("DEFAULT_DIALECT", "2") })
+	t.Cleanup(func() { search.SetConfigValue("DEFAULT_DIALECT", "1") })
 }
 
 func replayRedisCorpus(t *testing.T, router *Router, file string) {

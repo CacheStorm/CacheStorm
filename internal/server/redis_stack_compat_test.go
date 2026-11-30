@@ -48,7 +48,7 @@ func TestRedisStackRepliesMatchRedis82X(t *testing.T) {
 
 // Every RediSearch scorer gives Redis 8.2's scores: single terms, unions,
 // intersections (with the slop TFIDF and BM25 divide by), negation and
-// prefixes, field restrictions as the default dialect 2 reads them.
+// prefixes, field restrictions as dialect 2 reads them (go-redis asks for it).
 func TestSearchScorersMatchRedis82X(t *testing.T) {
 	s := startReplServer(t, nil)
 	c := dialRepl(t, s)
@@ -131,7 +131,7 @@ func TestSearchScorersMatchRedis82X(t *testing.T) {
 		{"HAMMING", "-laptop", "1 product:3 0"},
 		{"HAMMING", "gam*", "3 product:1 0 product:2 0 product:4 0"},
 	} {
-		v := c.do("FT.SEARCH", "i1", tc.query, "WITHSCORES", "NOCONTENT", "SCORER", tc.scorer)
+		v := c.do("FT.SEARCH", "i1", tc.query, "WITHSCORES", "NOCONTENT", "SCORER", tc.scorer, "DIALECT", "2")
 		var got []string
 		for _, e := range v.Array {
 			got = append(got, str(e))
@@ -175,7 +175,7 @@ func TestSearchIndexOptionsMatchRedis82X(t *testing.T) {
 			t.Errorf("FT.INFO lacks %s:\n%s", want, info)
 		}
 	}
-	if got := c.str("FT.CONFIG", "GET", "DEFAULT_DIALECT"); got != "[[DEFAULT_DIALECT 2]]" {
-		t.Errorf("default dialect %s, Redis 8's is 2", got)
+	if got := c.str("FT.CONFIG", "GET", "DEFAULT_DIALECT"); got != "[[DEFAULT_DIALECT 1]]" {
+		t.Errorf("default dialect %s, Redis' is 1", got)
 	}
 }
