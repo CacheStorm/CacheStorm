@@ -2111,6 +2111,9 @@ func explainQuery(ctx *Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := idx.CheckSuffixScope(query); err != nil {
+		return "", err
+	}
 	return idx.Explain(query, ctx.Store), nil
 }
 

@@ -36,6 +36,9 @@ type docCache struct {
 	// length.
 	terms map[string][]*Document
 	tags  map[int]map[string][]*Document
+	// suffix holds the terms RediSearch's suffix trie does: every term a
+	// document has had in a TEXT field WITHSUFFIXTRIE, but stems.
+	suffix *suffixTrie
 	// bytes estimates the memory the cache holds, for INFO search.
 	bytes atomic.Int64
 }
@@ -47,6 +50,7 @@ func (c *docCache) reset() {
 	c.docs = make(map[string]*Document)
 	c.terms = make(map[string][]*Document)
 	c.tags = make(map[int]map[string][]*Document)
+	c.suffix = newSuffixTrie()
 	c.stats = &Stats{
 		termDocs: func(term string) int { return len(c.terms[term]) },
 		tagDocs:  func(pos int, tag string) int { return len(c.tags[pos][tag]) },
@@ -94,6 +98,9 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 			dropPosting(c.terms, t, d)
 		}
 	}
+	if add {
+		c.addSuffixTerms(idx, d)
+	}
 	for i := range idx.Fields {
 		if idx.Fields[i].Type != FieldTag {
 			continue
@@ -114,6 +121,28 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 			} else {
 				dropPosting(m, t, d)
 			}
+		}
+	}
+}
+
+// addSuffixTerms files d's terms of TEXT fields WITHSUFFIXTRIE in the
+// suffix trie, in the order RediSearch's forward index holds them: as
+// they first come in the document's TEXT fields, in schema order.
+func (c *docCache) addSuffixTerms(idx *Index, d *Document) {
+	mask := idx.suffixMask()
+	if mask == 0 {
+		return
+	}
+	for i := range idx.Fields {
+		if idx.Fields[i].Type != FieldText {
+			continue
+		}
+		for _, t := range d.field(i).strs {
+			tf, ok := d.terms[t]
+			if !ok || tf.mask&mask == 0 || t == "" || t[0] == '+' || t[0] == '<' || t[0] == '~' || c.suffix.has(t) {
+				continue
+			}
+			c.suffix.add(t)
 		}
 	}
 }
@@ -281,14 +310,16 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 	}
 	sort.Slice(keys, func(i, j int) bool { return dirty[keys[i]] < dirty[keys[j]] })
 	for _, key := range keys {
-		if doc := c.refreshLocked(idx, st, key); doc != nil {
-			doc.id = dirty[key]
-		}
+		c.refreshLocked(idx, st, key, dirty[key])
 	}
 }
 
-// refreshLocked reads key again; the document read takes the next id.
-func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string) *Document {
+// refreshLocked reads key again. The document read takes id, the sequence
+// number of the key's last write, or the next one when id is 0. (Taking a
+// number for a write already numbered left a gap in the ids, which
+// RediSearch does not have and which changes how its iterators meet the
+// documents.)
+func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string, id int64) *Document {
 	if old, ok := c.docs[key]; ok {
 		c.index(idx, old, false)
 	}
@@ -300,10 +331,13 @@ func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string) *Docum
 	if !ok {
 		return nil
 	}
-	c.dirtyMu.Lock()
-	c.seq++
-	doc.id = c.seq
-	c.dirtyMu.Unlock()
+	if id == 0 {
+		c.dirtyMu.Lock()
+		c.seq++
+		id = c.seq
+		c.dirtyMu.Unlock()
+	}
+	doc.id = id
 	c.index(idx, doc, true)
 	return doc
 }
@@ -318,7 +352,7 @@ func (idx *Index) Fresh(st *store.Store, doc *Document) *Document {
 	c := idx.cache(st)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.refreshLocked(idx, st, doc.Key)
+	return c.refreshLocked(idx, st, doc.Key, 0)
 }
 
 func hasFieldTTLs(v store.Value) bool {
@@ -365,7 +399,9 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 			root = n.children[0]
 		}
 	}
-	c.fillTerms(root)
+	if err := c.fillTerms(idx, root); err != nil {
+		return nil, err
+	}
 	c.stats.vectors = qs
 	c.stats.v810, c.stats.noTagScore = opts.RediSearch810, opts.NoTagScore
 	defer func() { c.stats.v810, c.stats.noTagScore = false, false }()

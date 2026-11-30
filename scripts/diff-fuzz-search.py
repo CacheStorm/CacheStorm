@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Differential fuzzer for the search commands (RediSearch): random documents
+in a random schema, then random queries in dialects 1 and 2, against a
+Redis 8 server.
+
+    CACHESTORM_PORT=6420 REDIS_PORT=6416 python3 scripts/diff-fuzz-search.py SEED COUNT
+
+Both servers are flushed (FLUSHALL): search indexes live in database 0.
+Each step writes or deletes a document, or runs FT.SEARCH (with or without
+scores, sorted or not), FT.EXPLAIN or FT.AGGREGATE on both servers and
+compares the replies. The index is created before any document is written,
+so Redis indexes every write as it happens rather than in its background
+scan. Error replies are compared without the SEARCH_* prefix RediSearch
+8.10 added to its error texts (CacheStorm keeps RediSearch 8.2's).
+
+Redis keeps a deleted or rewritten document's statistics until its garbage
+collector runs, so the fuzzer runs it (_FT.DEBUG GC_FORCEINVOKE) after each
+write. Scores are compared within a relative 1e-6: RediSearch 8.10 computes
+the IDF in double precision where 8.2, and CacheStorm, use single;
+FUZZ_EXACT_SCORES=1 compares them exactly (against Redis 8.2).
+FUZZ_DIALECT=1 or 2 keeps to one dialect; FUZZ_NOUPDATE=1 writes each
+document once and deletes none.
+
+FUZZ_DUMP=file writes the schema and the commands run, up to the one that
+diverged, as JSON, for a reducer to replay.
+
+FUZZ_SETS=1 compares which documents a query finds, not their scores or
+order: RediSearch 8.10 rewrote its iterators, and a word's union with its
+stem under an intersection may score both matches where 8.2 (and
+CacheStorm) scores one. Use it against Redis 8.10 and later. It does not
+run the garbage collector (which does not change what a query finds):
+since 8.10 a prefix finds nothing once the collector removed a term the
+prefix is (run* after the last "run" went, with "runs" left). And it does
+not compare FT.EXPLAIN of a NOT of a NOT, which 8.10 prints as what it
+negates. Against Redis
+8.2, FUZZ_REDIS82=1 compares scores exactly and leaves out tag values of
+several words, which FT.EXPLAIN prints as RediSearch 8.12 does; with
+FUZZ_NOUPDATE=1, as 8.2 counts a rewritten document's statistics
+differently even after its garbage collector ran.
+
+With rewrites (no FUZZ_NOUPDATE) the title field has no suffix trie: a term
+RediSearch adds to a TEXT suffix trie stays there, and CacheStorm, which
+reads documents when a query comes, does not see a version of a document
+written over before the next query.
+"""
+import importlib.util
+import os
+import random
+import re
+import sys
+
+_spec = importlib.util.spec_from_file_location("df", os.path.join(os.path.dirname(os.path.abspath(__file__)), "diff-fuzz.py"))
+df = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(df)
+
+WORDS = ["hello", "world", "run", "runs", "running", "runner", "fox", "foxes", "quick", "brown", "lazy", "dog", "dogs",
+         "the", "a", "is", "of", "New", "York", "apple", "Apple", "APPLES", "cafe", "café", "naïve", "data", "base",
+         "database", "x1", "42", "3.5", "jump", "jumped", "jumping", "over", "under", "red", "redis", "re"]
+TAGS = ["a", "b", "c", "A", "red", "Red", "blue", "new york", "New York", "big apple", "x-y", "x y", "café", "42", "tag1", "tag2"]
+
+
+class Schema:
+    def __init__(self):
+        self.title_trie = random.random() < 0.3 and bool(os.environ.get("FUZZ_NOUPDATE"))
+        self.tag_trie = random.random() < 0.3
+        self.body_nostem = random.random() < 0.3
+        self.weight = random.choice(["1", "2", "0.5"])
+
+    def create(self):
+        args = ["FT.CREATE", "fz", "ON", "HASH", "PREFIX", "1", "d:", "SCHEMA",
+                "title", "TEXT", "WEIGHT", self.weight] + (["WITHSUFFIXTRIE"] if self.title_trie else []) + \
+               ["body", "TEXT"] + (["NOSTEM"] if self.body_nostem else []) + \
+               ["tag", "TAG"] + (["WITHSUFFIXTRIE"] if self.tag_trie else []) + \
+               ["ctag", "TAG", "CASESENSITIVE", "n", "NUMERIC", "SORTABLE", "s", "TAG", "SORTABLE"]
+        return args
+
+
+SCHEMA = [None]
+
+
+def text(lo, hi):
+    return " ".join(random.choice(WORDS) for _ in range(random.randint(lo, hi)))
+
+
+def tags():
+    return ",".join(random.sample(TAGS, random.randint(1, 3)))
+
+
+_next = [0]
+
+
+def doc():
+    if os.environ.get("FUZZ_NOUPDATE"):
+        _next[0] += 1
+        k = "d:%d" % _next[0]
+    else:
+        k = "d:%d" % random.randint(1, 40)
+    fields = []
+    if random.random() < 0.9:
+        fields += ["title", text(1, 4)]
+    if random.random() < 0.7:
+        fields += ["body", text(0, 8)]
+    if random.random() < 0.7:
+        fields += ["tag", tags()]
+    if random.random() < 0.5:
+        fields += ["ctag", tags()]
+    if random.random() < 0.8:
+        fields += ["n", random.choice(["1", "2", "3", "10", "-5", "0", "2.5", "100"])]
+    if random.random() < 0.5:
+        fields += ["s", random.choice(["a", "b", "c", "zz"])]
+    if not fields:
+        fields = ["title", "hello"]
+    return ["HSET", k] + fields
+
+
+def word():
+    w = random.choice(WORDS)
+    return w if not re.search(r"[.\-]", w) else w.replace(".", "\\.").replace("-", "\\-")
+
+
+def tag_value(d):
+    t = random.choice(TAGS)
+    if os.environ.get("FUZZ_REDIS82"):
+        t = random.choice([x for x in TAGS if " " not in x])
+    r = random.random()
+    if d >= 2 and r < 0.12:
+        return "w'%s'" % random.choice(["N?w*", "*pp*", "re?", "*", "?", "a*", "*e", "x?y"])
+    if r < 0.25:
+        return t.split(" ")[0][:3] + "*"
+    if r < 0.3:
+        return "*" + t[-2:]
+    if r < 0.4:
+        return '"%s"' % t
+    return t.replace("-", "\\-") if random.random() < 0.5 else t.replace(" ", "\\ ").replace("-", "\\-")
+
+
+def atom(d, depth):
+    r = random.random()
+    if r < 0.3:
+        return word()
+    if r < 0.38:
+        return word()[:3] + "*"
+    if r < 0.42:
+        return "*" + word()[-3:]
+    if r < 0.46:
+        return "%" + word() + "%"
+    if r < 0.52:
+        return '"%s"' % text(1, 3)
+    if r < 0.6:
+        f = random.choice(["tag", "ctag", "s"])
+        return "@%s:{%s}" % (f, " | ".join(tag_value(d) for _ in range(random.randint(1, 3))))
+    if r < 0.68:
+        lo, hi = sorted(random.sample([-10, 0, 1, 2, 3, 10, 50], 2))
+        return "@n:[%s%s %s%s]" % (random.choice(["", "("]), lo, random.choice(["", "("]), random.choice([str(hi), "+inf"]))
+    if r < 0.72 and d >= 2:
+        return "@n%s%s" % (random.choice([">", ">=", "<", "<=", "==", "!="]), random.choice(["1", "2", "3", "0"]))
+    if r < 0.8:
+        return "@%s:(%s)" % (random.choice(["title", "body", "title|body"]), expr(d, depth + 1))
+    if r < 0.85 and d >= 2 and not (os.environ.get("FUZZ_REDIS82") and SCHEMA[0].title_trie):
+        # RediSearch 8.2 matched a pattern against its suffix trie wrongly
+        # (w'*o?' found "dogs"); 8.12 matches as without the trie.
+        return "w'%s'" % random.choice(["h?llo", "*un*", "jump*", "*o?", "re*"])
+    if r < 0.9:
+        return "(%s)" % expr(d, depth + 1)
+    return word()
+
+
+def expr(d, depth=0):
+    if depth > 2:
+        return word()
+    parts = []
+    for _ in range(random.randint(1, 3)):
+        a = atom(d, depth)
+        r = random.random()
+        if r < 0.1:
+            a = "-" + a
+        elif r < 0.15:
+            a = "~" + a
+        parts.append(a)
+    if random.random() < 0.3:
+        return " | ".join(parts)
+    return " ".join(parts)
+
+
+def query():
+    want = os.environ.get("FUZZ_DIALECT")
+    d = int(want) if want else random.choice([1, 2])
+    q = expr(d)
+    if random.random() < 0.05:
+        q = "*"
+    r = random.random()
+    if r < 0.2:
+        return ["FT.EXPLAIN", "fz", q, "DIALECT", str(d)]
+    if r < 0.3:
+        return ["FT.AGGREGATE", "fz", q, "LOAD", "1", "@n", "SORTBY", "2", "@n", "ASC", "LIMIT", "0", "100", "DIALECT", str(d)]
+    args = ["FT.SEARCH", "fz", q, "NOCONTENT", "LIMIT", "0", "100"]
+    if random.random() < 0.4:
+        args.append("WITHSCORES")
+    if random.random() < 0.2:
+        args += ["SORTBY", "n", random.choice(["ASC", "DESC"])]
+    if random.random() < 0.2:
+        args += ["VERBATIM"]
+    return args + ["DIALECT", str(d)]
+
+
+DOUBLE_NOT = re.compile(rb"NOT\{\n\s*(@[^:\n]*:)?NOT\{")
+SCORE = re.compile(rb"^-?[0-9]+\.[0-9]+(e[-+]?[0-9]+)?$")
+
+
+class Score(float):
+    """A score that equals another within a relative 1e-6 (1e-12 against
+    Redis 8.2, whose scores CacheStorm computes but for the last bit of a
+    few)."""
+
+    def __eq__(self, other):
+        tol = 1e-12 if os.environ.get("FUZZ_REDIS82") else 1e-6
+        return isinstance(other, float) and abs(self - other) <= tol * max(abs(self), abs(other))
+
+    def __ne__(self, other):
+        return not self == other
+
+    __hash__ = float.__hash__
+
+
+def as_set(cmd, v):
+    """A search reply as the set of documents (or rows) it holds."""
+    if not os.environ.get("FUZZ_SETS") or not isinstance(v, list) or not v or not isinstance(v[0], int):
+        return v
+    if cmd[0] == "FT.SEARCH":
+        step = 2 if "WITHSCORES" in cmd else 1
+        return [v[0], sorted(v[1::step])]
+    if cmd[0] == "FT.AGGREGATE":
+        return [v[0], sorted(repr(r) for r in v[1:])]
+    return v
+
+
+def norm(v):
+    if isinstance(v, tuple) and v[0] == "-":
+        return ("-", re.sub(r"^SEARCH_[A-Z_]+ ", "", v[1]))
+    if isinstance(v, list):
+        return [norm(x) for x in v]
+    if isinstance(v, bytes) and not os.environ.get("FUZZ_EXACT_SCORES") and SCORE.match(v):
+        return Score(float(v))
+    return v
+
+
+def main():
+    seed, count = int(sys.argv[1]), int(sys.argv[2])
+    random.seed(seed)
+    a = df.Conn(int(os.environ.get("CACHESTORM_PORT", "6420")))
+    b = df.Conn(int(os.environ.get("REDIS_PORT", "6416")))
+    schema = Schema()
+    SCHEMA[0] = schema
+    for c in (a, b):
+        c.cmd("FLUSHALL")
+        c.cmd("FT.DROPINDEX", "fz")
+        r = c.cmd(*schema.create())
+        if r != ("+", "OK"):
+            print("FT.CREATE failed:", r)
+            return 2
+    history = []
+    for _ in range(random.randint(20, 50)):
+        cmd = doc()
+        history.append(cmd)
+        for c in (a, b):
+            c.cmd(*cmd)
+    if not os.environ.get("FUZZ_SETS"):
+        b.cmd("_FT.DEBUG", "GC_FORCEINVOKE", "fz")
+    for i in range(count):
+        r = random.random()
+        if r < 0.1:
+            cmd = doc()
+        elif r < 0.13 and not os.environ.get("FUZZ_NOUPDATE"):
+            cmd = ["DEL", "d:%d" % random.randint(1, 40)]
+        else:
+            cmd = query()
+        ra, rb = as_set(cmd, norm(a.cmd(*cmd))), as_set(cmd, norm(b.cmd(*cmd)))
+        if cmd[0] in ("HSET", "DEL") and not os.environ.get("FUZZ_SETS"):
+            b.cmd("_FT.DEBUG", "GC_FORCEINVOKE", "fz")
+        history.append(cmd)
+        if os.environ.get("FUZZ_SETS") and cmd[0] == "FT.EXPLAIN" and isinstance(ra, bytes) and DOUBLE_NOT.search(ra):
+            continue
+        if ra != rb:
+            print("seed", seed, "step", i, "DIVERGE:", cmd)
+            print("  cachestorm:", ra)
+            print("  redis     :", rb)
+            for h in history[-int(os.environ.get("FUZZ_HISTORY", "5")):-1]:
+                print("    prev:", h)
+            if os.environ.get("FUZZ_DUMP"):
+                import json
+                with open(os.environ["FUZZ_DUMP"], "w") as f:
+                    json.dump({"create": schema.create(), "history": history}, f)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

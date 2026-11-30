@@ -233,6 +233,20 @@ func pad(b *strings.Builder, depth int) { b.WriteString(strings.Repeat("  ", dep
 
 func (idx *Index) dump(b *strings.Builder, n *qnode, depth int, tagged map[int]bool) {
 	pad(b, depth)
+	idx.dumpMask(b, n)
+	children := func() {
+		for _, c := range n.children {
+			idx.dump(b, c, depth+1, tagged)
+		}
+		pad(b, depth)
+		b.WriteString("}")
+	}
+	idx.dumpNode(b, n, depth, tagged, children)
+}
+
+// dumpMask prints the TEXT fields a node is limited to, as RediSearch
+// prefixes it.
+func (idx *Index) dumpMask(b *strings.Builder, n *qnode) {
 	if n.mask == 0 {
 		b.WriteString("@NULL:")
 	}
@@ -258,13 +272,9 @@ func (idx *Index) dump(b *strings.Builder, n *qnode, depth int, tagged map[int]b
 		}
 		b.WriteString(":")
 	}
-	children := func() {
-		for _, c := range n.children {
-			idx.dump(b, c, depth+1, tagged)
-		}
-		pad(b, depth)
-		b.WriteString("}")
-	}
+}
+
+func (idx *Index) dumpNode(b *strings.Builder, n *qnode, depth int, tagged map[int]bool, children func()) {
 	switch n.typ {
 	case qPhrase:
 		if n.exact {
@@ -381,6 +391,11 @@ func (idx *Index) dumpTagValues(b *strings.Builder, n *qnode, depth int, tagged 
 		switch c.typ {
 		case qToken, qPhrase:
 			pad(b, depth)
+			if c.typ == qToken {
+				// RediSearch 8.12 prints one word with the fields a scope
+				// limits it to, a value of several words without them.
+				idx.dumpMask(b, c)
+			}
 			v := c.str
 			if c.typ == qPhrase {
 				words := make([]string, len(c.children))
@@ -436,36 +451,121 @@ func cfmtF(f float64) string {
 
 // fillTerms gives each affix and fuzzy node in n the index terms it
 // covers: the first ones in order, up to RediSearch's limit.
-func (c *docCache) fillTerms(n *qnode) {
+func (c *docCache) fillTerms(idx *Index, n *qnode) error {
 	if n == nil {
-		return
+		return nil
 	}
 	switch n.typ {
 	case qPrefix, qFuzzy, qWildcardQuery:
 		if n.terms != nil {
-			return
+			return nil
 		}
 		n.terms = []string{}
 		s := strings.ToLower(n.str)
 		if n.typ == qPrefix && len(n.str) < minPrefixLength() {
-			return
+			return nil
 		}
-		for t := range c.terms {
+		ordered, err := c.eachAffixTerm(idx, n, s, func(t string) {
 			if n.typ == qFuzzy && levenshteinWithin(s, t, n.dist) || n.typ == qPrefix && affixMatch(n, s, t) ||
 				n.typ == qWildcardQuery && wildcardMatch(s, t) {
 				n.terms = append(n.terms, t)
 			}
+		})
+		if err != nil {
+			return err
 		}
-		sort.Strings(n.terms)
+		if !ordered {
+			// RediSearch's term trie gives them in order.
+			sort.Strings(n.terms)
+		}
 		if max := maxPrefixExpansions(); len(n.terms) > max {
 			n.terms = n.terms[:max]
 		}
 	case qTag:
-		return
+		return nil
 	}
 	for _, ch := range n.children {
-		c.fillTerms(ch)
+		if err := c.fillTerms(idx, ch); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+var errContainsNoSuffixTrie = errors.New("Contains query on fields without WITHSUFFIXTRIE support") //nolint:staticcheck // RediSearch's reply text
+
+// eachAffixTerm calls f with each term a suffix, infix, w'...', prefix or
+// fuzzy node is matched against, and reports whether it gave them in
+// RediSearch's order. As in RediSearch, an index with a TEXT field
+// WITHSUFFIXTRIE takes a suffix's, an infix's or a pattern's terms from its
+// suffix trie, which holds only that field's terms, in the trie's order,
+// and refuses such a node limited to other fields; a pattern of nothing but
+// * (which the trie cannot use), a prefix or a fuzzy term reads every term.
+func (c *docCache) eachAffixTerm(idx *Index, n *qnode, s string, f func(string)) (bool, error) {
+	suffix := n.typ == qPrefix && n.suffix || n.typ == qWildcardQuery && strings.Trim(s, "*") != ""
+	mask := idx.suffixMask()
+	if !suffix || mask == 0 {
+		for t := range c.terms {
+			f(t)
+		}
+		return false, nil
+	}
+	if !idx.suffixScopeOK(n, mask) {
+		return false, errContainsNoSuffixTrie
+	}
+	c.suffix.each(n, s, func(t string) {
+		// A term no document holds any more has no reader, as in
+		// RediSearch, and takes no place in the expansion.
+		if _, ok := c.terms[t]; ok {
+			f(t)
+		}
+	})
+	return true, nil
+}
+
+// suffixScopeOK reports whether a node read from the suffix trie (of the
+// fields in mask) is limited to fields the trie covers, or to none.
+func (idx *Index) suffixScopeOK(n *qnode, mask uint64) bool {
+	return n.mask == allFields || n.mask&^mask == 0
+}
+
+// CheckSuffixScope returns RediSearch's error for a suffix, infix or
+// w'...' node limited to a TEXT field without a suffix trie, in an index
+// that has one, as FT.EXPLAIN and a search report it.
+func (idx *Index) CheckSuffixScope(n Node) error {
+	mask := idx.suffixMask()
+	if mask == 0 {
+		return nil
+	}
+	var walk func(*qnode) error
+	walk = func(n *qnode) error {
+		if n == nil || n.typ == qTag {
+			return nil
+		}
+		suffix := n.typ == qPrefix && n.suffix && len(n.str) >= minPrefixLength() ||
+			n.typ == qWildcardQuery && strings.Trim(n.str, "*") != ""
+		if suffix && !idx.suffixScopeOK(n, mask) {
+			return errContainsNoSuffixTrie
+		}
+		for _, c := range n.children {
+			if err := walk(c); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return walk(n)
+}
+
+// suffixMask is the TEXT fields WITHSUFFIXTRIE.
+func (idx *Index) suffixMask() uint64 {
+	var m uint64
+	for i := range idx.Fields {
+		if f := &idx.Fields[i]; f.Type == FieldText && f.WithSuffixTrie {
+			m |= fieldBit(i)
+		}
+	}
+	return m
 }
 
 func affixMatch(n *qnode, s, t string) bool {

@@ -64,7 +64,10 @@ func (idx *Index) Profile(st *store.Store, n Node, limit int) *IterProfile {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.syncLocked(idx, st)
-	c.fillTerms(n)
+	if err := c.fillTerms(idx, n); err != nil {
+		// The search that ran the query first has failed with it.
+		return &IterProfile{Type: "EMPTY", Estimate: -1}
+	}
 	e := newScoreEngine(idx, c, c.stats)
 	e.profile = true
 	root := e.build(n, allFields)

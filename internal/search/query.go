@@ -588,6 +588,13 @@ func (idx *Index) Match(n Node, doc *Document, opts QueryOptions, stats *Stats) 
 	case qWildcard:
 		return true, stats.bm25(1, 1, doc) * n.weight
 	case qPhrase:
+		if len(n.children) > 1 && n.mask == 0 {
+			// RediSearch's intersection keeps a match only if it is in one of
+			// the intersection's fields (a NOT, a number or a tag is in all):
+			// limited to no field (@title:(@body:(...))), it keeps none. A
+			// single clause is not an intersection there.
+			return false, 0
+		}
 		total := 0.0
 		for _, c := range n.children {
 			ok, s := idx.Match(c, doc, opts, stats)
