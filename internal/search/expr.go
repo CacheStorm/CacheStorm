@@ -34,6 +34,8 @@ type xval struct {
 	s       string
 	arr     []xval
 	missing bool
+	// duo is a dialect 3 JSON number's reply text, which a copy keeps.
+	duo string
 	// ref marks a property's value, which RediSearch's evaluator passes
 	// on as a reference.
 	ref bool
@@ -841,6 +843,8 @@ func cellValue(c cell) xval {
 			out[i] = cellValue(item)
 		}
 		return xval{t: xArr, arr: out}
+	case c.num && c.duo:
+		return xval{t: xNum, n: c.f, duo: c.v}
 	case c.num:
 		return xnum(c.f)
 	case c.lit:
@@ -1134,6 +1138,10 @@ func (e *Expr) Keep(r *Row, s *EvalState) (keep, ok bool) {
 func (r *Row) setValue(name string, v xval) {
 	switch v.t {
 	case xNum:
+		if v.duo != "" {
+			r.setDuo(name, v.duo, v.n)
+			return
+		}
 		r.SetFloat(name, v.n)
 	case xNull, xUndef:
 		// A null an expression yields is a property's, which RediSearch

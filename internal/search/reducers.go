@@ -31,6 +31,9 @@ type cell struct {
 	lit     bool
 	isArr   bool
 	arr     []cell
+	// duo marks a dialect 3 JSON value: v is the reply's text, f the
+	// number it compares as.
+	duo bool
 }
 
 func (r *Row) cell(field string) cell {
@@ -46,7 +49,7 @@ func (r *Row) cell(field string) cell {
 		return cell{v: v, present: true, isArr: true, arr: r.arrays[name], ref: r.refs[name]}
 	}
 	f, num := r.Number(name)
-	return cell{v: v, f: f, present: true, num: num, lit: r.lit[name]}
+	return cell{v: v, f: f, present: true, num: num, lit: r.lit[name], duo: r.duo[name]}
 }
 
 // number is RSValue_ToNumber: a number, or a string strtod reads whole.

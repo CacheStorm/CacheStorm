@@ -556,6 +556,9 @@ type searchRequest struct {
 	returnSet                           bool
 	// hl holds HIGHLIGHT's and SUMMARIZE's settings.
 	hl fieldList
+	// multi replies a JSON document's values as dialect 3 does, expand
+	// as FORMAT EXPAND does (RESP3 values).
+	multi, expand bool
 	// compiled is what compileSearchArgs read.
 	compiled *compiledArgs
 	// filterFields are FILTER's and GEOFILTER's fields, numeric first.
@@ -775,6 +778,7 @@ func cmdFTSEARCH(ctx *Context) error {
 	if err := req.compiled.applyContext(idx, ctx.Writer.IsRESP3()); err != nil {
 		return ctx.WriteError(err)
 	}
+	req.multi, req.expand = req.compiled.multiValues(), req.compiled.expand
 	req.placeFilters(idx)
 	query, err := search.ParseQuery(idx, ctx.ArgString(1), req.opts)
 	if err != nil {
@@ -935,7 +939,7 @@ func cmdFTSEARCH(ctx *Context) error {
 		}
 		entries = append(entries, fields)
 	}
-	results := &searchResults{entries: entries, total: len(hits)}
+	results := &searchResults{entries: entries, total: len(hits), expand: req.expand}
 	if !req.cursor.on {
 		reply, _, err := results.chunk(ctx, math.MaxInt)
 		if err != nil {
@@ -957,8 +961,10 @@ func cmdFTSEARCH(ctx *Context) error {
 type searchResults struct {
 	entries [][]*resp.Value
 	total   int
-	next    int
-	sent    bool
+	// expand marks FORMAT EXPAND's reply.
+	expand bool
+	next   int
+	sent   bool
 }
 
 func (s *searchResults) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
@@ -974,7 +980,7 @@ func (s *searchResults) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 	}
 	full := to-s.next == n
 	s.next = to
-	return searchReply(ctx.Writer.IsRESP3(), total, results), full, nil
+	return expandFormat(searchReply(ctx.Writer.IsRESP3(), total, results), s.expand), full, nil
 }
 
 type cursorState interface {
@@ -1105,19 +1111,38 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		return v
 	}
 	var out []*resp.Value
+	// From dialect 3 on a JSON document's values are every match of their
+	// path, and FORMAT EXPAND sends them as RESP3 values.
+	fieldValue := search.FieldValue
+	if req.multi {
+		fieldValue = search.FieldValueMulti
+	}
 	switch {
 	case req.returnSet:
 		values := make(map[string]string, len(req.returns))
+		expanded := make(map[string]*resp.Value)
 		for _, r := range req.returns {
 			o.add(r[1])
 			if v, ok := yieldValue(yields, r[0]); ok {
 				values[r[1]] = v
-			} else if v, ok := search.FieldValue(idx, doc, r[0]); ok {
+				continue
+			}
+			if req.expand {
+				if ms, ok := search.JSONMatches(idx, doc, r[0]); ok {
+					if len(ms) > 0 {
+						expanded[r[1]] = expandJSONMatches(ms)
+					}
+					continue
+				}
+			}
+			if v, ok := fieldValue(idx, doc, r[0]); ok {
 				values[r[1]] = v
 			}
 		}
 		for _, name := range o.names {
-			if v, ok := values[name]; ok {
+			if v, ok := expanded[name]; ok {
+				out = append(out, resp.BulkString(name), v)
+			} else if v, ok := values[name]; ok {
 				out = append(out, resp.BulkString(name), resp.BulkString(value(name, v)))
 			}
 		}
@@ -1125,7 +1150,14 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		for _, y := range yields {
 			out = append(out, resp.BulkString(y[0]), resp.BulkString(y[1]))
 		}
-		out = append(out, resp.BulkString("$"), resp.BulkBytes(store.AppendJSON(nil, doc.JSON)))
+		switch {
+		case req.expand:
+			out = append(out, resp.BulkString("$"), expandJSONMatches([]*store.JNode{doc.JSON}))
+		case req.multi:
+			out = append(out, resp.BulkString("$"), resp.BulkBytes(append(store.AppendJSON([]byte{'['}, doc.JSON), ']')))
+		default:
+			out = append(out, resp.BulkString("$"), resp.BulkBytes(store.AppendJSON(nil, doc.JSON)))
+		}
 	default:
 		values := make(map[string]string, len(doc.Fields))
 		for _, y := range yields {
@@ -1217,6 +1249,9 @@ func cmdFTAGGREGATE(ctx *Context) error {
 		for i, h := range found {
 			if d := idx.Content(ctx.Store, h.Doc.Key); d != nil {
 				r := idx.NewRow(d)
+				if comp.multiValues() {
+					r.SetMulti(comp.expand)
+				}
 				r.SetDocID(int64(i + 1))
 				r.SetScore(h.Score)
 				if opts.MatchedTerms {
@@ -1687,7 +1722,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 		for i, h := range found {
 			hits[i] = h.Doc
 		}
-		agg := &aggregation{idx: idx, hits: hits, order: pipeline.replyOrder(), rows: rows, read: read, docs: docs, failed: failed, statusAt: statusAt, finalStatus: state.Err(), found: len(found), next: offset, end: len(rows), limitEnd: -1, withScores: comp.withScores}
+		agg := &aggregation{idx: idx, hits: hits, order: pipeline.replyOrder(), rows: rows, read: read, docs: docs, failed: failed, statusAt: statusAt, finalStatus: state.Err(), found: len(found), next: offset, end: len(rows), limitEnd: -1, withScores: comp.withScores, expand: comp.expand}
 		if limit >= 0 {
 			agg.end, agg.limitEnd = min(len(rows), offset+limit), offset+limit
 		}
@@ -1773,6 +1808,8 @@ type aggregation struct {
 	sent        bool
 	// withScores sends each row's score before it (WITHSCORES).
 	withScores bool
+	// expand marks FORMAT EXPAND's reply.
+	expand bool
 }
 
 // chunk replies with up to n rows and reports whether rows remain.
@@ -1856,7 +1893,7 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 	if warning != nil {
 		warnings = append(warnings, warning.Error())
 	}
-	return searchReply(resp3, total, results, warnings...), full, nil
+	return expandFormat(searchReply(resp3, total, results, warnings...), a.expand), full, nil
 }
 
 // dropStale removes, from the next n rows, those whose document was
@@ -1923,7 +1960,10 @@ func aggregateRowReply(r *search.Row, resp3 bool, order []string) *resp.Value {
 	}
 	for _, name := range names {
 		v, _ := r.Value(name)
+		ms, expanded := r.Expanded(name)
 		switch {
+		case expanded:
+			fields = append(fields, resp.BulkString(name), expandJSONMatches(ms))
 		case r.IsNull(name):
 			fields = append(fields, resp.BulkString(name), resp.NullBulkString())
 		case r.IsList(name):

@@ -6,7 +6,9 @@ import (
 	"math"
 	"strings"
 
+	"github.com/cachestorm/cachestorm/internal/resp"
 	"github.com/cachestorm/cachestorm/internal/search"
+	"github.com/cachestorm/cachestorm/internal/store"
 )
 
 // FT.SEARCH's and FT.AGGREGATE's arguments are checked as RediSearch's
@@ -220,6 +222,10 @@ func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
 				return true, errors.New("DIALECT requires a non negative integer >=1 and <= 4") //nolint:staticcheck // RediSearch's reply text
 			}
 			out.dialect = int(d)
+			// RediSearch checks this only when DIALECT comes after FORMAT.
+			if out.expand && d < 3 {
+				return true, errors.New("EXPAND format requires dialect 3 or greater") //nolint:staticcheck // RediSearch's reply text
+			}
 		case c.advanceIfC("FORMAT"):
 			format, rc := c.str()
 			if rc != acOK {
@@ -738,4 +744,70 @@ func checkLoadStep(ctx *Context, i int, grouped bool) error {
 		}
 	}
 	return nil
+}
+
+// multiValues reports whether JSON values are read as RediSearch's API
+// version 3 reads them: from dialect 3 on, or with FORMAT EXPAND.
+func (c *compiledArgs) multiValues() bool {
+	d := c.dialect
+	if d == 0 {
+		d = search.DefaultDialect()
+	}
+	return d >= 3 || c.expand
+}
+
+// expandJSONMatches is FORMAT EXPAND's value of a path's matches: an array
+// of them as RESP3 values.
+func expandJSONMatches(ms []*store.JNode) *resp.Value {
+	out := make([]*resp.Value, len(ms))
+	for i, m := range ms {
+		out[i] = expandJSON(m)
+	}
+	return resp.ArrayValue(out)
+}
+
+// expandJSON is a JSON value as RediSearch's expanded reply sends it:
+// objects as maps, arrays as arrays, booleans and whole numbers as
+// integers, other numbers as doubles.
+func expandJSON(n *store.JNode) *resp.Value {
+	switch n.Kind {
+	case store.JNull:
+		return resp.NullBulkString()
+	case store.JBool:
+		if n.Bool {
+			return resp.IntegerValue(1)
+		}
+		return resp.IntegerValue(0)
+	case store.JInt:
+		return resp.IntegerValue(n.Int)
+	case store.JUint:
+		if n.Uint <= math.MaxInt64 {
+			return resp.IntegerValue(int64(n.Uint))
+		}
+		return resp.DoubleValue(fpconvDtoa(float64(n.Uint)))
+	case store.JFloat:
+		return resp.DoubleValue(fpconvDtoa(n.Float))
+	case store.JString:
+		return resp.BulkString(n.Str)
+	case store.JArray:
+		return expandJSONMatches(n.Arr)
+	}
+	pairs := make([]*resp.Value, 0, 2*len(n.Keys))
+	for i, k := range n.Keys {
+		pairs = append(pairs, resp.BulkString(k), expandJSON(n.Vals[i]))
+	}
+	return resp.PairsValue(pairs)
+}
+
+// expandFormat marks a RESP3 reply's format EXPAND.
+func expandFormat(v *resp.Value, expand bool) *resp.Value {
+	if !expand || v.Type != resp.TypeMap {
+		return v
+	}
+	for i := 0; i+1 < len(v.Array); i += 2 {
+		if v.Array[i].Str == "format" {
+			v.Array[i+1] = resp.SimpleString("EXPAND")
+		}
+	}
+	return v
 }

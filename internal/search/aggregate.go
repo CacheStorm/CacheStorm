@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/cachestorm/cachestorm/internal/store"
 )
 
 // Row is one FT.AGGREGATE row: named values in order, and the document it
@@ -24,6 +26,15 @@ type Row struct {
 	refs map[string]bool
 	// lit marks strings RediSearch made itself rather than read.
 	lit map[string]bool
+	// multi reads a JSON document's values as dialect 3 does
+	// (FieldValueMulti), comparing them by their first value.
+	multi bool
+	// duo marks the dialect 3 JSON values that compare as a number
+	// other than their text.
+	duo map[string]bool
+	// expand keeps the JSON values LOAD read, for FORMAT EXPAND.
+	expand   bool
+	expanded map[string][]*store.JNode
 	// masked are names a LOAD ... AS gave a field the document lacks:
 	// they no longer read the document's field of that name.
 	masked map[string]bool
@@ -169,14 +180,55 @@ func (r *Row) Get(name string) (string, bool) {
 		}
 	}
 	if r.doc != nil && !r.masked[name] {
+		if r.multi {
+			return FieldValueMulti(r.idx, r.doc, name)
+		}
 		return FieldValue(r.idx, r.doc, name)
 	}
 	return "", false
 }
 
+// SetMulti has the row read a JSON document's values as dialect 3 does,
+// and with expand keep them for FORMAT EXPAND.
+func (r *Row) SetMulti(expand bool) { r.multi, r.expand = true, expand }
+
+// LoadMulti loads a JSON value as dialect 3 reads it, and reports
+// whether it did: false for a row that does not read so, a hash document,
+// or a SORTABLE field of one value.
+func (r *Row) LoadMulti(name string) bool {
+	if !r.multi || r.doc == nil || r.doc.JSON == nil {
+		return false
+	}
+	if _, ok := jsonMatches(r.idx, r.doc, name); !ok {
+		return false
+	}
+	r.LoadAs(name, name)
+	return true
+}
+
+// Expanded returns the JSON values a LOAD gave name, for FORMAT EXPAND.
+func (r *Row) Expanded(name string) ([]*store.JNode, bool) {
+	ms, ok := r.expanded[name]
+	return ms, ok
+}
+
 // Set adds or replaces a row value.
+// setDuo sets a value that replies as text and compares as a number.
+func (r *Row) setDuo(name, text string, f float64) {
+	r.Set(name, text)
+	if r.numv == nil {
+		r.numv = make(map[string]float64)
+	}
+	if r.duo == nil {
+		r.duo = make(map[string]bool)
+	}
+	r.numv[name], r.duo[name] = f, true
+}
+
 func (r *Row) Set(name, value string) {
 	delete(r.masked, name)
+	delete(r.duo, name)
+	delete(r.expanded, name)
 	delete(r.nulls, name)
 	delete(r.refs, name)
 	delete(r.numv, name)
@@ -218,7 +270,17 @@ func (r *Row) LoadAll(skip func(name string) bool) {
 	}
 	if r.doc.JSON != nil {
 		if skip == nil || !skip("$") {
-			r.Set("$", jsonText(r.doc))
+			if r.multi {
+				r.Set("$", "["+jsonText(r.doc)+"]")
+				if r.expand {
+					if r.expanded == nil {
+						r.expanded = make(map[string][]*store.JNode)
+					}
+					r.expanded["$"] = []*store.JNode{r.doc.JSON}
+				}
+			} else {
+				r.Set("$", jsonText(r.doc))
+			}
 		}
 		return
 	}
@@ -236,6 +298,41 @@ func (r *Row) LoadAs(name, as string) {
 		r.Set(as, r.doc.Key)
 		return
 	}
+	if r.multi {
+		if ms, ok := jsonMatches(r.idx, r.doc, name); ok {
+			// RediSearch's value pairs the serialized matches, which the
+			// reply sends, with the first value, which compares.
+			first, ok := firstJSONValue(ms)
+			if !ok {
+				r.mask(as, name)
+				return
+			}
+			out, _ := FieldValueMulti(r.idx, r.doc, name)
+			switch first.Kind {
+			case store.JInt, store.JUint, store.JFloat:
+				if f, err := strconv.ParseFloat(jsonOut(first), 64); err == nil {
+					r.setDuo(as, out, f)
+				} else {
+					r.Set(as, out)
+				}
+			case store.JBool:
+				f := 0.0
+				if first.Bool {
+					f = 1
+				}
+				r.setDuo(as, out, f)
+			default:
+				r.Set(as, out)
+			}
+			if r.expand {
+				if r.expanded == nil {
+					r.expanded = make(map[string][]*store.JNode)
+				}
+				r.expanded[as] = ms
+			}
+			return
+		}
+	}
 	if v, ok := FieldValue(r.idx, r.doc, name); ok {
 		if f := r.idx.Field(name); f != nil && f.Type == FieldNumeric {
 			if nums := r.doc.field(f.pos).nums; len(nums) > 0 {
@@ -246,9 +343,13 @@ func (r *Row) LoadAs(name, as string) {
 		r.Set(as, v)
 		return
 	}
+	r.mask(as, name)
+}
+
+// mask has as, which a LOAD gave a field the document lacks, read
+// nothing instead of the document's own field of that name.
+func (r *Row) mask(as, name string) {
 	if as != name {
-		// The name now reads the missing field, not the document's own
-		// field of that name.
 		if r.masked == nil {
 			r.masked = make(map[string]bool)
 		}
@@ -287,6 +388,81 @@ func FieldValue(idx *Index, doc *Document, name string) (string, bool) {
 		return doc.HashField(f.Identifier)
 	}
 	return doc.HashField(name)
+}
+
+// FieldValueMulti is FieldValue as RediSearch replies a JSON document's
+// values from dialect 3 on: every match of the path, serialized as a JSON
+// array, and the whole document as [doc]; a SORTABLE field of a path that
+// names one value keeps the value its sorting vector holds. A hash
+// document's values are FieldValue's.
+func FieldValueMulti(idx *Index, doc *Document, name string) (string, bool) {
+	ms, ok := jsonMatches(idx, doc, name)
+	if !ok {
+		return FieldValue(idx, doc, name)
+	}
+	if len(ms) == 0 {
+		return "", false
+	}
+	out := []byte{'['}
+	for i, m := range ms {
+		if i > 0 {
+			out = append(out, ',')
+		}
+		out = store.AppendJSON(out, m)
+	}
+	return string(append(out, ']')), true
+}
+
+// JSONMatches are the values a JSON document's field or path matches, as
+// FORMAT EXPAND replies them; false for a hash document, or a SORTABLE
+// field of one value, whose value is replied as it is.
+func JSONMatches(idx *Index, doc *Document, name string) ([]*store.JNode, bool) {
+	return jsonMatches(idx, doc, name)
+}
+
+func jsonMatches(idx *Index, doc *Document, name string) ([]*store.JNode, bool) {
+	if doc.JSON == nil {
+		return nil, false
+	}
+	var p *store.JSONPath
+	if f := idx.Field(name); f != nil {
+		if f.Sortable && f.path.Static() {
+			return nil, false
+		}
+		p = f.path
+	} else if name == "$" {
+		return []*store.JNode{doc.JSON}, true
+	} else if strings.HasPrefix(name, "$") {
+		var err error
+		if p, err = parseJSONPathCached(name); err != nil {
+			return nil, true
+		}
+	} else {
+		return nil, true
+	}
+	ms := p.Eval(doc.JSON)
+	out := make([]*store.JNode, len(ms))
+	for i, m := range ms {
+		out[i] = m.Node
+	}
+	return out, true
+}
+
+// firstJSONValue is the value RediSearch compares a dialect 3 match list
+// by: the first match, or that match's first item when it is an array;
+// false when there is none.
+func firstJSONValue(ms []*store.JNode) (*store.JNode, bool) {
+	if len(ms) == 0 {
+		return nil, false
+	}
+	n := ms[0]
+	if n.Kind == store.JArray {
+		if len(n.Arr) == 0 {
+			return nil, false
+		}
+		n = n.Arr[0]
+	}
+	return n, true
 }
 
 // Reducer is one GROUPBY reducer.

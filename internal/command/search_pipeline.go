@@ -162,6 +162,10 @@ func (p *pipelineKeys) read(rows []*search.Row, name string, load bool) bool {
 	// a step writes, which LOAD * left.
 	lower := f.Sortable && !f.UNF && (!p.all || p.written[name]) && (f.Type == search.FieldText || f.Type == search.FieldTag)
 	for _, r := range rows {
+		if r.LoadMulti(name) {
+			// A JSON value read as dialect 3 reads it.
+			continue
+		}
 		if v, ok := r.Get(name); ok {
 			if lower {
 				v = strings.ToLower(v)
