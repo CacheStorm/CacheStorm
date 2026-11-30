@@ -390,6 +390,12 @@ func (d *dumpDecoder) stream(kind byte) store.Value {
 				d.err = ErrDumpFormat
 			}
 			g.EntriesRead = int64(read)
+			// Redis refuses a group that has read more than was added;
+			// CacheStorm wrote such groups before it clamped them like
+			// Redis 8, so it clamps them here.
+			if g.EntriesRead > v.EntriesAdded {
+				g.EntriesRead = v.EntriesAdded
+			}
 		}
 		pending := d.count()
 		for j := 0; j < pending && d.err == nil; j++ {

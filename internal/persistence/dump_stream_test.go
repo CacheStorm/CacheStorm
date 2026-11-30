@@ -108,3 +108,33 @@ func appendDumpTrailer(body []byte, version uint16) []byte {
 	out := binary.LittleEndian.AppendUint16(append([]byte(nil), body...), version)
 	return binary.LittleEndian.AppendUint64(out, rdbChecksum(0, out))
 }
+
+// CacheStorm let XGROUP set a group's entries-read past the stream's
+// entries-added before it clamped it like Redis 8. Loading such a stream
+// clamps it too, so it can be dumped to Redis again, which refuses it.
+func TestLoadStreamClampsGroupEntriesRead(t *testing.T) {
+	v := store.NewStreamValue(0)
+	if !v.LoadEntry(store.StreamID{Ms: 1}, []store.StreamField{{Name: "f", Value: []byte("v")}}) {
+		t.Fatal("LoadEntry")
+	}
+	v.LastID = store.StreamID{Ms: 1}.String()
+	v.Length, v.EntriesAdded = 1, 1
+	for name, read := range map[string]int64{"over": 5, "unknown": store.EntriesReadInvalid, "ok": 1} {
+		g := store.NewConsumerGroup(name)
+		g.LastID = "0-0"
+		g.EntriesRead = read
+		v.Groups[name] = g
+	}
+	payload, err := EncodeDump(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := DecodeDump(payload)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	got := viewStream(back.(*store.StreamValue)).GroupRead
+	if want := map[string]int64{"over": 1, "unknown": store.EntriesReadInvalid, "ok": 1}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("entries-read after load %v, want %v", got, want)
+	}
+}

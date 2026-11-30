@@ -608,7 +608,7 @@ func (v *StreamValue) CreateGroupAt(name string, id StreamID, useLast bool, entr
 	}
 	g := NewConsumerGroup(name)
 	g.LastID = id.String()
-	g.EntriesRead = entriesRead
+	g.EntriesRead = v.clampEntriesReadLocked(entriesRead)
 	if v.Groups == nil {
 		v.Groups = make(map[string]*ConsumerGroup)
 	}
@@ -629,9 +629,19 @@ func (v *StreamValue) SetGroupID(name string, id StreamID, useLast bool, entries
 	}
 	g.mu.Lock()
 	g.LastID = id.String()
-	g.EntriesRead = entriesRead
+	g.EntriesRead = v.clampEntriesReadLocked(entriesRead)
 	g.mu.Unlock()
 	return true
+}
+
+// clampEntriesReadLocked lowers a group's entries_read to the stream's
+// entries_added, as Redis 8 does: a group can't have read more entries than
+// were ever added, and Redis refuses to load a stream whose group has.
+func (v *StreamValue) clampEntriesReadLocked(entriesRead int64) int64 {
+	if entriesRead != EntriesReadInvalid && entriesRead > v.EntriesAdded {
+		return v.EntriesAdded
+	}
+	return entriesRead
 }
 
 // CreateConsumer is XGROUP CREATECONSUMER.
@@ -701,6 +711,13 @@ func (v *StreamValue) SetID(id StreamID, entriesAdded int64, maxDeleted StreamID
 	v.LastID = id.String()
 	if entriesAdded != -1 {
 		v.EntriesAdded = entriesAdded
+		// Lowering entries_added lowers the groups' entries_read with it
+		// (Redis 8.12).
+		for _, g := range v.Groups {
+			g.mu.Lock()
+			g.EntriesRead = v.clampEntriesReadLocked(g.EntriesRead)
+			g.mu.Unlock()
+		}
 	}
 	if !maxDeleted.IsZero() {
 		v.MaxDeletedID = maxDeleted.String()

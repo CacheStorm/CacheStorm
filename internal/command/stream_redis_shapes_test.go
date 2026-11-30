@@ -139,6 +139,27 @@ func TestXInfoGroupsLag(t *testing.T) {
 	})
 }
 
+// A group can't have read more entries than the stream ever had added:
+// XGROUP CREATE and SETID clamp ENTRIESREAD to entries-added, and XSETID that
+// lowers entries-added lowers the groups' entries-read with it, as Redis 8.12
+// does. Redis refuses to load a stream that breaks this, and XINFO GROUPS
+// reported a negative lag. Replies taken from Redis 8.12.0.
+func TestXGroupEntriesReadClampedToEntriesAdded(t *testing.T) {
+	runStreamShapeSteps(t, []streamShapeStep{
+		{sargs("XADD s 1-0 a 1"), ""},
+		{sargs("XADD s 2-0 b 2"), ""},
+		{sargs("XGROUP CREATE s g 0 ENTRIESREAD 5"), "+OK\r\n"},
+		{sargs("XGROUP CREATE s h 0"), "+OK\r\n"},
+		{sargs("XGROUP SETID s h 0 ENTRIESREAD 7"), "+OK\r\n"},
+		{sargs("XGROUP CREATE e g 0 MKSTREAM ENTRIESREAD 3"), "+OK\r\n"},
+		{sargs("XINFO GROUPS e"), "*1\r\n*12\r\n$4\r\nname\r\n$1\r\ng\r\n$9\r\nconsumers\r\n:0\r\n$7\r\npending\r\n:0\r\n$17\r\nlast-delivered-id\r\n$3\r\n0-0\r\n$12\r\nentries-read\r\n:0\r\n$3\r\nlag\r\n:0\r\n"},
+		{sargs("XTRIM s MAXLEN 1"), ""},
+		{sargs("XGROUP SETID s g 2-0 ENTRIESREAD 2"), "+OK\r\n"},
+		{sargs("XSETID s 2-0 ENTRIESADDED 1"), "+OK\r\n"},
+		{sargs("XINFO GROUPS s"), "*2\r\n*12\r\n$4\r\nname\r\n$1\r\ng\r\n$9\r\nconsumers\r\n:0\r\n$7\r\npending\r\n:0\r\n$17\r\nlast-delivered-id\r\n$3\r\n2-0\r\n$12\r\nentries-read\r\n:1\r\n$3\r\nlag\r\n:0\r\n*12\r\n$4\r\nname\r\n$1\r\nh\r\n$9\r\nconsumers\r\n:0\r\n$7\r\npending\r\n:0\r\n$17\r\nlast-delivered-id\r\n$3\r\n0-0\r\n$12\r\nentries-read\r\n:1\r\n$3\r\nlag\r\n:1\r\n"},
+	})
+}
+
 // XADD rewrites a generated ID into its arguments so the AOF and replicas
 // replay the same entry instead of generating a new ID.
 func TestXAddRewritesGeneratedIDForPropagation(t *testing.T) {
