@@ -33,6 +33,12 @@ type Document struct {
 	length uint32
 	// lang is the language the document's text was stemmed in.
 	lang string
+	// termOrder holds the terms as the document first gave them, and
+	// fwdChars the characters of its fields, which RediSearch sizes its
+	// forward index by; kept for an index with a suffix trie, whose terms
+	// it files in the forward index's order.
+	termOrder []string
+	fwdChars  int
 	// id orders documents as RediSearch's document ids do: by when the key
 	// was last indexed.
 	id int64
@@ -239,6 +245,18 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 	}
 	doc.lang = language
 	stemming := snowball.Has(language)
+	if idx.suffixMask() != 0 {
+		doc.termOrder = []string{}
+	}
+	for i := range idx.Fields {
+		if idx.JSON && idx.Fields[i].Type == FieldNumeric {
+			// A JSON number is no string to count.
+			continue
+		}
+		for _, v := range values[i] {
+			doc.fwdChars += len(v)
+		}
+	}
 	for i := range idx.Fields {
 		f := &idx.Fields[i]
 		df := &doc.fields[i]
@@ -516,7 +534,10 @@ func (d *Document) addTerm(t string, freq uint32, bit uint64) {
 	if d.terms == nil {
 		d.terms = make(map[string]termFreq)
 	}
-	tf := d.terms[t]
+	tf, seen := d.terms[t]
+	if !seen && d.termOrder != nil {
+		d.termOrder = append(d.termOrder, t)
+	}
 	tf.freq += freq
 	tf.mask |= bit
 	d.terms[t] = tf

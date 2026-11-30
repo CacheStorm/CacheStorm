@@ -193,6 +193,10 @@ def query():
     q = expr(d)
     if random.random() < 0.05:
         q = "*"
+    if os.environ.get("FUZZ_REDIS82") and re.search(r"@[\w|]+:\([^)]*~", q):
+        # RediSearch 8.2 lets an optional term in a field-limited group
+        # score a match in another field after a skip (8.10 fixed it).
+        q = q.replace("~", "")
     r = random.random()
     if r < 0.2:
         return ["FT.EXPLAIN", "fz", q, "DIALECT", str(d)]

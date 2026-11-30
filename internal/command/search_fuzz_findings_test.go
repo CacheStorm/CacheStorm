@@ -16,6 +16,9 @@ func newSearchHarness(t *testing.T) *cursorHarness {
 	RegisterKeyCommands(router)
 	search.GetIndexManager().Reset()
 	t.Cleanup(search.GetIndexManager().Reset)
+	// The order a suffix trie files terms in depends on the documents the
+	// process indexed before, as in RediSearch: start as a new process.
+	search.ResetForwardIndex()
 	return &cursorHarness{t: t, router: router, st: store.NewStore()}
 }
 

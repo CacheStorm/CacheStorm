@@ -102,7 +102,11 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 		}
 	}
 	if add {
-		c.addSuffixTerms(idx, d)
+		if idx.suffixMask() != 0 && d.termOrder != nil {
+			c.addSuffixTerms(idx, d)
+		} else {
+			forwardObserve(len(d.terms), d.fwdChars)
+		}
 	}
 	for i := range idx.Fields {
 		if idx.Fields[i].Type != FieldTag {
@@ -129,11 +133,21 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 }
 
 // addSuffixTerms files d's terms of TEXT fields WITHSUFFIXTRIE in the
-// suffix trie, in the order RediSearch's forward index holds them: as
-// they first come in the document's TEXT fields, in schema order.
+// suffix trie, in the order RediSearch's forward index holds them (see
+// forwardOrder).
 func (c *docCache) addSuffixTerms(idx *Index, d *Document) {
 	mask := idx.suffixMask()
 	if mask == 0 {
+		return
+	}
+	if d.termOrder != nil {
+		for _, t := range forwardOrder(d.termOrder, d.fwdChars) {
+			tf := d.terms[t]
+			if tf.mask&mask == 0 || t == "" || t[0] == '+' || t[0] == '<' || t[0] == '~' || c.suffix.has(t) {
+				continue
+			}
+			c.suffix.add(t)
+		}
 		return
 	}
 	for i := range idx.Fields {
