@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"sort"
 	"strconv"
 	"strings"
@@ -96,7 +97,7 @@ func (e *scoreEngine) score(scorer string, r *rsResult, d *Document, x *ScoreExp
 		if scorer == "TFIDF.DOCNORM" {
 			norm, what = d.length, "length"
 		}
-		if e.stats.score == 0 {
+		if e.stats.docScore(d) == 0 {
 			x.explain("Document score is 0")
 			return 0, x
 		}
@@ -107,29 +108,39 @@ func (e *scoreEngine) score(scorer string, r *rsResult, d *Document, x *ScoreExp
 		raw := e.tfidf(r, x)
 		x = explainParent(x)
 		slop := e.slop(r, d)
-		x.explain("Final TFIDF : words TFIDF %.2f * document score %.2f / norm %d / slop %d", raw, e.stats.score, norm, slop)
-		return e.stats.score * raw / float64(norm) / float64(slop), x
+		x.explain("Final TFIDF : words TFIDF %.2f * document score %.2f / norm %d / slop %d", raw, e.stats.docScore(d), norm, slop)
+		return e.stats.docScore(d) * raw / float64(norm) / float64(slop), x
 	case "BM25":
 		raw := e.bm25Legacy(r, x)
 		x = explainParent(x)
 		slop := e.slop(r, d)
-		x.explain("Final BM25 : words BM25 %.2f * document score %.2f / slop %d", raw, e.stats.score, slop)
-		return e.stats.score * raw / float64(slop), x
+		x.explain("Final BM25 : words BM25 %.2f * document score %.2f / slop %d", raw, e.stats.docScore(d), slop)
+		return e.stats.docScore(d) * raw / float64(slop), x
 	case "DISMAX":
 		// RediSearch's DISMAX leaves the document score out.
 		return e.dismax(r, x), x
 	case "DOCSCORE":
-		x.explain("Document's score is %.2f", e.stats.score)
-		return e.stats.score, x
+		x.explain("Document's score is %.2f", e.stats.docScore(d))
+		return e.stats.docScore(d), x
 	case "HAMMING":
-		// Hamming distance between payloads; CacheStorm keeps none.
-		x.explain("Payloads provided to scorer vary in length")
-		return 0, x
+		// The bits that differ between the query's payload and the
+		// document's, both of one length.
+		if !d.hasPayload || d.payload == "" || len(d.payload) != len(e.payload) || !e.hasPayload {
+			x.explain("Payloads provided to scorer vary in length")
+			return 0, x
+		}
+		count := 0
+		for i := 0; i < len(d.payload); i++ {
+			count += bits.OnesCount8(d.payload[i] ^ e.payload[i])
+		}
+		result := 1 / float64(count+1)
+		x.explain("String length is %d. Bit count is %d. Result is (1 / count + 1) = %.2f", len(d.payload), count, result)
+		return result, x
 	}
 	raw := e.bm25(r, d, x)
 	x = explainParent(x)
-	x.explain("Final BM25 : words BM25 %.2f * document score %.2f", raw, e.stats.score)
-	return e.stats.score * raw, x
+	x.explain("Final BM25 : words BM25 %.2f * document score %.2f", raw, e.stats.docScore(d))
+	return e.stats.docScore(d) * raw, x
 }
 
 // tfidfIDF is the IDF TFIDF and BM25 use: logb(1 + N/n), N being the

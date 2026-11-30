@@ -37,7 +37,17 @@ type Document struct {
 	// the key changed since.
 	entry *store.Entry
 	value store.Value
+	// score and payload are what the index's SCORE_FIELD and
+	// PAYLOAD_FIELD read from the document (scoreSet: a SCORE_FIELD it
+	// has as a number; the index's SCORE otherwise).
+	score      float64
+	scoreSet   bool
+	payload    string
+	hasPayload bool
 }
+
+// Payload returns the document's payload (PAYLOAD_FIELD), if it has one.
+func (d *Document) Payload() (string, bool) { return d.payload, d.hasPayload }
 
 type termFreq struct {
 	freq uint32
@@ -85,6 +95,8 @@ func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bo
 	doc := &Document{Key: key, entry: entry, value: value, full: full, fields: make([]docField, len(idx.Fields))}
 	values := make([][]string, len(idx.Fields))
 	var jsonVecs [][]*store.JNode
+	// language is the document's: its LANGUAGE_FIELD's, or the index's.
+	language := idx.Language
 	switch v := value.(type) {
 	case *store.HashValue:
 		if idx.JSON {
@@ -102,7 +114,31 @@ func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bo
 				values[i] = []string{string(val)}
 			}
 		}
+		keep := idx.passesFilter(key, func(path string) (string, bool, bool) {
+			val, ok := v.Get(path)
+			return string(val), false, ok
+		})
+		if idx.HasScoreField {
+			if val, ok := v.Get(idx.ScoreField); ok {
+				if f, ok := RedisString2d(string(val)); ok {
+					doc.score, doc.scoreSet = f, true
+				}
+			}
+		}
+		if idx.HasPayloadField {
+			if val, ok := v.Get(idx.PayloadField); ok {
+				doc.payload, doc.hasPayload = string(val), true
+			}
+		}
+		if idx.HasLanguageField {
+			if val, ok := v.Get(idx.LanguageField); ok && rsLanguageNames[strings.ToLower(string(val))] {
+				language = strings.ToLower(string(val))
+			}
+		}
 		v.RUnlock()
+		if !keep {
+			return nil, false
+		}
 	case *store.JSONValue:
 		if !idx.JSON {
 			return nil, false
@@ -122,11 +158,49 @@ func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bo
 		if full {
 			doc.JSON = root.Clone()
 		}
+		keep := idx.passesFilter(key, func(path string) (string, bool, bool) {
+			p, err := parseJSONPathCached(path)
+			if err != nil {
+				return "", false, false
+			}
+			ms := p.Eval(root)
+			if len(ms) == 0 {
+				return "", false, false
+			}
+			n := ms[0].Node
+			return jsonOut(n), n.Kind == store.JInt || n.Kind == store.JUint || n.Kind == store.JFloat, true
+		})
+		first := func(path string) *store.JNode {
+			if path == "" {
+				return nil
+			}
+			p, err := parseJSONPathCached(path)
+			if err != nil {
+				return nil
+			}
+			if ms := p.Eval(root); len(ms) > 0 {
+				return ms[0].Node
+			}
+			return nil
+		}
+		if n := first(idx.ScoreField); idx.HasScoreField && n != nil {
+			if f, err := strconv.ParseFloat(jsonOut(n), 64); err == nil && (n.Kind == store.JInt || n.Kind == store.JUint || n.Kind == store.JFloat) {
+				doc.score, doc.scoreSet = f, true
+			}
+		}
+		if n := first(idx.LanguageField); idx.HasLanguageField && n != nil && n.Kind == store.JString {
+			if l := strings.ToLower(n.Str); rsLanguageNames[l] {
+				language = l
+			}
+		}
 		v.RUnlock()
+		if !keep {
+			return nil, false
+		}
 	default:
 		return nil, false
 	}
-	stemming := idx.Language == "english"
+	stemming := language == "english"
 	for i := range idx.Fields {
 		f := &idx.Fields[i]
 		df := &doc.fields[i]
@@ -348,30 +422,33 @@ func normalizeToken(s string) string {
 
 // QueryOptions change how a query is read.
 type QueryOptions struct {
-	Dialect     int
-	Verbatim    bool
-	NoStopwords bool
-	InFields    []string
+	Dialect  int
+	InFields []string
 	// InKeys are INKEYS's keys; nil without INKEYS.
 	InKeys []string
 	Params map[string]string
+	// Scorer is the SCORER, "" for the default (see scorers.go).
+	Scorer string
+	// Payload is the query's PAYLOAD, for the HAMMING scorer; nil without
+	// one.
+	Payload *string
+	// Slop (with HasSlop) and InOrder are SLOP and INORDER: the terms of
+	// every intersection lie within Slop other terms, in the query's order.
+	Slop        int
+	HasSlop     bool
+	InOrder     bool
+	Verbatim    bool
+	NoStopwords bool
 	// MatchedTerms has Search list each hit's matched terms.
 	MatchedTerms bool
 	// ExplainScore asks for each hit's score explanation (EXPLAINSCORE).
 	ExplainScore bool
-	// Scorer is the SCORER, "" for the default (see scorers.go).
-	Scorer string
 	// RediSearch810 scores as RediSearch 8.10 does (FT.HYBRID): BM25's
 	// IDF in double precision, and unions keep every child a skip stops
 	// on.
 	RediSearch810 bool
 	// NoTagScore scores tags as 0, as FT.HYBRID's text subquery does.
 	NoTagScore bool
-	// Slop (with HasSlop) and InOrder are SLOP and INORDER: the terms of
-	// every intersection lie within Slop other terms, in the query's order.
-	Slop    int
-	HasSlop bool
-	InOrder bool
 }
 
 // ErrSyntax is a query syntax error, in RediSearch's words.
@@ -741,7 +818,7 @@ func (s *Stats) termScore(term string, freq uint32, doc *Document) float64 {
 func (s *Stats) bm25(idf, f float64, doc *Document) float64 {
 	const k1, b = float32(1.2), float32(0.75)
 	norm := float64(1-b) + float64(b*float32(doc.length))/s.avgLen()
-	return s.score * (idf * f * float64(k1+1) / (f + float64(k1)*norm))
+	return s.docScore(doc) * (idf * f * float64(k1+1) / (f + float64(k1)*norm))
 }
 
 // jsonText is a JSON document as RETURN or LOAD * shows it.
@@ -788,4 +865,61 @@ func (idx *Index) withInKeys(n *qnode, opts QueryOptions) *qnode {
 		root.mask = mask
 	}
 	return root
+}
+
+// passesFilter is SchemaRule_ShouldIndex's FILTER: the expression over
+// the properties it names, each loaded by its schema field's path (or as
+// it is named) as a string, a JSON number as a number, and __key as the
+// key. A document it fails on, or that it cannot evaluate, is not
+// indexed.
+func (idx *Index) passesFilter(key string, get func(path string) (value string, isNum, ok bool)) bool {
+	if !idx.HasFilter {
+		return true
+	}
+	expr := idx.filterParsed
+	if expr == nil {
+		return true
+	}
+	r := &Row{idx: idx}
+	for _, prop := range expr.Properties() {
+		name, path := prop, prop
+		for i := range idx.Fields {
+			if f := &idx.Fields[i]; f.Name == prop || f.Identifier == prop {
+				name, path = f.Name, f.Identifier
+				break
+			}
+		}
+		if path == "__key" {
+			r.Set(name, key)
+			continue
+		}
+		v, isNum, ok := get(path)
+		switch {
+		case !ok:
+		case isNum:
+			r.SetNumber(name, v)
+		default:
+			r.Set(name, v)
+		}
+	}
+	keep, ok := expr.Keep(r, &EvalState{})
+	return ok && keep
+}
+
+// rsLanguageNames are the languages RediSearch knows (RSLanguage_Find).
+var rsLanguageNames = map[string]bool{
+	"arabic": true, "armenian": true, "basque": true, "catalan": true, "danish": true, "dutch": true,
+	"english": true, "finnish": true, "french": true, "german": true, "greek": true, "hindi": true,
+	"hungarian": true, "indonesian": true, "irish": true, "italian": true, "lithuanian": true,
+	"nepali": true, "norwegian": true, "portuguese": true, "romanian": true, "russian": true,
+	"serbian": true, "spanish": true, "swedish": true, "tamil": true, "turkish": true, "yiddish": true,
+	"chinese": true,
+}
+
+// docScore is the document's score: its SCORE_FIELD's, or the index's.
+func (s *Stats) docScore(d *Document) float64 {
+	if d != nil && d.scoreSet {
+		return d.score
+	}
+	return s.score
 }

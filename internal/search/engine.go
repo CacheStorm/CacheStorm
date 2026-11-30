@@ -15,6 +15,9 @@ type scoreEngine struct {
 	rest  int64
 	// profile wraps each iterator in a counting one, for FT.PROFILE.
 	profile bool
+	// payload is the query's PAYLOAD, which HAMMING compares.
+	payload    string
+	hasPayload bool
 }
 
 func (e *scoreEngine) wrap(it rsIter) rsIter {

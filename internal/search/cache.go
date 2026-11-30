@@ -448,7 +448,11 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 	}
 	scorer := scorerOf(opts)
 	if (needsEngine(root) || !bm25stdFamily(scorer) || opts.ExplainScore) && len(hits) > 0 {
-		scores := newScoreEngine(idx, c, c.stats).scores(root, scorer, opts.ExplainScore)
+		engine := newScoreEngine(idx, c, c.stats)
+		if opts.Payload != nil {
+			engine.payload, engine.hasPayload = *opts.Payload, true
+		}
+		scores := engine.scores(root, scorer, opts.ExplainScore)
 		for i := range hits {
 			if s, ok := scores[hits[i].Doc]; ok {
 				hits[i].Score, hits[i].Explain = s.score, s.explain

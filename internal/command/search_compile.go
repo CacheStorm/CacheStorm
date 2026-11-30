@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 
 	"github.com/cachestorm/cachestorm/internal/search"
@@ -560,81 +559,11 @@ func parseLegacyRange(s string, isMin bool) (float64, bool, bool) {
 	if !isMin && strings.EqualFold(strings.TrimPrefix(s, "+"), "inf") {
 		return math.Inf(1), incl, true
 	}
-	v, ok := fastFloatWhole(s)
+	v, ok := search.FastFloatWhole(s)
 	if !ok || math.IsInf(v, 0) {
 		return 0, incl, false
 	}
 	return v, incl, true
-}
-
-// fastFloatWhole is RediSearch's fast_float_strtod of a whole string,
-// built to skip leading space and allow a '+': no hex; inf, infinity and
-// nan(...) in any case; a string of spaces, which it does not read, is 0.
-func fastFloatWhole(s string) (float64, bool) {
-	s = strings.TrimLeft(s, " \t\n\v\f\r")
-	if s == "" {
-		return 0, true
-	}
-	t := s
-	neg := false
-	if t[0] == '-' || t[0] == '+' {
-		neg, t = t[0] == '-', t[1:]
-	}
-	low := strings.ToLower(t)
-	switch {
-	case low == "inf" || low == "infinity":
-		if neg {
-			return math.Inf(-1), true
-		}
-		return math.Inf(1), true
-	case low == "nan":
-		return math.NaN(), true
-	case strings.HasPrefix(low, "nan(") && strings.HasSuffix(low, ")"):
-		for _, ch := range low[4 : len(low)-1] {
-			if ch != '_' && (ch < '0' || ch > '9') && (ch < 'a' || ch > 'z') {
-				return 0, false
-			}
-		}
-		return math.NaN(), true
-	}
-	digits, i := 0, 0
-	for i < len(t) && t[i] >= '0' && t[i] <= '9' {
-		i, digits = i+1, digits+1
-	}
-	if i < len(t) && t[i] == '.' {
-		i++
-		for i < len(t) && t[i] >= '0' && t[i] <= '9' {
-			i, digits = i+1, digits+1
-		}
-	}
-	if digits == 0 {
-		return 0, false
-	}
-	if i < len(t) && (t[i] == 'e' || t[i] == 'E') {
-		i++
-		if i < len(t) && (t[i] == '+' || t[i] == '-') {
-			i++
-		}
-		start := i
-		for i < len(t) && t[i] >= '0' && t[i] <= '9' {
-			i++
-		}
-		if i == start {
-			return 0, false
-		}
-	}
-	if i != len(t) {
-		return 0, false
-	}
-	// An overflow is infinite, an underflow 0.
-	v, err := strconv.ParseFloat(t, 64)
-	if err != nil && !math.IsInf(v, 0) && v != 0 {
-		return 0, false
-	}
-	if neg {
-		v = -v
-	}
-	return v, true
 }
 
 // applyContext is AREQ_ApplyContext's checks before the query is parsed.

@@ -56,13 +56,18 @@ func errNoSuchIndex(name string) error { return errors.New("No such index " + na
 
 // ftArityError is RediSearch's arity error, which names its internal
 // command.
-func ftArityError(name string) error {
+func ftArityError(ctx *Context, name string) error {
+	// Without arguments Redis' own arity check (-2) answers, with the
+	// command's name; otherwise RediSearch's internal command does.
+	if ctx.ArgCount() == 0 {
+		return errors.New("ERR wrong number of arguments for '" + name + "' command")
+	}
 	return errors.New("ERR wrong number of arguments for '_" + name + "' command")
 }
 
 func cmdFTCREATE(ctx *Context) error {
 	if ctx.ArgCount() < 4 {
-		return ctx.WriteError(ftArityError("FT.CREATE"))
+		return ctx.WriteError(ftArityError(ctx, "FT.CREATE"))
 	}
 	if ctx.DB != 0 {
 		return ctx.WriteError(errors.New("Cannot create index on db != 0")) //nolint:staticcheck // RediSearch's reply text
@@ -70,6 +75,13 @@ func cmdFTCREATE(ctx *Context) error {
 	args := make([]string, ctx.ArgCount()-1)
 	for i := range args {
 		args[i] = ctx.ArgString(i + 1)
+	}
+	// RediSearch refuses an existing name before it reads the arguments.
+	if searchIndexesFor(ctx).Exists(ctx.ArgString(0)) {
+		return ctx.WriteError(search.ErrIndexExists)
+	}
+	if _, err := checkCreateArgs(ctx.ArgString(0), args); err != nil {
+		return ctx.WriteError(err)
 	}
 	idx, err := search.ParseIndex(ctx.ArgString(0), args)
 	if err != nil {
@@ -106,7 +118,7 @@ func indexDocuments(ctx *Context, idx *search.Index, keys map[string]bool) []*se
 // cmdFTALTER is FT.ALTER index [SKIPINITIALSCAN] SCHEMA ADD field options ...
 func cmdFTALTER(ctx *Context) error {
 	if ctx.ArgCount() < 4 {
-		return ctx.WriteError(ftArityError("FT.ALTER"))
+		return ctx.WriteError(ftArityError(ctx, "FT.ALTER"))
 	}
 	manager := searchIndexesFor(ctx)
 	idx, ok := manager.Get(ctx.ArgString(0))
@@ -127,6 +139,9 @@ func cmdFTALTER(ctx *Context) error {
 	args := make([]string, 0, ctx.ArgCount()-i-2)
 	for j := i + 2; j < ctx.ArgCount(); j++ {
 		args = append(args, ctx.ArgString(j))
+	}
+	if err := alterSchemaCheck(idx).fields(&hcur{args: args, end: len(args), rstr: true}); err != nil {
+		return ctx.WriteError(err)
 	}
 	altered, err := idx.Alter(args, skip)
 	if err != nil {
@@ -347,7 +362,11 @@ func cmdFTINFO(ctx *Context) error {
 				a = append(a, ss("M"), resp.IntegerValue(m), ss("ef_construction"), resp.IntegerValue(ef))
 			}
 		case search.FieldTag:
-			a = append(a, ss("SEPARATOR"), ss(string(f.Separator)))
+			sep := ""
+			if f.Separator != 0 {
+				sep = string(f.Separator)
+			}
+			a = append(a, ss("SEPARATOR"), ss(sep))
 		case search.FieldGeoShape:
 			a = append(a, ss("coord_system"), ss(f.CoordSystem))
 		}
@@ -437,13 +456,8 @@ func cmdFTINFO(ctx *Context) error {
 	}
 	return ctx.WriteValue(resp.PairsValue([]*resp.Value{
 		ss("index_name"), ss(idx.Name),
-		ss("index_options"), resp.ArrayValue([]*resp.Value{}),
-		ss("index_definition"), resp.PairsValue([]*resp.Value{
-			ss("key_type"), ss(keyType),
-			ss("prefixes"), resp.ArrayValue(prefixes),
-			ss("default_score"), num(idx.Score),
-			ss("indexes_all"), ss("false"),
-		}),
+		ss("index_options"), resp.ArrayValue(indexOptions(idx)),
+		ss("index_definition"), resp.PairsValue(indexDefinition(idx, keyType, prefixes, num)),
 		ss("attributes"), resp.ArrayValue(attrs),
 		ss("num_docs"), resp.IntegerValue(int64(in.Docs)),
 		ss("max_doc_id"), resp.IntegerValue(int64(in.Docs)),
@@ -679,6 +693,9 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			if scorer, err := search.ParseScorer(ctx.ArgString(i + 1)); err == nil {
 				r.opts.Scorer = scorer
 			}
+		case "PAYLOAD":
+			payload := cString(ctx.ArgString(i + 1))
+			r.opts.Payload = &payload
 		case "SLOP":
 			c := &hcur{args: []string{ctx.ArgString(i + 1)}, end: 1}
 			v, _ := c.coalescedInt()
@@ -852,7 +869,11 @@ func cmdFTSEARCH(ctx *Context) error {
 			add("score", v)
 		}
 		if req.withPayloads {
-			add("payload", resp.NullBulkString())
+			if p, ok := h.doc.Payload(); ok {
+				add("payload", resp.BulkString(p))
+			} else {
+				add("payload", resp.NullBulkString())
+			}
 		}
 		if req.withSortKeys {
 			add("sortkey", sortKeyReply(idx, h.doc, req.sortBy, h.yields))
@@ -1114,6 +1135,9 @@ func cmdFTAGGREGATE(ctx *Context) error {
 			}
 		case "VERBATIM":
 			opts.Verbatim = true
+		case "PAYLOAD":
+			payload := cString(ctx.ArgString(i + 1))
+			opts.Payload = &payload
 		case "SCORER":
 			if scorer, err := search.ParseScorer(ctx.ArgString(i + 1)); err == nil {
 				opts.Scorer = scorer
@@ -1999,7 +2023,7 @@ func cmdFTCURSOR(ctx *Context) error {
 // cmdFTSYNUPDATE is FT.SYNUPDATE index group [SKIPINITIALSCAN] term ...
 func cmdFTSYNUPDATE(ctx *Context) error {
 	if ctx.ArgCount() < 3 {
-		return ctx.WriteError(ftArityError("FT.SYNUPDATE"))
+		return ctx.WriteError(ftArityError(ctx, "FT.SYNUPDATE"))
 	}
 	idx, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0))
 	if !ok {
@@ -2057,14 +2081,14 @@ func cmdFTSYNADD(ctx *Context) error {
 
 func cmdFTDICTADD(ctx *Context) error {
 	if ctx.ArgCount() < 2 {
-		return ctx.WriteError(ftArityError("FT.DICTADD"))
+		return ctx.WriteError(ftArityError(ctx, "FT.DICTADD"))
 	}
 	return ctx.WriteInteger(int64(searchIndexesFor(ctx).DictAdd(ctx.ArgString(0), argStrings(ctx)[1:])))
 }
 
 func cmdFTDICTDEL(ctx *Context) error {
 	if ctx.ArgCount() < 2 {
-		return ctx.WriteError(ftArityError("FT.DICTDEL"))
+		return ctx.WriteError(ftArityError(ctx, "FT.DICTDEL"))
 	}
 	return ctx.WriteInteger(int64(searchIndexesFor(ctx).DictDel(ctx.ArgString(0), argStrings(ctx)[1:])))
 }

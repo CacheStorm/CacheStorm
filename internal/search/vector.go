@@ -44,8 +44,14 @@ func parseVectorSpec(args []string, i int) (*VectorSpec, int, error) {
 	if i+1 >= len(args) {
 		return nil, i, errors.New("Bad arguments for vector similarity number of parameters: Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
 	}
-	n, err := strconv.Atoi(args[i+1])
-	if err != nil || n < 0 {
+	n64, ok := RArgInt(args[i+1])
+	// A count past the arguments fails below; cut, it keeps its parity.
+	limit := int64(len(args) + 2)
+	if limit%2 != n64%2 {
+		limit++
+	}
+	n := int(min(max(n64, -1), limit))
+	if !ok || n < 0 {
 		return nil, i, errors.New("Bad arguments for vector similarity number of parameters: Could not convert argument to expected type") //nolint:staticcheck // RediSearch's reply text
 	}
 	if n%2 != 0 {
@@ -69,8 +75,8 @@ func parseVectorSpec(args []string, i int) (*VectorSpec, int, error) {
 			}
 			spec.Type = t
 		case "DIM":
-			d, err := strconv.ParseInt(value, 10, 64)
-			if err != nil {
+			d, ok := RArgInt(value)
+			if !ok {
 				return nil, i, bad("Could not convert argument to expected type")
 			}
 			if d <= 0 || d > math.MaxInt32 {

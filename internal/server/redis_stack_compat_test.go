@@ -162,7 +162,7 @@ func TestSearchIndexOptionsMatchRedis82X(t *testing.T) {
 		t.Fatalf("after a failed and a new write: %s", got)
 	}
 	c.do("FT.CREATE", "i6", "SCHEMA", "a", "TAG", "SORTABLE", "b", "TAG", "CASESENSITIVE", "SORTABLE", "c", "GEO", "SORTABLE",
-		"d", "TEXT", "SORTABLE", "UNF", "NOSTEM", "WITHSUFFIXTRIE", "INDEXEMPTY", "INDEXMISSING", "n", "NUMERIC", "SORTABLE")
+		"d", "TEXT", "NOSTEM", "WITHSUFFIXTRIE", "INDEXEMPTY", "INDEXMISSING", "SORTABLE", "UNF", "n", "NUMERIC", "SORTABLE")
 	info := c.str("FT.INFO", "i6")
 	for _, want := range []string{
 		"[identifier a attribute a type TAG SEPARATOR , SORTABLE]",

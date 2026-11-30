@@ -3,8 +3,9 @@ package command
 import (
 	"errors"
 	"math"
-	"strconv"
 	"strings"
+
+	"github.com/cachestorm/cachestorm/internal/search"
 )
 
 // FT.HYBRID's arguments are read as RediSearch reads them: with its
@@ -66,6 +67,10 @@ func hybridError(code, msg string) error { return errors.New(code + " " + msg) }
 type hcur struct {
 	args     []string
 	pos, end int
+	// rstr reads numbers as a cursor over RedisModuleStrings does, with
+	// Redis' strict string2ll and string2d (FT.CREATE, FT.ALTER), not C's
+	// strtoll and strtod.
+	rstr bool
 }
 
 func (c *hcur) atEnd() bool    { return c.pos >= c.end }
@@ -103,8 +108,14 @@ func (c *hcur) longLong(ge0, ge1, noAdvance bool) (int64, int) {
 		return 0, acNoArg
 	}
 	v, ok := cStrtoll(c.args[c.pos])
+	if c.rstr {
+		v, ok = parseRedisInt([]byte(c.args[c.pos]))
+	}
 	if !ok {
 		d, ok := cStrtod(c.args[c.pos])
+		if c.rstr {
+			d, ok = redisString2d(c.args[c.pos])
+		}
 		if !ok || math.IsInf(d, 0) || d != d || d >= 9223372036854775808.0 || d < -9223372036854775808.0 || float64(int64(d)) != d {
 			return 0, acParse
 		}
@@ -142,7 +153,13 @@ func (c *hcur) double(ge0, ge1, noAdvance bool) (float64, int) {
 		return 0, acParse
 	}
 	d, ok := cStrtod(c.args[c.pos])
-	if !ok || math.IsInf(d, 0) {
+	if c.rstr {
+		// RedisModule_StringToDouble takes infinities.
+		d, ok = redisString2d(c.args[c.pos])
+	} else if math.IsInf(d, 0) {
+		ok = false
+	}
+	if !ok {
 		return 0, acParse
 	}
 	if (ge0 && d < 0) || (ge1 && d < 1) {
@@ -152,97 +169,6 @@ func (c *hcur) double(ge0, ge1, noAdvance bool) (float64, int) {
 		c.pos++
 	}
 	return d, acOK
-}
-
-// cString is an argument as C reads it, up to its first NUL.
-func cString(s string) string {
-	if i := strings.IndexByte(s, 0); i >= 0 {
-		return s[:i]
-	}
-	return s
-}
-
-func isCSpaceByte(b byte) bool { return b == ' ' || (b >= '\t' && b <= '\r') }
-
-// cStrtoll reads a whole argument as C's strtoll does, failing on the
-// clamped LLONG_MIN and LLONG_MAX too, as rmutil does.
-func cStrtoll(s string) (int64, bool) {
-	s = cString(s)
-	i := 0
-	for i < len(s) && isCSpaceByte(s[i]) {
-		i++
-	}
-	neg := false
-	if i < len(s) && (s[i] == '+' || s[i] == '-') {
-		neg = s[i] == '-'
-		i++
-	}
-	start := i
-	var v uint64
-	over := false
-	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-		d := uint64(s[i] - '0')
-		if v > (math.MaxUint64-d)/10 {
-			over = true
-		} else {
-			v = v*10 + d
-		}
-		i++
-	}
-	if i == start {
-		return 0, s == ""
-	}
-	if i != len(s) {
-		return 0, false
-	}
-	if over || (!neg && v >= math.MaxInt64) || (neg && v >= 1<<63) {
-		return 0, false
-	}
-	if neg {
-		return -int64(v), true
-	}
-	return int64(v), true
-}
-
-// cStrtod reads a whole argument as C's strtod does: an empty one is 0;
-// an overflow is infinite.
-func cStrtod(s string) (float64, bool) {
-	s = cString(s)
-	if s == "" {
-		return 0, true
-	}
-	i := 0
-	for i < len(s) && isCSpaceByte(s[i]) {
-		i++
-	}
-	t := s[i:]
-	if t == "" || strings.ContainsAny(t, "_ \t\n\v\f\r") {
-		return 0, false
-	}
-	body := strings.TrimLeft(t, "+-")
-	if len(t)-len(body) > 1 {
-		return 0, false
-	}
-	low := strings.ToLower(body)
-	if strings.HasPrefix(low, "0x") {
-		if !strings.ContainsAny(low, "p") {
-			t += "p0"
-		}
-	} else if strings.ContainsAny(low, "p") {
-		return 0, false
-	}
-	if strings.HasPrefix(low, "nan(") && strings.HasSuffix(low, ")") {
-		return math.NaN(), true
-	}
-	f, err := strconv.ParseFloat(t, 64)
-	if err != nil {
-		var ne *strconv.NumError
-		if errors.As(err, &ne) && ne.Err == strconv.ErrRange {
-			return f, true
-		}
-		return 0, false
-	}
-	return f, true
 }
 
 // Argument parser definitions (RediSearch's util/arg_parser.c).
@@ -441,3 +367,10 @@ func (p *argParser) parse() bool {
 	}
 	return true
 }
+
+// The C readers live in the search package, which loads index
+// definitions with them too.
+func cString(s string) string                { return search.CString(s) }
+func cStrtoll(s string) (int64, bool)        { return search.CStrtoll(s) }
+func cStrtod(s string) (float64, bool)       { return search.CStrtod(s) }
+func redisString2d(s string) (float64, bool) { return search.RedisString2d(s) }
