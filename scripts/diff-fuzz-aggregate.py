@@ -30,7 +30,9 @@ WORDS = ["hello", "world", "run", "runs", "fox", "quick", "brown", "lazy", "dog"
          "3.5", "-7", "", "a b", "redis", "Zebra"]
 TAGS = ["a", "b", "c", "A", "red", "blue", "new york", "x-y", "café", "42"]
 NUMS = ["1", "2", "3", "10", "-5", "0", "2.5", "100", "1e3", "0.1", "-0.5", "7"]
-TIMES = ["0", "86399", "86400", "1700000000", "1700003600", "951782400", "1709251199", "-1", "4102444800"]
+# No time before 1970: RediSearch 8.2's date functions return a null that
+# a SORTBY cannot compare with a number (8.10 fixed it), as CacheStorm does.
+TIMES = ["0", "86399", "86400", "1700000000", "1700003600", "951782400", "1709251199", "4102444800"]
 
 CREATE = ["FT.CREATE", "ag", "ON", "HASH", "PREFIX", "1", "a:", "SCHEMA",
           "title", "TEXT", "SORTABLE", "body", "TEXT", "tag", "TAG", "SORTABLE", "n", "NUMERIC", "SORTABLE",

@@ -1516,15 +1516,8 @@ func cLog(x float64) float64 {
 	return cmath.Log(x)
 }
 
-func cLog2(x float64) float64 {
-	switch {
-	case x != x:
-		return x
-	case x < 0:
-		return cNaN64
-	}
-	return math.Log2(x)
-}
+// cLog2 is glibc's log2, NaNs included.
+func cLog2(x float64) float64 { return cmath.Log2(x) }
 
 func cSqrt(x float64) float64 {
 	if x < 0 {
