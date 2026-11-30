@@ -24,6 +24,9 @@ type Row struct {
 	refs map[string]bool
 	// lit marks strings RediSearch made itself rather than read.
 	lit map[string]bool
+	// masked are names a LOAD ... AS gave a field the document lacks:
+	// they no longer read the document's field of that name.
+	masked map[string]bool
 	// arrays hold the items of the lists.
 	arrays map[string][]cell
 	// numv holds, at full precision, the values that are numbers to
@@ -74,7 +77,7 @@ func (r *Row) Number(name string) (float64, bool) {
 		f, ok := r.numv[name]
 		return f, ok
 	}
-	if r.doc != nil {
+	if r.doc != nil && !r.masked[name] {
 		if f := r.idx.Field(name); f != nil && f.Type == FieldNumeric {
 			if nums := r.doc.field(f.pos).nums; len(nums) > 0 {
 				return nums[0], true
@@ -165,7 +168,7 @@ func (r *Row) Get(name string) (string, bool) {
 			return r.Values[i], true
 		}
 	}
-	if r.doc != nil {
+	if r.doc != nil && !r.masked[name] {
 		return FieldValue(r.idx, r.doc, name)
 	}
 	return "", false
@@ -173,6 +176,7 @@ func (r *Row) Get(name string) (string, bool) {
 
 // Set adds or replaces a row value.
 func (r *Row) Set(name, value string) {
+	delete(r.masked, name)
 	delete(r.nulls, name)
 	delete(r.refs, name)
 	delete(r.numv, name)
@@ -240,6 +244,15 @@ func (r *Row) LoadAs(name, as string) {
 			}
 		}
 		r.Set(as, v)
+		return
+	}
+	if as != name {
+		// The name now reads the missing field, not the document's own
+		// field of that name.
+		if r.masked == nil {
+			r.masked = make(map[string]bool)
+		}
+		r.masked[as] = true
 	}
 }
 
@@ -281,11 +294,20 @@ type Reducer struct {
 	Fn   string
 	Args []string
 	As   string
+	// AsSet is set when AS gave the name, empty as it may be.
+	AsSet bool
+	// Tail holds the command's arguments after the reducer's own, which
+	// RediSearch's double reader reads on into.
+	Tail []string
+	// Params are QUANTILE's percentile and resolution, or RANDOM_SAMPLE's
+	// size, as the reducer's factory read them.
+	Params    [2]float64
+	HasParams bool
 }
 
 // Name is the field the reducer's value goes to.
 func (red Reducer) Name() string {
-	if red.As != "" {
+	if red.As != "" || red.AsSet {
 		return red.As
 	}
 	// RediSearch joins the arguments with commas: quantilen,0.5.

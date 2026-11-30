@@ -178,13 +178,16 @@ func reduce(red Reducer, rows []*Row) (reduced, error) {
 		}
 		return numReduced(math.Sqrt(variance)), nil
 	case "QUANTILE":
-		q, err := strconv.ParseFloat(arg(1), 64)
-		if err != nil {
-			return numReduced(math.NaN()), nil
-		}
-		resolution := 500
-		if n, err := strconv.Atoi(arg(2)); err == nil && n > 0 {
-			resolution = n
+		q, resolution := red.Params[0], int(red.Params[1])
+		if !red.HasParams {
+			var err error
+			if q, err = strconv.ParseFloat(arg(1), 64); err != nil {
+				return numReduced(math.NaN()), nil
+			}
+			resolution = 500
+			if n, err := strconv.Atoi(arg(2)); err == nil && n > 0 {
+				resolution = n
+			}
 		}
 		qs := newQuantileStream(resolution)
 		for _, v := range itemNumbers() {
@@ -204,9 +207,12 @@ func reduce(red Reducer, rows []*Row) (reduced, error) {
 		}
 		return reduced{isArr: true, arr: d.order()}, nil
 	case "RANDOM_SAMPLE":
-		size, err := strconv.Atoi(arg(1))
-		if err != nil {
-			size = 0
+		size := int(red.Params[0])
+		if !red.HasParams {
+			var err error
+			if size, err = strconv.Atoi(arg(1)); err != nil {
+				size = 0
+			}
 		}
 		var sample []cell
 		seen := 0

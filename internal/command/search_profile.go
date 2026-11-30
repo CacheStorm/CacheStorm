@@ -82,7 +82,7 @@ func cmdFTPROFILE(ctx *Context) error {
 	var counts []int
 	if kind == "AGGREGATE" {
 		steps = aggregateProfileSteps(inner, idx)
-		if hasArg(inner, 2, "ADDSCORES") {
+		if inner.searchArgs != nil && inner.searchArgs.addScores {
 			steps = append([]profileStep{{name: "Scorer"}}, steps...)
 		}
 		var indexRows int

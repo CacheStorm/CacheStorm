@@ -167,6 +167,7 @@ func isCSpaceByte(b byte) bool { return b == ' ' || (b >= '\t' && b <= '\r') }
 // cStrtoll reads a whole argument as C's strtoll does, failing on the
 // clamped LLONG_MIN and LLONG_MAX too, as rmutil does.
 func cStrtoll(s string) (int64, bool) {
+	s = cString(s)
 	i := 0
 	for i < len(s) && isCSpaceByte(s[i]) {
 		i++
@@ -206,6 +207,7 @@ func cStrtoll(s string) (int64, bool) {
 // cStrtod reads a whole argument as C's strtod does: an empty one is 0;
 // an overflow is infinite.
 func cStrtod(s string) (float64, bool) {
+	s = cString(s)
 	if s == "" {
 		return 0, true
 	}

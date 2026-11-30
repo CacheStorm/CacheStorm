@@ -565,12 +565,14 @@ func geoNode(field string, lon, lat, radius float64, unit string) (Node, error) 
 
 // NumericFilter and GeoFilter build the nodes of FT.SEARCH's FILTER and
 // GEOFILTER options.
-func NumericFilter(field string, lo, hi string) (Node, error) {
-	return parseNumericRange(field, []string{lo, hi})
+func NumericFilter(field string, lo, hi float64, loIncl, hiIncl bool) Node {
+	n := newNode(qNumeric)
+	n.field, n.lo, n.hi, n.loIncl, n.hiIncl = field, lo, hi, loIncl, hiIncl
+	return n
 }
 
-func GeoFilter(field string, lon, lat, radius, unit string) (Node, error) {
-	return parseGeo(field, []string{lon, lat, radius, unit})
+func GeoFilter(field string, lon, lat, radius float64, unit string) (Node, error) {
+	return geoNode(field, lon, lat, radius, unit)
 }
 
 // And joins nodes into one that requires all of them.

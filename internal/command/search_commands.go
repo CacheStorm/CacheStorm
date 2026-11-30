@@ -487,21 +487,17 @@ func cmdFTINFO(ctx *Context) error {
 	}))
 }
 
-// countedArgs reads the n arguments after a count at args[i]; it returns
-// them and the index of the last one.
+// countedArgs reads the n arguments after a count at args[i], as
+// RediSearch's AC_GetVarArgs does; it returns them and the index of the
+// last one.
 func countedArgs(ctx *Context, i int) ([]string, int, error) {
-	if i+1 >= ctx.ArgCount() {
-		return nil, i, errors.New("Bad arguments for " + strings.ToUpper(ctx.ArgString(i)) + ": Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
+	c := searchArgCursor(ctx)
+	c.pos = i
+	list, rc := c.varArgs()
+	if rc != acOK {
+		return nil, i, badArgs(strings.ToUpper(ctx.ArgString(i)), rc)
 	}
-	n, err := strconv.Atoi(ctx.ArgString(i + 1))
-	if err != nil || n < 0 || n >= ctx.ArgCount()-i-1 {
-		return nil, i, errors.New("Bad arguments for " + strings.ToUpper(ctx.ArgString(i)) + ": Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
-	}
-	out := make([]string, n)
-	for j := range out {
-		out[j] = ctx.ArgString(i + 2 + j)
-	}
-	return out, i + 1 + n, nil
+	return append([]string(nil), list...), c.pos, nil
 }
 
 //nolint:staticcheck // RediSearch's reply texts
@@ -514,36 +510,29 @@ var (
 // parseDialect reads a DIALECT argument; anything but a number is the
 // default dialect.
 func parseDialect(s string) int {
-	if d, err := strconv.Atoi(s); err == nil {
-		return d
+	c := &hcur{args: []string{s}, end: 1}
+	if d, rc := c.unsigned(true); rc == acOK && d <= 4 {
+		return int(d)
 	}
 	return 1
 }
 
 // parseLimit reads the offset and count after LIMIT at args[i].
 func parseLimit(ctx *Context, i int) (offset, num int, err error) {
-	if i+2 >= ctx.ArgCount() {
+	c := searchArgCursor(ctx)
+	c.pos = i
+	if c.remaining() < 2 {
 		return 0, 0, errLimitArity
 	}
-	off, err1 := strconv.ParseUint(ctx.ArgString(i+1), 10, 31)
-	cnt, err2 := strconv.ParseUint(ctx.ArgString(i+2), 10, 31)
-	if err1 != nil || err2 != nil {
+	off, rc1 := c.ulonglong()
+	cnt, rc2 := c.ulonglong()
+	if rc1 != acOK || rc2 != acOK {
 		return 0, 0, errLimitNumber
 	}
-	if cnt == 0 && off != 0 {
-		return 0, 0, errLimitOffset
+	if err := checkLimit(uint64(off), uint64(cnt), ctx.Command == "FT.SEARCH"); err != nil {
+		return 0, 0, err
 	}
-	maxSearch, maxAggregate := uint64(search.MaxSearchResults()), uint64(search.MaxAggregateResults())
-	switch {
-	case cnt == 0:
-	case ctx.Command == "FT.SEARCH" && cnt > maxSearch:
-		return 0, 0, fmt.Errorf("LIMIT exceeds maximum of %d", maxSearch)
-	case ctx.Command != "FT.SEARCH" && cnt > maxAggregate:
-		return 0, 0, fmt.Errorf("LIMIT exceeds maximum of %d", maxAggregate)
-	case off > maxSearch:
-		return 0, 0, fmt.Errorf("OFFSET exceeds maximum of %d", maxSearch)
-	}
-	return int(off), int(cnt), nil
+	return int(min(off, math.MaxInt32)), int(min(cnt, math.MaxInt32)), nil
 }
 
 type searchRequest struct {
@@ -557,17 +546,34 @@ type searchRequest struct {
 	returns                             [][2]string
 	returnSet                           bool
 	// hl holds HIGHLIGHT's and SUMMARIZE's settings.
-	hl            fieldList
+	hl fieldList
+	// compiled is what compileSearchArgs read.
+	compiled *compiledArgs
+	// filterFields are FILTER's and GEOFILTER's fields, numeric first.
+	filterFields  []legacyFilterField
 	sortBy        string
+	sortAt        int
 	sortDesc      bool
 	offset, limit int
 	cursor        cursorSettings
 }
 
 func parseSearchRequest(ctx *Context) (*searchRequest, error) {
-	r := &searchRequest{limit: 10, opts: search.QueryOptions{Params: map[string]string{}}}
+	comp, err := compileSearchArgs(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	r := &searchRequest{limit: 10, opts: search.QueryOptions{Params: map[string]string{}}, compiled: comp}
 	n := ctx.ArgCount()
 	for i := 2; i < n; i++ {
+		// compileSearchArgs has checked the arguments and knows where
+		// each option ends; a step (APPLY, LOAD, FILTER after one) is not
+		// read here.
+		last, ok := comp.spans[i]
+		if !ok || comp.steps[i] {
+			// FT.SEARCH's APPLY, LOAD and FILTER steps are not run.
+			continue
+		}
 		switch strings.ToUpper(ctx.ArgString(i)) {
 		case "NOCONTENT":
 			r.noContent = true
@@ -586,30 +592,32 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 		case "EXPLAINSCORE":
 			r.opts.ExplainScore = true
 		case "FILTER":
+			// compileSearchArgs has checked the bounds.
 			if i+3 >= n {
-				return nil, errors.New("Bad arguments for FILTER: Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
+				return nil, errors.New("FILTER requires 3 arguments") //nolint:staticcheck // RediSearch's reply text
 			}
-			f, err := search.NumericFilter(ctx.ArgString(i+1), ctx.ArgString(i+2), ctx.ArgString(i+3))
-			if err != nil {
-				return nil, err
-			}
-			r.filters = append(r.filters, f)
+			lo, loIncl, _ := parseLegacyRange(cString(ctx.ArgString(i+2)), true)
+			hi, hiIncl, _ := parseLegacyRange(cString(ctx.ArgString(i+3)), false)
+			r.filters = append(r.filters, search.NumericFilter(cString(ctx.ArgString(i+1)), lo, hi, loIncl, hiIncl))
+			r.filterFields = append(r.filterFields, legacyFilterField{name: cString(ctx.ArgString(i + 1))})
 			i += 3
 		case "GEOFILTER":
 			if i+5 >= n {
-				return nil, errors.New("Bad arguments for GEOFILTER: Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
+				return nil, errors.New("GEOFILTER requires 5 arguments") //nolint:staticcheck // RediSearch's reply text
 			}
-			f, err := search.GeoFilter(ctx.ArgString(i+1), ctx.ArgString(i+2), ctx.ArgString(i+3), ctx.ArgString(i+4), ctx.ArgString(i+5))
+			var v [3]float64
+			for k := range v {
+				v[k], _ = cStrtod(ctx.ArgString(i + 2 + k))
+			}
+			f, err := search.GeoFilter(cString(ctx.ArgString(i+1)), v[0], v[1], v[2], cString(ctx.ArgString(i+5)))
 			if err != nil {
 				return nil, err
 			}
 			r.filters = append(r.filters, f)
+			r.filterFields = append(r.filterFields, legacyFilterField{name: cString(ctx.ArgString(i + 1)), geo: true})
 			i += 5
 		case "INKEYS":
-			keys, last, err := countedArgs(ctx, i)
-			if err != nil {
-				return nil, err
-			}
+			keys := spanArgs(ctx, i, last)
 			r.inKeys = make(map[string]bool)
 			for _, k := range keys {
 				r.inKeys[k] = true
@@ -618,16 +626,10 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			r.opts.InKeys = append([]string{}, keys...)
 			i = last
 		case "INFIELDS":
-			fields, last, err := countedArgs(ctx, i)
-			if err != nil {
-				return nil, err
-			}
+			fields := spanArgs(ctx, i, last)
 			r.opts.InFields, i = fields, last
 		case "RETURN":
-			fields, last, err := countedArgs(ctx, i)
-			if err != nil {
-				return nil, err
-			}
+			fields := spanArgs(ctx, i, last)
 			r.returnSet, i, r.returns = true, last, nil
 			for j := 0; j < len(fields); j++ {
 				name, as := fields[j], fields[j]
@@ -649,7 +651,9 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			if i+1 >= n {
 				return nil, errors.New("Bad arguments for SORTBY: Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
 			}
-			r.sortBy = strings.TrimPrefix(ctx.ArgString(i+1), "@")
+			// FT.SEARCH's SORTBY names a property as it is, '@' included.
+			r.sortBy = ctx.ArgString(i + 1)
+			r.sortAt = i
 			i++
 			if i+1 < n {
 				switch strings.ToUpper(ctx.ArgString(i + 1)) {
@@ -671,10 +675,7 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			r.offset, r.limit = off, num
 			i += 2
 		case "PARAMS":
-			params, last, err := countedArgs(ctx, i)
-			if err != nil {
-				return nil, err
-			}
+			params := spanArgs(ctx, i, last)
 			for j := 0; j+1 < len(params); j += 2 {
 				r.opts.Params[params[j]] = params[j+1]
 			}
@@ -687,35 +688,23 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			}
 			i = last
 		case "DIALECT":
-			if i+1 < n {
-				r.opts.Dialect = parseDialect(ctx.ArgString(i + 1))
-			}
-			i++
+			r.opts.Dialect = comp.dialect
 		case "WITHCURSOR":
-			last, err := parseCursorSettings(ctx, i, &r.cursor)
-			if err != nil {
+			if _, err := parseCursorSettings(ctx, i, &r.cursor); err != nil {
 				return nil, err
 			}
-			i = last
 		case "SCORER":
-			if i+1 < n {
-				scorer, err := search.ParseScorer(ctx.ArgString(i + 1))
-				if err != nil {
-					return nil, err
-				}
+			// AREQ_ApplyContext refuses an unknown scorer.
+			if scorer, err := search.ParseScorer(ctx.ArgString(i + 1)); err == nil {
 				r.opts.Scorer = scorer
 			}
-			i++
 		case "SLOP":
-			if i+1 < n {
-				if v, err := strconv.Atoi(ctx.ArgString(i + 1)); err == nil && v >= 0 {
-					r.opts.Slop, r.opts.HasSlop = v, true
-				}
-			}
-			i++
-		case "TIMEOUT", "LANGUAGE", "EXPANDER", "PAYLOAD":
-			i++
+			c := &hcur{args: []string{ctx.ArgString(i + 1)}, end: 1}
+			v, _ := c.coalescedInt()
+			// A negative slop is no slop.
+			r.opts.Slop, r.opts.HasSlop = int(v), v >= 0
 		}
+		i = last
 	}
 	if r.opts.ExplainScore && !r.withScores {
 		return nil, errors.New("EXPLAINSCORE must be accompanied with WITHSCORES") //nolint:staticcheck // RediSearch's reply text
@@ -744,13 +733,17 @@ func cmdFTSEARCH(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	if req.highlight && (idx.NoOffsets || idx.NoHighlight) {
-		return ctx.WriteError(errors.New("Cannot use HIGHLIGHT/SUMMARIZE because NOOFSETS was specified at index level")) //nolint:staticcheck // RediSearch's reply text, typo included
+	if err := req.compiled.applyContext(idx, ctx.Writer.IsRESP3()); err != nil {
+		return ctx.WriteError(err)
 	}
 	query, err := search.ParseQuery(idx, ctx.ArgString(1), req.opts)
 	if err != nil {
 		return ctx.WriteError(err)
 	}
+	if err := req.checkLegacyFilters(idx); err != nil {
+		return ctx.WriteError(err)
+	}
+
 	if err := idx.CheckEmptyTags(query); err != nil {
 		return ctx.WriteError(err)
 	}
@@ -769,6 +762,10 @@ func cmdFTSEARCH(ctx *Context) error {
 	}
 	found, err := idx.Search(ctx.Store, query, req.opts)
 	if err != nil {
+		return ctx.WriteError(err)
+	}
+	// The sorter is built after the query's iterators.
+	if err := req.checkSortKey(ctx, idx, query); err != nil {
 		return ctx.WriteError(err)
 	}
 	// The reply's steps are built after the query's iterators: a search
@@ -1113,51 +1110,43 @@ func cmdFTAGGREGATE(ctx *Context) error {
 	if !ok {
 		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
-	if err := aggregateUnknownArg(ctx); err != nil {
+	comp, err := compileSearchArgs(ctx, false)
+	if err != nil {
+		return ctx.WriteError(err)
+	}
+	ctx.searchArgs = comp
+	if err := comp.applyContext(idx, ctx.Writer.IsRESP3()); err != nil {
 		return ctx.WriteError(err)
 	}
 	opts := search.QueryOptions{Params: map[string]string{}}
 	var cursor cursorSettings
 	n := ctx.ArgCount()
 	for i := 2; i < n; i++ {
+		last, ok := comp.spans[i]
+		if !ok {
+			continue
+		}
 		switch strings.ToUpper(ctx.ArgString(i)) {
 		case "WITHCURSOR":
-			last, err := parseCursorSettings(ctx, i, &cursor)
-			if err != nil {
+			if _, err := parseCursorSettings(ctx, i, &cursor); err != nil {
 				return ctx.WriteError(err)
 			}
-			i = last
-		case "WITHCOUNT":
-			return ctx.WriteError(errors.New("FT.AGGREGATE + WITHCOUNT is not available when `ENABLE_UNSTABLE_FEATURES` is off")) //nolint:staticcheck // RediSearch's reply text
 		case "VERBATIM":
 			opts.Verbatim = true
 		case "SCORER":
-			if i+1 < n {
-				scorer, err := search.ParseScorer(ctx.ArgString(i + 1))
-				if err != nil {
-					return ctx.WriteError(err)
-				}
+			if scorer, err := search.ParseScorer(ctx.ArgString(i + 1)); err == nil {
 				opts.Scorer = scorer
-				i++
 			}
 		case "DIALECT":
-			if i+1 < n {
-				opts.Dialect = parseDialect(ctx.ArgString(i + 1))
-			}
+			opts.Dialect = comp.dialect
 		case "PARAMS":
-			params, last, err := countedArgs(ctx, i)
-			if err != nil {
-				return ctx.WriteError(err)
-			}
+			params := spanArgs(ctx, i, last)
 			for j := 0; j+1 < len(params); j += 2 {
 				opts.Params[params[j]] = params[j+1]
 			}
 			i = last
 		case "INKEYS", "INFIELDS":
-			list, last, err := countedArgs(ctx, i)
-			if err != nil {
-				return ctx.WriteError(err)
-			}
+			list := spanArgs(ctx, i, last)
 			if strings.EqualFold(ctx.ArgString(i), "INKEYS") {
 				opts.InKeys = append([]string{}, list...)
 			} else {
@@ -1173,12 +1162,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 	// only reading their arguments (syntax), once checking what they read.
 	var query search.Node
 	run := func(found []search.Hit, trace *aggregateTrace, syntax bool) (*aggregation, error) {
-		addScores := false
-		for i := 2; i < n; i++ {
-			if strings.EqualFold(ctx.ArgString(i), "ADDSCORES") {
-				addScores = true
-			}
-		}
+		addScores := comp.addScores
 		var rows []*search.Row
 		// read is how many documents the query had read when a row came from
 		// each: RediSearch's total counts the documents read before the first
@@ -1189,6 +1173,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 			if d := idx.Content(ctx.Store, h.Doc.Key); d != nil {
 				r := idx.NewRow(d)
 				r.SetDocID(int64(i + 1))
+				r.SetScore(h.Score)
 				if opts.MatchedTerms {
 					r.SetMatchedTerms(h.Terms)
 				}
@@ -1260,8 +1245,24 @@ func cmdFTAGGREGATE(ctx *Context) error {
 				continue
 			}
 			word := strings.ToUpper(ctx.ArgString(i))
+			if last, ok := comp.spans[i]; ok {
+				switch word {
+				case "LOAD", "GROUPBY", "APPLY", "FILTER", "SORTBY", "LIMIT":
+				default:
+					// The query's options, read before the steps.
+					i = last
+					continue
+				}
+			} else {
+				continue
+			}
 			switch word {
 			case "LOAD":
+				if !syntax {
+					if err := checkLoadStep(ctx, i, grouped); err != nil {
+						return nil, err
+					}
+				}
 				if i+1 < n && ctx.ArgString(i+1) == "*" {
 					// The query's keys are made before a row loads, so
 					// LOAD * leaves those a later APPLY writes too.
@@ -1314,8 +1315,11 @@ func cmdFTAGGREGATE(ctx *Context) error {
 					}
 					red := search.Reducer{Fn: fn, Args: args}
 					i = last
+					for j := i + 1; j < n; j++ {
+						red.Tail = append(red.Tail, ctx.ArgString(j))
+					}
 					if i+2 < n && strings.EqualFold(ctx.ArgString(i+1), "AS") {
-						red.As = ctx.ArgString(i + 2)
+						red.As, red.AsSet = ctx.ArgString(i+2), true
 						i += 2
 					}
 					reducers = append(reducers, red)
@@ -1638,7 +1642,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 		for i, h := range found {
 			hits[i] = h.Doc
 		}
-		agg := &aggregation{idx: idx, hits: hits, order: pipeline.replyOrder(), rows: rows, read: read, docs: docs, failed: failed, statusAt: statusAt, finalStatus: state.Err(), found: len(found), next: offset, end: len(rows), limitEnd: -1}
+		agg := &aggregation{idx: idx, hits: hits, order: pipeline.replyOrder(), rows: rows, read: read, docs: docs, failed: failed, statusAt: statusAt, finalStatus: state.Err(), found: len(found), next: offset, end: len(rows), limitEnd: -1, withScores: comp.withScores}
 		if limit >= 0 {
 			agg.end, agg.limitEnd = min(len(rows), offset+limit), offset+limit
 		}
@@ -1656,7 +1660,6 @@ func cmdFTAGGREGATE(ctx *Context) error {
 	if _, err := run(nil, nil, true); err != nil {
 		return ctx.WriteError(err)
 	}
-	var err error
 	query, err = search.ParseQuery(idx, ctx.ArgString(1), opts)
 	if err != nil {
 		return ctx.WriteError(err)
@@ -1723,6 +1726,8 @@ type aggregation struct {
 	ranked      bool
 	total       int
 	sent        bool
+	// withScores sends each row's score before it (WITHSCORES).
+	withScores bool
 }
 
 // chunk replies with up to n rows and reports whether rows remain.
@@ -1793,7 +1798,14 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 	a.next = to
 	results := make([]*resp.Value, 0, to-from)
 	for _, r := range a.rows[from:to] {
-		results = append(results, aggregateRowReply(r, resp3, a.order))
+		if a.withScores && !resp3 {
+			results = append(results, resp.DoubleValue(fpconvDtoa(r.Score())))
+		}
+		row := aggregateRowReply(r, resp3, a.order)
+		if a.withScores && resp3 {
+			row.Array = append([]*resp.Value{resp.SimpleString("score"), resp.DoubleValue(fpconvDtoa(r.Score()))}, row.Array...)
+		}
+		results = append(results, row)
 	}
 	var warnings []string
 	if warning != nil {
@@ -1902,15 +1914,13 @@ func parseCursorSettings(ctx *Context, i int, cs *cursorSettings) (int, error) {
 		if i+2 >= ctx.ArgCount() {
 			return i, errors.New("Bad arguments for " + name + ": Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
 		}
-		v, err := strconv.ParseInt(ctx.ArgString(i+2), 10, 64)
-		if err != nil {
-			return i, errors.New("Bad arguments for " + name + ": Could not convert argument to expected type") //nolint:staticcheck // RediSearch's reply text
-		}
-		if v < 1 || v > math.MaxUint32 {
-			return i, errors.New("Bad arguments for " + name + ": Value is outside acceptable bounds") //nolint:staticcheck // RediSearch's reply text
+		c := &hcur{args: []string{ctx.ArgString(i + 2)}, end: 1}
+		v, rc := c.unsigned(true)
+		if rc != acOK {
+			return i, badArgs(name, rc)
 		}
 		if name == "COUNT" {
-			cs.count = int(v)
+			cs.count = int(min(v, math.MaxInt32))
 		} else {
 			cs.maxIdle = time.Duration(v) * time.Millisecond
 		}
@@ -2480,151 +2490,4 @@ func (r *Router) TouchSearchKey(st *store.Store, key string) {
 	for _, idx := range m.All() {
 		idx.Touch(st, key)
 	}
-}
-
-// aggregateUnknownArg walks FT.AGGREGATE's arguments as RediSearch's
-// parser does: the query's own options, then the steps and the options
-// any step may take; a word neither knows is an unknown argument, at its
-// position after the query. Malformed arguments are left to the steps,
-// which report them.
-func aggregateUnknownArg(ctx *Context) error {
-	args := ctx.Args[1:]
-	n := len(args)
-	i := 1
-	counted := func() bool {
-		if i+1 >= n+1 || i+1 > n-1 {
-			return false
-		}
-		c, err := strconv.Atoi(string(args[i+1]))
-		if err != nil || c < 0 || i+2+c > n {
-			return false
-		}
-		i += 2 + c
-		return true
-	}
-	common := func(word string) (handled, ok bool) {
-		switch word {
-		case "LIMIT":
-			if i+2 >= n {
-				return true, false
-			}
-			i += 3
-		case "SORTBY":
-			if !counted() {
-				return true, false
-			}
-			if i+1 < n && strings.EqualFold(string(args[i]), "MAX") {
-				i += 2
-			}
-		case "TIMEOUT", "DIALECT", "FORMAT":
-			if i+1 >= n {
-				return true, false
-			}
-			i += 2
-		case "WITHCURSOR":
-			i++
-			for i < n {
-				w := strings.ToUpper(string(args[i]))
-				if w != "COUNT" && w != "MAXIDLE" {
-					break
-				}
-				if i+1 >= n {
-					return true, false
-				}
-				i += 2
-			}
-		case "_NUM_SSTRING", "WITHRAWIDS":
-			i++
-		case "PARAMS", "_REQUIRED_FIELDS", "_INDEX_PREFIXES":
-			if !counted() {
-				return true, false
-			}
-		default:
-			return false, true
-		}
-		return true, true
-	}
-	// The query's options.
-	for i < n {
-		word := strings.ToUpper(string(args[i]))
-		switch word {
-		case "INFIELDS", "INKEYS", "RETURN":
-			if !counted() {
-				return nil
-			}
-			continue
-		case "SLOP", "LANGUAGE", "EXPANDER", "SCORER", "PAYLOAD":
-			if i+1 >= n {
-				return nil
-			}
-			i += 2
-			continue
-		case "INORDER", "VERBATIM", "WITHSCORES", "ADDSCORES", "WITHSORTKEYS", "WITHPAYLOADS", "NOCONTENT",
-			"NOSTOPWORDS", "EXPLAINSCORE", "WITHCOUNT", "WITHOUTCOUNT":
-			i++
-			continue
-		case "SUMMARIZE", "HIGHLIGHT":
-			return nil
-		}
-		handled, ok := common(word)
-		if !ok {
-			return nil
-		}
-		if !handled {
-			break
-		}
-	}
-	// The steps.
-	for i < n {
-		word := strings.ToUpper(string(args[i]))
-		handled, ok := common(word)
-		if !ok {
-			return nil
-		}
-		if handled {
-			continue
-		}
-		switch word {
-		case "GROUPBY":
-			if !counted() {
-				return nil
-			}
-			for i < n && strings.EqualFold(string(args[i]), "REDUCE") {
-				i++
-				if !counted() {
-					return nil
-				}
-				if i+1 < n && strings.EqualFold(string(args[i]), "AS") {
-					i += 2
-				}
-			}
-		case "APPLY":
-			if i+1 >= n {
-				return nil
-			}
-			i += 2
-			if i < n && strings.EqualFold(string(args[i]), "AS") {
-				if i+1 >= n {
-					return nil
-				}
-				i += 2
-			}
-		case "FILTER":
-			if i+1 >= n {
-				return nil
-			}
-			i += 2
-		case "LOAD":
-			if i+1 < n && string(args[i+1]) == "*" {
-				i += 2
-				continue
-			}
-			if !counted() {
-				return nil
-			}
-		default:
-			return fmt.Errorf("Unknown argument `%s` at position %d for <main>", args[i], i) //nolint:staticcheck // RediSearch's reply text
-		}
-	}
-	return nil
 }

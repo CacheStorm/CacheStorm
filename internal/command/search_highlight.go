@@ -2,7 +2,7 @@ package command
 
 import (
 	"errors"
-	"strconv"
+	"math"
 	"strings"
 
 	"github.com/cachestorm/cachestorm/internal/search"
@@ -57,52 +57,52 @@ func (l *fieldList) parseSummarize(ctx *Context, i int, highlight bool) (int, er
 	word := strings.ToUpper(ctx.ArgString(i))
 	bad := errors.New("Bad arguments for " + word) //nolint:staticcheck // RediSearch's reply text
 	def := search.SummarizeSpec{Len: 20, Frags: 3, Separator: "... ", Open: "<b>", Close: "</b>", HasTags: true}
-	n := ctx.ArgCount()
+	// The cursor's index j is the command's argument j+1: it starts after
+	// the word.
+	c := searchArgCursor(ctx)
+	c.pos = i
 	var listed []*returnedField
-	if i+1 < n && strings.EqualFold(ctx.ArgString(i+1), "FIELDS") {
-		names, last, err := countedArgs(ctx, i+1)
-		if err != nil {
+	if c.advanceIfC("FIELDS") {
+		names, rc := c.varArgs()
+		if rc != acOK {
 			return i, bad
 		}
 		for _, name := range names {
 			listed = append(listed, l.getCreate(name, ""))
 		}
-		i = last
 	}
 options:
-	for i+1 < n {
-		w := strings.ToUpper(ctx.ArgString(i + 1))
+	for !c.atEnd() {
 		switch {
-		case highlight && w == "TAGS":
-			if i+3 >= n {
+		case highlight && c.advanceIfC("TAGS"):
+			if c.remaining() < 2 {
 				return i, bad
 			}
-			def.Open, def.Close = ctx.ArgString(i+2), ctx.ArgString(i+3)
-			i += 3
-		case !highlight && (w == "LEN" || w == "FRAGS"):
-			if i+2 >= n {
+			def.Open, _ = c.str()
+			def.Close, _ = c.str()
+		case !highlight && c.advanceIfC("LEN"):
+			v, rc := c.unsigned(false)
+			if rc != acOK {
 				return i, bad
 			}
-			v, err := strconv.ParseUint(ctx.ArgString(i+2), 10, 32)
-			if err != nil {
+			def.Len = int(min(v, math.MaxInt32))
+		case !highlight && c.advanceIfC("FRAGS"):
+			v, rc := c.unsigned(false)
+			if rc != acOK {
 				return i, bad
 			}
-			if w == "LEN" {
-				def.Len = int(v)
-			} else {
-				def.Frags = int(uint16(v))
-			}
-			i += 2
-		case !highlight && w == "SEPARATOR":
-			if i+2 >= n {
+			def.Frags = int(uint16(v))
+		case !highlight && c.advanceIfC("SEPARATOR"):
+			sep, rc := c.str()
+			if rc != acOK {
 				return i, bad
 			}
-			def.Separator = ctx.ArgString(i + 2)
-			i += 2
+			def.Separator = sep
 		default:
 			break options
 		}
 	}
+	i = c.pos
 	set := func(s *search.SummarizeSpec) {
 		if highlight {
 			s.Open, s.Close, s.HasTags = def.Open, def.Close, true

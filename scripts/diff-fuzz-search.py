@@ -217,7 +217,38 @@ def query():
             args.append("WITHSORTKEYS")
     if random.random() < 0.2:
         args += ["VERBATIM"]
-    return args + ["DIALECT", str(d)]
+    args += ["DIALECT", str(d)]
+    if os.environ.get("FUZZ_ARGERR") and random.random() < 0.4:
+        args = mutate_args(args)
+    return args
+
+
+# FUZZ_ARGERR: words and values a malformed FT.SEARCH may hold, to compare
+# how RediSearch's argument parser reads (and refuses) them.
+ARG_WORDS = ["NOCONTENT", "VERBATIM", "WITHSCORES", "EXPLAINSCORE", "ADDSCORES", "SLOP", "TIMEOUT",
+             "LANGUAGE", "EXPANDER", "SCORER", "PAYLOAD", "INKEYS", "INFIELDS", "RETURN", "SORTBY",
+             "LIMIT", "PARAMS", "DIALECT", "FILTER", "GEOFILTER", "HIGHLIGHT", "SUMMARIZE",
+             "GROUPBY", "FORMAT", "WITHCURSOR", "WITHCOUNT", "MAX", "AS", "FOO"]
+# CacheStorm does not run FT.SEARCH's APPLY and LOAD steps (RediSearch
+# accepts them after the query's options), so the fuzzer does not add them.
+ARG_VALUES = ["x", "-1", "0", "1", "2", "1.5", "2.0", "0x10", "nan", "inf", "-inf", "", " 1", "+2",
+              "99999999999", "(1", "@n", "n", "s", "*", "german", "BM25", "TFIDF", "km"]
+
+
+def mutate_args(args):
+    head, rest = args[:3], args[3:]
+    for _ in range(random.randint(1, 2)):
+        r = random.random()
+        i = random.randint(0, len(rest))
+        if r < 0.3 and rest:
+            del rest[min(i, len(rest) - 1)]
+        elif r < 0.6 and rest:
+            rest[min(i, len(rest) - 1)] = random.choice(ARG_VALUES)
+        elif r < 0.8:
+            rest.insert(i, random.choice(ARG_WORDS))
+        else:
+            rest.insert(i, random.choice(ARG_VALUES))
+    return head + rest
 
 
 def search_options():

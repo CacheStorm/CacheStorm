@@ -678,7 +678,7 @@ func (h *hybridRequest) parseOptions(c *hcur) error {
 					h.setErr(hcParse, "Bad arguments for AS: "+acStrerror(rc))
 					return
 				}
-				red.As = as
+				red.As, red.AsSet = as, true
 			}
 			st.reducers = append(st.reducers, red)
 		}

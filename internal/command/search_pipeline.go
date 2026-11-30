@@ -2,7 +2,8 @@ package command
 
 import (
 	"errors"
-	"strconv"
+	"fmt"
+	"math"
 	"strings"
 
 	"github.com/cachestorm/cachestorm/internal/search"
@@ -209,11 +210,10 @@ func (p *pipelineKeys) group(rows []*search.Row, props []string, reducers []sear
 			return err
 		}
 	}
-	for _, red := range reducers {
-		for _, name := range reducerProperties(red) {
-			if !p.read(rows, name, true) {
-				return errors.New("Property is not present in document or pipeline: `" + name + "`") //nolint:staticcheck // RediSearch's reply text
-			}
+	for i := range reducers {
+		red := &reducers[i]
+		if err := buildReducer(red, func(name string) bool { return p.read(rows, name, true) }); err != nil {
+			return err
 		}
 		if err := write(red.Name()); err != nil {
 			return err
@@ -226,19 +226,6 @@ func (p *pipelineKeys) group(rows []*search.Row, props []string, reducers []sear
 		p.written[name] = true
 	}
 	return nil
-}
-
-// reducerProperties are the properties a reducer reads: its first
-// argument, and FIRST_VALUE's BY property.
-func reducerProperties(red search.Reducer) []string {
-	if strings.EqualFold(red.Fn, "COUNT") || len(red.Args) == 0 {
-		return nil
-	}
-	out := []string{strings.TrimPrefix(red.Args[0], "@")}
-	if strings.EqualFold(red.Fn, "FIRST_VALUE") && len(red.Args) >= 3 && strings.EqualFold(red.Args[1], "BY") {
-		out = append(out, strings.TrimPrefix(red.Args[2], "@"))
-	}
-	return out
 }
 
 // sortBy checks a SORTBY's properties.
@@ -306,11 +293,12 @@ func scanArrange(ctx *Context, i int) (*aggregateArrange, error) {
 				if i+2 >= n {
 					return nil, errors.New("Bad arguments for MAX: Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
 				}
-				m, err := strconv.ParseUint(ctx.ArgString(i+2), 10, 32)
-				if err != nil {
+				c := &hcur{args: []string{ctx.ArgString(i + 2)}, end: 1}
+				m, rc := c.unsigned(false)
+				if rc != acOK {
 					return nil, errors.New("Bad arguments for MAX: Could not convert argument to expected type") //nolint:staticcheck // RediSearch's reply text
 				}
-				a.limit = int(m)
+				a.limit = int(min(m, math.MaxInt32))
 				i += 2
 			}
 		case "LIMIT":
@@ -330,6 +318,12 @@ func scanArrange(ctx *Context, i int) (*aggregateArrange, error) {
 // aggregateStepEnd returns the index of the last argument of the step at
 // args[i].
 func aggregateStepEnd(ctx *Context, i int) int {
+	if ctx.searchArgs != nil {
+		if last, ok := ctx.searchArgs.spans[i]; ok {
+			return last
+		}
+		return i
+	}
 	n := ctx.ArgCount()
 	switch strings.ToUpper(ctx.ArgString(i)) {
 	case "LOAD":
@@ -388,4 +382,94 @@ func segmentApplyNames(ctx *Context, i int) []string {
 		}
 	}
 	return names
+}
+
+// rsReducers are RediSearch's reducers (RDCR_GetFactory).
+var rsReducers = map[string]bool{
+	"COUNT": true, "SUM": true, "TOLIST": true, "MIN": true, "MAX": true, "AVG": true,
+	"COUNT_DISTINCT": true, "COUNT_DISTINCTISH": true, "QUANTILE": true, "STDDEV": true,
+	"FIRST_VALUE": true, "RANDOM_SAMPLE": true, "HLL": true, "HLL_SUM": true,
+}
+
+// rsMaxSampleSize is RediSearch's MAX_SAMPLE_SIZE.
+const rsMaxSampleSize = 1000
+
+// buildReducer checks a reducer as RediSearch's factories build it: its
+// name, then its arguments in order, reading each property it names
+// (read reports whether the pipeline or the schema has it).
+func buildReducer(red *search.Reducer, read func(string) bool) error {
+	name := cString(red.Fn)
+	fn := strings.ToUpper(name)
+	if !rsReducers[fn] {
+		return errors.New("No such reducer: " + name) //nolint:staticcheck // RediSearch's reply text
+	}
+	if fn == "COUNT" {
+		if len(red.Args) != 0 {
+			return errors.New("Count accepts 0 values only") //nolint:staticcheck // RediSearch's reply text
+		}
+		return nil
+	}
+	c := &hcur{args: append(append([]string{}, red.Args...), red.Tail...), end: len(red.Args)}
+	key := func() error {
+		s, rc := c.str()
+		if rc != acOK {
+			return errors.New("Missing arguments for " + name) //nolint:staticcheck // RediSearch's reply text
+		}
+		s = strings.TrimPrefix(cString(s), "@")
+		if !read(s) {
+			return errors.New("Property is not present in document or pipeline: `" + s + "`") //nolint:staticcheck // RediSearch's reply text
+		}
+		return nil
+	}
+	consumed := func() error {
+		if !c.atEnd() {
+			return fmt.Errorf("Unknown argument `%s` at position %d for %s", cString(c.peek()), c.pos, name) //nolint:staticcheck // RediSearch's reply text
+		}
+		return nil
+	}
+	if err := key(); err != nil {
+		return err
+	}
+	switch fn {
+	case "FIRST_VALUE":
+		if c.advanceIfC("BY") {
+			if err := key(); err != nil {
+				return err
+			}
+			if !c.advanceIfC("ASC") {
+				c.advanceIfC("DESC")
+			}
+		}
+		return consumed()
+	case "QUANTILE":
+		pct, rc := c.double(false, false, false)
+		if rc != acOK {
+			return badArgs(name, rc)
+		}
+		if !(pct >= 0 && pct <= 1) {
+			return errors.New("Percentage must be between 0.0 and 1.0") //nolint:staticcheck // RediSearch's reply text
+		}
+		red.Params, red.HasParams = [2]float64{pct, 500}, true
+		if !c.atEnd() {
+			res, rc := c.unsigned(false)
+			if rc != acOK {
+				return badArgs("<resolution>", rc)
+			}
+			if res < 1 || res > rsMaxSampleSize {
+				return errors.New("Invalid resolution") //nolint:staticcheck // RediSearch's reply text
+			}
+			red.Params[1] = float64(res)
+		}
+		return consumed()
+	case "RANDOM_SAMPLE":
+		size, rc := c.unsigned(false)
+		if rc != acOK {
+			return badArgs("<sample size>", rc)
+		}
+		if size > rsMaxSampleSize {
+			return errors.New("Sample size too large") //nolint:staticcheck // RediSearch's reply text
+		}
+		red.Params, red.HasParams = [2]float64{float64(size)}, true
+	}
+	return nil
 }

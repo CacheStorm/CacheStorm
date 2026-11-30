@@ -278,7 +278,40 @@ def query():
     args = ["FT.AGGREGATE", "ag", q] + opts + g.pipeline()
     if random.random() < 0.12:
         args += ["WITHCURSOR", "COUNT", random.choice(["1", "2", "5"])]
-    return args + ["DIALECT", random.choice(["1", "2"])]
+    args += ["DIALECT", random.choice(["1", "2"])]
+    if os.environ.get("FUZZ_ARGERR") and random.random() < 0.4:
+        args = mutate_args(args)
+    return args
+
+
+# FUZZ_ARGERR: words and values a malformed FT.AGGREGATE may hold, to
+# compare how RediSearch's argument parser reads (and refuses) them.
+ARG_WORDS = ["VERBATIM", "WITHSCORES", "ADDSCORES", "SLOP", "TIMEOUT", "LANGUAGE", "EXPANDER", "SCORER",
+             "PAYLOAD", "INKEYS", "INFIELDS", "RETURN", "SORTBY", "LIMIT", "PARAMS", "DIALECT", "FILTER",
+             "HIGHLIGHT", "SUMMARIZE", "APPLY", "LOAD", "GROUPBY", "REDUCE", "FORMAT", "WITHCURSOR",
+             "COUNT", "MAXIDLE", "WITHCOUNT", "MAX", "AS", "FOO"]
+ARG_VALUES = ["x", "-1", "0", "1", "2", "1.5", "2.0", "0x10", "nan", "inf", "", " 1", "+2",
+              "99999999999", "@n", "@title", "n", "*", "COUNT", "SUM", "ASC", "DESC"]
+
+
+def mutate_args(args):
+    head, rest = args[:3], args[3:]
+    words = ARG_WORDS
+    if not os.environ.get("FUZZ_NOUPDATE"):
+        # Scores differ once a document is written twice (see query()).
+        words = [w for w in words if w not in ("WITHSCORES", "ADDSCORES")]
+    for _ in range(random.randint(1, 2)):
+        r = random.random()
+        i = random.randint(0, len(rest))
+        if r < 0.3 and rest:
+            del rest[min(i, len(rest) - 1)]
+        elif r < 0.6 and rest:
+            rest[min(i, len(rest) - 1)] = random.choice(ARG_VALUES)
+        elif r < 0.8:
+            rest.insert(i, random.choice(words))
+        else:
+            rest.insert(i, random.choice(ARG_VALUES))
+    return head + rest
 
 
 def run(c, cmd):
