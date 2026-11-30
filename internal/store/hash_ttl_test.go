@@ -317,8 +317,17 @@ func TestHashFieldActiveExpiryWithoutReads(t *testing.T) {
 	}
 	setFieldTTL(t, s, "later", time.Now().Add(time.Hour).UnixMilli(), "x")
 
+	// The active cycle visits the keys in no set order: wait for each.
+	allExpired := func() bool {
+		for i := 0; i < 50; i++ {
+			if len(rec.get(fmt.Sprintf("h%d", i))) == 0 {
+				return false
+			}
+		}
+		return true
+	}
 	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && (len(rec.get("h49")) == 0 || s.KeyCount() != 51) {
+	for time.Now().Before(deadline) && (!allExpired() || s.KeyCount() != 51) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	for i := 0; i < 50; i++ {
