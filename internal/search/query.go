@@ -503,56 +503,10 @@ func (idx *Index) validate(n Node) error {
 	return nil
 }
 
-func parseBound(s string) (float64, bool, error) {
-	excl := strings.HasPrefix(s, "(")
-	s = strings.TrimPrefix(s, "(")
-	switch strings.ToLower(s) {
-	case "-inf":
-		return math.Inf(-1), excl, nil
-	case "inf", "+inf":
-		return math.Inf(1), excl, nil
-	}
-	v, err := strconv.ParseFloat(s, 64)
-	return v, excl, err
-}
-
-func parseNumericRange(field string, parts []string) (Node, error) {
-	if len(parts) == 1 {
-		parts = append(parts, parts[0])
-	}
-	if len(parts) != 2 {
-		return nil, errNumericRange
-	}
-	lo, loExcl, err1 := parseBound(parts[0])
-	hi, hiExcl, err2 := parseBound(parts[1])
-	if err1 != nil || err2 != nil {
-		return nil, errNumericRange
-	}
-	n := newNode(qNumeric)
-	n.field, n.lo, n.hi, n.loIncl, n.hiIncl = field, lo, hi, !loExcl, !hiExcl
-	return n, nil
-}
-
 //nolint:staticcheck // RediSearch's reply texts
-var (
-	errNumericRange = errors.New("Expecting numeric or parameter")
-	errGeoUnit      = errors.New("Invalid GeoFilter unit")
-)
+var errGeoUnit = errors.New("Invalid GeoFilter unit")
 
 var geoUnits = map[string]float64{"m": 0.001, "km": 1, "mi": 1.609344, "ft": 0.0003048}
-
-func parseGeo(field string, parts []string) (Node, error) {
-	if len(parts) != 4 {
-		return nil, errNumericRange
-	}
-	lon, err1 := strconv.ParseFloat(parts[0], 64)
-	lat, err2 := strconv.ParseFloat(parts[1], 64)
-	r, err3 := strconv.ParseFloat(parts[2], 64)
-	if err1 != nil || err2 != nil || err3 != nil {
-		return nil, errGeoUnit
-	}
-	return geoNode(field, lon, lat, r, parts[3])
-}
 
 func geoNode(field string, lon, lat, radius float64, unit string) (Node, error) {
 	if _, ok := geoUnits[strings.ToLower(unit)]; !ok {

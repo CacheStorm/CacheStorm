@@ -600,7 +600,6 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			hi, hiIncl, _ := parseLegacyRange(cString(ctx.ArgString(i+3)), false)
 			r.filters = append(r.filters, search.NumericFilter(cString(ctx.ArgString(i+1)), lo, hi, loIncl, hiIncl))
 			r.filterFields = append(r.filterFields, legacyFilterField{name: cString(ctx.ArgString(i + 1))})
-			i += 3
 		case "GEOFILTER":
 			if i+5 >= n {
 				return nil, errors.New("GEOFILTER requires 5 arguments") //nolint:staticcheck // RediSearch's reply text
@@ -615,7 +614,6 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			}
 			r.filters = append(r.filters, f)
 			r.filterFields = append(r.filterFields, legacyFilterField{name: cString(ctx.ArgString(i + 1)), geo: true})
-			i += 5
 		case "INKEYS":
 			keys := spanArgs(ctx, i, last)
 			r.inKeys = make(map[string]bool)
@@ -624,13 +622,12 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			}
 			// The query reads the keys as RediSearch's id list.
 			r.opts.InKeys = append([]string{}, keys...)
-			i = last
 		case "INFIELDS":
 			fields := spanArgs(ctx, i, last)
-			r.opts.InFields, i = fields, last
+			r.opts.InFields = fields
 		case "RETURN":
 			fields := spanArgs(ctx, i, last)
-			r.returnSet, i, r.returns = true, last, nil
+			r.returnSet, r.returns = true, nil
 			for j := 0; j < len(fields); j++ {
 				name, as := fields[j], fields[j]
 				if j+1 < len(fields) && strings.EqualFold(fields[j+1], "AS") {
@@ -654,39 +651,23 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			// FT.SEARCH's SORTBY names a property as it is, '@' included.
 			r.sortBy = ctx.ArgString(i + 1)
 			r.sortAt = i
-			i++
-			if i+1 < n {
-				switch strings.ToUpper(ctx.ArgString(i + 1)) {
-				case "DESC":
-					r.sortDesc = true
-					i++
-				case "ASC":
-					i++
-				}
-			}
-			if i+1 < n && strings.EqualFold(ctx.ArgString(i+1), "WITHCOUNT") {
-				i++
-			}
+			r.sortDesc = last == i+2 && strings.EqualFold(cString(ctx.ArgString(last)), "DESC")
 		case "LIMIT":
 			off, num, err := parseLimit(ctx, i)
 			if err != nil {
 				return nil, err
 			}
 			r.offset, r.limit = off, num
-			i += 2
 		case "PARAMS":
 			params := spanArgs(ctx, i, last)
 			for j := 0; j+1 < len(params); j += 2 {
 				r.opts.Params[params[j]] = params[j+1]
 			}
-			i = last
 		case "SUMMARIZE", "HIGHLIGHT":
 			r.highlight = true
-			last, err := r.hl.parseSummarize(ctx, i, strings.EqualFold(ctx.ArgString(i), "HIGHLIGHT"))
-			if err != nil {
+			if _, err := r.hl.parseSummarize(ctx, i, strings.EqualFold(ctx.ArgString(i), "HIGHLIGHT")); err != nil {
 				return nil, err
 			}
-			i = last
 		case "DIALECT":
 			r.opts.Dialect = comp.dialect
 		case "WITHCURSOR":
