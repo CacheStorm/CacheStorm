@@ -30,6 +30,9 @@ type compiledArgs struct {
 	highlight  bool
 	withScores bool
 	addScores  bool
+	// optimize is RediSearch's QEXEC_OPTIMIZE: WITHOUTCOUNT, or dialect 4
+	// without WITHCOUNT.
+	optimize, optimizeSet bool
 	// spans maps the index of each option's or step's first argument to
 	// that of its last.
 	spans map[int]int
@@ -361,7 +364,9 @@ query:
 			if isAggregate {
 				return nil, errors.New("FT.AGGREGATE + WITHCOUNT is not available when `ENABLE_UNSTABLE_FEATURES` is off") //nolint:staticcheck // RediSearch's reply text
 			}
+			out.optimize, out.optimizeSet = false, true
 		case c.advanceIfC("WITHOUTCOUNT"):
+			out.optimize, out.optimizeSet = true, true
 		default:
 			handled, err := common()
 			if err != nil {
@@ -381,6 +386,9 @@ query:
 		return nil, errors.New("Numeric/Geo filter value/s cannot be empty") //nolint:staticcheck // RediSearch's reply text
 	}
 	out.withScores, out.addScores = withScores, addScores
+	if !out.optimizeSet && dialect >= 4 {
+		out.optimize = true
+	}
 	if explainScore && !withScores {
 		return nil, errors.New("EXPLAINSCORE must be accompanied with WITHSCORES") //nolint:staticcheck // RediSearch's reply text
 	}
@@ -810,4 +818,24 @@ func expandFormat(v *resp.Value, expand bool) *resp.Value {
 		}
 	}
 	return v
+}
+
+// optimizedTotal is the total an optimized FT.SEARCH (RediSearch's query
+// optimizer) replies, and whether its results keep the index's order: a
+// query that needs neither scores nor a sort returns as soon as a result
+// passes the offset, having counted only the documents read so far; any
+// other counts all and is then cut, as QOptimizer_UpdateTotalResults
+// does, to the page.
+func optimizedTotal(req *searchRequest, query search.Node, matched int) (total int, indexOrder bool) {
+	limit, offset := req.limit, req.offset
+	if !req.limitSet {
+		limit = 10
+	}
+	indexOrder = req.sortBy == "" && !search.QueryNeedsScore(query) && !search.NearestFirst(query)
+	read := matched
+	if indexOrder && matched > offset && limit > 0 {
+		read = offset + 1
+	}
+	total = max(read-offset, 0)
+	return min(total, limit), indexOrder
 }

@@ -565,6 +565,7 @@ type searchRequest struct {
 	filterFields  []legacyFilterField
 	sortBy        string
 	sortAt        int
+	limitSet      bool
 	sortDesc      bool
 	offset, limit int
 	cursor        cursorSettings
@@ -669,7 +670,7 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			if err != nil {
 				return nil, err
 			}
-			r.offset, r.limit = off, num
+			r.offset, r.limit, r.limitSet = off, num, true
 		case "PARAMS":
 			params := spanArgs(ctx, i, last)
 			for j := 0; j+1 < len(params); j += 2 {
@@ -923,6 +924,16 @@ func cmdFTSEARCH(ctx *Context) error {
 			return hits[i].doc.Before(hits[j].doc)
 		})
 	}
+	total := len(hits)
+	if req.compiled.optimize {
+		var indexOrder bool
+		total, indexOrder = optimizedTotal(req, query, len(hits))
+		if indexOrder {
+			// Without a scorer or sorter the results come as the index
+			// reads them.
+			sort.SliceStable(hits, func(i, j int) bool { return hits[i].doc.Before(hits[j].doc) })
+		}
+	}
 	resp3 := ctx.Writer.IsRESP3()
 	var entries [][]*resp.Value
 	order := &fieldOrder{}
@@ -986,7 +997,7 @@ func cmdFTSEARCH(ctx *Context) error {
 		}
 		entries = append(entries, fields)
 	}
-	results := &searchResults{entries: entries, total: len(hits), expand: req.expand}
+	results := &searchResults{entries: entries, total: total, expand: req.expand}
 	if !req.cursor.on {
 		reply, _, err := results.chunk(ctx, math.MaxInt)
 		if err != nil {

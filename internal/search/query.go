@@ -1011,3 +1011,30 @@ func (s *Stats) docScore(d *Document) float64 {
 	}
 	return s.score
 }
+
+// QueryNeedsScore is the scorer check of RediSearch's query optimizer
+// (checkQueryTypes): a text term, prefix, fuzzy term or pattern anywhere a
+// union, NOT, optional or unweighted intersection reaches needs scores; a
+// wildcard, tags, numbers, geo, vectors and id lists do not.
+func QueryNeedsScore(n Node) bool {
+	if n == nil {
+		return false
+	}
+	switch n.typ {
+	case qToken, qPrefix, qFuzzy, qWildcardQuery:
+		return true
+	case qPhrase:
+		if n.weight != 1 {
+			return false
+		}
+	case qUnion, qNot, qOptional:
+	default:
+		return false
+	}
+	for _, c := range n.children {
+		if QueryNeedsScore(c) {
+			return true
+		}
+	}
+	return false
+}
