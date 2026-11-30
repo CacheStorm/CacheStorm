@@ -104,11 +104,17 @@ wait_check_ok "${ports[0]}"
 grep -q "keys in 3 masters" "$work/check.out"
 [ "$(grep -c '^S: ' "$work/check.out")" = 3 ]
 
+# Every node knows the others once gossip has spread the meets, which can
+# take a moment after node 0 already sees them all.
 for p in "${ports[@]}"; do
 	wait_state_ok "$p"
-	info="$(rcli -p "$p" cluster info)"
-	grep -q "cluster_known_nodes:6" <<<"$info"
-	grep -q "cluster_size:3" <<<"$info"
+	for _ in $(seq 1 50); do
+		info="$(rcli -p "$p" cluster info)"
+		grep -q "cluster_known_nodes:6" <<<"$info" && grep -q "cluster_size:3" <<<"$info" && break
+		sleep 0.2
+	done
+	grep -q "cluster_known_nodes:6" <<<"$info" || { echo "node $p knows $(grep known_nodes <<<"$info")" >&2; exit 1; }
+	grep -q "cluster_size:3" <<<"$info" || { echo "node $p: $(grep cluster_size <<<"$info")" >&2; exit 1; }
 done
 
 echo "--- go-redis ClusterClient"

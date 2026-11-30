@@ -37,6 +37,7 @@ var verdicts = map[string]Verdict{
 	"keyspace-events/set-expired-instant": {SevEdge, intent, "SET with an EXAT/PXAT already past follows Redis 8.8: it stores nothing and announces nothing for a missing key (\"del\" for one that was there); Redis 7.4 announces set, expire and expired"},
 	"keyspace-events/config-flags":        {SevEdge, intent, "notify-keyspace-events has Redis 8.8's array class 'a', so \"g$lshzxetd\" no longer covers every class and CONFIG GET lists the letters instead of A, as Redis 8.8 does"},
 	"command/getkeys-forms":               {SevEdge, intent, "COMMAND DOCS SET lists the IFEQ, IFNE, IFDEQ and IFDNE conditions and the 8.4.0 history entry Redis 8.4 added, which CacheStorm implements; Redis 7.4 does not have them"},
+	"streams/xinfo-lag":                   {SevEdge, intent, "XGROUP CREATE ... ENTRIESREAD lowers a count above the stream's entries-added to it, as Redis 8 does (gy reads 3, not 10); Redis 7.4 keeps it, and Redis 8 refuses to load a stream that does"},
 }
 
 var arityAccepts = map[string]string{}

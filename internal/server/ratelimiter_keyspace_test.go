@@ -71,7 +71,12 @@ func TestRateLimitersAreKeys(t *testing.T) {
 	if d := time.Since(start); d < 100*time.Millisecond || d > 1500*time.Millisecond {
 		t.Fatalf("WAIT returned after %v", d)
 	}
-	if got := c.do("RATELIMITER.WAIT", "slow", "20"); !got.IsNull {
+	// A slot that frees long after the timeout: WAIT gives up. (The slow
+	// limiter's slot frees 150 ms after the WAIT above took it, which a
+	// loaded machine can pass before the next command arrives.)
+	c.do("RATELIMITER.CREATE", "busy", "1", "60000")
+	c.do("RATELIMITER.TRY", "busy")
+	if got := c.do("RATELIMITER.WAIT", "busy", "20"); !got.IsNull {
 		t.Fatalf("WAIT past its timeout: %+v", got)
 	}
 	if got := c.do("RATELIMITER.DELETE", "slow"); got.Int != 1 {
