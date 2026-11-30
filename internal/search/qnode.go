@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/cachestorm/cachestorm/internal/store"
 )
 
 type qtype uint8
@@ -49,7 +51,10 @@ type qnode struct {
 	// exact marks a quoted phrase, whose words must follow each other.
 	exact bool
 	// str is a token's term, an affix's or a fuzzy term's text.
-	str      string
+	str string
+	// raw is a term-list token's text as the query wrote it, which a tag
+	// value takes in its own case.
+	raw      string
 	expanded bool
 	// phonetic is the node's $phonetic attribute: 0 unset, 1 true, 2
 	// false.
@@ -89,6 +94,21 @@ func tokenNode(s string) *qnode {
 	n := newNode(qToken)
 	n.str = s
 	return n
+}
+
+// listTokenNode is a term of a term list: normalized, and as written.
+func listTokenNode(raw string) *qnode {
+	n := tokenNode(normalize(raw))
+	n.raw = raw
+	return n
+}
+
+// tagWord is a word of a tag value as the query wrote it.
+func tagWord(w *qnode) string {
+	if w.raw != "" {
+		return w.raw
+	}
+	return w.str
 }
 
 func (n *qnode) add(children ...*qnode) *qnode {
@@ -194,19 +214,24 @@ func (idx *Index) stemmable(mask uint64) bool {
 	return false
 }
 
-// Explain renders n as FT.EXPLAIN does.
-func (idx *Index) Explain(n Node) string {
+// Explain renders n as FT.EXPLAIN does. A TAG field's values print
+// differently once the field holds a value in st.
+func (idx *Index) Explain(n Node, st *store.Store) string {
 	if n == nil {
 		return "<empty>\n"
 	}
+	var tagged map[int]bool
+	if st != nil {
+		tagged = idx.taggedFields(st)
+	}
 	var b strings.Builder
-	idx.dump(&b, n, 0)
+	idx.dump(&b, n, 0, tagged)
 	return b.String()
 }
 
 func pad(b *strings.Builder, depth int) { b.WriteString(strings.Repeat("  ", depth)) }
 
-func (idx *Index) dump(b *strings.Builder, n *qnode, depth int) {
+func (idx *Index) dump(b *strings.Builder, n *qnode, depth int, tagged map[int]bool) {
 	pad(b, depth)
 	if n.mask == 0 {
 		b.WriteString("@NULL:")
@@ -235,7 +260,7 @@ func (idx *Index) dump(b *strings.Builder, n *qnode, depth int) {
 	}
 	children := func() {
 		for _, c := range n.children {
-			idx.dump(b, c, depth+1)
+			idx.dump(b, c, depth+1, tagged)
 		}
 		pad(b, depth)
 		b.WriteString("}")
@@ -292,7 +317,9 @@ func (idx *Index) dump(b *strings.Builder, n *qnode, depth int) {
 		children()
 	case qTag:
 		b.WriteString("TAG:@" + n.field + " {\n")
-		children()
+		idx.dumpTagValues(b, n, depth+1, tagged)
+		pad(b, depth)
+		b.WriteString("}")
 	case qGeo:
 		fmt.Fprintf(b, "GEO %s:{%s,%s --> %s %s}", n.field, cfmtF(n.lon), cfmtF(n.lat), cfmtF(n.radius), n.unit)
 	case qWildcard:
@@ -308,7 +335,7 @@ func (idx *Index) dump(b *strings.Builder, n *qnode, depth int) {
 		if len(n.children) > 0 {
 			b.WriteString("\n")
 			for _, c := range n.children {
-				idx.dump(b, c, depth+1)
+				idx.dump(b, c, depth+1, tagged)
 			}
 			pad(b, depth)
 			b.WriteString("} => {")
@@ -333,6 +360,56 @@ func (idx *Index) dump(b *strings.Builder, n *qnode, depth int) {
 		fmt.Fprintf(b, " => { $weight: %s; }", formatG(n.weight))
 	}
 	b.WriteString("\n")
+}
+
+// dumpTagValues prints a tag node's values as RediSearch does. Once the
+// field holds a value (RediSearch has made its tag index), they print as
+// they are looked up: unescaped, and lower-cased unless the field is
+// CASESENSITIVE; before, as the query wrote them. A value of several words
+// is one value, printed on one line (RediSearch 8.12; 8.2 printed it as an
+// INTERSECT of its words), an empty word as "".
+func (idx *Index) dumpTagValues(b *strings.Builder, n *qnode, depth int, tagged map[int]bool) {
+	f := idx.Field(n.field)
+	if f == nil || f.Type != FieldTag {
+		f = &Field{}
+	}
+	norm := func(v string) string { return tagValue(f, v) }
+	if f.Type != FieldTag || !tagged[f.pos] {
+		norm = func(v string) string { return v }
+	}
+	for _, c := range n.children {
+		switch c.typ {
+		case qToken, qPhrase:
+			pad(b, depth)
+			v := c.str
+			if c.typ == qPhrase {
+				words := make([]string, len(c.children))
+				for i, w := range c.children {
+					words[i] = tagWord(w)
+					if words[i] == "" {
+						words[i] = `""`
+					}
+				}
+				v = strings.Join(words, " ")
+			}
+			if v = norm(v); v == "" {
+				v = `""`
+			}
+			b.WriteString(v + "\n")
+		case qPrefix:
+			affix := *c
+			affix.str = norm(c.str)
+			idx.dump(b, &affix, depth, tagged)
+		case qWildcardQuery:
+			pattern := *c
+			if tagged[f.pos] && f.Type == FieldTag && !f.CaseSensitive {
+				pattern.str = strings.ToLower(c.str)
+			}
+			idx.dump(b, &pattern, depth, tagged)
+		default:
+			idx.dump(b, c, depth, tagged)
+		}
+	}
 }
 
 func lessSign(incl bool) string {
@@ -393,6 +470,8 @@ func (c *docCache) fillTerms(n *qnode) {
 
 func affixMatch(n *qnode, s, t string) bool {
 	switch {
+	case n.typ == qWildcardQuery:
+		return wildcardMatch(s, t)
 	case n.prefix && n.suffix:
 		return strings.Contains(t, s)
 	case n.prefix:
@@ -400,6 +479,12 @@ func affixMatch(n *qnode, s, t string) bool {
 	default:
 		return strings.HasSuffix(t, s)
 	}
+}
+
+// tagAffixLongEnough reports whether a tag affix is long enough to expand:
+// MINPREFIX bounds prefixes, suffixes and infixes, not w'...' patterns.
+func tagAffixLongEnough(affix *qnode, want string) bool {
+	return affix.typ == qWildcardQuery || len(want) >= minPrefixLength()
 }
 
 // wildcardMatch matches a w'...' pattern: * is any run of characters, ?
@@ -490,15 +575,20 @@ func isPunctOrSpace(c byte) bool {
 }
 
 // tagChild is the value a tag query child stands for, and whether it is
-// an affix to match tags against.
+// an affix or a w'...' pattern to match tags against.
 func tagChild(f *Field, c *qnode) (string, *qnode) {
 	switch c.typ {
 	case qPrefix:
 		return tagValue(f, c.str), c
+	case qWildcardQuery:
+		if f.CaseSensitive {
+			return c.str, c
+		}
+		return strings.ToLower(c.str), c
 	case qPhrase:
 		words := make([]string, len(c.children))
 		for i, w := range c.children {
-			words[i] = w.str
+			words[i] = tagWord(w)
 		}
 		return tagValue(f, strings.Join(words, " ")), nil
 	}
@@ -520,7 +610,7 @@ func (idx *Index) matchTag(n *qnode, doc *Document, stats *Stats) (bool, float64
 		for _, tag := range tags {
 			ok := tag == want
 			if affix != nil {
-				ok = len(want) >= minPrefixLength() && affixMatch(affix, want, tag)
+				ok = tagAffixLongEnough(affix, want) && affixMatch(affix, want, tag)
 			}
 			if ok && (!found || tag < best) {
 				best, found = tag, true

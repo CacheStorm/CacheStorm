@@ -48,6 +48,8 @@ func TestJSONReplaysRedisJSONCorpus(t *testing.T) {
 // errors, in RESP2 and RESP3. Replies left without "want" differ by
 // design: hash-ordered lists and groups, FT.INFO's statistics, and scores
 // that depend on the order RediSearch's iterators visit a union's terms.
+// Two FT.EXPLAIN replies are RediSearch 8.12's, which prints a tag value of
+// several words on one line where 8.2 printed an INTERSECT of its words.
 func TestSearchReplaysRediSearchCorpus(t *testing.T) {
 	router := NewRouter()
 	RegisterSearchCommands(router)

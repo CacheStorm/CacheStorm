@@ -335,9 +335,9 @@ func (p *parser1) reduce(r int, v []pval) pval {
 	case ruleExprAffix, ruleExprTermlist:
 		out.node = v[0].node
 	case ruleTermlistNew:
-		out.node = newNode(qPhrase).add(tokenNode(normalize(v[0].tok.s)), tokenNode(normalize(v[1].tok.s)))
+		out.node = newNode(qPhrase).add(listTokenNode(v[0].tok.s), listTokenNode(v[1].tok.s))
 	case ruleTermlistAdd:
-		out.node = v[0].node.add(tokenNode(normalize(v[1].tok.s)))
+		out.node = v[0].node.add(listTokenNode(v[1].tok.s))
 	case ruleTermlistStopword:
 		out.node = v[0].node
 	case ruleNot:

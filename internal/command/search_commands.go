@@ -2111,7 +2111,7 @@ func explainQuery(ctx *Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return idx.Explain(query), nil
+	return idx.Explain(query, ctx.Store), nil
 }
 
 // cmdFTADD is RediSearch 1's FT.ADD index docId score [REPLACE [PARTIAL]]

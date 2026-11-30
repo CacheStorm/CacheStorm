@@ -354,7 +354,7 @@
 {"cmd": ["ft.explain", "idx", "\\-{$weight:2}%helo%"], "want": "-Syntax error at offset 2 near \\-\r\n"}
 {"cmd": ["ft.explain", "idx", "@price:[1] inf hel *ld x foo* @tag:{the}"], "want": "-Syntax error at offset 9 near 1\r\n"}
 {"cmd": ["ft.explain", "idx", "*orl* - |"], "want": "-Syntax error at offset 8 near orl\r\n"}
-{"cmd": ["ft.explain", "idx", "runs %%wrld%% @tag:{x y|z} %helo% @tag:{the} *ld"], "want": "$202\r\nINTERSECT {\n  UNION {\n    runs\n    +run(expanded)\n    run(expanded)\n  }\n  FUZZY{wrld}\n  TAG:@tag {\n    INTERSECT {\n      x\n      y\n    }\n    z\n  }\n  FUZZY{helo}\n  TAG:@tag {\n    the\n  }\n  SUFFIX{*ld}\n}\n\r\n"}
+{"cmd": ["ft.explain", "idx", "runs %%wrld%% @tag:{x y|z} %helo% @tag:{the} *ld"], "want": "$172\r\nINTERSECT {\n  UNION {\n    runs\n    +run(expanded)\n    run(expanded)\n  }\n  FUZZY{wrld}\n  TAG:@tag {\n    x y\n    z\n  }\n  FUZZY{helo}\n  TAG:@tag {\n    the\n  }\n  SUFFIX{*ld}\n}\n\r\n"}
 {"cmd": ["ft.explain", "idx", "} } foo* foo* 1e3"], "want": "-Syntax error at offset 0 near \r\n"}
 {"cmd": ["ft.explain", "idx", "|"], "want": "-Syntax error at offset 0 near \r\n"}
 {"cmd": ["ft.explain", "idx", "{$weight:2}"], "want": "-Syntax error at offset 0 near \r\n"}
@@ -473,7 +473,7 @@
 {"cmd": ["ft.explain", "idx", "\"world"], "want": "-Syntax error at offset 1 near world\r\n"}
 {"cmd": ["ft.explain", "idx", "* } *ld { 3.5"], "want": "-Syntax error at offset 2 near \r\n"}
 {"cmd": ["ft.explain", "idx", "3.5%%wrld%%"], "want": "$69\r\nINTERSECT {\n  UNION {\n    3.5\n    +3.5(expanded)\n  }\n  FUZZY{wrld}\n}\n\r\n"}
-{"cmd": ["ft.explain", "idx", "@tag:{x y|z} foo*"], "want": "$90\r\nINTERSECT {\n  TAG:@tag {\n    INTERSECT {\n      x\n      y\n    }\n    z\n  }\n  PREFIX{foo*}\n}\n\r\n"}
+{"cmd": ["ft.explain", "idx", "@tag:{x y|z} foo*"], "want": "$60\r\nINTERSECT {\n  TAG:@tag {\n    x y\n    z\n  }\n  PREFIX{foo*}\n}\n\r\n"}
 {"cmd": ["ft.explain", "idx", ": ] world {$weight:2} 12 %%wrld%% ~"], "want": "-Syntax error at offset 0 near \r\n"}
 {"cmd": ["ft.explain", "idx", "x ( inf ("], "want": "-Syntax error at offset 8 near inf\r\n"}
 {"cmd": ["ft.explain", "idx", ": a\\ b"], "want": "-Syntax error at offset 0 near \r\n"}

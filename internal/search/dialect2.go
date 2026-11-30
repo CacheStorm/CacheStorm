@@ -462,7 +462,7 @@ func parseParamDouble(s string) (float64, error) {
 func (p *parser2) tokenFor(v *pval2) *qnode {
 	switch v.kind {
 	case qtTerm:
-		return tokenNode(normalize(v.tok.s))
+		return listTokenNode(v.tok.s)
 	case qtTermCase:
 		return tokenNode(v.tok.s)
 	case qtNumeric, qtSize:

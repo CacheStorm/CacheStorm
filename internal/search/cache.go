@@ -574,6 +574,21 @@ func (idx *Index) Info(st *store.Store) IndexInfo {
 	return in
 }
 
+// taggedFields are the positions of the TAG fields that hold a value in st.
+func (idx *Index) taggedFields(st *store.Store) map[int]bool {
+	c := idx.cache(st)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.syncLocked(idx, st)
+	out := make(map[int]bool)
+	for pos, vals := range c.tags {
+		if len(vals) > 0 {
+			out[pos] = true
+		}
+	}
+	return out
+}
+
 // TagValues returns the distinct values of a TAG field in st, sorted.
 func (idx *Index) TagValues(st *store.Store, f *Field) []string {
 	c := idx.cache(st)
