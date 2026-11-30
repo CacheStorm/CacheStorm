@@ -266,7 +266,7 @@ func cmdFTMGET(ctx *Context) error {
 			out = append(out, resp.NullBulkString())
 			continue
 		}
-		out = append(out, documentReply(idx, doc, &searchRequest{}, nil, nil))
+		out = append(out, documentReply(idx, doc, &searchRequest{}, nil, nil, nil))
 	}
 	return ctx.WriteArray(out)
 }
@@ -556,10 +556,12 @@ type searchRequest struct {
 	inKeys                              map[string]bool
 	returns                             [][2]string
 	returnSet                           bool
-	sortBy                              string
-	sortDesc                            bool
-	offset, limit                       int
-	cursor                              cursorSettings
+	// hl holds HIGHLIGHT's and SUMMARIZE's settings.
+	hl            fieldList
+	sortBy        string
+	sortDesc      bool
+	offset, limit int
+	cursor        cursorSettings
 }
 
 func parseSearchRequest(ctx *Context) (*searchRequest, error) {
@@ -612,6 +614,8 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			for _, k := range keys {
 				r.inKeys[k] = true
 			}
+			// The query reads the keys as RediSearch's id list.
+			r.opts.InKeys = append([]string{}, keys...)
 			i = last
 		case "INFIELDS":
 			fields, last, err := countedArgs(ctx, i)
@@ -624,7 +628,7 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			if err != nil {
 				return nil, err
 			}
-			r.returnSet, i = true, last
+			r.returnSet, i, r.returns = true, last, nil
 			for j := 0; j < len(fields); j++ {
 				name, as := fields[j], fields[j]
 				if j+1 < len(fields) && strings.EqualFold(fields[j+1], "AS") {
@@ -677,22 +681,11 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			i = last
 		case "SUMMARIZE", "HIGHLIGHT":
 			r.highlight = true
-			for more := true; more && i+1 < n; {
-				switch strings.ToUpper(ctx.ArgString(i + 1)) {
-				case "FIELDS":
-					_, last, err := countedArgs(ctx, i+1)
-					if err != nil {
-						return nil, err
-					}
-					i = last
-				case "FRAGS", "LEN", "SEPARATOR":
-					i += 2
-				case "TAGS":
-					i += 3
-				default:
-					more = false
-				}
+			last, err := r.hl.parseSummarize(ctx, i, strings.EqualFold(ctx.ArgString(i), "HIGHLIGHT"))
+			if err != nil {
+				return nil, err
 			}
+			i = last
 		case "DIALECT":
 			if i+1 < n {
 				r.opts.Dialect = parseDialect(ctx.ArgString(i + 1))
@@ -726,6 +719,15 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 	}
 	if r.opts.ExplainScore && !r.withScores {
 		return nil, errors.New("EXPLAINSCORE must be accompanied with WITHSCORES") //nolint:staticcheck // RediSearch's reply text
+	}
+	if r.returnSet {
+		// RETURN's fields come after those HIGHLIGHT and SUMMARIZE named,
+		// which it keeps only if it returns them too.
+		r.hl.restrictReturn(r.returns)
+		r.returns = r.returns[:0]
+		for _, f := range r.hl.fields {
+			r.returns = append(r.returns, [2]string{f.path, f.name})
+		}
 	}
 	return r, nil
 }
@@ -768,6 +770,13 @@ func cmdFTSEARCH(ctx *Context) error {
 	found, err := idx.Search(ctx.Store, query, req.opts)
 	if err != nil {
 		return ctx.WriteError(err)
+	}
+	// The reply's steps are built after the query's iterators: a search
+	// that sends no fields (NOCONTENT, LIMIT 0 0) builds none to check.
+	if !req.noContent && req.limit > 0 && req.hl.active() {
+		if err := req.hl.checkSummarized(idx, req, searchSortName(idx, req)); err != nil {
+			return ctx.WriteError(err)
+		}
 	}
 	var hits []hit
 	for _, h := range found {
@@ -834,6 +843,7 @@ func cmdFTSEARCH(ctx *Context) error {
 	for i := req.offset; i < len(hits) && i < req.offset+req.limit; i++ {
 		h := hits[i]
 		key := h.doc.Key
+		cached := h.doc
 		// The documents returned are read again if their key changed in a
 		// way no command reported.
 		if h.doc = idx.Content(ctx.Store, key); h.doc == nil {
@@ -870,7 +880,11 @@ func cmdFTSEARCH(ctx *Context) error {
 			add("sortkey", sortKeyReply(idx, h.doc, req.sortBy, h.yields))
 		}
 		if !req.noContent {
-			doc := documentReply(idx, h.doc, req, order, h.yields)
+			var hl *search.DocHighlighter
+			if req.hl.active() {
+				hl = idx.Highlighter(ctx.Store, query, cached)
+			}
+			doc := documentReply(idx, h.doc, req, order, h.yields, hl)
 			if resp3 {
 				doc = resp.PairsValue(doc.Array)
 			}
@@ -974,6 +988,17 @@ func sortKeyReply(idx *search.Index, doc *search.Document, field string, yields 
 	return resp.BulkString("$" + strings.ToLower(v))
 }
 
+// searchSortName is the name SORTBY's field takes in a search's reply.
+func searchSortName(idx *search.Index, req *searchRequest) string {
+	if req.sortBy == "" {
+		return ""
+	}
+	if f := idx.Field(req.sortBy); f != nil && !idx.JSON {
+		return f.Identifier
+	}
+	return req.sortBy
+}
+
 // fieldOrder is the order a search's replies give fields in: RediSearch
 // lists a result's fields in the order the query first met them, the
 // SORTBY field first.
@@ -994,7 +1019,7 @@ func (o *fieldOrder) add(name string) {
 
 // documentReply is a result's fields: RETURN's, or every hash field, or
 // the JSON document as "$", in the order o keeps.
-func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, o *fieldOrder, yields [][2]string) *resp.Value {
+func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, o *fieldOrder, yields [][2]string, hl *search.DocHighlighter) *resp.Value {
 	if o == nil {
 		o = &fieldOrder{}
 	}
@@ -1002,13 +1027,43 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 	for _, y := range yields {
 		o.add(y[0])
 	}
-	sortName := ""
-	if req.sortBy != "" {
-		sortName = req.sortBy
-		if f := idx.Field(req.sortBy); f != nil && !idx.JSON {
-			sortName = f.Identifier
-		}
+	if sortName := searchSortName(idx, req); sortName != "" {
 		o.add(sortName)
+	}
+	// The fields HIGHLIGHT and SUMMARIZE name are looked up when the reply
+	// is built, before the document loads the others.
+	if !req.returnSet && req.hl.active() {
+		for _, f := range req.hl.fields {
+			if _, ok := req.hl.specFor(f.name); ok {
+				o.add(f.name)
+			}
+		}
+	}
+	// value is a field's value as the reply sends it: highlighted or
+	// summarized when asked. A query's yields are numbers to RediSearch.
+	value := func(name, v string) string {
+		if hl == nil {
+			return v
+		}
+		if _, ok := yieldValue(yields, name); ok {
+			return v
+		}
+		// A NUMERIC field RETURN names is loaded as a number.
+		if req.returnSet {
+			for _, r := range req.returns {
+				if r[1] == name {
+					if f := idx.Field(r[0]); f != nil && f.Type == search.FieldNumeric {
+						return v
+					}
+				}
+			}
+		}
+		if spec, ok := req.hl.specFor(name); ok {
+			if out, changed := hl.Summarize(name, v, spec); changed {
+				return out
+			}
+		}
+		return v
 	}
 	var out []*resp.Value
 	switch {
@@ -1024,7 +1079,7 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		}
 		for _, name := range o.names {
 			if v, ok := values[name]; ok {
-				out = append(out, resp.BulkString(name), resp.BulkString(v))
+				out = append(out, resp.BulkString(name), resp.BulkString(value(name, v)))
 			}
 		}
 	case doc.JSON != nil:
@@ -1043,7 +1098,7 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		}
 		for _, name := range o.names {
 			if v, ok := values[name]; ok {
-				out = append(out, resp.BulkString(name), resp.BulkString(v))
+				out = append(out, resp.BulkString(name), resp.BulkString(value(name, v)))
 			}
 		}
 	}
@@ -1096,6 +1151,17 @@ func cmdFTAGGREGATE(ctx *Context) error {
 			}
 			for j := 0; j+1 < len(params); j += 2 {
 				opts.Params[params[j]] = params[j+1]
+			}
+			i = last
+		case "INKEYS", "INFIELDS":
+			list, last, err := countedArgs(ctx, i)
+			if err != nil {
+				return ctx.WriteError(err)
+			}
+			if strings.EqualFold(ctx.ArgString(i), "INKEYS") {
+				opts.InKeys = append([]string{}, list...)
+			} else {
+				opts.InFields = list
 			}
 			i = last
 		}
@@ -2394,7 +2460,7 @@ func cmdFTGET(ctx *Context) error {
 	if !ok {
 		return ctx.WriteNullBulkString()
 	}
-	return ctx.WriteValue(documentReply(idx, doc, &searchRequest{}, nil, nil))
+	return ctx.WriteValue(documentReply(idx, doc, &searchRequest{}, nil, nil, nil))
 }
 
 // touchSearchKey marks key changed for every index of the server.

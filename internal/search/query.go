@@ -352,7 +352,9 @@ type QueryOptions struct {
 	Verbatim    bool
 	NoStopwords bool
 	InFields    []string
-	Params      map[string]string
+	// InKeys are INKEYS's keys; nil without INKEYS.
+	InKeys []string
+	Params map[string]string
 	// MatchedTerms has Search list each hit's matched terms.
 	MatchedTerms bool
 	// ExplainScore asks for each hit's score explanation (EXPLAINSCORE).
@@ -402,7 +404,7 @@ func ParseQuery(idx *Index, q string, opts QueryOptions) (Node, error) {
 			for _, f := range opts.InFields {
 				mask |= idx.textFieldBit(f)
 			}
-			n.setMask(mask)
+			n.applyInFields(mask)
 		}
 	}
 	if err != nil {
@@ -410,6 +412,9 @@ func ParseQuery(idx *Index, q string, opts QueryOptions) (Node, error) {
 	}
 	if err := idx.validate(n); err != nil {
 		return nil, err
+	}
+	if opts.InKeys != nil && n != nil {
+		n = idx.withInKeys(n, opts)
 	}
 	if opts.HasSlop || opts.InOrder {
 		applySlop(n, opts)
@@ -606,10 +611,13 @@ func (idx *Index) Match(n Node, doc *Document, opts QueryOptions, stats *Stats) 
 		if n.exact && !idx.exactPhrase(n, doc) {
 			return false, 0
 		}
-		if !n.exact && (n.hasSlop || n.inOrder) && !idx.phraseWithin(n, doc) {
+		if !n.exact && (n.hasSlop || n.inOrder) && stats.slopDocs == nil && !idx.phraseWithin(n, doc) {
 			return false, 0
 		}
 		return true, total * n.weight
+	case qIDs:
+		// A virtual result: it scores nothing.
+		return n.keys[doc.Key], 0
 	case qUnion:
 		matched, total := false, 0.0
 		for _, c := range n.children {
@@ -717,6 +725,9 @@ type Stats struct {
 	// noTagScore leaves tags out of scores, as RediSearch 8.10's tag
 	// readers do when they skip rich results (FT.HYBRID's text subquery).
 	noTagScore bool
+	// slopDocs are the documents the iterators found where SLOP or
+	// INORDER apply: they decide, on the results they read.
+	slopDocs map[*Document]bool
 }
 
 func (s *Stats) add(d *Document, sign int) {
@@ -789,3 +800,36 @@ func jsonOut(n *store.JNode) string {
 }
 
 func parseJSONPathCached(s string) (*store.JSONPath, error) { return store.ParseJSONPath(s) }
+
+// withInKeys adds INKEYS's id list to the query as RediSearch's
+// setFilterNode does: the first child of an intersection at the root (which
+// then counts its slop with it), otherwise in an intersection with the
+// root, limited to INFIELDS's fields.
+func (idx *Index) withInKeys(n *qnode, opts QueryOptions) *qnode {
+	ids := newNode(qIDs)
+	ids.keys = make(map[string]bool, len(opts.InKeys))
+	for _, k := range opts.InKeys {
+		ids.keys[k] = true
+	}
+	if n.typ == qPhrase {
+		n.children = append([]*qnode{ids}, n.children...)
+		return n
+	}
+	if n.typ == qVector && n.knn {
+		if len(n.children) == 0 {
+			n.children = []*qnode{ids}
+			return n
+		}
+		n.children[0] = newNode(qPhrase).add(ids, n.children[0])
+		return n
+	}
+	root := newNode(qPhrase).add(ids, n)
+	if len(opts.InFields) > 0 {
+		var mask uint64
+		for _, f := range opts.InFields {
+			mask |= idx.textFieldBit(f)
+		}
+		root.mask = mask
+	}
+	return root
+}

@@ -213,11 +213,20 @@ func (e *scoreEngine) build(n *qnode, mask uint64) rsIter {
 		for i, c := range n.children {
 			its[i] = e.build(c, mask)
 		}
-		var relevant func(int64) bool
-		if n.exact {
-			relevant = func(id int64) bool { d := e.doc(id); return d != nil && e.idx.exactPhrase(n, d) }
+		var relevant func(*rsResult) bool
+		switch {
+		case n.exact:
+			relevant = func(r *rsResult) bool { d := e.doc(r.docID); return d != nil && e.idx.exactPhrase(n, d) }
+		case n.hasSlop || n.inOrder:
+			// SLOP and INORDER are checked on the result read, as
+			// RediSearch's intersection does.
+			slop := math.MaxInt32
+			if n.hasSlop {
+				slop = n.slop
+			}
+			relevant = func(r *rsResult) bool { return e.withinRange(r, slop, n.inOrder) }
 		}
-		return e.wrap(newIntersectIter(its, n.exact, mask, n.weight, relevant))
+		return e.wrap(newIntersectIter(its, n.exact || n.inOrder, mask, n.weight, relevant))
 	case qPrefix, qFuzzy, qWildcardQuery:
 		var its []rsIter
 		for _, t := range n.terms {
@@ -248,6 +257,19 @@ func (e *scoreEngine) build(n *qnode, mask uint64) rsIter {
 		return e.wrap(newOptionalIter(child, e.maxID(), n.weight))
 	case qWildcard:
 		return e.wrap(newWildcardIter(e.maxID(), len(e.c.docs)))
+	case qIDs:
+		var ids []int64
+		seen := make(map[int64]bool, len(n.keys))
+		for k := range n.keys {
+			if d := e.c.docs[k]; d != nil {
+				if id := e.docID(d); !seen[id] {
+					seen[id] = true
+					ids = append(ids, id)
+				}
+			}
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		return e.wrap(newIDListIter(ids))
 	case qTag:
 		return e.tag(n)
 	case qNumeric:
@@ -313,8 +335,13 @@ func (e *scoreEngine) tag(n *qnode) rsIter {
 				its = append(its, it)
 			}
 		}
-		if len(its) == 0 {
+		switch len(its) {
+		case 0:
 			return nil
+		case 1:
+			// RediSearch returns a single tag's reader itself (a text
+			// prefix stays a union).
+			return its[0]
 		}
 		u := e.newUnion(its, true, n.weight)
 		u.queryType = "PREFIX - " + want

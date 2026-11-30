@@ -521,13 +521,13 @@ type intersectIter struct {
 	lastFoundID int64
 	expected    int
 	fieldMask   uint64
-	relevant    func(id int64) bool
+	relevant    func(r *rsResult) bool
 	broken      bool
 }
 
 const invalidEstimate = min(math.MaxUint32, math.MaxInt)
 
-func newIntersectIter(its []rsIter, inOrder bool, fieldMask uint64, weight float64, relevant func(int64) bool) *intersectIter {
+func newIntersectIter(its []rsIter, inOrder bool, fieldMask uint64, weight float64, relevant func(*rsResult) bool) *intersectIter {
 	ii := &intersectIter{its: its, docIDs: make([]int64, len(its)), fieldMask: fieldMask, relevant: relevant, expected: invalidEstimate}
 	ii.kind = kindIntersect
 	ii.cur = &rsResult{typ: resIntersect, weight: weight}
@@ -612,7 +612,7 @@ func (ii *intersectIter) skipTo(id int64) (int, *rsResult) {
 			break
 		}
 	}
-	if nfound == len(ii.its) && (ii.relevant == nil || ii.relevant(ii.cur.docID)) {
+	if nfound == len(ii.its) && (ii.relevant == nil || ii.relevant(ii.cur)) {
 		ii.lastFoundID = ii.cur.docID
 		ii.lastDocID_++
 		return readOK, ii.cur
@@ -668,7 +668,7 @@ func (ii *intersectIter) read() (int, *rsResult) {
 			if ii.cur.fieldMask&ii.fieldMask == 0 {
 				continue
 			}
-			if ii.relevant != nil && !ii.relevant(ii.cur.docID) {
+			if ii.relevant != nil && !ii.relevant(ii.cur) {
 				continue
 			}
 			return readOK, ii.cur
@@ -873,4 +873,73 @@ func (w *wildcardIter) skipTo(id int64) (int, *rsResult) {
 	w.current = id
 	w.cur.docID = id
 	return readOK, w.cur
+}
+
+// idListIter is RediSearch's IdListIterator (INKEYS): sorted document ids
+// read as virtual results.
+type idListIter struct {
+	iterBase
+	ids    []int64
+	offset int
+	lastID int64
+	eof    bool
+}
+
+func newIDListIter(ids []int64) *idListIter {
+	it := &idListIter{ids: ids}
+	it.kind = kindOther
+	it.cur = &rsResult{typ: resVirtual, weight: 1, fieldMask: math.MaxUint64}
+	return it
+}
+
+func (it *idListIter) estimate() int    { return len(it.ids) }
+func (it *idListIter) lastDocID() int64 { return it.lastID }
+func (it *idListIter) hasNext() bool    { return !it.eof && it.offset < len(it.ids) }
+
+func (it *idListIter) read() (int, *rsResult) {
+	if it.eof || it.offset >= len(it.ids) {
+		it.eof = true
+		return readEOF, nil
+	}
+	it.lastID = it.ids[it.offset]
+	it.offset++
+	it.cur.docID = it.lastID
+	return readOK, it.cur
+}
+
+// skipTo is IL_SkipTo, binary search and all.
+func (it *idListIter) skipTo(id int64) (int, *rsResult) {
+	if it.eof || it.offset >= len(it.ids) {
+		return readEOF, nil
+	}
+	if id > it.ids[len(it.ids)-1] {
+		it.eof = true
+		return readEOF, nil
+	}
+	top, bottom, i := len(it.ids)-1, it.offset, 0
+	for bottom <= top {
+		i = (bottom + top) / 2
+		did := it.ids[i]
+		if did == id {
+			break
+		}
+		if id < did {
+			if i == 0 {
+				break
+			}
+			top = i - 1
+		} else {
+			bottom = i + 1
+		}
+	}
+	it.offset = i + 1
+	if it.offset >= len(it.ids) {
+		it.eof = true
+	}
+	it.lastID = it.ids[i]
+	it.cur.docID = it.lastID
+	if it.lastID == id {
+		return readOK, it.cur
+	}
+	return readNotFound, it.cur
 }

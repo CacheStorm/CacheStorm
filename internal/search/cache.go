@@ -406,10 +406,23 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 	c.stats.v810, c.stats.noTagScore = opts.RediSearch810, opts.NoTagScore
 	defer func() { c.stats.v810, c.stats.noTagScore = false, false }()
 	defer func() { c.stats.vectors = nil }()
+	if hasSlopPhrase(root) {
+		c.stats.slopDocs = newScoreEngine(idx, c, c.stats).matchedDocs(root)
+		defer func() { c.stats.slopDocs = nil }()
+	}
 	var hits []Hit
 	match := func(d *Document) {
 		if root == nil {
 			hits = append(hits, Hit{Doc: d})
+			return
+		}
+		if c.stats.slopDocs != nil {
+			// The iterators decide: a SLOP inside a NOT turns what
+			// matches around.
+			if c.stats.slopDocs[d] {
+				_, score := idx.Match(root, d, opts, c.stats)
+				hits = append(hits, Hit{Doc: d, Score: score, Yields: idx.rangeYields(root, d, qs, nil)})
+			}
 			return
 		}
 		if ok, score := idx.Match(root, d, opts, c.stats); ok {
@@ -510,6 +523,14 @@ func (c *docCache) candidates(idx *Index, n Node) (docSet, bool) {
 			out, narrowed = intersect(out, set, !narrowed), true
 		}
 		return out, !narrowed
+	case qIDs:
+		out := make(docSet)
+		for k := range n.keys {
+			if d := c.docs[k]; d != nil {
+				out[d] = struct{}{}
+			}
+		}
+		return out, false
 	case qUnion:
 		out := make(docSet)
 		for _, child := range n.children {

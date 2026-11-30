@@ -232,7 +232,7 @@ func parseDialect1(idx *Index, q string, opts QueryOptions) (Node, error) {
 				for _, f := range opts.InFields {
 					mask |= idx.textFieldBit(f)
 				}
-				p.root.setMask(mask)
+				p.root.applyInFields(mask)
 			}
 			return p.root, nil
 		case act == 0:

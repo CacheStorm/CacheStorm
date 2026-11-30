@@ -21,6 +21,10 @@ FUZZ_EXACT_SCORES=1 compares them exactly (against Redis 8.2).
 FUZZ_DIALECT=1 or 2 keeps to one dialect; FUZZ_NOUPDATE=1 writes each
 document once and deletes none.
 
+FUZZ_OPTS=1 adds FT.SEARCH's other options (RETURN, INKEYS, INFIELDS, SLOP,
+INORDER, HIGHLIGHT, SUMMARIZE, WITHSORTKEYS, LIMIT offsets) and replies with
+the documents' fields.
+
 FUZZ_DUMP=file writes the schema and the commands run, up to the one that
 diverged, as JSON, for a reducer to replay.
 
@@ -193,14 +197,71 @@ def query():
         return ["FT.EXPLAIN", "fz", q, "DIALECT", str(d)]
     if r < 0.3:
         return ["FT.AGGREGATE", "fz", q, "LOAD", "1", "@n", "SORTBY", "2", "@n", "ASC", "LIMIT", "0", "100", "DIALECT", str(d)]
-    args = ["FT.SEARCH", "fz", q, "NOCONTENT", "LIMIT", "0", "100"]
+    args = ["FT.SEARCH", "fz", q]
+    if os.environ.get("FUZZ_OPTS") and not os.environ.get("FUZZ_SETS"):
+        opts = search_options()
+        if os.environ.get("FUZZ_REDIS82") and "~" in q and "INFIELDS" in opts:
+            # RediSearch 8.2 lets an optional term under an intersection
+            # score a match outside INFIELDS's fields after a skip (8.10
+            # fixed it).
+            i = opts.index("INFIELDS")
+            del opts[i:i + 2 + int(opts[i + 1])]
+        args += opts
+    else:
+        args += ["NOCONTENT", "LIMIT", "0", "100"]
     if random.random() < 0.4:
         args.append("WITHSCORES")
     if random.random() < 0.2:
-        args += ["SORTBY", "n", random.choice(["ASC", "DESC"])]
+        args += ["SORTBY", random.choice(["n", "s"]), random.choice(["ASC", "DESC"])]
+        if os.environ.get("FUZZ_OPTS") and random.random() < 0.3:
+            args.append("WITHSORTKEYS")
     if random.random() < 0.2:
         args += ["VERBATIM"]
     return args + ["DIALECT", str(d)]
+
+
+def search_options():
+    """FUZZ_OPTS: FT.SEARCH's other options, documents' fields replied."""
+    out = []
+    r = random.random()
+    if r < 0.3:
+        out.append("NOCONTENT")
+    elif r < 0.6:
+        fields = random.sample(["title", "body", "tag", "n", "s", "nosuch"], random.randint(1, 3))
+        words = []
+        for f in fields:
+            words.append(f)
+            if random.random() < 0.2:
+                words += ["AS", random.choice(["x", "y", f])]
+        out += ["RETURN", str(len(words))] + words
+    if random.random() < 0.15:
+        keys = ["d:%d" % random.randint(1, 40) for _ in range(random.randint(1, 4))]
+        out += ["INKEYS", str(len(keys))] + keys
+    if random.random() < 0.15:
+        fields = random.sample(["title", "body", "tag"], random.randint(1, 2))
+        out += ["INFIELDS", str(len(fields))] + fields
+    if random.random() < 0.1:
+        out += ["SLOP", random.choice(["0", "1", "3"])]
+        if random.random() < 0.5:
+            out.append("INORDER")
+    if "NOCONTENT" not in out and random.random() < 0.2:
+        h = ["HIGHLIGHT"]
+        if random.random() < 0.5:
+            h += ["FIELDS", "1", random.choice(["title", "body"])]
+        if random.random() < 0.4:
+            h += ["TAGS", "<b>", "</b>"]
+        out += h
+    if "NOCONTENT" not in out and random.random() < 0.15:
+        sm = ["SUMMARIZE"]
+        if random.random() < 0.5:
+            sm += ["FIELDS", "1", random.choice(["title", "body"])]
+        if random.random() < 0.5:
+            sm += ["FRAGS", random.choice(["1", "2"]), "LEN", random.choice(["2", "4"])]
+        if random.random() < 0.3:
+            sm += ["SEPARATOR", "|"]
+        out += sm
+    out += ["LIMIT", random.choice(["0", "0", "1", "3"]), random.choice(["100", "2", "0", "5"])]
+    return out
 
 
 DOUBLE_NOT = re.compile(rb"NOT\{\n\s*(@[^:\n]*:)?NOT\{")

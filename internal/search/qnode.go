@@ -31,6 +31,8 @@ const (
 	// qGeoShape is @field:[PREDICATE $shape]: str is the WKT, dist the
 	// predicate (see geoshape.go), shape it parsed.
 	qGeoShape
+	// qIDs is INKEYS: the documents of keys, as RediSearch's id list.
+	qIDs
 )
 
 // allFields is the field mask of a node no modifier restricts.
@@ -86,6 +88,12 @@ type qnode struct {
 	blob     string
 	yield    string
 	vecAttrs [][2]string
+	// keys are a qIDs node's keys.
+	keys map[string]bool
+	// scopeMask is the mask the query gave the node, before INFIELDS,
+	// which RediSearch applies when it reads, not to the node.
+	scopeMask uint64
+	inFields  bool
 }
 
 func newNode(t qtype) *qnode { return &qnode{typ: t, mask: allFields, weight: 1} }
@@ -117,6 +125,20 @@ func (n *qnode) add(children ...*qnode) *qnode {
 }
 
 // setMask restricts n and its children to the fields of mask.
+// applyInFields limits the node to INFIELDS's fields, keeping its own.
+func (n *qnode) applyInFields(mask uint64) {
+	if n == nil {
+		return
+	}
+	if !n.inFields {
+		n.scopeMask, n.inFields = n.mask, true
+	}
+	n.mask &= mask
+	for _, c := range n.children {
+		c.applyInFields(mask)
+	}
+}
+
 func (n *qnode) setMask(mask uint64) {
 	if n == nil {
 		return
@@ -143,7 +165,13 @@ func (idx *Index) expand(pn **qnode) {
 	if n == nil || n.verbatim || n.typ == qPhrase && n.exact || n.typ == qTag {
 		return
 	}
-	if n.mask != allFields && !idx.stemmable(n.mask) {
+	// The expander looks at the fields the query gave the node, not at
+	// INFIELDS, which RediSearch applies when it reads.
+	scope := n.mask
+	if n.inFields {
+		scope = n.scopeMask
+	}
+	if scope != allFields && !idx.stemmable(scope) {
 		return
 	}
 	if n.typ != qToken {
@@ -172,7 +200,7 @@ func (idx *Index) expand(pn **qnode) {
 	}
 	// RediSearch's default expander: synonyms, then the sound of the
 	// word where a field of the query matches by sound, then stems.
-	if n.phonetic == 1 || n.phonetic == 0 && idx.phoneticIn(n.mask) {
+	if n.phonetic == 1 || n.phonetic == 0 && idx.phoneticIn(scope) {
 		if code := phoneticCode(n.str); code != "" {
 			union()
 			ph := tokenNode(code)
@@ -185,7 +213,7 @@ func (idx *Index) expand(pn **qnode) {
 	}
 	st := snowballEnglish(n.str)
 	union()
-	mask := n.mask
+	mask := scope
 	if mask != allFields {
 		for i := range idx.Fields {
 			if idx.Fields[i].NoStem {
@@ -193,6 +221,7 @@ func (idx *Index) expand(pn **qnode) {
 			}
 		}
 	}
+	mask &= n.mask
 	plus := tokenNode("+" + st)
 	plus.expanded, plus.mask = true, mask
 	u.add(plus)
@@ -526,7 +555,11 @@ func (c *docCache) eachAffixTerm(idx *Index, n *qnode, s string, f func(string))
 // suffixScopeOK reports whether a node read from the suffix trie (of the
 // fields in mask) is limited to fields the trie covers, or to none.
 func (idx *Index) suffixScopeOK(n *qnode, mask uint64) bool {
-	return n.mask == allFields || n.mask&^mask == 0
+	m := n.mask
+	if n.inFields {
+		m = n.scopeMask
+	}
+	return m == allFields || m&^mask == 0
 }
 
 // CheckSuffixScope returns RediSearch's error for a suffix, infix or
@@ -741,8 +774,13 @@ func (idx *Index) textStream(doc *Document) []string {
 
 func (idx *Index) exactPhrase(n *qnode, doc *Document) bool {
 	stream := idx.textStream(doc)
-	offsets := make([][]int, len(n.children))
-	for i, c := range n.children {
+	children := n.children
+	if len(children) > 0 && children[0].typ == qIDs {
+		// INKEYS's id list has no positions to count.
+		children = children[1:]
+	}
+	offsets := make([][]int, len(children))
+	for i, c := range children {
 		if c.typ != qToken {
 			return false
 		}
