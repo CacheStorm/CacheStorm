@@ -1744,15 +1744,7 @@ func (run *hybridRun) hybridValue(r *search.Row, name string, resp3 bool) *resp.
 	case r.IsNull(name):
 		return resp.NullBulkString()
 	case r.IsList(name):
-		list := []*resp.Value{}
-		for _, item := range r.ListItems(name) {
-			if item.Null {
-				list = append(list, resp.NullBulkString())
-			} else {
-				list = append(list, resp.BulkString(item.Value))
-			}
-		}
-		return resp.ArrayValue(list)
+		return listReply(r.ListItems(name))
 	}
 	v, _ := r.Value(name)
 	if run.h.expand {

@@ -34,6 +34,9 @@ type xval struct {
 	s       string
 	arr     []xval
 	missing bool
+	// ref marks a property's value, which RediSearch's evaluator passes
+	// on as a reference.
+	ref bool
 }
 
 func xnum(f float64) xval   { return xval{t: xNum, n: f} }
@@ -59,6 +62,10 @@ func parseCNumber(s string) (float64, bool) {
 	s = strings.TrimLeft(s, " \t\n\v\f\r")
 	if s == "" {
 		return 0, false
+	}
+	// strtod takes a sign before nan, as in the "-nan" printf writes.
+	if len(s) == 4 && (s[0] == '-' || s[0] == '+') && strings.EqualFold(s[1:], "nan") {
+		return math.Copysign(math.NaN(), float64(44-int(s[0]))), true
 	}
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil {
@@ -850,6 +857,7 @@ func (ev *exprEval) eval(n *xnode, temp bool) (xval, int) {
 			ev.st.setError("Could not find the value for a parameter name, consider using EXISTS if applicable for " + n.name)
 			return xval{t: xNull, missing: true}, evalNull
 		}
+		v.ref = true
 		return v, evalOK
 	case nLit:
 		if n.null {
@@ -937,19 +945,8 @@ func cFmod(a, b float64) float64 {
 	return math.Mod(a, b)
 }
 
-func cPow(a, b float64) float64 {
-	r := math.Pow(a, b)
-	if r != r {
-		switch {
-		case a != a && b != 0:
-			return a
-		case b != b && a != 1:
-			return b
-		}
-		return cNaN64
-	}
-	return r
-}
+// cPow is glibc's pow, NaNs and their signs included.
+func cPow(a, b float64) float64 { return cmath.Pow(a, b) }
 
 func (ev *exprEval) pred(n *xnode) (xval, int) {
 	logical := n.cond == cAnd || n.cond == cOr
@@ -1065,7 +1062,8 @@ func valueCmp(a, b xval, st *exprStatus) int {
 }
 
 // valueEqual is RSValue_Equal: a number against a string that is not one
-// is unequal without an error.
+// is unequal without an error; numbers compare by < and >, so a NaN equals
+// any number.
 func valueEqual(a, b xval, st *exprStatus) bool {
 	if a.t == b.t {
 		return cmpSame(a, b, st) == 0
@@ -1075,10 +1073,10 @@ func valueEqual(a, b xval, st *exprStatus) bool {
 		return false
 	case a.t == xNum:
 		y, ok := b.toNumber()
-		return ok && a.n == y
+		return ok && cmpNum(a.n, y) == 0
 	case b.t == xNum:
 		x, ok := a.toNumber()
-		return ok && x == b.n
+		return ok && cmpNum(x, b.n) == 0
 	}
 	return a.convertString() == b.convertString()
 }
@@ -1138,14 +1136,19 @@ func (r *Row) setValue(name string, v xval) {
 	case xNum:
 		r.SetFloat(name, v.n)
 	case xNull, xUndef:
+		// A null an expression yields is a property's, which RediSearch
+		// passes on as a reference.
 		r.Set(name, "")
-		r.markNull(name)
+		r.markNullRef(name)
 	case xArr:
 		items := make([]cell, len(v.arr))
 		for i, item := range v.arr {
 			items[i] = valueCell(item)
 		}
 		r.setList(name, items)
+		if v.ref {
+			r.markRef(name)
+		}
 	case xStr:
 		r.Set(name, v.s)
 		r.markLiteral(name)
@@ -1225,7 +1228,7 @@ func init() {
 		"ceil":          {1, 1, mathFunc(math.Ceil)},
 		"sqrt":          {1, 1, mathFunc(cSqrt)},
 		"log2":          {1, 1, mathFunc(cLog2)},
-		"exp":           {1, 1, mathFunc(math.Exp)},
+		"exp":           {1, 1, mathFunc(cmath.Exp)},
 		"timefmt":       {1, 2, fnTimefmt},
 		"parsetime":     {2, 2, fnParsetime},
 		"hour":          {1, 1, dateFunc(func(t tmTime) float64 { t.sec, t.min = 0, 0; return t.fastTimegm() })},

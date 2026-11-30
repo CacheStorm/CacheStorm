@@ -4,7 +4,6 @@ import (
 	"errors"
 	"math"
 	"math/rand/v2"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -28,6 +27,7 @@ type cell struct {
 	present bool
 	num     bool
 	null    bool
+	ref     bool
 	lit     bool
 	isArr   bool
 	arr     []cell
@@ -40,10 +40,10 @@ func (r *Row) cell(field string) cell {
 		return cell{}
 	}
 	if r.IsNull(name) {
-		return cell{present: true, null: true}
+		return cell{present: true, null: true, ref: r.refs[name]}
 	}
 	if r.lists[name] {
-		return cell{v: v, present: true, isArr: true, arr: r.arrays[name]}
+		return cell{v: v, present: true, isArr: true, arr: r.arrays[name], ref: r.refs[name]}
 	}
 	f, num := r.Number(name)
 	return cell{v: v, f: f, present: true, num: num, lit: r.lit[name]}
@@ -73,7 +73,9 @@ func (c cell) hash(seed uint64) uint64 {
 // items are the numbers STDDEV and QUANTILE read: a value's, or each of a
 // list's.
 func (c cell) items() []cell {
-	if c.isArr {
+	// A list an APPLY copied is a reference in RediSearch, which its
+	// reducers take for one value, not a list.
+	if c.isArr && !c.ref {
 		return c.arr
 	}
 	return []cell{c}
@@ -112,7 +114,7 @@ func reduce(red Reducer, rows []*Row) (reduced, error) {
 	case "COUNT_DISTINCT":
 		seen := make(map[uint64]bool)
 		for _, r := range rows {
-			if c := r.cell(arg(0)); c.present && !c.null {
+			if c := r.cell(arg(0)); c.present && (!c.null || c.ref) {
 				seen[c.hash(0)] = true
 			}
 		}
@@ -120,7 +122,7 @@ func reduce(red Reducer, rows []*Row) (reduced, error) {
 	case "COUNT_DISTINCTISH":
 		var h hll
 		for _, r := range rows {
-			if c := r.cell(arg(0)); c.present && !c.null {
+			if c := r.cell(arg(0)); c.present && (!c.null || c.ref) {
 				x := c.hash(0x5f61767a)
 				h.add(uint32(x) ^ uint32(x>>32))
 			}
@@ -140,9 +142,11 @@ func reduce(red Reducer, rows []*Row) (reduced, error) {
 		}
 		return numReduced(sum), nil
 	case "MIN":
+		// RediSearch's MIN(best, v) macro: a NaN replaces the minimum,
+		// and the next number replaces the NaN.
 		best := math.Inf(1)
 		for _, v := range numbers() {
-			if v < best {
+			if !(best < v) {
 				best = v
 			}
 		}
@@ -150,7 +154,7 @@ func reduce(red Reducer, rows []*Row) (reduced, error) {
 	case "MAX":
 		best := math.Inf(-1)
 		for _, v := range numbers() {
-			if v > best {
+			if !(best > v) {
 				best = v
 			}
 		}
@@ -261,8 +265,16 @@ func firstValue(red Reducer, rows []*Row) reduced {
 }
 
 // compareCells is RSValue_Cmp without an error: a string against a number
-// compares as a number when it reads as one, otherwise as strings.
+// compares as a number when it reads as one, otherwise as strings; a list
+// against a list by their first items.
 func compareCells(a, b cell) int {
+	// Lists compare by their first items.
+	if a.isArr && b.isArr {
+		if len(a.arr) > 0 && len(b.arr) > 0 {
+			return compareCells(a.arr[0], b.arr[0])
+		}
+		return len(a.arr) - len(b.arr)
+	}
 	if a.num || b.num {
 		x, okA := a.number()
 		y, okB := b.number()
@@ -356,7 +368,7 @@ func (qs *quantileStream) insert(v float64) {
 }
 
 func (qs *quantileStream) flush() {
-	sort.Float64s(qs.buffer)
+	msortDoubles(qs.buffer, make([]float64, len(qs.buffer)))
 	r := 0.0
 	pos := 0
 	for _, v := range qs.buffer {
@@ -519,7 +531,8 @@ func cellsEqual(a, b cell) bool {
 		return compareCells(a, b) == 0
 	}
 	if a.num {
-		return a.f == b.f
+		// RediSearch compares numbers by < and >: a NaN equals any number.
+		return !(a.f < b.f) && !(a.f > b.f)
 	}
 	return a.v == b.v
 }
@@ -535,4 +548,30 @@ func (d *rsDict) order() []cell {
 		}
 	}
 	return out
+}
+
+// msortDoubles sorts as RediSearch's quantile stream does: glibc 2.36's
+// qsort, a merge sort (msort_with_tmp), with a comparator by < and >, to
+// which a NaN equals every number; where NaNs end up depends on the merge.
+func msortDoubles(b, tmp []float64) {
+	n := len(b)
+	if n <= 1 {
+		return
+	}
+	n1 := n / 2
+	b1, b2 := b[:n1], b[n1:]
+	msortDoubles(b1, tmp)
+	msortDoubles(b2, tmp)
+	t := tmp[:0]
+	for len(b1) > 0 && len(b2) > 0 {
+		if !(b1[0] > b2[0]) {
+			t = append(t, b1[0])
+			b1 = b1[1:]
+		} else {
+			t = append(t, b2[0])
+			b2 = b2[1:]
+		}
+	}
+	t = append(t, b1...)
+	copy(b, t)
 }

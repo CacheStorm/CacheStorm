@@ -1100,7 +1100,490 @@ func cmdFTAGGREGATE(ctx *Context) error {
 			i = last
 		}
 	}
-	query, err := search.ParseQuery(idx, ctx.ArgString(1), opts)
+	// RediSearch builds the whole pipeline before a row runs through it,
+	// so an error in a step wins over what an earlier step does to rows.
+	// RediSearch parses the steps' arguments before the query, and builds
+	// the steps after it: the steps run without rows twice first, once
+	// only reading their arguments (syntax), once checking what they read.
+	var query search.Node
+	run := func(found []search.Hit, trace *aggregateTrace, syntax bool) (*aggregation, error) {
+		addScores := false
+		for i := 2; i < n; i++ {
+			if strings.EqualFold(ctx.ArgString(i), "ADDSCORES") {
+				addScores = true
+			}
+		}
+		var rows []*search.Row
+		// read is how many documents the query had read when a row came from
+		// each: RediSearch's total counts the documents read before the first
+		// row it sends, unless a GROUPBY or SORTBY read them all first.
+		read := make(map[*search.Row]int)
+		docs := make(map[*search.Row]*search.Document)
+		for i, h := range found {
+			if d := idx.Content(ctx.Store, h.Doc.Key); d != nil {
+				r := idx.NewRow(d)
+				r.SetDocID(int64(i + 1))
+				if opts.MatchedTerms {
+					r.SetMatchedTerms(h.Terms)
+				}
+				for _, y := range h.Yields {
+					r.Set(y[0], y[1])
+				}
+				if addScores {
+					r.SetFloat("__score", h.Score)
+				}
+				rows = append(rows, r)
+				read[r] = i + 1
+				docs[r] = h.Doc
+			}
+		}
+		if trace != nil {
+			trace.matched = len(rows)
+		}
+		pipeline := newPipelineKeys(idx)
+		if query != nil {
+			for _, y := range search.Yields(query) {
+				pipeline.write(y)
+			}
+		}
+		if addScores {
+			pipeline.write("__score")
+		}
+		grouped, sorted, arranged, groups := false, false, false, 0
+		offset, limit := 0, -1
+		// readCap is how many documents the query read before a LIMIT
+		// that pages rows mid-pipeline filled its page, or -1.
+		readCap := -1
+		// failed holds the rows an APPLY or FILTER could not evaluate. The
+		// rows stream through the steps, so an error stops the reply where
+		// the row comes, unless a GROUPBY or SORTBY needs every row first.
+		failed := make(map[*search.Row]error)
+		// RediSearch's evaluator keeps its first error from row to row; a
+		// query replies with it when it is set once the first row comes out,
+		// or once a GROUPBY or SORTBY has read every row. statusAt holds the
+		// error set after each row's last evaluation.
+		state := &search.EvalState{}
+		statusAt := make(map[*search.Row]error)
+		evalFailed := func(r *search.Row) {
+			err := state.Err()
+			if err == nil {
+				err = errors.New("Generic error evaluating expression") //nolint:staticcheck // RediSearch's reply text
+			}
+			failed[r] = err
+		}
+		barrier := func() error {
+			for _, r := range rows {
+				if err, ok := failed[r]; ok {
+					return err
+				}
+			}
+			if err := state.Err(); err != nil {
+				return err
+			}
+			clear(statusAt)
+			return nil
+		}
+		// consumed are the steps a streamed run took in, by the index of
+		// their first argument, with that of their last; pageDropped are
+		// rows a FILTER after a streamed page dropped.
+		consumed := make(map[int]int)
+		pageDropped := make(map[*search.Row]bool)
+		for i := 2; i < n; i++ {
+			if last, ok := consumed[i]; ok {
+				i = last
+				continue
+			}
+			word := strings.ToUpper(ctx.ArgString(i))
+			switch word {
+			case "LOAD":
+				if i+1 < n && ctx.ArgString(i+1) == "*" {
+					// The query's keys are made before a row loads, so
+					// LOAD * leaves those a later APPLY writes too.
+					pipeline.prepareLoadAll(ctx, i)
+					for _, r := range pagedRows(rows, offset, limit) {
+						pipeline.loadRow(r)
+					}
+					i++
+					continue
+				}
+				fields, last, err := countedArgs(ctx, i)
+				if err != nil {
+					return nil, err
+				}
+				for j := 0; j < len(fields); j++ {
+					name := strings.TrimPrefix(fields[j], "@")
+					as := name
+					if j+2 < len(fields) && strings.EqualFold(fields[j+1], "AS") {
+						as = fields[j+2]
+						j += 2
+					}
+					pipeline.add(as)
+					for _, r := range rows {
+						r.LoadAs(name, as)
+					}
+				}
+				i = last
+			case "GROUPBY":
+				props, last, err := countedArgs(ctx, i)
+				if err != nil {
+					return nil, err
+				}
+				for _, prop := range props {
+					if !strings.HasPrefix(prop, "@") {
+						return nil, errors.New("Bad arguments for GROUPBY: Unknown property `" + prop + "`. Did you mean `@" + prop + "`?") //nolint:staticcheck // RediSearch's reply text
+					}
+				}
+				i = last
+				var reducers []search.Reducer
+				for i+1 < n && strings.EqualFold(ctx.ArgString(i+1), "REDUCE") {
+					if i+2 >= n {
+						return nil, errors.New("Bad arguments for REDUCE: Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
+					}
+					fn := ctx.ArgString(i + 2)
+					args, last, err := countedArgs(ctx, i+2)
+					if err != nil {
+						return nil, err
+					}
+					red := search.Reducer{Fn: fn, Args: args}
+					i = last
+					if i+2 < n && strings.EqualFold(ctx.ArgString(i+1), "AS") {
+						red.As = ctx.ArgString(i + 2)
+						i += 2
+					}
+					reducers = append(reducers, red)
+				}
+				if syntax {
+					arranged = false
+					continue
+				}
+				if err := pipeline.group(rows, props, reducers); err != nil {
+					return nil, err
+				}
+				if err := barrier(); err != nil {
+					return nil, err
+				}
+				if rows, err = search.Group(rows, props, reducers); err != nil {
+					return nil, err
+				}
+				grouped, arranged, groups = true, false, len(rows)
+				if trace != nil {
+					trace.groups = append(trace.groups, len(rows))
+				}
+			case "SORTBY", "LIMIT":
+				last := aggregateStepEnd(ctx, i)
+				if word == "SORTBY" {
+					if _, end, err := countedArgs(ctx, i); err == nil {
+						last = end
+						if end+2 < n && strings.EqualFold(ctx.ArgString(end+1), "MAX") {
+							last = end + 2
+						}
+					}
+				} else {
+					last = i + 2
+				}
+				if arranged {
+					i = last
+					continue
+				}
+				arranged = true
+				arr, err := scanArrange(ctx, i)
+				if err != nil {
+					return nil, err
+				}
+				i = last
+				if arr.sorted && !syntax {
+					if err := pipeline.sortBy(rows, arr.keys); err != nil {
+						return nil, err
+					}
+					if err := barrier(); err != nil {
+						return nil, err
+					}
+					keep := len(rows)
+					if max := arr.offset + arr.limit; !arr.limited || arr.limit != 0 {
+						keep = max
+						if keep == 0 {
+							keep = 10
+						}
+					}
+					rows = search.SortRowsTop(rows, arr.keys, keep)
+					sorted = true
+				}
+				switch {
+				case arr.limited && arr.limit == 0 && !arr.last:
+					// A page of no rows lets no row on to the next GROUPBY.
+					rows = rows[:0]
+				case arr.limited && arr.limit == 0:
+					offset, limit = 0, 0
+				case arr.offset == 0 && (arr.limit == 0 || arr.sorted):
+				case arr.last && !arr.filterAfter:
+					offset, limit = arr.offset, arr.limit
+				default:
+					from := min(arr.offset, len(rows))
+					to := min(from+arr.limit, len(rows))
+					// The rows the page skips still came through the
+					// steps before it: an error there ends the query.
+					for _, r := range rows[:from] {
+						if _, ok := failed[r]; ok {
+							from, to = 0, 1
+							rows = []*search.Row{r}
+							break
+						}
+					}
+					// A full page stops the query: RediSearch reads no
+					// document after the page's last row.
+					if !grouped && to > from && to-from == arr.limit {
+						if at, ok := read[rows[to-1]]; ok && (readCap < 0 || at < readCap) {
+							readCap = at
+						}
+					}
+					rows = rows[from:to]
+				}
+				if len(pageDropped) > 0 {
+					kept := rows[:0]
+					for _, r := range rows {
+						if !pageDropped[r] {
+							kept = append(kept, r)
+						}
+					}
+					rows = kept
+					clear(pageDropped)
+				}
+			case "APPLY", "FILTER":
+				// A run of APPLY, FILTER and LOAD steps, with a LIMIT among
+				// them that only pages rows, streams each row through all
+				// of them before the next row, as RediSearch's result
+				// processors do: the evaluator's error status carries from
+				// row to row, and the page stops pulling rows once full.
+				// The loop skips the steps the run takes in when it gets to
+				// them; the LIMIT it does not skip: the page is cut there.
+				var ops []*streamOp
+				paged := false
+				j := i
+			collect:
+				for j < n {
+					w := strings.ToUpper(ctx.ArgString(j))
+					switch w {
+					case "APPLY", "FILTER":
+						if j+1 >= n {
+							return nil, errors.New("Bad arguments for APPLY/FILTER: Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
+						}
+						// An APPLY without AS names its value after the
+						// expression.
+						text, name, next := ctx.ArgString(j+1), ctx.ArgString(j+1), j+2
+						if w == "APPLY" && next < n && strings.EqualFold(ctx.ArgString(next), "AS") {
+							if next+1 >= n {
+								return nil, errors.New("AS needs argument")
+							}
+							name, next = ctx.ArgString(next+1), next+2
+						}
+						consumed[j] = next - 1
+						j = next
+						if syntax {
+							continue
+						}
+						expr, err := search.ParseExpr(text)
+						if err != nil {
+							return nil, err
+						}
+						if err := pipeline.readExpr(rows, expr); err != nil {
+							return nil, err
+						}
+						op := &streamOp{kind: opEval, expr: expr, filter: w == "FILTER", trace: filterTrace{failAt: -1}}
+						if !op.filter {
+							op.name = name
+							pipeline.write(name)
+						}
+						ops = append(ops, op)
+					case "LOAD":
+						if j+1 < n && ctx.ArgString(j+1) == "*" {
+							consumed[j] = j + 1
+							pipeline.prepareLoadAll(ctx, j)
+							ops = append(ops, &streamOp{kind: opLoadAll})
+							j += 2
+							continue
+						}
+						fields, last, err := countedArgs(ctx, j)
+						if err != nil {
+							return nil, err
+						}
+						consumed[j] = last
+						j = last + 1
+						op := &streamOp{kind: opLoad}
+						for k := 0; k < len(fields); k++ {
+							name := strings.TrimPrefix(fields[k], "@")
+							as := name
+							if k+2 < len(fields) && strings.EqualFold(fields[k+1], "AS") {
+								as = fields[k+2]
+								k += 2
+							}
+							pipeline.add(as)
+							op.loads = append(op.loads, [2]string{name, as})
+						}
+						ops = append(ops, op)
+					case "LIMIT":
+						// A segment's later LIMITs only set its page.
+						if arranged || paged {
+							j += 3
+							continue
+						}
+						arr, err := scanArrange(ctx, j)
+						if err != nil {
+							return nil, err
+						}
+						if arr.sorted || arr.limit <= 0 {
+							break collect
+						}
+						paged = true
+						ops = append(ops, &streamOp{kind: opPage, offset: arr.offset, limit: arr.limit})
+						j += 3
+					case "SORTBY":
+						// A SORTBY after the segment's first SORTBY or
+						// LIMIT joins that step: nothing runs here.
+						if !arranged && !paged {
+							break collect
+						}
+						last := j
+						if _, end, err := countedArgs(ctx, j); err == nil {
+							last = end
+							if end+2 < n && strings.EqualFold(ctx.ArgString(end+1), "MAX") {
+								last = end + 2
+							}
+						}
+						j = last + 1
+					case "GROUPBY":
+						break collect
+					default:
+						j = aggregateStepEnd(ctx, j) + 1
+					}
+				}
+				i = consumed[i]
+				if syntax {
+					continue
+				}
+				page, pagePos := (*streamOp)(nil), 0
+				for _, op := range ops {
+					if op.kind == opPage {
+						page = op
+					}
+				}
+				kept := rows[:0]
+			stream:
+				for ri, r := range rows {
+					// Rows a LIMIT the reply applies at its end drops, and
+					// rows after a full page, never reach the steps.
+					if limit > 0 && (ri < offset || ri >= offset+limit) || page != nil && pagePos >= page.offset+page.limit {
+						kept = append(kept, r)
+						continue
+					}
+					if _, ok := failed[r]; ok {
+						for _, op := range ops {
+							if op.filter && op.trace.failAt < 0 {
+								op.trace.failAt = op.in
+							}
+						}
+						kept = append(kept, r)
+						continue
+					}
+					afterPage := false
+					for _, op := range ops {
+						switch op.kind {
+						case opPage:
+							pagePos++
+							if pagePos <= op.offset {
+								kept = append(kept, r)
+								continue stream
+							}
+							afterPage = true
+						case opLoad:
+							for _, l := range op.loads {
+								r.LoadAs(l[0], l[1])
+							}
+						case opLoadAll:
+							pipeline.loadRow(r)
+						case opEval:
+							pos := op.in
+							op.in++
+							if !op.filter {
+								if !op.expr.Apply(r, op.name, state) {
+									evalFailed(r)
+									kept = append(kept, r)
+									continue stream
+								}
+								statusAt[r] = state.Err()
+								continue
+							}
+							keep, ok := op.expr.Keep(r, state)
+							if !ok {
+								evalFailed(r)
+								if op.trace.failAt < 0 {
+									op.trace.failAt = pos
+								}
+								kept = append(kept, r)
+								continue stream
+							}
+							statusAt[r] = state.Err()
+							if !keep {
+								// The page counted the row: it goes once the
+								// page is cut.
+								if afterPage {
+									pageDropped[r] = true
+									kept = append(kept, r)
+								}
+								continue stream
+							}
+							op.trace.passed = append(op.trace.passed, pos)
+						}
+					}
+					kept = append(kept, r)
+				}
+				rows = kept
+				if trace != nil {
+					for _, op := range ops {
+						if op.filter {
+							trace.filters = append(trace.filters, op.trace)
+						}
+					}
+				}
+			case "PARAMS":
+				_, last, err := countedArgs(ctx, i)
+				if err != nil {
+					return nil, err
+				}
+				i = last
+			case "TIMEOUT", "DIALECT":
+				i++
+			case "WITHCURSOR":
+				last, err := parseCursorSettings(ctx, i, &cursor)
+				if err != nil {
+					return nil, err
+				}
+				i = last
+			}
+		}
+		hits := make([]*search.Document, len(found))
+		for i, h := range found {
+			hits[i] = h.Doc
+		}
+		agg := &aggregation{idx: idx, hits: hits, order: pipeline.replyOrder(), rows: rows, read: read, docs: docs, failed: failed, statusAt: statusAt, finalStatus: state.Err(), found: len(found), next: offset, end: len(rows), limitEnd: -1}
+		if limit >= 0 {
+			agg.end, agg.limitEnd = min(len(rows), offset+limit), offset+limit
+		}
+		if readCap >= 0 && readCap < agg.found {
+			agg.found = readCap
+		}
+		if grouped || sorted {
+			agg.ranked, agg.total = true, len(found)
+			if grouped {
+				agg.total = groups
+			}
+		}
+		return agg, nil
+	}
+	if _, err := run(nil, nil, true); err != nil {
+		return ctx.WriteError(err)
+	}
+	var err error
+	query, err = search.ParseQuery(idx, ctx.ArgString(1), opts)
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -1117,311 +1600,12 @@ func cmdFTAGGREGATE(ctx *Context) error {
 	if !search.NearestFirst(query) {
 		sort.Slice(found, func(i, j int) bool { return found[i].Doc.Before(found[j].Doc) })
 	}
-	addScores := false
-	for i := 2; i < n; i++ {
-		if strings.EqualFold(ctx.ArgString(i), "ADDSCORES") {
-			addScores = true
-		}
+	if _, err := run(nil, nil, false); err != nil {
+		return ctx.WriteError(err)
 	}
-	var rows []*search.Row
-	// read is how many documents the query had read when a row came from
-	// each: RediSearch's total counts the documents read before the first
-	// row it sends, unless a GROUPBY or SORTBY read them all first.
-	read := make(map[*search.Row]int)
-	docs := make(map[*search.Row]*search.Document)
-	for i, h := range found {
-		if d := idx.Content(ctx.Store, h.Doc.Key); d != nil {
-			r := idx.NewRow(d)
-			r.SetDocID(int64(i + 1))
-			if opts.MatchedTerms {
-				r.SetMatchedTerms(h.Terms)
-			}
-			for _, y := range h.Yields {
-				r.Set(y[0], y[1])
-			}
-			if addScores {
-				r.SetFloat("__score", h.Score)
-			}
-			rows = append(rows, r)
-			read[r] = i + 1
-			docs[r] = h.Doc
-		}
-	}
-	if ctx.aggTrace != nil {
-		ctx.aggTrace.matched = len(rows)
-	}
-	pipeline := newPipelineKeys(idx)
-	for _, y := range search.Yields(query) {
-		pipeline.add(y)
-	}
-	if addScores {
-		pipeline.add("__score")
-	}
-	grouped, sorted, arranged, groups := false, false, false, 0
-	offset, limit := 0, -1
-	// failed holds the rows an APPLY or FILTER could not evaluate. The
-	// rows stream through the steps, so an error stops the reply where
-	// the row comes, unless a GROUPBY or SORTBY needs every row first.
-	failed := make(map[*search.Row]error)
-	// RediSearch's evaluator keeps its first error from row to row; a
-	// query replies with it when it is set once the first row comes out,
-	// or once a GROUPBY or SORTBY has read every row. statusAt holds the
-	// error set after each row's last evaluation.
-	state := &search.EvalState{}
-	statusAt := make(map[*search.Row]error)
-	evalFailed := func(r *search.Row) {
-		err := state.Err()
-		if err == nil {
-			err = errors.New("Generic error evaluating expression") //nolint:staticcheck // RediSearch's reply text
-		}
-		failed[r] = err
-	}
-	barrier := func() error {
-		for _, r := range rows {
-			if err, ok := failed[r]; ok {
-				return err
-			}
-		}
-		if err := state.Err(); err != nil {
-			return err
-		}
-		clear(statusAt)
-		return nil
-	}
-	for i := 2; i < n; i++ {
-		word := strings.ToUpper(ctx.ArgString(i))
-		switch word {
-		case "LOAD":
-			if i+1 < n && ctx.ArgString(i+1) == "*" {
-				for _, r := range rows {
-					r.Load([]string{"*"})
-				}
-				pipeline.all = pipeline.root
-				i++
-				continue
-			}
-			fields, last, err := countedArgs(ctx, i)
-			if err != nil {
-				return ctx.WriteError(err)
-			}
-			for j := 0; j < len(fields); j++ {
-				name := strings.TrimPrefix(fields[j], "@")
-				as := name
-				if j+2 < len(fields) && strings.EqualFold(fields[j+1], "AS") {
-					as = fields[j+2]
-					j += 2
-				}
-				pipeline.add(as)
-				for _, r := range rows {
-					r.LoadAs(name, as)
-				}
-			}
-			i = last
-		case "GROUPBY":
-			props, last, err := countedArgs(ctx, i)
-			if err != nil {
-				return ctx.WriteError(err)
-			}
-			i = last
-			var reducers []search.Reducer
-			for i+1 < n && strings.EqualFold(ctx.ArgString(i+1), "REDUCE") {
-				if i+2 >= n {
-					return ctx.WriteError(errors.New("Bad arguments for REDUCE: Expected an argument, but none provided")) //nolint:staticcheck // RediSearch's reply text
-				}
-				fn := ctx.ArgString(i + 2)
-				args, last, err := countedArgs(ctx, i+2)
-				if err != nil {
-					return ctx.WriteError(err)
-				}
-				red := search.Reducer{Fn: fn, Args: args}
-				i = last
-				if i+2 < n && strings.EqualFold(ctx.ArgString(i+1), "AS") {
-					red.As = ctx.ArgString(i + 2)
-					i += 2
-				}
-				reducers = append(reducers, red)
-			}
-			if err := pipeline.group(rows, props, reducers); err != nil {
-				return ctx.WriteError(err)
-			}
-			if err := barrier(); err != nil {
-				return ctx.WriteError(err)
-			}
-			if rows, err = search.Group(rows, props, reducers); err != nil {
-				return ctx.WriteError(err)
-			}
-			grouped, arranged, groups = true, false, len(rows)
-			if ctx.aggTrace != nil {
-				ctx.aggTrace.groups = append(ctx.aggTrace.groups, len(rows))
-			}
-		case "SORTBY", "LIMIT":
-			last := aggregateStepEnd(ctx, i)
-			if word == "SORTBY" {
-				if _, end, err := countedArgs(ctx, i); err == nil {
-					last = end
-					if end+2 < n && strings.EqualFold(ctx.ArgString(end+1), "MAX") {
-						last = end + 2
-					}
-				}
-			} else {
-				last = i + 2
-			}
-			if arranged {
-				i = last
-				continue
-			}
-			arranged = true
-			arr, err := scanArrange(ctx, i)
-			if err != nil {
-				return ctx.WriteError(err)
-			}
-			i = last
-			if arr.sorted {
-				if err := pipeline.sortBy(rows, arr.keys); err != nil {
-					return ctx.WriteError(err)
-				}
-				if err := barrier(); err != nil {
-					return ctx.WriteError(err)
-				}
-				keep := len(rows)
-				if max := arr.offset + arr.limit; !arr.limited || arr.limit != 0 {
-					keep = max
-					if keep == 0 {
-						keep = 10
-					}
-				}
-				rows = search.SortRowsTop(rows, arr.keys, keep)
-				sorted = true
-			}
-			switch {
-			case arr.limited && arr.limit == 0:
-				offset, limit = 0, 0
-			case arr.offset == 0 && (arr.limit == 0 || arr.sorted):
-			case arr.last && !arr.filterAfter:
-				offset, limit = arr.offset, arr.limit
-			default:
-				from := min(arr.offset, len(rows))
-				rows = rows[from:min(from+arr.limit, len(rows))]
-			}
-		case "APPLY", "FILTER":
-			// A run of APPLY and FILTER steps streams each row through
-			// all of them before the next row, as RediSearch's evaluator
-			// does; its error status carries from row to row.
-			type evalStep struct {
-				expr   *search.Expr
-				name   string
-				filter bool
-				trace  filterTrace
-				in     int
-			}
-			var steps []*evalStep
-			for i < n {
-				word := strings.ToUpper(ctx.ArgString(i))
-				if word != "APPLY" && word != "FILTER" {
-					break
-				}
-				if word == "APPLY" && (i+3 >= n || !strings.EqualFold(ctx.ArgString(i+2), "AS")) {
-					return ctx.WriteError(errors.New("Bad arguments for APPLY: AS is required")) //nolint:staticcheck // RediSearch's reply text
-				}
-				if word == "FILTER" && i+1 >= n {
-					return ctx.WriteError(errors.New("Bad arguments for FILTER: Expected an argument, but none provided")) //nolint:staticcheck // RediSearch's reply text
-				}
-				expr, err := search.ParseExpr(ctx.ArgString(i + 1))
-				if err != nil {
-					return ctx.WriteError(err)
-				}
-				if err := pipeline.readExpr(rows, expr); err != nil {
-					return ctx.WriteError(err)
-				}
-				step := &evalStep{expr: expr, filter: word == "FILTER", trace: filterTrace{failAt: -1}}
-				if step.filter {
-					i += 2
-				} else {
-					step.name = ctx.ArgString(i + 3)
-					pipeline.add(step.name)
-					i += 4
-				}
-				steps = append(steps, step)
-			}
-			i--
-			kept := rows[:0]
-		stream:
-			for _, r := range rows {
-				if _, ok := failed[r]; ok {
-					for _, st := range steps {
-						if st.filter && st.trace.failAt < 0 {
-							st.trace.failAt = st.in
-						}
-					}
-					kept = append(kept, r)
-					continue
-				}
-				for _, st := range steps {
-					pos := st.in
-					st.in++
-					if !st.filter {
-						if !st.expr.Apply(r, st.name, state) {
-							evalFailed(r)
-							kept = append(kept, r)
-							continue stream
-						}
-						statusAt[r] = state.Err()
-						continue
-					}
-					keep, ok := st.expr.Keep(r, state)
-					if !ok {
-						evalFailed(r)
-						if st.trace.failAt < 0 {
-							st.trace.failAt = pos
-						}
-						kept = append(kept, r)
-						continue stream
-					}
-					statusAt[r] = state.Err()
-					if !keep {
-						continue stream
-					}
-					st.trace.passed = append(st.trace.passed, pos)
-				}
-				kept = append(kept, r)
-			}
-			rows = kept
-			if ctx.aggTrace != nil {
-				for _, st := range steps {
-					if st.filter {
-						ctx.aggTrace.filters = append(ctx.aggTrace.filters, st.trace)
-					}
-				}
-			}
-		case "PARAMS":
-			_, last, err := countedArgs(ctx, i)
-			if err != nil {
-				return ctx.WriteError(err)
-			}
-			i = last
-		case "TIMEOUT", "DIALECT":
-			i++
-		case "WITHCURSOR":
-			last, err := parseCursorSettings(ctx, i, &cursor)
-			if err != nil {
-				return ctx.WriteError(err)
-			}
-			i = last
-		}
-	}
-	hits := make([]*search.Document, len(found))
-	for i, h := range found {
-		hits[i] = h.Doc
-	}
-	agg := &aggregation{idx: idx, hits: hits, order: pipeline.order, rows: rows, read: read, docs: docs, failed: failed, statusAt: statusAt, finalStatus: state.Err(), found: len(found), next: offset, end: len(rows), limitEnd: -1}
-	if limit >= 0 {
-		agg.end, agg.limitEnd = min(len(rows), offset+limit), offset+limit
-	}
-	if grouped || sorted {
-		agg.ranked, agg.total = true, len(found)
-		if grouped {
-			agg.total = groups
-		}
+	agg, err := run(found, ctx.aggTrace, false)
+	if err != nil {
+		return ctx.WriteError(err)
 	}
 	if !cursor.on {
 		reply, _, err := agg.chunk(ctx, math.MaxInt)
@@ -1573,6 +1757,22 @@ func (a *aggregation) dropStale(st *store.Store, n int) {
 	}
 }
 
+// listReply is a list value's reply, its items lists in turn.
+func listReply(items []search.ListItem) *resp.Value {
+	list := make([]*resp.Value, 0, len(items))
+	for _, item := range items {
+		switch {
+		case item.List:
+			list = append(list, listReply(item.Items))
+		case item.Null:
+			list = append(list, resp.NullBulkString())
+		default:
+			list = append(list, resp.BulkString(item.Value))
+		}
+	}
+	return resp.ArrayValue(list)
+}
+
 // aggregateRowReply sends a row's fields in the order of the pipeline's
 // lookup keys, then the fields LOAD * read.
 func aggregateRowReply(r *search.Row, resp3 bool, order []string) *resp.Value {
@@ -1596,15 +1796,7 @@ func aggregateRowReply(r *search.Row, resp3 bool, order []string) *resp.Value {
 		case r.IsNull(name):
 			fields = append(fields, resp.BulkString(name), resp.NullBulkString())
 		case r.IsList(name):
-			list := []*resp.Value{}
-			for _, item := range r.ListItems(name) {
-				if item.Null {
-					list = append(list, resp.NullBulkString())
-				} else {
-					list = append(list, resp.BulkString(item.Value))
-				}
-			}
-			fields = append(fields, resp.BulkString(name), resp.ArrayValue(list))
+			fields = append(fields, resp.BulkString(name), listReply(r.ListItems(name)))
 		default:
 			fields = append(fields, resp.BulkString(name), resp.BulkString(v))
 		}
@@ -2333,10 +2525,16 @@ func aggregateUnknownArg(ctx *Context) error {
 				}
 			}
 		case "APPLY":
-			if i+3 >= n || !strings.EqualFold(string(args[i+2]), "AS") {
+			if i+1 >= n {
 				return nil
 			}
-			i += 4
+			i += 2
+			if i < n && strings.EqualFold(string(args[i]), "AS") {
+				if i+1 >= n {
+					return nil
+				}
+				i += 2
+			}
 		case "FILTER":
 			if i+1 >= n {
 				return nil

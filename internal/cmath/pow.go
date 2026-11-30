@@ -47,7 +47,8 @@ func Pow(x, y float64) float64 {
 		if ix>>63 != 0 {
 			switch checkInt(iy) {
 			case 0:
-				return math.NaN()
+				// __math_invalid: 0/0, the NaN x86 makes, sign bit set.
+				return math.Float64frombits(0xfff8000000000000)
 			case 1:
 				signBias = expSignBias
 			}

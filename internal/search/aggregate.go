@@ -18,6 +18,10 @@ type Row struct {
 	// items joined by NULs, replied as arrays.
 	lists map[string]bool
 	nulls map[string]bool
+	// refs mark the nulls and lists an APPLY copied from a property:
+	// RediSearch holds them as references, which its distinct counts
+	// count, and its other reducers take for one value.
+	refs map[string]bool
 	// lit marks strings RediSearch made itself rather than read.
 	lit map[string]bool
 	// arrays hold the items of the lists.
@@ -84,12 +88,21 @@ func (r *Row) IsList(name string) bool { return r.lists[name] }
 type ListItem struct {
 	Value string
 	Null  bool
+	// List marks an item that is a list itself, of Items.
+	List  bool
+	Items []ListItem
 }
 
 // ListItems returns a list value's items.
-func (r *Row) ListItems(name string) []ListItem {
-	out := make([]ListItem, 0, len(r.arrays[name]))
-	for _, c := range r.arrays[name] {
+func (r *Row) ListItems(name string) []ListItem { return listItems(r.arrays[name]) }
+
+func listItems(cells []cell) []ListItem {
+	out := make([]ListItem, 0, len(cells))
+	for _, c := range cells {
+		if c.isArr {
+			out = append(out, ListItem{List: true, Items: listItems(c.arr)})
+			continue
+		}
 		out = append(out, ListItem{Value: c.v, Null: c.null})
 	}
 	return out
@@ -128,6 +141,19 @@ func (r *Row) markNull(name string) {
 	r.nulls[name] = true
 }
 
+func (r *Row) markNullRef(name string) {
+	r.markNull(name)
+	r.markRef(name)
+}
+
+// markRef marks a value an APPLY copied from a property.
+func (r *Row) markRef(name string) {
+	if r.refs == nil {
+		r.refs = make(map[string]bool)
+	}
+	r.refs[name] = true
+}
+
 // Get returns a row value by name (without the @), falling back to the
 // document's fields.
 func (r *Row) Get(name string) (string, bool) {
@@ -144,6 +170,8 @@ func (r *Row) Get(name string) (string, bool) {
 
 // Set adds or replaces a row value.
 func (r *Row) Set(name, value string) {
+	delete(r.nulls, name)
+	delete(r.refs, name)
 	delete(r.numv, name)
 	delete(r.lit, name)
 	delete(r.lists, name)
@@ -167,16 +195,30 @@ func (r *Row) Load(names []string) {
 	for _, n := range names {
 		n = strings.TrimPrefix(n, "@")
 		if n == "*" {
-			if r.doc.JSON != nil {
-				r.Set("$", jsonText(r.doc))
-				continue
-			}
-			for _, kv := range r.doc.Fields {
-				r.Set(kv[0], kv[1])
-			}
+			r.LoadAll(nil)
 			continue
 		}
 		r.LoadAs(n, n)
+	}
+}
+
+// LoadAll copies every field of the document into the row (a JSON
+// document as $), but those skip reports: RediSearch's LOAD * leaves the
+// values a step of the query wrote.
+func (r *Row) LoadAll(skip func(name string) bool) {
+	if r.doc == nil {
+		return
+	}
+	if r.doc.JSON != nil {
+		if skip == nil || !skip("$") {
+			r.Set("$", jsonText(r.doc))
+		}
+		return
+	}
+	for _, kv := range r.doc.Fields {
+		if skip == nil || !skip(kv[0]) {
+			r.Set(kv[0], kv[1])
+		}
 	}
 }
 
@@ -263,6 +305,7 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 	type group struct {
 		key  []string
 		null []bool
+		ref  []bool
 		num  []bool
 		f    []float64
 		rows []*Row
@@ -298,9 +341,9 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 			}
 			g, ok := groups[h]
 			if !ok {
-				g = &group{key: make([]string, len(props)), null: make([]bool, len(props)), num: make([]bool, len(props)), f: make([]float64, len(props))}
+				g = &group{key: make([]string, len(props)), null: make([]bool, len(props)), ref: make([]bool, len(props)), num: make([]bool, len(props)), f: make([]float64, len(props))}
 				for j, c := range cells {
-					g.key[j], g.null[j], g.num[j], g.f[j] = c.v, c.null || !c.present, c.num, c.f
+					g.key[j], g.null[j], g.ref[j], g.num[j], g.f[j] = c.v, c.null || !c.present, c.ref, c.num, c.f
 				}
 				groups[h] = g
 				if exact {
@@ -333,10 +376,6 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 	for _, r := range rows {
 		extract(r, 0, 0)
 	}
-	if len(rows) == 0 && len(props) == 0 {
-		groups[0] = &group{}
-		table.put(0)
-	}
 	order := table.order()
 	if exact {
 		order = exactOrder
@@ -352,7 +391,10 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 			} else {
 				row.Set(name, g.key[i])
 			}
-			if g.null[i] {
+			switch {
+			case g.ref[i]:
+				row.markNullRef(name)
+			case g.null[i]:
 				row.markNull(name)
 			}
 		}

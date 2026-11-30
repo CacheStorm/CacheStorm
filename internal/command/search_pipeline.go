@@ -19,10 +19,88 @@ type pipelineKeys struct {
 	all   bool
 	known map[string]bool
 	order []string
+	// written are the keys a step of the query wrote, which LOAD * leaves.
+	written map[string]bool
+	// loaded are the fields LOAD * found that no step named, in the order
+	// RediSearch's loader first met them: its lookup adds them as rows
+	// come, after every key the steps made.
+	loaded    []string
+	loadedSet map[string]bool
 }
 
+// streamOp is a step of a streamed run: an APPLY or FILTER, a LOAD, or the
+// page of a LIMIT.
+type streamOp struct {
+	kind          int
+	expr          *search.Expr
+	name          string
+	filter        bool
+	trace         filterTrace
+	in            int
+	loads         [][2]string
+	offset, limit int
+}
+
+const (
+	opEval = iota
+	opLoad
+	opLoadAll
+	opPage
+)
+
 func newPipelineKeys(idx *search.Index) *pipelineKeys {
-	return &pipelineKeys{idx: idx, root: true, known: make(map[string]bool)}
+	return &pipelineKeys{idx: idx, root: true, known: make(map[string]bool), written: make(map[string]bool)}
+}
+
+// write adds a key a step of the query writes.
+func (p *pipelineKeys) write(name string) {
+	p.add(name)
+	p.written[name] = true
+}
+
+// prepareLoadAll readies a LOAD * at args[i]: the query's keys are made
+// before a row loads, so it leaves those a later APPLY of the segment
+// writes too.
+func (p *pipelineKeys) prepareLoadAll(ctx *Context, i int) {
+	for _, name := range segmentApplyNames(ctx, i) {
+		p.written[name] = true
+	}
+	p.all = p.root
+}
+
+// loadRow runs LOAD * on a row.
+func (p *pipelineKeys) loadRow(r *search.Row) {
+	if p.loadedSet == nil {
+		p.loadedSet = make(map[string]bool)
+	}
+	r.LoadAll(func(name string) bool { return p.written[name] })
+	for _, name := range r.Names {
+		if !p.known[name] && !p.loadedSet[name] {
+			p.loadedSet[name] = true
+			p.loaded = append(p.loaded, name)
+		}
+	}
+}
+
+// replyOrder is the order a row's fields are sent in.
+func (p *pipelineKeys) replyOrder() []string {
+	out := p.order
+	for _, name := range p.loaded {
+		if !p.known[name] {
+			out = append(out[:len(out):len(out)], name)
+		}
+	}
+	return out
+}
+
+// pagedRows are the rows a LIMIT the reply applies at its end lets
+// through: the later steps see only those.
+func pagedRows(rows []*search.Row, offset, limit int) []*search.Row {
+	if limit <= 0 {
+		return rows
+	}
+	from := min(offset, len(rows))
+	return rows[from:min(from+limit, len(rows))]
 }
 
 func (p *pipelineKeys) add(name string) {
@@ -61,7 +139,9 @@ func (p *pipelineKeys) read(rows []*search.Row, name string, load bool) bool {
 	if !sortable && !load {
 		return false
 	}
-	lower := f.Sortable && !f.UNF && (f.Type == search.FieldText || f.Type == search.FieldTag)
+	// After LOAD * the rows hold the document's own value, but for a name
+	// a step writes, which LOAD * left.
+	lower := f.Sortable && !f.UNF && (!p.all || p.written[name]) && (f.Type == search.FieldText || f.Type == search.FieldTag)
 	for _, r := range rows {
 		if v, ok := r.Get(name); ok {
 			if lower {
@@ -90,16 +170,26 @@ func (p *pipelineKeys) readExpr(rows []*search.Row, expr *search.Expr) error {
 // group checks a GROUPBY's properties and reducers and starts the group's
 // lookup.
 func (p *pipelineKeys) group(rows []*search.Row, props []string, reducers []search.Reducer) error {
-	seen := make(map[string]bool)
+	// The group's lookup takes its keys as RediSearch writes them: each
+	// property, then each reducer's alias after its properties are read,
+	// and a name it already holds is an error.
+	known, order := make(map[string]bool), []string(nil)
+	write := func(name string) error {
+		if known[name] {
+			return errors.New("Property `" + name + "` specified more than once") //nolint:staticcheck // RediSearch's reply text
+		}
+		known[name] = true
+		order = append(order, name)
+		return nil
+	}
 	for _, prop := range props {
 		name := strings.TrimPrefix(prop, "@")
 		if !p.read(rows, name, true) {
 			return errors.New("No such property `" + name + "`") //nolint:staticcheck // RediSearch's reply text
 		}
-		if seen[name] {
-			return errors.New("Property `" + name + "` specified more than once") //nolint:staticcheck // RediSearch's reply text
+		if err := write(name); err != nil {
+			return err
 		}
-		seen[name] = true
 	}
 	for _, red := range reducers {
 		for _, name := range reducerProperties(red) {
@@ -107,14 +197,15 @@ func (p *pipelineKeys) group(rows []*search.Row, props []string, reducers []sear
 				return errors.New("Property is not present in document or pipeline: `" + name + "`") //nolint:staticcheck // RediSearch's reply text
 			}
 		}
+		if err := write(red.Name()); err != nil {
+			return err
+		}
 	}
 	p.root, p.all = false, false
-	p.known, p.order = make(map[string]bool), nil
-	for _, prop := range props {
-		p.add(strings.TrimPrefix(prop, "@"))
-	}
-	for _, red := range reducers {
-		p.add(red.Name())
+	p.known, p.order, p.loaded, p.loadedSet = known, order, nil, nil
+	p.written = make(map[string]bool, len(known))
+	for name := range known {
+		p.written[name] = true
 	}
 	return nil
 }
@@ -239,7 +330,7 @@ func aggregateStepEnd(ctx *Context, i int) int {
 			return i + 3
 		}
 		return i + 1
-	case "TIMEOUT", "DIALECT":
+	case "TIMEOUT", "DIALECT", "FILTER":
 		return i + 1
 	case "WITHCURSOR":
 		for i+2 < n && (strings.EqualFold(ctx.ArgString(i+1), "COUNT") || strings.EqualFold(ctx.ArgString(i+1), "MAXIDLE")) {
@@ -247,4 +338,36 @@ func aggregateStepEnd(ctx *Context, i int) int {
 		}
 	}
 	return i
+}
+
+// segmentApplyNames are the names the APPLY steps after args[i] write, up
+// to the next GROUPBY.
+func segmentApplyNames(ctx *Context, i int) []string {
+	var names []string
+	n := ctx.ArgCount()
+	for i = aggregateStepEnd(ctx, i) + 1; i < n; i = aggregateStepEnd(ctx, i) + 1 {
+		switch strings.ToUpper(ctx.ArgString(i)) {
+		case "GROUPBY":
+			return names
+		case "APPLY":
+			if i+1 < n {
+				name := ctx.ArgString(i + 1)
+				if i+3 < n && strings.EqualFold(ctx.ArgString(i+2), "AS") {
+					name = ctx.ArgString(i + 3)
+				}
+				names = append(names, name)
+			}
+		case "SORTBY", "PARAMS":
+			if _, last, err := countedArgs(ctx, i); err == nil {
+				i = last
+				if i+2 < n && strings.EqualFold(ctx.ArgString(i+1), "MAX") {
+					i += 2
+				}
+			}
+			i = max(i, aggregateStepEnd(ctx, i))
+		case "LIMIT":
+			i += 2
+		}
+	}
+	return names
 }
