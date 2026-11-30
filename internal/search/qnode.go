@@ -90,6 +90,12 @@ type qnode struct {
 	vecAttrs [][2]string
 	// keys are a qIDs node's keys.
 	keys map[string]bool
+	// keyList are the INKEYS keys in their order, and explainIDs their
+	// document ids for FT.EXPLAIN (0 for a key the index lacks).
+	keyList    []string
+	explainIDs []int64
+	// null marks an id list that is RediSearch's NULL node.
+	null bool
 	// scopeMask is the mask the query gave the node, before INFIELDS,
 	// which RediSearch applies when it reads, not to the node.
 	scopeMask uint64
@@ -253,9 +259,36 @@ func (idx *Index) Explain(n Node, st *store.Store) string {
 	if st != nil {
 		tagged = idx.taggedFields(st)
 	}
+	if st != nil {
+		idx.explainIDs(n, st)
+	}
 	var b strings.Builder
 	idx.dump(&b, n, 0, tagged)
 	return b.String()
+}
+
+// explainIDs gives each INKEYS node the document ids of its keys.
+func (idx *Index) explainIDs(n *qnode, st *store.Store) {
+	if n == nil {
+		return
+	}
+	if n.typ == qIDs {
+		c := idx.cache(st)
+		c.mu.Lock()
+		c.syncLocked(idx, st)
+		n.explainIDs = n.explainIDs[:0]
+		for _, k := range n.keyList {
+			var id int64
+			if d := c.docs[k]; d != nil {
+				id = d.id
+			}
+			n.explainIDs = append(n.explainIDs, id)
+		}
+		c.mu.Unlock()
+	}
+	for _, ch := range n.children {
+		idx.explainIDs(ch, st)
+	}
 }
 
 func pad(b *strings.Builder, depth int) { b.WriteString(strings.Repeat("  ", depth)) }
@@ -351,6 +384,19 @@ func (idx *Index) dumpNode(b *strings.Builder, n *qnode, depth int, tagged map[i
 		children()
 	case qNumeric:
 		fmt.Fprintf(b, "NUMERIC {%s %s @%s %s %s}", cfmtF(n.lo), lessSign(n.loIncl), n.field, lessSign(n.hiIncl), cfmtF(n.hi))
+	case qIDs:
+		if n.null {
+			b.WriteString("<empty>")
+			break
+		}
+		// RediSearch lists the document id of each key the index holds.
+		b.WriteString("IDS {")
+		for _, id := range n.explainIDs {
+			if id != 0 {
+				fmt.Fprintf(b, "%d,", id)
+			}
+		}
+		b.WriteString("}")
 	case qUnion:
 		b.WriteString("UNION {\n")
 		children()

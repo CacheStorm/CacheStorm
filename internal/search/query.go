@@ -429,9 +429,8 @@ type QueryOptions struct {
 	Params map[string]string
 	// Scorer is the SCORER, "" for the default (see scorers.go).
 	Scorer string
-	// Payload is the query's PAYLOAD, for the HAMMING scorer; nil without
-	// one.
-	Payload *string
+	// Extra holds what few queries take: their PAYLOAD and FILTERs.
+	Extra *QueryExtras
 	// Slop (with HasSlop) and InOrder are SLOP and INORDER: the terms of
 	// every intersection lie within Slop other terms, in the query's order.
 	Slop        int
@@ -449,6 +448,24 @@ type QueryOptions struct {
 	RediSearch810 bool
 	// NoTagScore scores tags as 0, as FT.HYBRID's text subquery does.
 	NoTagScore bool
+}
+
+// EmptyNode is RediSearch's NULL node, which matches nothing and
+// FT.EXPLAIN prints as <empty>.
+func EmptyNode() Node {
+	n := newNode(qIDs)
+	n.keys, n.null = map[string]bool{}, true
+	return n
+}
+
+// QueryExtras are QueryOptions few queries use.
+type QueryExtras struct {
+	// Payload is the query's PAYLOAD, for the HAMMING scorer; nil without
+	// one.
+	Payload *string
+	// Filters are FT.SEARCH's FILTER and GEOFILTER nodes, which
+	// RediSearch puts in front of the query, numeric ones first.
+	Filters []Node
 }
 
 // ErrSyntax is a query syntax error, in RediSearch's words.
@@ -489,6 +506,11 @@ func ParseQuery(idx *Index, q string, opts QueryOptions) (Node, error) {
 	}
 	if err := idx.validate(n); err != nil {
 		return nil, err
+	}
+	if opts.Extra != nil && n != nil {
+		for _, f := range opts.Extra.Filters {
+			n = idx.setFilterNode(n, f, opts)
+		}
 	}
 	if opts.InKeys != nil && n != nil {
 		n = idx.withInKeys(n, opts)
@@ -844,6 +866,13 @@ func (idx *Index) withInKeys(n *qnode, opts QueryOptions) *qnode {
 	for _, k := range opts.InKeys {
 		ids.keys[k] = true
 	}
+	ids.keyList = opts.InKeys
+	return idx.setFilterNode(n, ids, opts)
+}
+
+// setFilterNode is RediSearch's: a filter leads the root's intersection,
+// or a KNN query's filter, or an intersection made for it.
+func (idx *Index) setFilterNode(n, ids *qnode, opts QueryOptions) *qnode {
 	if n.typ == qPhrase {
 		n.children = append([]*qnode{ids}, n.children...)
 		return n

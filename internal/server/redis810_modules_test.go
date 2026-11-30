@@ -166,7 +166,8 @@ func TestFTLISTWithClusterState(t *testing.T) {
 	expect("OK", "FT.CREATE", "lstate", "PREFIX", "1", "ls:", "SCHEMA", "t", "TEXT")
 	expect("[[index lstate status ok]]", "FT._LIST", "WITHCLUSTERSTATE")
 	expect("[[index lstate status ok]]", "FT._LIST", "withclusterstate")
-	expect("ERR:SEARCH_ARG_UNRECOGNIZED Unknown argument", "FT._LIST", "x")
+	// Any other argument lists the indexes, as RediSearch 8.2 does.
+	expect("[lstate]", "FT._LIST", "x")
 	expect("ERR:ERR wrong number of arguments for 'FT._LIST' command", "FT._LIST", "WITHCLUSTERSTATE", "x")
 	c.do("HELLO", "3")
 	expect("[{index:lstate status:ok}]", "FT._LIST", "WITHCLUSTERSTATE")

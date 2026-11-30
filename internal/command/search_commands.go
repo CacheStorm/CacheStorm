@@ -294,10 +294,9 @@ func cmdFTLIST(ctx *Context) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	names := searchIndexesFor(ctx).List()
-	if ctx.ArgCount() == 1 {
-		if !strings.EqualFold(ctx.ArgString(0), "WITHCLUSTERSTATE") {
-			return ctx.WriteError(errFTUnknownArgument)
-		}
+	// RediSearch 8.2 lists the indexes whatever the argument; 8.10's
+	// WITHCLUSTERSTATE adds each one's state.
+	if ctx.ArgCount() == 1 && strings.EqualFold(ctx.ArgString(0), "WITHCLUSTERSTATE") {
 		out := make([]*resp.Value, len(names))
 		for i, n := range names {
 			out[i] = resp.PairsValue([]*resp.Value{
@@ -314,17 +313,13 @@ func cmdFTLIST(ctx *Context) error {
 	return ctx.WriteValue(resp.SetValue(out))
 }
 
-// errFTUnknownArgument is RediSearch 8.10's error for an argument a command
-// does not take.
-var errFTUnknownArgument = errors.New("SEARCH_ARG_UNRECOGNIZED Unknown argument")
-
 func cmdFTINFO(ctx *Context) error {
 	if ctx.ArgCount() != 1 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	idx, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0))
 	if !ok {
-		return ctx.WriteError(search.ErrUnknownIndex)
+		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
 	}
 	resp3 := ctx.Writer.IsRESP3()
 	keyType := "HASH"
@@ -573,7 +568,7 @@ type searchRequest struct {
 }
 
 func parseSearchRequest(ctx *Context) (*searchRequest, error) {
-	comp, err := compileSearchArgs(ctx, true)
+	comp, err := compileSearchArgs(ctx, modeSearch)
 	if err != nil {
 		return nil, err
 	}
@@ -695,7 +690,7 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			}
 		case "PAYLOAD":
 			payload := cString(ctx.ArgString(i + 1))
-			r.opts.Payload = &payload
+			r.extra().Payload = &payload
 		case "SLOP":
 			c := &hcur{args: []string{ctx.ArgString(i + 1)}, end: 1}
 			v, _ := c.coalescedInt()
@@ -719,6 +714,52 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 	return r, nil
 }
 
+// placeFilters gives the query its FILTER and GEOFILTER nodes, which
+// RediSearch puts in front of it, numeric ones first; in dialect 1 one on
+// a field the schema lacks, or of another type, matches nothing.
+func (r *searchRequest) placeFilters(idx *search.Index) {
+	if f := legacyFilterNodes(idx, r.compiled.dialect, r.filterFields, r.filters); len(f) > 0 {
+		r.extra().Filters = f
+	}
+}
+
+func legacyFilterNodes(idx *search.Index, dialect int, fields []legacyFilterField, nodes []search.Node) []search.Node {
+	if dialect == 0 {
+		dialect = search.DefaultDialect()
+	}
+	var out []search.Node
+	for _, geo := range []bool{false, true} {
+		for k, f := range fields {
+			if f.geo != geo {
+				continue
+			}
+			n := nodes[k]
+			if dialect == 1 {
+				var fs *search.Field
+				for i := range idx.Fields {
+					if idx.Fields[i].Name == f.name {
+						fs = &idx.Fields[i]
+						break
+					}
+				}
+				if fs == nil || (geo && fs.Type != search.FieldGeo) || (!geo && fs.Type != search.FieldNumeric) {
+					n = search.EmptyNode()
+				}
+			}
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// extra returns the request's QueryExtras, made on first use.
+func (r *searchRequest) extra() *search.QueryExtras {
+	if r.opts.Extra == nil {
+		r.opts.Extra = &search.QueryExtras{}
+	}
+	return r.opts.Extra
+}
+
 func cmdFTSEARCH(ctx *Context) error {
 	if ctx.ArgCount() < 2 {
 		return ctx.WriteError(arityError(ctx.Command))
@@ -734,6 +775,7 @@ func cmdFTSEARCH(ctx *Context) error {
 	if err := req.compiled.applyContext(idx, ctx.Writer.IsRESP3()); err != nil {
 		return ctx.WriteError(err)
 	}
+	req.placeFilters(idx)
 	query, err := search.ParseQuery(idx, ctx.ArgString(1), req.opts)
 	if err != nil {
 		return ctx.WriteError(err)
@@ -745,9 +787,7 @@ func cmdFTSEARCH(ctx *Context) error {
 	if err := idx.CheckEmptyTags(query); err != nil {
 		return ctx.WriteError(err)
 	}
-	if len(req.filters) > 0 {
-		query = search.And(append([]search.Node{query}, req.filters...)...)
-	}
+
 	type hit struct {
 		doc     *search.Document
 		score   float64
@@ -1112,7 +1152,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 	if !ok {
 		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
-	comp, err := compileSearchArgs(ctx, false)
+	comp, err := compileSearchArgs(ctx, modeAggregate)
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -1137,7 +1177,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 			opts.Verbatim = true
 		case "PAYLOAD":
 			payload := cString(ctx.ArgString(i + 1))
-			opts.Payload = &payload
+			opts.Extra = &search.QueryExtras{Payload: &payload}
 		case "SCORER":
 			if scorer, err := search.ParseScorer(ctx.ArgString(i + 1)); err == nil {
 				opts.Scorer = scorer
@@ -2136,14 +2176,38 @@ func cmdFTSPELLCHECK(ctx *Context) error {
 	// RediSearch parses the query without a stop word list, so stop words
 	// are checked too.
 	opts := search.QueryOptions{Params: map[string]string{}, NoStopwords: true}
-	if p := argIndex(ctx, "DIALECT", 3); p > 0 && p+1 < n {
-		opts.Dialect = parseDialect(arg(p + 1))
+	// DIALECT and PARAMS are read as RediSearch reads them, over
+	// RedisModuleStrings.
+	rargs := make([]string, ctx.ArgCount())
+	for i := range rargs {
+		rargs[i] = ctx.ArgString(i)
 	}
-	if p := argIndex(ctx, "PARAMS", 3); p > 0 && p+1 < n {
-		if count, err := strconv.Atoi(arg(p + 1)); err == nil {
-			for j := p + 2; j+1 < n && j+1 < p+2+count; j += 2 {
-				opts.Params[arg(j)] = arg(j + 1)
+	if p := argIndex(ctx, "DIALECT", 3); p > 0 {
+		c := &hcur{args: rargs, pos: p, end: len(rargs), rstr: true}
+		if c.atEnd() {
+			return ctx.WriteError(errors.New("Need an argument for DIALECT")) //nolint:staticcheck // RediSearch's reply text
+		}
+		d, rc := c.unsigned(true)
+		if rc != acOK || d > 4 {
+			return ctx.WriteError(errors.New("DIALECT requires a non negative integer >=1 and <= 4")) //nolint:staticcheck // RediSearch's reply text
+		}
+		opts.Dialect = int(d)
+	}
+	if p := argIndex(ctx, "PARAMS", 3); p > 0 {
+		c := &hcur{args: rargs, pos: p, end: len(rargs), rstr: true}
+		params, rc := c.varArgs()
+		if rc != acOK {
+			return ctx.WriteError(badArgs("PARAMS", rc))
+		}
+		if len(params) == 0 || len(params)%2 != 0 {
+			return ctx.WriteError(errors.New("Parameters must be specified in PARAM VALUE pairs")) //nolint:staticcheck // RediSearch's reply text
+		}
+		for j := 0; j < len(params); j += 2 {
+			name := cString(params[j])
+			if _, dup := opts.Params[name]; dup {
+				return ctx.WriteError(errors.New("Duplicate parameter `" + name + "`")) //nolint:staticcheck // RediSearch's reply text
 			}
+			opts.Params[name] = params[j+1]
 		}
 	}
 	query, err := search.ParseQuery(idx, ctx.ArgString(1), opts)
@@ -2155,8 +2219,8 @@ func cmdFTSPELLCHECK(ctx *Context) error {
 		if p+1 >= n {
 			return ctx.WriteError(errors.New("DISTANCE arg is given but no DISTANCE comes after"))
 		}
-		d, err := strconv.ParseInt(arg(p+1), 10, 64)
-		if err != nil || d < 1 || d > 4 {
+		d, ok := search.RedisString2ll(arg(p + 1))
+		if !ok || d < 1 || d > 4 {
 			return ctx.WriteError(errors.New("bad distance given, distance must be a natural number between 1 to 4"))
 		}
 		distance = int(d)
@@ -2286,16 +2350,23 @@ func cmdFTCONFIG(ctx *Context) error {
 }
 
 func cmdFTTAGVALS(ctx *Context) error {
-	if ctx.ArgCount() != 2 {
+	if ctx.ArgCount() < 2 {
+		// Redis' own arity check (3) answers first.
 		return ctx.WriteError(arityError(ctx.Command))
+	}
+	if ctx.ArgCount() != 2 {
+		return ctx.WriteError(ftArityError(ctx, "FT.TAGVALS"))
 	}
 	idx, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0))
 	if !ok {
-		return ctx.WriteError(search.ErrUnknownIndex)
+		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
 	}
 	f := idx.Field(ctx.ArgString(1))
-	if f == nil || f.Type != search.FieldTag {
-		return ctx.WriteError(errors.New("No such field `" + ctx.ArgString(1) + "`")) //nolint:staticcheck // RediSearch's reply text
+	if f == nil {
+		return ctx.WriteError(errors.New("No such field")) //nolint:staticcheck // RediSearch's reply text
+	}
+	if f.Type != search.FieldTag {
+		return ctx.WriteError(errors.New("Not a tag field")) //nolint:staticcheck // RediSearch's reply text
 	}
 	tags := idx.TagValues(ctx.Store, f)
 	out := make([]*resp.Value, len(tags))
@@ -2309,6 +2380,10 @@ func cmdFTALIASADD(ctx *Context) error {
 	if ctx.ArgCount() != 2 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
+	// RediSearch checks the index before the alias.
+	if _, ok := searchIndexesFor(ctx).Get(ctx.ArgString(1)); !ok {
+		return ctx.WriteError(errors.New(ctx.ArgString(1) + ": no such index"))
+	}
 	if err := searchIndexesFor(ctx).AddAlias(ctx.ArgString(0), ctx.ArgString(1), false); err != nil {
 		return ctx.WriteError(err)
 	}
@@ -2318,6 +2393,10 @@ func cmdFTALIASADD(ctx *Context) error {
 func cmdFTALIASUPDATE(ctx *Context) error {
 	if ctx.ArgCount() != 2 {
 		return ctx.WriteError(arityError(ctx.Command))
+	}
+	// RediSearch checks the index before the alias.
+	if _, ok := searchIndexesFor(ctx).Get(ctx.ArgString(1)); !ok {
+		return ctx.WriteError(errors.New(ctx.ArgString(1) + ": no such index"))
 	}
 	if err := searchIndexesFor(ctx).AddAlias(ctx.ArgString(0), ctx.ArgString(1), true); err != nil {
 		return ctx.WriteError(err)
@@ -2369,24 +2448,55 @@ func explainQuery(ctx *Context) (string, error) {
 	if !ok {
 		return "", errNoSuchIndex(ctx.ArgString(0))
 	}
-	opts := search.QueryOptions{Params: map[string]string{}}
+	// RediSearch reads FT.EXPLAIN's arguments as a request's.
+	comp, err := compileSearchArgs(ctx, modeExplain)
+	if err != nil {
+		return "", err
+	}
+	if err := comp.applyContext(idx, ctx.Writer.IsRESP3()); err != nil {
+		return "", err
+	}
+	opts := search.QueryOptions{Params: map[string]string{}, Dialect: comp.dialect}
+	var nodes []search.Node
+	var fields []legacyFilterField
 	for i := 2; i < ctx.ArgCount(); i++ {
+		last, ok := comp.spans[i]
+		if !ok || comp.steps[i] {
+			continue
+		}
 		switch strings.ToUpper(ctx.ArgString(i)) {
-		case "DIALECT":
-			if i+1 < ctx.ArgCount() {
-				opts.Dialect = parseDialect(ctx.ArgString(i + 1))
-				i++
-			}
+		case "VERBATIM":
+			opts.Verbatim = true
+		case "NOSTOPWORDS":
+			opts.NoStopwords = true
+		case "INKEYS":
+			opts.InKeys = spanArgs(ctx, i, last)
 		case "PARAMS":
-			params, last, err := countedArgs(ctx, i)
-			if err != nil {
-				return "", err
-			}
+			params := spanArgs(ctx, i, last)
 			for j := 0; j+1 < len(params); j += 2 {
 				opts.Params[params[j]] = params[j+1]
 			}
-			i = last
+		case "FILTER":
+			// A FILTER of a request a HIGHLIGHT, SUMMARIZE or RETURN made
+			// a search's.
+			lo, loIncl, _ := parseLegacyRange(cString(ctx.ArgString(i+2)), true)
+			hi, hiIncl, _ := parseLegacyRange(cString(ctx.ArgString(i+3)), false)
+			nodes = append(nodes, search.NumericFilter(cString(ctx.ArgString(i+1)), lo, hi, loIncl, hiIncl))
+			fields = append(fields, legacyFilterField{name: cString(ctx.ArgString(i + 1))})
+		case "GEOFILTER":
+			var v [3]float64
+			for k := range v {
+				v[k], _ = cStrtod(ctx.ArgString(i + 2 + k))
+			}
+			if f, err := search.GeoFilter(cString(ctx.ArgString(i+1)), v[0], v[1], v[2], cString(ctx.ArgString(i+5))); err == nil {
+				nodes = append(nodes, f)
+				fields = append(fields, legacyFilterField{name: cString(ctx.ArgString(i + 1)), geo: true})
+			}
 		}
+		i = last
+	}
+	if f := legacyFilterNodes(idx, comp.dialect, fields, nodes); len(f) > 0 {
+		opts.Extra = &search.QueryExtras{Filters: f}
 	}
 	query, err := search.ParseQuery(idx, ctx.ArgString(1), opts)
 	if err != nil {
@@ -2406,7 +2516,7 @@ func cmdFTADD(ctx *Context) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	if _, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0)); !ok {
-		return ctx.WriteError(search.ErrUnknownIndex)
+		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
 	}
 	score, err := strconv.ParseFloat(ctx.ArgString(2), 64)
 	if err != nil || score < 0 || score > 1 {
@@ -2450,7 +2560,7 @@ func cmdFTDEL(ctx *Context) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	if _, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0)); !ok {
-		return ctx.WriteError(search.ErrUnknownIndex)
+		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
 	}
 	if ctx.Store.Delete(ctx.ArgString(1)) {
 		touchSearchKey(ctx, ctx.ArgString(1))
@@ -2461,11 +2571,11 @@ func cmdFTDEL(ctx *Context) error {
 
 func cmdFTGET(ctx *Context) error {
 	if ctx.ArgCount() != 2 {
-		return ctx.WriteError(arityError(ctx.Command))
+		return ctx.WriteError(ftArityError(ctx, "FT.GET"))
 	}
 	idx, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0))
 	if !ok {
-		return ctx.WriteError(search.ErrUnknownIndex)
+		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
 	}
 	entry, exists := ctx.Store.Get(ctx.ArgString(1))
 	if !exists {

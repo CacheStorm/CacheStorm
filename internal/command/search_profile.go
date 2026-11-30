@@ -70,6 +70,7 @@ func cmdFTPROFILE(ctx *Context) error {
 	var req *searchRequest
 	if kind == "SEARCH" {
 		if req, err = parseSearchRequest(inner); err == nil {
+			req.placeFilters(idx)
 			opts = req.opts
 		}
 	} else {

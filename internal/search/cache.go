@@ -449,8 +449,8 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 	scorer := scorerOf(opts)
 	if (needsEngine(root) || !bm25stdFamily(scorer) || opts.ExplainScore) && len(hits) > 0 {
 		engine := newScoreEngine(idx, c, c.stats)
-		if opts.Payload != nil {
-			engine.payload, engine.hasPayload = *opts.Payload, true
+		if opts.Extra != nil && opts.Extra.Payload != nil {
+			engine.payload, engine.hasPayload = *opts.Extra.Payload, true
 		}
 		scores := engine.scores(root, scorer, opts.ExplainScore)
 		for i := range hits {

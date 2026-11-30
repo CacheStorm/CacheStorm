@@ -113,9 +113,21 @@ type arrangeState struct {
 	exists, sorted bool
 }
 
-// compileSearchArgs checks FT.SEARCH's (isSearch) or FT.AGGREGATE's
+// The commands whose arguments compileSearchArgs reads: RediSearch marks
+// FT.SEARCH's request a search and FT.AGGREGATE's an aggregation, and
+// FT.EXPLAIN's neither until an option of one kind makes it that kind.
+const (
+	modeSearch = iota
+	modeAggregate
+	modeExplain
+)
+
+// compileSearchArgs checks FT.SEARCH's, FT.AGGREGATE's or FT.EXPLAIN's
 // arguments.
-func compileSearchArgs(ctx *Context, isSearch bool) (*compiledArgs, error) {
+func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
+	// isSearch and isAggregate are RediSearch's QEXEC_F_IS_SEARCH and
+	// QEXEC_F_IS_AGGREGATE, which options set as they come.
+	isSearch, isAggregate := mode == modeSearch, mode == modeAggregate
 	c := searchArgCursor(ctx)
 	out := &compiledArgs{spans: make(map[int]int), steps: make(map[int]bool)}
 	// The cursor's index i is the command's argument i+1.
@@ -293,9 +305,10 @@ query:
 		switch {
 		case c.advanceIfC("SUMMARIZE"), c.advanceIfC("HIGHLIGHT"):
 			word := strings.ToUpper(cString(c.args[c.pos-1]))
-			if !isSearch {
+			if isAggregate {
 				return nil, errors.New(word + " is not supported on FT.AGGREGATE") //nolint:staticcheck // RediSearch's reply text
 			}
+			isSearch = true
 			last, err := (&fieldList{}).parseSummarize(ctx, c.pos, word == "HIGHLIGHT")
 			if err != nil {
 				return nil, err
@@ -339,7 +352,7 @@ query:
 				return nil, errors.New("Unknown distance unit " + cString(unit)) //nolint:staticcheck // RediSearch's reply text
 			}
 		case c.advanceIfC("WITHCOUNT"):
-			if !isSearch {
+			if isAggregate {
 				return nil, errors.New("FT.AGGREGATE + WITHCOUNT is not available when `ENABLE_UNSTABLE_FEATURES` is off") //nolint:staticcheck // RediSearch's reply text
 			}
 		case c.advanceIfC("WITHOUTCOUNT"):
@@ -369,9 +382,10 @@ query:
 		return nil, errors.New("ADDSCORES is not supported on FT.SEARCH") //nolint:staticcheck // RediSearch's reply text
 	}
 	if returnSet {
-		if !isSearch {
+		if isAggregate {
 			return nil, errors.New("RETURN is not supported on FT.AGGREGATE") //nolint:staticcheck // RediSearch's reply text
 		}
+		isSearch = true
 		for j := 0; j < len(returns); j++ {
 			if j+1 < len(returns) && strings.EqualFold(cString(returns[j+1]), "AS") {
 				if j+2 >= len(returns) {
