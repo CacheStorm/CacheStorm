@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/cachestorm/cachestorm/internal/cmath"
+	"github.com/cachestorm/cachestorm/internal/snowball"
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
@@ -30,6 +31,8 @@ type Document struct {
 	// occurs in.
 	terms  map[string]termFreq
 	length uint32
+	// lang is the language the document's text was stemmed in.
+	lang string
 	// id orders documents as RediSearch's document ids do: by when the key
 	// was last indexed.
 	id int64
@@ -234,7 +237,8 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 	default:
 		return nil, nil
 	}
-	stemming := language == "english"
+	doc.lang = language
+	stemming := snowball.Has(language)
 	for i := range idx.Fields {
 		f := &idx.Fields[i]
 		df := &doc.fields[i]
@@ -333,7 +337,7 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 					doc.addTerm(t, w, bit)
 					doc.length += w
 					if stemming && !f.NoStem && len(t) >= minStemLength() {
-						if st := snowballEnglish(t); st != t {
+						if st, _ := snowball.Stem(language, t); st != t {
 							doc.addTerm("+"+st, sw, bit)
 						}
 					}
@@ -759,6 +763,9 @@ type QueryExtras struct {
 	// Filters are FT.SEARCH's FILTER and GEOFILTER nodes, which
 	// RediSearch puts in front of the query, numeric ones first.
 	Filters []Node
+	// Language is the query's LANGUAGE (lowercase), whose stemmer expands
+	// its terms; the index's language without one.
+	Language string
 }
 
 // ErrSyntax is a query syntax error, in RediSearch's words.
@@ -812,7 +819,11 @@ func ParseQuery(idx *Index, q string, opts QueryOptions) (Node, error) {
 		applySlop(n, opts)
 	}
 	if !opts.Verbatim {
-		idx.expand(&n)
+		lang := idx.Language
+		if opts.Extra != nil && opts.Extra.Language != "" {
+			lang = opts.Extra.Language
+		}
+		idx.expand(&n, lang)
 	}
 	return n, nil
 }

@@ -75,6 +75,7 @@ func cmdFTPROFILE(ctx *Context) error {
 		}
 	} else {
 		opts = aggregateQueryOptions(inner)
+		inner.searchArgs.withLanguage(&opts)
 	}
 	// An aggregation's processors pull rows one at a time, so a pager or
 	// an error can stop the query's iterators before their end.

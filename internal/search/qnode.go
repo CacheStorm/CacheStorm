@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cachestorm/cachestorm/internal/snowball"
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
@@ -166,7 +167,7 @@ func (idx *Index) textFieldBit(name string) uint64 {
 
 // expand adds stems to the terms of n, as RediSearch's stemming query
 // expander does: a term becomes a union of itself, "+stem" and the stem.
-func (idx *Index) expand(pn **qnode) {
+func (idx *Index) expand(pn **qnode, lang string) {
 	n := *pn
 	if n == nil || n.verbatim || n.typ == qPhrase && n.exact || n.typ == qTag {
 		return
@@ -182,7 +183,7 @@ func (idx *Index) expand(pn **qnode) {
 	}
 	if n.typ != qToken {
 		for i := range n.children {
-			idx.expand(&n.children[i])
+			idx.expand(&n.children[i], lang)
 		}
 		return
 	}
@@ -214,10 +215,10 @@ func (idx *Index) expand(pn **qnode) {
 			u.add(ph)
 		}
 	}
-	if idx.Language != "english" {
+	st, ok := snowball.Stem(lang, n.str)
+	if !ok {
 		return
 	}
-	st := snowballEnglish(n.str)
 	union()
 	mask := scope
 	if mask != allFields {
@@ -929,6 +930,8 @@ func (idx *Index) phraseWithin(n *qnode, doc *Document) bool {
 type streamWord struct {
 	w string
 	f *Field
+	// lang is the document's language, which stemmed the word.
+	lang string
 }
 
 // wordStream is the document's indexed words in position order, as
@@ -938,7 +941,7 @@ func (idx *Index) wordStream(doc *Document) []streamWord {
 	for i := range idx.Fields {
 		if f := &idx.Fields[i]; f.Type == FieldText {
 			for _, w := range doc.field(i).strs {
-				out = append(out, streamWord{w, f})
+				out = append(out, streamWord{w, f, doc.lang})
 			}
 		}
 	}
@@ -982,7 +985,11 @@ func (idx *Index) termAt(t string, sw streamWord) bool {
 	case sw.w == t:
 		return true
 	case strings.HasPrefix(t, "+"):
-		return !sw.f.NoStem && len(sw.w) >= minStemLength() && sw.w != t[1:] && snowballEnglish(sw.w) == t[1:]
+		if sw.f.NoStem || len(sw.w) < minStemLength() || sw.w == t[1:] {
+			return false
+		}
+		st, ok := snowball.Stem(sw.lang, sw.w)
+		return ok && st == t[1:]
 	case strings.HasPrefix(t, "<"):
 		return sw.f.Phonetic && len(sw.w) >= minPhoneticLength() && phoneticCode(sw.w) == t
 	case strings.HasPrefix(t, "~"):

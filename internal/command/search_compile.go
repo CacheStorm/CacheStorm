@@ -754,6 +754,19 @@ func checkLoadStep(ctx *Context, i int, grouped bool) error {
 	return nil
 }
 
+// withLanguage has a query expand its terms with LANGUAGE's stemmer.
+func (c *compiledArgs) withLanguage(opts *search.QueryOptions) {
+	if c == nil || !c.languageSet {
+		return
+	}
+	extra := search.QueryExtras{}
+	if opts.Extra != nil {
+		extra = *opts.Extra
+	}
+	extra.Language = strings.ToLower(cString(c.language))
+	opts.Extra = &extra
+}
+
 // multiValues reports whether JSON values are read as RediSearch's API
 // version 3 reads them: from dialect 3 on, or with FORMAT EXPAND.
 func (c *compiledArgs) multiValues() bool {

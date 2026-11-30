@@ -721,6 +721,7 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 	if noRows {
 		r.limit = 0
 	}
+	comp.withLanguage(&r.opts)
 	if r.returnSet {
 		// RETURN's fields come after those HIGHLIGHT and SUMMARIZE named,
 		// which it keeps only if it returns them too.
@@ -1961,6 +1962,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 	if _, err := run(nil, nil, true); err != nil {
 		return ctx.WriteError(err)
 	}
+	comp.withLanguage(&opts)
 	query, err = search.ParseQuery(idx, ctx.ArgString(1), opts)
 	if err != nil {
 		return ctx.WriteError(err)
@@ -2759,6 +2761,7 @@ func explainQuery(ctx *Context) (string, error) {
 	if f := legacyFilterNodes(idx, comp.dialect, fields, nodes); len(f) > 0 {
 		opts.Extra = &search.QueryExtras{Filters: f}
 	}
+	comp.withLanguage(&opts)
 	query, err := search.ParseQuery(idx, ctx.ArgString(1), opts)
 	if err != nil {
 		return "", err
