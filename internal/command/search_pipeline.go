@@ -167,6 +167,10 @@ func (p *pipelineKeys) read(rows []*search.Row, name string, load bool) bool {
 			continue
 		}
 		if v, ok := r.Get(name); ok {
+			if r.JSONTyped(name) || r.IsNull(name) {
+				// A JSON value the read loaded with its type, or a null.
+				continue
+			}
 			if lower {
 				v = strings.ToLower(v)
 			}

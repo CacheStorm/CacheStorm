@@ -20,6 +20,120 @@ func SortRowsTop(rows []*Row, keys []SortKey, keep int) []*Row {
 	return sortRowsTop(rows, keep, func(a, b *sortItem) int { return cmpByFields(a, b, keys) })
 }
 
+// SortRowsTopErr is SortRowsTop that compares JSON values as RediSearch's
+// RSValue_Cmp does, failing through its error status once it compares a
+// number with a string that reads as none.
+func SortRowsTopErr(rows []*Row, keys []SortKey, keep int) ([]*Row, error) {
+	var failed error
+	out := sortRowsTop(rows, keep, func(a, b *sortItem) int {
+		rc, err := cmpByFieldsErr(a, b, keys)
+		if err != nil && failed == nil {
+			failed = err
+		}
+		return rc
+	})
+	return out, failed
+}
+
+// cmpByFieldsErr is cmpByFields, comparing the values of JSON rows as
+// RSValue_Cmp with an error status.
+func cmpByFieldsErr(a, b *sortItem, keys []SortKey) (int, error) {
+	asc := false
+	var failed error
+	for i, k := range keys {
+		if i >= 8 {
+			break
+		}
+		asc = !k.Desc
+		_, okA := a.row.Get(k.Field)
+		_, okB := b.row.Get(k.Field)
+		if !okA || !okB {
+			if okA {
+				return 1, failed
+			}
+			if okB {
+				return -1, failed
+			}
+			continue
+		}
+		ca, cb := a.row.cell(k.Field), b.row.cell(k.Field)
+		var rc int
+		if va, vb, ok := jsonCells(a.row, b.row, ca, cb); ok {
+			var err error
+			if rc, err = CompareJSONSort(va, vb); err != nil && failed == nil {
+				failed = err
+			}
+		} else {
+			rc = compareCellsQ(ca, cb)
+		}
+		if rc != 0 {
+			if asc {
+				return -rc, failed
+			}
+			return rc, failed
+		}
+	}
+	rc := 1
+	if a.docID < b.docID {
+		rc = -1
+	}
+	if asc {
+		return -rc, failed
+	}
+	return rc, failed
+}
+
+// jsonCells returns two cells as the RSValues RediSearch compares, when
+// either is a JSON value or comes from a JSON document; lists compare as
+// compareCellsQ does.
+func jsonCells(ra, rb *Row, a, b cell) (JSONSortValue, JSONSortValue, bool) {
+	if a.isArr || b.isArr {
+		return JSONSortValue{}, JSONSortValue{}, false
+	}
+	isJSON := func(r *Row, c cell) bool {
+		return c.duo || c.sduo || c.dnull || c.jtext || (r.doc != nil && r.doc.JSON != nil)
+	}
+	if !isJSON(ra, a) && !isJSON(rb, b) {
+		return JSONSortValue{}, JSONSortValue{}, false
+	}
+	return cellSortValue(a), cellSortValue(b), true
+}
+
+func cellSortValue(c cell) JSONSortValue {
+	switch {
+	case c.null:
+		return JSONSortValue{Kind: JSONSortNull}
+	case c.num && c.duo:
+		inner := JSONSortValue{Kind: JSONSortNum, Num: c.f}
+		return JSONSortValue{Kind: JSONSortDuo, Inner: &inner}
+	case c.num:
+		return JSONSortValue{Kind: JSONSortNum, Num: c.f}
+	case c.sduo:
+		inner := JSONSortValue{Kind: JSONSortStr, Str: c.ds}
+		return JSONSortValue{Kind: JSONSortDuo, Inner: &inner}
+	case c.dnull:
+		inner := JSONSortValue{Kind: JSONSortNull}
+		return JSONSortValue{Kind: JSONSortDuo, Inner: &inner}
+	}
+	return JSONSortValue{Kind: JSONSortStr, Str: c.v}
+}
+
+// HeapTopOrder runs RediSearch's sorter over n results in the order they
+// come, keeping keep of them, and returns their indices in the order it
+// pops them. cmp compares two results by their indices.
+func HeapTopOrder(n, keep int, cmp func(i, j int) int) []int {
+	rows := make([]*Row, n)
+	for i := range rows {
+		rows[i] = &Row{docID: int64(i)}
+	}
+	out := sortRowsTop(rows, keep, func(a, b *sortItem) int { return cmp(int(a.docID), int(b.docID)) })
+	order := make([]int, len(out))
+	for i, r := range out {
+		order[i] = int(r.docID)
+	}
+	return order
+}
+
 func sortRowsTop(rows []*Row, keep int, cmp func(a, b *sortItem) int) []*Row {
 	if keep <= 0 || len(rows) == 0 {
 		return rows[:0]

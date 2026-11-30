@@ -30,9 +30,17 @@ type Row struct {
 	// multi reads a JSON document's values as dialect 3 does
 	// (FieldValueMulti), comparing them by their first value.
 	multi bool
+	// jsonText marks serialized JSON arrays and objects LOAD read.
+	jsonText map[string]bool
 	// duo marks the dialect 3 JSON values that compare as a number
 	// other than their text.
 	duo map[string]bool
+	// duoText holds the first value of a dialect 3 JSON value whose first
+	// value is a string: the row replies the serialized matches, and
+	// compares, groups and computes with that first value.
+	duoText map[string]string
+	// duoNull marks a dialect 3 JSON value whose first value is null.
+	duoNull map[string]bool
 	// expand keeps the JSON values LOAD read, for FORMAT EXPAND.
 	expand   bool
 	expanded map[string][]*store.JNode
@@ -182,6 +190,18 @@ func (r *Row) Get(name string) (string, bool) {
 	}
 	if r.doc != nil && !r.masked[name] {
 		if r.multi {
+			if r.doc.JSON != nil {
+				// A SORTABLE field reads its sorting vector's value,
+				// nothing for a null.
+				if f := r.idx.fieldByName(name); f != nil && f.Sortable {
+					v, ok := JSONSortOf(r.idx, r.doc, name, true)
+					if !ok || v.Kind == JSONSortNull {
+						return "", false
+					}
+					r.setSortValue(name, v)
+					return r.Value(name)
+				}
+			}
 			return FieldValueMulti(r.idx, r.doc, name)
 		}
 		if r.doc.JSON != nil {
@@ -192,12 +212,52 @@ func (r *Row) Get(name string) (string, bool) {
 				if !ok || v.Kind == JSONSortNull {
 					return "", false
 				}
-				return v.Out, true
+				r.setSortValue(name, v)
+				return r.Value(name)
+			}
+			// Any other field RediSearch loads implicitly as LOAD does:
+			// an array or object serialized.
+			if _, ok := firstJSONMatch(r.idx, r.doc, name); ok {
+				r.LoadAs(name, name)
+				return r.Value(name)
 			}
 		}
 		return FieldValue(r.idx, r.doc, name)
 	}
 	return "", false
+}
+
+// setSortValue holds a JSON sorting vector value in the row: a pair
+// (an array's) keeps its first value to compare.
+func (r *Row) setSortValue(name string, v JSONSortValue) {
+	inner := v
+	if v.Kind == JSONSortDuo {
+		inner = *v.Inner
+	}
+	switch {
+	case inner.Kind == JSONSortNum && v.Kind == JSONSortDuo:
+		r.setDuo(name, v.Out, inner.Num)
+	case inner.Kind == JSONSortNum:
+		r.SetFloat(name, inner.Num)
+	case v.Kind == JSONSortDuo && inner.Kind == JSONSortNull:
+		r.setDuoNull(name, v.Out)
+		if !r.multi {
+			// Before dialect 3 the reply sends the first value: a null.
+			r.markNull(name)
+		}
+	case v.Kind == JSONSortDuo:
+		r.setDuoText(name, v.Out, inner.Str)
+	default:
+		r.Set(name, v.Out)
+	}
+}
+
+// JSONTyped reports whether name holds a JSON value whose type a copy
+// would lose: a serialized array or object, or a pair replied as one text
+// and compared as its first value.
+func (r *Row) JSONTyped(name string) bool {
+	_, ok := r.duoText[name]
+	return ok || r.jsonText[name] || r.duo[name] || r.duoNull[name]
 }
 
 // SetMulti has the row read a JSON document's values as dialect 3 does,
@@ -237,7 +297,29 @@ func (r *Row) setDuo(name, text string, f float64) {
 	r.numv[name], r.duo[name] = f, true
 }
 
+// setDuoText sets a value that replies as text and otherwise reads as
+// its first value, a string.
+func (r *Row) setDuoText(name, text, first string) {
+	r.Set(name, text)
+	if r.duoText == nil {
+		r.duoText = make(map[string]string)
+	}
+	r.duoText[name] = first
+}
+
+// setDuoNull sets a value that replies as text and compares as a null.
+func (r *Row) setDuoNull(name, text string) {
+	r.Set(name, text)
+	if r.duoNull == nil {
+		r.duoNull = make(map[string]bool)
+	}
+	r.duoNull[name] = true
+}
+
 func (r *Row) Set(name, value string) {
+	delete(r.jsonText, name)
+	delete(r.duoText, name)
+	delete(r.duoNull, name)
 	delete(r.masked, name)
 	delete(r.duo, name)
 	delete(r.expanded, name)
@@ -337,6 +419,10 @@ func (r *Row) LoadAs(name, as string) {
 					f = 1
 				}
 				r.setDuo(as, out, f)
+			case store.JString:
+				r.setDuoText(as, out, first.Str)
+			case store.JNull:
+				r.setDuoNull(as, out)
 			default:
 				r.Set(as, out)
 			}
@@ -382,6 +468,14 @@ func (r *Row) LoadAs(name, as string) {
 				r.SetNumber(as, jsonOut(first))
 			default:
 				r.Set(as, jsonOut(first))
+				if first.Kind == store.JArray || first.Kind == store.JObject {
+					// A serialized array or object, which a sort fails to
+					// read as a number.
+					if r.jsonText == nil {
+						r.jsonText = make(map[string]bool)
+					}
+					r.jsonText[as] = true
+				}
 			}
 			return
 		}
@@ -661,7 +755,8 @@ func CompareJSONSort(a, b JSONSortValue) (int, error) {
 			}
 			return 0, errors.New("Error converting string '" + v.Str + "' to number") //nolint:staticcheck // RediSearch's reply text
 		}
-		return 0, errors.New("Error converting string '' to number") //nolint:staticcheck // RediSearch's reply text
+		// A pair holding a null has no string: C prints it as (null).
+		return 0, errors.New("Error converting string '(null)' to number") //nolint:staticcheck // RediSearch's reply text
 	}
 	if a.Kind == JSONSortNum {
 		f, err := toNum(b)
@@ -778,6 +873,8 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 		num  []bool
 		f    []float64
 		duo  []bool
+		ds   []*string
+		dn   []bool
 		rows []*Row
 	}
 	// Groups come in the order RediSearch's hash table holds their hashes;
@@ -794,10 +891,12 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 				var b strings.Builder
 				for _, c := range cells {
 					switch {
-					case c.null || !c.present:
+					case c.null || !c.present || c.dnull:
 						b.WriteString("n|")
 					case c.num:
 						b.WriteString("f" + strconv.FormatUint(math.Float64bits(c.f), 16) + "|")
+					case c.sduo:
+						b.WriteString("s" + strconv.Itoa(len(c.ds)) + ":" + c.ds + "|")
 					default:
 						b.WriteString("s" + strconv.Itoa(len(c.v)) + ":" + c.v + "|")
 					}
@@ -811,9 +910,13 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 			}
 			g, ok := groups[h]
 			if !ok {
-				g = &group{key: make([]string, len(props)), null: make([]bool, len(props)), ref: make([]bool, len(props)), num: make([]bool, len(props)), f: make([]float64, len(props)), duo: make([]bool, len(props))}
+				g = &group{key: make([]string, len(props)), null: make([]bool, len(props)), ref: make([]bool, len(props)), num: make([]bool, len(props)), f: make([]float64, len(props)), duo: make([]bool, len(props)), ds: make([]*string, len(props)), dn: make([]bool, len(props))}
 				for j, c := range cells {
 					g.key[j], g.null[j], g.ref[j], g.num[j], g.f[j], g.duo[j] = c.v, c.null || !c.present, c.ref, c.num, c.f, c.duo
+					if c.sduo {
+						g.ds[j] = &c.ds
+					}
+					g.dn[j] = c.dnull
 				}
 				groups[h] = g
 				if exact {
@@ -859,6 +962,10 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 			if g.num[i] && g.duo[i] {
 				// A dialect 3 JSON value keeps its reply text.
 				row.setDuo(name, g.key[i], g.f[i])
+			} else if g.ds[i] != nil {
+				row.setDuoText(name, g.key[i], *g.ds[i])
+			} else if g.dn[i] {
+				row.setDuoNull(name, g.key[i])
 			} else if g.num[i] {
 				row.SetFloat(name, g.f[i])
 			} else {

@@ -843,26 +843,55 @@ func cmdFTSEARCH(ctx *Context) error {
 		}
 		var sortErr error
 		if req.limit > 0 {
-			sort.SliceStable(hits, func(i, j int) bool {
+			// RediSearch's sorter takes the results in index order and
+			// keeps offset+limit of them; its first failed comparison is
+			// the error it replies.
+			sort.SliceStable(hits, func(i, j int) bool { return hits[i].doc.Before(hits[j].doc) })
+			asc := !req.sortDesc
+			keep := len(hits)
+			if req.offset < keep && req.limit < keep-req.offset {
+				// (offset+limit may overflow a 32-bit int.)
+				keep = req.offset + req.limit
+			}
+			order := search.HeapTopOrder(len(hits), keep, func(i, j int) int {
 				a, b := &hits[i], &hits[j]
-				if a.sortOK != b.sortOK {
-					return a.sortOK
-				}
-				c := 0
-				if a.sortOK {
-					var err error
-					if c, err = search.CompareJSONSort(a.jv, b.jv); err != nil && sortErr == nil {
+				if a.sortOK && b.sortOK {
+					c, err := search.CompareJSONSort(a.jv, b.jv)
+					if err != nil && sortErr == nil {
 						sortErr = err
 					}
+					if c != 0 {
+						if asc {
+							return -c
+						}
+						return c
+					}
+				} else if a.sortOK {
+					return 1
+				} else if b.sortOK {
+					return -1
 				}
-				if c == 0 {
-					return a.doc.Before(b.doc) != req.sortDesc
+				rc := 1
+				if i < j {
+					rc = -1
 				}
-				if req.sortDesc {
-					return c > 0
+				if asc {
+					return -rc
 				}
-				return c < 0
+				return rc
 			})
+			sorted := make([]hit, 0, len(hits))
+			taken := make([]bool, len(hits))
+			for _, k := range order {
+				sorted = append(sorted, hits[k])
+				taken[k] = true
+			}
+			for k := range hits {
+				if !taken[k] {
+					sorted = append(sorted, hits[k])
+				}
+			}
+			hits = sorted
 		}
 		if sortErr != nil {
 			return ctx.WriteError(sortErr)
@@ -1215,7 +1244,11 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		// The SORTBY field RediSearch loaded comes before the document.
 		if req.sortBy != "" && req.limit > 0 {
 			if _, ok := yieldValue(yields, req.sortBy); !ok {
-				if v, ok := search.JSONSortOf(idx, doc, req.sortBy, req.multi); ok && v.Kind != search.JSONSortNull {
+				// A null RediSearch loaded (a field not SORTABLE) replies as
+				// one.
+				if v, ok := search.JSONSortOf(idx, doc, req.sortBy, req.multi); ok && v.Kind == search.JSONSortNull {
+					out = append(out, resp.BulkString(req.sortBy), resp.NullBulkString())
+				} else if ok {
 					out = append(out, resp.BulkString(req.sortBy), resp.BulkString(v.Out))
 				}
 			}
@@ -1527,7 +1560,10 @@ func cmdFTAGGREGATE(ctx *Context) error {
 							keep = 10
 						}
 					}
-					rows = search.SortRowsTop(rows, arr.keys, keep)
+					var sortErr error
+					if rows, sortErr = search.SortRowsTopErr(rows, arr.keys, keep); sortErr != nil {
+						return nil, sortErr
+					}
 					sorted = true
 				}
 				switch {

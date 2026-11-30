@@ -34,6 +34,14 @@ type cell struct {
 	// duo marks a dialect 3 JSON value: v is the reply's text, f the
 	// number it compares as.
 	duo bool
+	// sduo marks a JSON value replied as v and read as its first value,
+	// the string ds.
+	sduo bool
+	ds   string
+	// dnull marks a JSON value replied as v and compared as a null.
+	dnull bool
+	// jtext marks a serialized JSON array or object.
+	jtext bool
 }
 
 func (r *Row) cell(field string) cell {
@@ -42,14 +50,20 @@ func (r *Row) cell(field string) cell {
 	if !ok {
 		return cell{}
 	}
+	if r.duoNull[name] {
+		return cell{v: v, present: true, dnull: true}
+	}
 	if r.IsNull(name) {
 		return cell{present: true, null: true, ref: r.refs[name]}
 	}
 	if r.lists[name] {
 		return cell{v: v, present: true, isArr: true, arr: r.arrays[name], ref: r.refs[name]}
 	}
+	if s, ok := r.duoText[name]; ok {
+		return cell{v: v, present: true, sduo: true, ds: s}
+	}
 	f, num := r.Number(name)
-	return cell{v: v, f: f, present: true, num: num, lit: r.lit[name], duo: r.duo[name]}
+	return cell{v: v, f: f, present: true, num: num, lit: r.lit[name], duo: r.duo[name], jtext: r.jsonText[name]}
 }
 
 // number is RSValue_ToNumber: a number, or a string strtod reads whole.
@@ -60,6 +74,12 @@ func (c cell) number() (float64, bool) {
 	if c.num {
 		return c.f, true
 	}
+	if c.sduo {
+		return parseCNumber(c.ds)
+	}
+	if c.dnull {
+		return 0, false
+	}
 	return parseCNumber(c.v)
 }
 
@@ -69,6 +89,13 @@ func (c cell) hash(seed uint64) uint64 {
 			seed = item.hash(seed)
 		}
 		return seed
+	}
+	if c.sduo {
+		// A pair hashes as its first value.
+		return groupHash(seed, c.ds, 0, false, false)
+	}
+	if c.dnull {
+		return groupHash(seed, "", 0, false, true)
 	}
 	return groupHash(seed, c.v, c.f, c.num, c.null)
 }

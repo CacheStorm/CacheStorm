@@ -845,6 +845,8 @@ func cellValue(c cell) xval {
 		return xval{t: xArr, arr: out}
 	case c.num && c.duo:
 		return xval{t: xNum, n: c.f, duo: c.v}
+	case c.sduo:
+		return xval{t: xOwn, s: c.ds, duo: c.v}
 	case c.num:
 		return xnum(c.f)
 	case c.lit:
@@ -1161,6 +1163,10 @@ func (r *Row) setValue(name string, v xval) {
 		r.Set(name, v.s)
 		r.markLiteral(name)
 	default:
+		if v.duo != "" {
+			r.setDuoText(name, v.duo, v.s)
+			return
+		}
 		r.Set(name, v.s)
 	}
 }
