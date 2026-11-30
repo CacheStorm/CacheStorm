@@ -573,6 +573,10 @@ type searchRequest struct {
 	sortDesc      bool
 	offset, limit int
 	cursor        cursorSettings
+	// pipe is what the search's APPLY, LOAD and FILTER steps left, and
+	// stepKeys the keys they made.
+	pipe     *searchPipe
+	stepKeys *pipelineKeys
 }
 
 func parseSearchRequest(ctx *Context) (*searchRequest, error) {
@@ -581,6 +585,7 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 		return nil, err
 	}
 	r := &searchRequest{limit: 10, opts: search.QueryOptions{Params: map[string]string{}}, compiled: comp}
+	noRows := false
 	n := ctx.ArgCount()
 	for i := 2; i < n; i++ {
 		// compileSearchArgs has checked the arguments and knows where
@@ -675,6 +680,9 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 				return nil, err
 			}
 			r.offset, r.limit, r.limitSet = off, num, true
+			// LIMIT 0 0 makes the search count only, whatever LIMIT
+			// follows: RediSearch's NOROWS flag stays set.
+			noRows = noRows || num == 0
 		case "PARAMS":
 			params := spanArgs(ctx, i, last)
 			for j := 0; j+1 < len(params); j += 2 {
@@ -709,6 +717,9 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 	}
 	if r.opts.ExplainScore && !r.withScores {
 		return nil, errors.New("EXPLAINSCORE must be accompanied with WITHSCORES") //nolint:staticcheck // RediSearch's reply text
+	}
+	if noRows {
+		r.limit = 0
 	}
 	if r.returnSet {
 		// RETURN's fields come after those HIGHLIGHT and SUMMARIZE named,
@@ -813,8 +824,30 @@ func cmdFTSEARCH(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	// The sorter is built after the query's iterators.
-	if err := req.checkSortKey(ctx, idx, query); err != nil {
+	var hits []hit
+	for _, h := range found {
+		if req.inKeys == nil || req.inKeys[h.Doc.Key] {
+			hits = append(hits, hit{doc: h.Doc, score: h.Score, explain: h.Explain, yields: h.Yields})
+		}
+	}
+	// The sorter is built after the query's iterators, with the steps
+	// when there are some.
+	var stepPlan *searchStepPlan
+	if req.hasSteps(ctx) {
+		sort.SliceStable(hits, func(i, j int) bool { return hits[i].doc.Before(hits[j].doc) })
+		sh := make([]stepHit, 0, len(hits))
+		for i := range hits {
+			h := &hits[i]
+			doc := idx.Content(ctx.Store, h.doc.Key)
+			if doc == nil {
+				doc = h.doc
+			}
+			sh = append(sh, stepHit{doc: doc, score: h.score, yields: h.yields})
+		}
+		if stepPlan, err = buildSearchSteps(ctx, idx, req, query, sh); err != nil {
+			return ctx.WriteError(err)
+		}
+	} else if err := req.checkSortKey(ctx, idx, query); err != nil {
 		return ctx.WriteError(err)
 	}
 	// The reply's steps are built after the query's iterators: a search
@@ -824,14 +857,22 @@ func cmdFTSEARCH(ctx *Context) error {
 			return ctx.WriteError(err)
 		}
 	}
-	var hits []hit
-	for _, h := range found {
-		if req.inKeys == nil || req.inKeys[h.Doc.Key] {
-			hits = append(hits, hit{doc: h.Doc, score: h.Score, explain: h.Explain, yields: h.Yields})
+	total := len(hits)
+	// start is where the page begins in hits.
+	start := req.offset
+	if stepPlan != nil {
+		order, pipe, err := stepPlan.run(req)
+		if err != nil {
+			return ctx.WriteError(err)
 		}
+		page := make([]hit, 0, len(order))
+		for _, i := range order {
+			page = append(page, hits[i])
+		}
+		hits, start, req.pipe = page, 0, pipe
 	}
-	jsonSorted := false
-	if req.sortBy != "" && idx.JSON {
+	jsonSorted := stepPlan != nil
+	if req.sortBy != "" && idx.JSON && !jsonSorted {
 		// A JSON document's sort value is RediSearch's RSValue for it,
 		// compared as RSValue_Cmp compares; a missing value sorts last.
 		for i := range hits {
@@ -957,8 +998,7 @@ func cmdFTSEARCH(ctx *Context) error {
 			return hits[i].doc.Before(hits[j].doc)
 		})
 	}
-	total := len(hits)
-	if req.compiled.optimize {
+	if req.compiled.optimize && stepPlan == nil {
 		var indexOrder bool
 		total, indexOrder = optimizedTotal(req, query, len(hits))
 		if indexOrder {
@@ -970,7 +1010,13 @@ func cmdFTSEARCH(ctx *Context) error {
 	resp3 := ctx.Writer.IsRESP3()
 	var entries [][]*resp.Value
 	order := &fieldOrder{}
-	for i := req.offset; i < len(hits) && i < req.offset+req.limit; i++ {
+	if req.pipe != nil {
+		// The keys the steps made come before those the documents load.
+		for _, name := range req.pipe.order {
+			order.add(name)
+		}
+	}
+	for i := start; i < len(hits) && i-start < req.limit; i++ {
 		h := hits[i]
 		key := h.doc.Key
 		cached := h.doc
@@ -1011,7 +1057,13 @@ func cmdFTSEARCH(ctx *Context) error {
 			}
 		}
 		if req.withSortKeys {
-			add("sortkey", sortKeyReply(idx, h.doc, req.sortBy, h.yields))
+			yields := h.yields
+			if v, ok := req.pipe.sortValue(key); ok {
+				// The value the sorter compared, which a later step may
+				// have written over.
+				yields = append(yields[:len(yields):len(yields)], [2]string{req.sortBy, v})
+			}
+			add("sortkey", sortKeyReply(idx, h.doc, req.sortBy, yields))
 		}
 		if !req.noContent {
 			var hl *search.DocHighlighter
@@ -1175,6 +1227,13 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 			}
 		}
 	}
+	if req.pipe != nil && !req.returnSet {
+		// The keys LOAD * made loading the rows, after those the reply's
+		// steps made (RETURN's among them).
+		for _, name := range req.pipe.loadedOrder {
+			o.add(name)
+		}
+	}
 	// value is a field's value as the reply sends it: highlighted or
 	// summarized when asked. A query's yields are numbers to RediSearch.
 	value := func(name, v string) string {
@@ -1184,8 +1243,14 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		if _, ok := yieldValue(yields, name); ok {
 			return v
 		}
-		// A NUMERIC field RETURN names is loaded as a number.
-		if req.returnSet {
+		// A value a step wrote is summarized when it was loaded, or is
+		// text an APPLY made.
+		if req.pipe != nil && req.pipe.owned[name] && !req.pipe.summarized(doc.Key, name) {
+			return v
+		}
+		// A NUMERIC field RETURN names is loaded as a number, unless a
+		// LOAD * loaded it as text first.
+		if req.returnSet && (req.pipe == nil || !req.pipe.loadAll) {
 			for _, r := range req.returns {
 				if r[1] == name {
 					if f := idx.Field(r[0]); f != nil && f.Type == search.FieldNumeric {
@@ -1214,6 +1279,18 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		expanded := make(map[string]*resp.Value)
 		for _, r := range req.returns {
 			o.add(r[1])
+			if req.pipe != nil && req.pipe.owned[r[1]] {
+				// A key the steps wrote or loaded, which RETURN does not
+				// load again.
+				if v, null, ok := req.pipe.value(doc.Key, r[1]); ok {
+					if null {
+						expanded[r[1]] = resp.NullBulkString()
+					} else {
+						values[r[1]] = v
+					}
+				}
+				continue
+			}
 			if v, ok := yieldValue(yields, r[0]); ok {
 				values[r[1]] = v
 				continue
@@ -1245,8 +1322,25 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		for _, y := range yields {
 			out = append(out, resp.BulkString(y[0]), resp.BulkString(y[1]))
 		}
-		// The SORTBY field RediSearch loaded comes before the document.
-		if req.sortBy != "" && req.limit > 0 {
+		if req.pipe != nil {
+			// The steps' keys: a JSON document loads none of its fields
+			// again, but "$".
+			if r := req.pipe.rows[doc.Key]; r != nil {
+				for _, name := range req.pipe.order {
+					if _, ok := yieldValue(yields, name); ok {
+						continue
+					}
+					if v, ok := r.Value(name); ok {
+						if r.IsNull(name) {
+							out = append(out, resp.BulkString(name), resp.NullBulkString())
+						} else {
+							out = append(out, resp.BulkString(name), resp.BulkString(v))
+						}
+					}
+				}
+			}
+		} else if req.sortBy != "" && req.limit > 0 {
+			// The SORTBY field RediSearch loaded comes before the document.
 			if _, ok := yieldValue(yields, req.sortBy); !ok {
 				// A null RediSearch loaded (a field not SORTABLE) replies as
 				// one.
@@ -1274,8 +1368,25 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 			o.add(kv[0])
 			values[kv[0]] = kv[1]
 		}
+		// The keys the steps wrote keep their values; a field they only
+		// read loads again from the document.
+		nulls := make(map[string]bool)
+		if req.pipe != nil {
+			for _, name := range req.pipe.order {
+				if v, null, ok := req.pipe.value(doc.Key, name); ok {
+					values[name], nulls[name] = v, null
+				} else if req.pipe.owned[name] {
+					// A key the steps own the document does not fill.
+					delete(values, name)
+				}
+			}
+		}
 		for _, name := range o.names {
 			if v, ok := values[name]; ok {
+				if nulls[name] {
+					out = append(out, resp.BulkString(name), resp.NullBulkString())
+					continue
+				}
 				out = append(out, resp.BulkString(name), resp.BulkString(value(name, v)))
 			}
 		}

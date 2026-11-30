@@ -252,6 +252,23 @@ func (r *Row) setSortValue(name string, v JSONSortValue) {
 	}
 }
 
+// Forget drops name from the row, and has it read nothing from the
+// document: a key RediSearch made that no load fills.
+func (r *Row) Forget(name string) {
+	for i, n := range r.Names {
+		if n == name {
+			r.Set(name, "")
+			r.Names = append(r.Names[:i], r.Names[i+1:]...)
+			r.Values = append(r.Values[:i], r.Values[i+1:]...)
+			break
+		}
+	}
+	if r.masked == nil {
+		r.masked = make(map[string]bool)
+	}
+	r.masked[name] = true
+}
+
 // JSONTyped reports whether name holds a JSON value whose type a copy
 // would lose: a serialized array or object, or a pair replied as one text
 // and compared as its first value.

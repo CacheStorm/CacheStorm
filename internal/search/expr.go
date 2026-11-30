@@ -205,6 +205,12 @@ type Expr struct {
 	root *xnode
 }
 
+// Copies reports whether the expression is a property or a literal, whose
+// value an APPLY copies rather than makes.
+func (e *Expr) Copies() bool {
+	return e.root != nil && (e.root.kind == nProp || e.root.kind == nLit)
+}
+
 // Properties returns the properties the expression reads, in the order
 // RediSearch resolves them.
 func (e *Expr) Properties() []string {

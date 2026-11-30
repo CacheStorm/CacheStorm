@@ -23,7 +23,8 @@ document once and deletes none.
 
 FUZZ_OPTS=1 adds FT.SEARCH's other options (RETURN, INKEYS, INFIELDS, SLOP,
 INORDER, HIGHLIGHT, SUMMARIZE, WITHSORTKEYS, LIMIT offsets) and replies with
-the documents' fields.
+the documents' fields. FUZZ_STEPS=1 (best with FUZZ_OPTS) adds APPLY, LOAD
+and FILTER steps after them, which FT.SEARCH runs as FT.AGGREGATE would.
 
 FUZZ_DUMP=file writes the schema and the commands run, up to the one that
 diverged, as JSON, for a reducer to replay.
@@ -215,7 +216,9 @@ def query():
         args += ["SORTBY", random.choice(["n", "s"]), random.choice(["ASC", "DESC"])]
         if os.environ.get("FUZZ_OPTS") and random.random() < 0.3:
             args.append("WITHSORTKEYS")
-    if random.random() < 0.2:
+    if os.environ.get("FUZZ_STEPS") and random.random() < 0.7:
+        args += search_steps()
+    elif random.random() < 0.2:
         args += ["VERBATIM"]
     args += ["DIALECT", str(d)]
     if os.environ.get("FUZZ_ARGERR") and random.random() < 0.4:
@@ -229,8 +232,6 @@ ARG_WORDS = ["NOCONTENT", "VERBATIM", "WITHSCORES", "EXPLAINSCORE", "ADDSCORES",
              "LANGUAGE", "EXPANDER", "SCORER", "PAYLOAD", "INKEYS", "INFIELDS", "RETURN", "SORTBY",
              "LIMIT", "PARAMS", "DIALECT", "FILTER", "GEOFILTER", "HIGHLIGHT", "SUMMARIZE",
              "GROUPBY", "FORMAT", "WITHCURSOR", "WITHCOUNT", "MAX", "AS", "FOO"]
-# CacheStorm does not run FT.SEARCH's APPLY and LOAD steps (RediSearch
-# accepts them after the query's options), so the fuzzer does not add them.
 ARG_VALUES = ["x", "-1", "0", "1", "2", "1.5", "2.0", "0x10", "nan", "inf", "-inf", "", " 1", "+2",
               "99999999999", "(1", "@n", "n", "s", "*", "german", "BM25", "TFIDF", "km"]
 
@@ -249,6 +250,40 @@ def mutate_args(args):
         else:
             rest.insert(i, random.choice(ARG_VALUES))
     return head + rest
+
+
+def search_steps():
+    """FUZZ_STEPS: APPLY, LOAD and FILTER steps after FT.SEARCH's options,
+    which only SORTBY, LIMIT and the other common arguments may follow."""
+    out, names = [], ["n", "s"]
+    for _ in range(random.randint(1, 3)):
+        r = random.random()
+        if r < 0.5:
+            name = random.choice(["x", "y", "n", "body"])
+            src = random.choice(names + ["title", "nosuch"])
+            e = random.choice(["@%s * 2", "upper(@%s)", "@%s + 1", "exists(@%s)", "strlen(@%s)", "@%s",
+                               "@%s+1", "sqrt(@%s)", "lower(@%s) == 'a'"]) % src
+            out += ["APPLY", e]
+            if random.random() < 0.9:
+                out += ["AS", name]
+                names.append(name)
+        elif r < 0.75:
+            if random.random() < 0.15:
+                out += ["LOAD", "*"]
+                names += ["title", "body", "tag", "ctag"]
+            else:
+                fields = random.sample(["@title", "@body", "@tag", "@ctag", "@n", "@nosuch"], random.randint(1, 2))
+                if random.random() < 0.3:
+                    fields += ["AS", random.choice(["x", "lt"])]
+                out += ["LOAD", str(len(fields))] + fields
+                names += [f[1:] for f in fields if f.startswith("@")] + [fields[-1]]
+        else:
+            out += ["FILTER", random.choice(["@n > 2", "exists(@%s)" % random.choice(names), "@%s != 'a'" % random.choice(names)])]
+    if random.random() < 0.4:
+        out += ["SORTBY", random.choice(names), random.choice(["ASC", "DESC"])]
+    if random.random() < 0.4:
+        out += ["LIMIT", random.choice(["0", "1"]), random.choice(["3", "100", "0"])]
+    return out
 
 
 def search_options():

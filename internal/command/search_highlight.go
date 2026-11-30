@@ -175,6 +175,10 @@ func (l *fieldList) checkSummarized(idx *search.Index, req *searchRequest, sortN
 		if f.spec.Mode == 0 && l.def.Mode == 0 {
 			continue
 		}
+		// A key an APPLY wrote is no schema field to highlight.
+		if req.stepKeys != nil && req.stepKeys.written[f.name] {
+			return errors.New("Property `" + f.name + "` is not in schema") //nolint:staticcheck // RediSearch's reply text
+		}
 		if req.returnSet {
 			if idx.Field(f.path) == nil {
 				return errors.New("Property `" + f.name + "` is not in schema") //nolint:staticcheck // RediSearch's reply text
