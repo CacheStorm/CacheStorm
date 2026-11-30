@@ -147,13 +147,26 @@ func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bo
 		root := v.Root
 		jsonVecs = make([][]*store.JNode, len(idx.Fields))
 		for i, f := range idx.Fields {
-			for _, m := range f.path.Eval(root) {
-				if f.Type == FieldVector {
+			ms := f.path.Eval(root)
+			if f.Type == FieldVector {
+				for _, m := range ms {
 					jsonVecs[i] = append(jsonVecs[i], m.Node)
-					continue
 				}
-				values[i] = append(values[i], jsonScalars(m.Node)...)
+				continue
 			}
+			vals, ok := jsonFieldValues(f.Type, ms)
+			// A SORTABLE field's sorting vector keeps an array's first
+			// value, which an empty array lacks: RediSearch fails it.
+			if ok && f.Sortable && len(ms) == 1 && ms[0].Node.Kind == store.JArray && len(ms[0].Node.Arr) == 0 {
+				ok = false
+			}
+			if !ok {
+				// RediSearch fails a document whose value the field's
+				// type cannot hold, and leaves it out of the index.
+				v.RUnlock()
+				return nil, false
+			}
+			values[i] = vals
 		}
 		if full {
 			doc.JSON = root.Clone()
@@ -327,23 +340,69 @@ func (d *Document) addTerm(t string, freq uint32, bit uint64) {
 
 // jsonScalars are the indexable values of a JSON match: a scalar, or the
 // scalars of an array (for TAG fields over arrays).
-func jsonScalars(n *store.JNode) []string {
-	switch n.Kind {
-	case store.JString:
-		return []string{n.Str}
-	case store.JNull, store.JObject:
-		return nil
-	case store.JArray:
-		var out []string
-		for _, e := range n.Arr {
-			if e.Kind != store.JArray && e.Kind != store.JObject {
-				out = append(out, jsonScalars(e)...)
-			}
+// jsonFieldValues are the values a JSON field's matches give it, checked
+// as RediSearch's JSON_LoadDocumentField checks them: a single match of a
+// type the field can hold (a string for TEXT, TAG and GEO, a number for
+// NUMERIC, a boolean for TAG, an array of those or nulls, a null); several
+// matches each a string (or number, for NUMERIC) or null. False for a
+// value the field cannot hold, which fails the document.
+func jsonFieldValues(t FieldType, ms []store.JSONMatch) ([]string, bool) {
+	textual := t == FieldText || t == FieldTag || t == FieldGeo
+	item := func(n *store.JNode) ([]string, bool) {
+		switch n.Kind {
+		case store.JNull:
+			return nil, true
+		case store.JString:
+			return []string{n.Str}, textual
+		case store.JInt, store.JUint, store.JFloat:
+			return []string{string(store.AppendJSON(nil, n))}, t == FieldNumeric
 		}
-		return out
-	default:
-		return []string{string(store.AppendJSON(nil, n))}
+		return nil, false
 	}
+	if len(ms) == 1 {
+		n := ms[0].Node
+		switch n.Kind {
+		case store.JNull:
+			return nil, true
+		case store.JString:
+			return []string{n.Str}, textual || t == FieldGeoShape
+		case store.JInt, store.JUint, store.JFloat:
+			return []string{string(store.AppendJSON(nil, n))}, t == FieldNumeric
+		case store.JBool:
+			if n.Bool {
+				return []string{"true"}, t == FieldTag
+			}
+			return []string{"false"}, t == FieldTag
+		case store.JObject:
+			return nil, t == FieldGeoShape
+		case store.JArray:
+			if !textual && t != FieldNumeric {
+				return nil, false
+			}
+			var out []string
+			for _, e := range n.Arr {
+				v, ok := item(e)
+				if !ok {
+					return nil, false
+				}
+				out = append(out, v...)
+			}
+			return out, true
+		}
+		return nil, false
+	}
+	if !textual && t != FieldNumeric {
+		return nil, len(ms) == 0
+	}
+	var out []string
+	for _, m := range ms {
+		v, ok := item(m.Node)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, v...)
+	}
+	return out, true
 }
 
 // HashField returns a hash field of a full document.

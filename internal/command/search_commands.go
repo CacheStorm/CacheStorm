@@ -801,6 +801,8 @@ func cmdFTSEARCH(ctx *Context) error {
 		sortNum float64
 		sortOK  bool
 		isNum   bool
+		// jv is a JSON document's sort value.
+		jv search.JSONSortValue
 	}
 	found, err := idx.Search(ctx.Store, query, req.opts)
 	if err != nil {
@@ -823,7 +825,52 @@ func cmdFTSEARCH(ctx *Context) error {
 			hits = append(hits, hit{doc: h.Doc, score: h.Score, explain: h.Explain, yields: h.Yields})
 		}
 	}
-	if req.sortBy != "" {
+	jsonSorted := false
+	if req.sortBy != "" && idx.JSON {
+		// A JSON document's sort value is RediSearch's RSValue for it,
+		// compared as RSValue_Cmp compares; a missing value sorts last.
+		for i := range hits {
+			h := &hits[i]
+			if v, ok := yieldValue(h.yields, req.sortBy); ok {
+				h.jv, h.sortOK = search.JSONSortValue{Kind: search.JSONSortStr, Str: v, Out: v}, true
+				if f, err := strconv.ParseFloat(v, 64); err == nil {
+					h.jv = search.JSONSortValue{Kind: search.JSONSortNum, Num: f, Out: v}
+				}
+			} else if full := idx.Content(ctx.Store, h.doc.Key); full != nil {
+				h.jv, h.sortOK = search.JSONSortOf(idx, full, req.sortBy, req.multi)
+			}
+		}
+		var sortErr error
+		if req.limit > 0 {
+			sort.SliceStable(hits, func(i, j int) bool {
+				a, b := &hits[i], &hits[j]
+				if a.sortOK != b.sortOK {
+					return a.sortOK
+				}
+				c := 0
+				if a.sortOK {
+					var err error
+					if c, err = search.CompareJSONSort(a.jv, b.jv); err != nil && sortErr == nil {
+						sortErr = err
+					}
+				}
+				if c == 0 {
+					return a.doc.Before(b.doc) != req.sortDesc
+				}
+				if req.sortDesc {
+					return c > 0
+				}
+				return c < 0
+			})
+		}
+		if sortErr != nil {
+			return ctx.WriteError(sortErr)
+		}
+		jsonSorted = true
+	}
+	if jsonSorted {
+		// Sorted above.
+	} else if req.sortBy != "" {
 		for i := range hits {
 			h := &hits[i]
 			h.sortKey, h.sortOK = yieldValue(h.yields, req.sortBy)
@@ -1135,6 +1182,10 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 					continue
 				}
 			}
+			if !req.multi && search.JSONNull(idx, doc, r[0]) {
+				expanded[r[1]] = resp.NullBulkString()
+				continue
+			}
 			if v, ok := fieldValue(idx, doc, r[0]); ok {
 				values[r[1]] = v
 			}
@@ -1149,6 +1200,14 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 	case doc.JSON != nil:
 		for _, y := range yields {
 			out = append(out, resp.BulkString(y[0]), resp.BulkString(y[1]))
+		}
+		// The SORTBY field RediSearch loaded comes before the document.
+		if req.sortBy != "" && req.limit > 0 {
+			if _, ok := yieldValue(yields, req.sortBy); !ok {
+				if v, ok := search.JSONSortOf(idx, doc, req.sortBy, req.multi); ok && v.Kind != search.JSONSortNull {
+					out = append(out, resp.BulkString(req.sortBy), resp.BulkString(v.Out))
+				}
+			}
 		}
 		switch {
 		case req.expand:

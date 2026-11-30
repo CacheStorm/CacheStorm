@@ -1,6 +1,7 @@
 package search
 
 import (
+	"errors"
 	"math"
 	"sort"
 	"strconv"
@@ -183,6 +184,17 @@ func (r *Row) Get(name string) (string, bool) {
 		if r.multi {
 			return FieldValueMulti(r.idx, r.doc, name)
 		}
+		if r.doc.JSON != nil {
+			// A SORTABLE JSON field reads its sorting vector's value: an
+			// array's first value, nothing for a null.
+			if f := r.idx.fieldByName(name); f != nil && f.Sortable {
+				v, ok := JSONSortOf(r.idx, r.doc, name, false)
+				if !ok || v.Kind == JSONSortNull {
+					return "", false
+				}
+				return v.Out, true
+			}
+		}
 		return FieldValue(r.idx, r.doc, name)
 	}
 	return "", false
@@ -304,7 +316,11 @@ func (r *Row) LoadAs(name, as string) {
 			// reply sends, with the first value, which compares.
 			first, ok := firstJSONValue(ms)
 			if !ok {
-				r.mask(as, name)
+				// No value: the name reads nothing, not the document.
+				if r.masked == nil {
+					r.masked = make(map[string]bool)
+				}
+				r.masked[as] = true
 				return
 			}
 			out, _ := FieldValueMulti(r.idx, r.doc, name)
@@ -329,6 +345,43 @@ func (r *Row) LoadAs(name, as string) {
 					r.expanded = make(map[string][]*store.JNode)
 				}
 				r.expanded[as] = ms
+			}
+			return
+		}
+	}
+	if r.doc.JSON != nil && r.multi {
+		// From dialect 3 a SORTABLE single value comes from the sorting
+		// vector, which holds nothing for a null.
+		if v, ok := JSONSortOf(r.idx, r.doc, name, true); !ok || v.Kind == JSONSortNull {
+			r.mask(as, name)
+			if as == name {
+				if r.masked == nil {
+					r.masked = make(map[string]bool)
+				}
+				r.masked[as] = true
+			}
+			return
+		}
+	}
+	if r.doc.JSON != nil {
+		if first, ok := firstJSONMatch(r.idx, r.doc, name); ok {
+			// RediSearch loads the first match, also of a SORTABLE field
+			// (before dialect 3 it reloads those): an array or object
+			// serialized, a boolean as a number, a null as null.
+			switch first.Kind {
+			case store.JNull:
+				r.Set(as, "")
+				r.markNull(as)
+			case store.JBool:
+				if first.Bool {
+					r.SetFloat(as, 1)
+				} else {
+					r.SetFloat(as, 0)
+				}
+			case store.JInt, store.JUint, store.JFloat:
+				r.SetNumber(as, jsonOut(first))
+			default:
+				r.Set(as, jsonOut(first))
 			}
 			return
 		}
@@ -400,7 +453,9 @@ func FieldValueMulti(idx *Index, doc *Document, name string) (string, bool) {
 	if !ok {
 		return FieldValue(idx, doc, name)
 	}
-	if len(ms) == 0 {
+	if _, ok := firstJSONValue(ms); !ok {
+		// RediSearch loads no value without a first one (an empty
+		// array).
 		return "", false
 	}
 	out := []byte{'['}
@@ -425,9 +480,14 @@ func jsonMatches(idx *Index, doc *Document, name string) ([]*store.JNode, bool) 
 		return nil, false
 	}
 	var p *store.JSONPath
-	if f := idx.Field(name); f != nil {
+	if f := idx.fieldByName(name); f != nil {
 		if f.Sortable && f.path.Static() {
-			return nil, false
+			// The sorting vector holds a single value as it is, an array
+			// as RediSearch's pair of its first value and its matches.
+			ms := f.path.Eval(doc.JSON)
+			if len(ms) != 1 || ms[0].Node.Kind != store.JArray {
+				return nil, false
+			}
 		}
 		p = f.path
 	} else if name == "$" {
@@ -446,6 +506,214 @@ func jsonMatches(idx *Index, doc *Document, name string) ([]*store.JNode, bool) 
 		out[i] = m.Node
 	}
 	return out, true
+}
+
+// JSON sort value kinds, as RediSearch's RSValue types.
+const (
+	JSONSortNum = iota
+	JSONSortStr
+	JSONSortNull
+	JSONSortDuo
+)
+
+// JSONSortValue is the value RediSearch sorts a JSON document by, and Out
+// what the reply shows (nothing for a null).
+type JSONSortValue struct {
+	Kind  int
+	Num   float64
+	Str   string
+	Inner *JSONSortValue
+	Out   string
+}
+
+func jsonScalarValue(n *store.JNode) JSONSortValue {
+	switch n.Kind {
+	case store.JInt:
+		return JSONSortValue{Kind: JSONSortNum, Num: float64(n.Int), Out: jsonOut(n)}
+	case store.JUint:
+		return JSONSortValue{Kind: JSONSortNum, Num: float64(n.Uint), Out: jsonOut(n)}
+	case store.JFloat:
+		return JSONSortValue{Kind: JSONSortNum, Num: n.Float, Out: jsonOut(n)}
+	case store.JBool:
+		if n.Bool {
+			return JSONSortValue{Kind: JSONSortNum, Num: 1, Out: "1"}
+		}
+		return JSONSortValue{Kind: JSONSortNum, Num: 0, Out: "0"}
+	case store.JNull:
+		return JSONSortValue{Kind: JSONSortNull}
+	case store.JString:
+		return JSONSortValue{Kind: JSONSortStr, Str: n.Str, Out: n.Str}
+	}
+	out := jsonOut(n)
+	return JSONSortValue{Kind: JSONSortStr, Str: out, Out: out}
+}
+
+// JSONSortOf is a JSON document's sort value for a field or path: a
+// SORTABLE field's sorting vector value (an array's pair of its first
+// value and its matches), or the value RediSearch loads, which from
+// dialect 3 on (multi) pairs the first value with the serialized matches.
+func JSONSortOf(idx *Index, doc *Document, name string, multi bool) (JSONSortValue, bool) {
+	if doc.JSON == nil {
+		return JSONSortValue{}, false
+	}
+	f := idx.fieldByName(name)
+	var p *store.JSONPath
+	switch {
+	case f != nil:
+		p = f.path
+	case strings.HasPrefix(name, "$"):
+		var err error
+		if p, err = parseJSONPathCached(name); err != nil {
+			return JSONSortValue{}, false
+		}
+	default:
+		return JSONSortValue{}, false
+	}
+	var ms []*store.JNode
+	for _, m := range p.Eval(doc.JSON) {
+		ms = append(ms, m.Node)
+	}
+	if len(ms) == 0 {
+		return JSONSortValue{}, false
+	}
+	duo := func(out string) (JSONSortValue, bool) {
+		first, ok := firstJSONValue(ms)
+		if !ok {
+			return JSONSortValue{}, false
+		}
+		inner := jsonScalarValue(first)
+		if !multi {
+			out = inner.Out
+		}
+		return JSONSortValue{Kind: JSONSortDuo, Inner: &inner, Out: out}, true
+	}
+	serialized := func() string {
+		b := []byte{'['}
+		for i, m := range ms {
+			if i > 0 {
+				b = append(b, ',')
+			}
+			b = store.AppendJSON(b, m)
+		}
+		return string(append(b, ']'))
+	}
+	single := len(ms) == 1 && ms[0].Kind != store.JArray
+	switch {
+	case f != nil && f.Sortable && f.path.Static() && single:
+		// A null leaves the sorting vector empty: no sort key.
+		if ms[0].Kind == store.JNull {
+			return JSONSortValue{}, false
+		}
+		return jsonScalarValue(ms[0]), true
+	case f != nil && f.Sortable:
+		return duo(serialized())
+	case multi:
+		return duo(serialized())
+	}
+	return jsonScalarValue(ms[0]), true
+}
+
+// fieldByName is the schema field of the name (not its path), as
+// RediSearch's lookups find them.
+func (idx *Index) fieldByName(name string) *Field {
+	for i := range idx.Fields {
+		if idx.Fields[i].Name == name {
+			return &idx.Fields[i]
+		}
+	}
+	return nil
+}
+
+// CompareJSONSort is RSValue_Cmp with an error status: numbers compare
+// as numbers, strings as bytes, a pair by its first value, a null below
+// all; a number against something else converts that, failing on a
+// string fast_float cannot read whole; other mixes compare as strings.
+func CompareJSONSort(a, b JSONSortValue) (int, error) {
+	if a.Kind == b.Kind {
+		switch a.Kind {
+		case JSONSortNum:
+			return cmpNum(a.Num, b.Num), nil
+		case JSONSortStr:
+			return strings.Compare(a.Str, b.Str), nil
+		case JSONSortDuo:
+			return CompareJSONSort(*a.Inner, *b.Inner)
+		}
+		return 0, nil
+	}
+	if a.Kind == JSONSortNull {
+		return -1, nil
+	}
+	if b.Kind == JSONSortNull {
+		return 1, nil
+	}
+	toNum := func(v JSONSortValue) (float64, error) {
+		if v.Kind == JSONSortDuo {
+			v = *v.Inner
+		}
+		switch v.Kind {
+		case JSONSortNum:
+			return v.Num, nil
+		case JSONSortStr:
+			if strings.TrimLeft(v.Str, " \t\n\v\f\r") != "" {
+				if f, ok := FastFloatWhole(v.Str); ok {
+					return f, nil
+				}
+			}
+			return 0, errors.New("Error converting string '" + v.Str + "' to number") //nolint:staticcheck // RediSearch's reply text
+		}
+		return 0, errors.New("Error converting string '' to number") //nolint:staticcheck // RediSearch's reply text
+	}
+	if a.Kind == JSONSortNum {
+		f, err := toNum(b)
+		if err != nil {
+			return 0, err
+		}
+		return cmpNum(a.Num, f), nil
+	}
+	if b.Kind == JSONSortNum {
+		f, err := toNum(a)
+		if err != nil {
+			return 0, err
+		}
+		return cmpNum(f, b.Num), nil
+	}
+	str := func(v JSONSortValue) string {
+		if v.Kind == JSONSortStr {
+			return v.Str
+		}
+		return ""
+	}
+	return strings.Compare(str(a), str(b)), nil
+}
+
+// JSONNull reports whether a JSON document's field or path first matches
+// null, which RediSearch loads (before dialect 3) as a null.
+func JSONNull(idx *Index, doc *Document, name string) bool {
+	if doc.JSON == nil {
+		return false
+	}
+	n, ok := firstJSONMatch(idx, doc, name)
+	return ok && n.Kind == store.JNull
+}
+
+// firstJSONMatch is the first match of a JSON document's field or path.
+func firstJSONMatch(idx *Index, doc *Document, name string) (*store.JNode, bool) {
+	var p *store.JSONPath
+	if f := idx.fieldByName(name); f != nil {
+		p = f.path
+	} else if strings.HasPrefix(name, "$") {
+		var err error
+		if p, err = parseJSONPathCached(name); err != nil {
+			return nil, false
+		}
+	} else {
+		return nil, false
+	}
+	ms := p.Eval(doc.JSON)
+	if len(ms) == 0 {
+		return nil, false
+	}
+	return ms[0].Node, true
 }
 
 // firstJSONValue is the value RediSearch compares a dialect 3 match list
@@ -509,6 +777,7 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 		ref  []bool
 		num  []bool
 		f    []float64
+		duo  []bool
 		rows []*Row
 	}
 	// Groups come in the order RediSearch's hash table holds their hashes;
@@ -542,9 +811,9 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 			}
 			g, ok := groups[h]
 			if !ok {
-				g = &group{key: make([]string, len(props)), null: make([]bool, len(props)), ref: make([]bool, len(props)), num: make([]bool, len(props)), f: make([]float64, len(props))}
+				g = &group{key: make([]string, len(props)), null: make([]bool, len(props)), ref: make([]bool, len(props)), num: make([]bool, len(props)), f: make([]float64, len(props)), duo: make([]bool, len(props))}
 				for j, c := range cells {
-					g.key[j], g.null[j], g.ref[j], g.num[j], g.f[j] = c.v, c.null || !c.present, c.ref, c.num, c.f
+					g.key[j], g.null[j], g.ref[j], g.num[j], g.f[j], g.duo[j] = c.v, c.null || !c.present, c.ref, c.num, c.f, c.duo
 				}
 				groups[h] = g
 				if exact {
@@ -587,7 +856,10 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 		row := &Row{}
 		for i, p := range props {
 			name := strings.TrimPrefix(p, "@")
-			if g.num[i] {
+			if g.num[i] && g.duo[i] {
+				// A dialect 3 JSON value keeps its reply text.
+				row.setDuo(name, g.key[i], g.f[i])
+			} else if g.num[i] {
 				row.SetFloat(name, g.f[i])
 			} else {
 				row.Set(name, g.key[i])
