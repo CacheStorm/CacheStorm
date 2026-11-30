@@ -157,18 +157,27 @@ func (m *StreamIDMP) lookup(pid, iid string) (StreamID, bool) {
 }
 
 // insert remembers iid for pid, forgetting the producer's oldest once it
-// holds more than idmp-maxsize.
+// holds more than idmp-maxsize. An iid already remembered is remembered
+// for id instead.
 func (m *StreamIDMP) insert(pid, iid string, id StreamID) {
 	if m.Producers == nil {
 		m.Producers = make(map[string][]IDMPEntry)
 	}
-	m.lookup(pid, iid)
+	_, stale := m.lookup(pid, iid)
 	ix := m.index[pid]
 	if ix == nil {
 		ix = make(map[string]StreamID)
 		m.index[pid] = ix
 	}
 	es := m.Producers[pid]
+	if stale {
+		for i := range es {
+			if es[i].IID == iid {
+				es = append(es[:i:i], es[i+1:]...)
+				break
+			}
+		}
+	}
 	es = append(es, IDMPEntry{IID: iid, ID: id})
 	ix[iid] = id
 	if int64(len(es)) > m.MaxSize {
@@ -191,7 +200,19 @@ func (v *StreamValue) XAddIDMP(args StreamAddArgs, pairs []StreamField, trim Str
 	defer v.mu.Unlock()
 	v.expireIDMPLocked(int64(nowMS))
 	m := v.idmpStateLocked()
-	if existing, ok := m.lookup(req.PID, req.IID); ok {
+	existing, ok := m.lookup(req.PID, req.IID)
+	if args.IDGiven && args.SeqGiven {
+		// Only the master or the AOF gives IDMP an ID: the entry that XADD
+		// added there (Redis 8.12, #15955). Each node forgets iids by its
+		// own clock, so this node may still remember an iid the master had
+		// forgotten when it added a new entry for it, or have forgotten one
+		// the master answered as a duplicate. The ID tells which: one
+		// above the top item is a new entry, any other a duplicate.
+		if last := v.lastIDLocked(); !last.Less(args.ID) {
+			m.Duplicates++
+			return args.ID, 0, true, nil
+		}
+	} else if ok {
 		m.Duplicates++
 		return existing, 0, true, nil
 	}
@@ -209,8 +230,10 @@ var (
 )
 
 // IDMPRecord is XIDMPRECORD: it remembers that pid added entry id for iid.
-// changed is false when that was already known.
-func (v *StreamValue) IDMPRecord(pid, iid string, id StreamID, nowMS int64) (changed bool, err error) {
+// changed is false when that was already known. replace, for the master's
+// and the AOF's XIDMPRECORD, records id over another entry this node still
+// remembers for iid, which the master had forgotten.
+func (v *StreamValue) IDMPRecord(pid, iid string, id StreamID, nowMS int64, replace bool) (changed bool, err error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.entryLocked(id) == nil {
@@ -219,10 +242,12 @@ func (v *StreamValue) IDMPRecord(pid, iid string, id StreamID, nowMS int64) (cha
 	v.expireIDMPLocked(nowMS)
 	m := v.idmpStateLocked()
 	if existing, ok := m.lookup(pid, iid); ok {
-		if existing != id {
+		if existing == id {
+			return false, nil
+		}
+		if !replace {
 			return false, errIDMPOtherID
 		}
-		return false, nil
 	}
 	m.insert(pid, iid, id)
 	return true, nil

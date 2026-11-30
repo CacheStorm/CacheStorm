@@ -161,7 +161,7 @@ func cmdXIDMPRECORD(ctx *Context) error {
 	if stream == nil {
 		return ctx.WriteError(errors.New("ERR no such key"))
 	}
-	changed, err := stream.IDMPRecord(pid, iid, id, ctx.nowMS())
+	changed, err := stream.IDMPRecord(pid, iid, id, ctx.nowMS(), ctx.FromMaster || ctx.Replaying)
 	if err != nil {
 		return ctx.WriteError(err)
 	}
