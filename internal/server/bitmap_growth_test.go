@@ -172,6 +172,14 @@ func TestRejectedBitmapGrowthEvictionInvalidatesReplicaCheckpoint(t *testing.T) 
 	if _, ok := replica.repl.SavedState(); !ok {
 		t.Fatal("initial replica was not resumable")
 	}
+	// The full sync loaded every key in the same second, and access times
+	// count seconds: read the others a second later, so spare is the least
+	// recently used on the replica too (a tie went to sample order).
+	time.Sleep(1100 * time.Millisecond)
+	rc.do("GET", "target")
+	rc.do("SELECT", "3")
+	rc.do("GET", "other")
+	rc.do("SELECT", "0")
 	result := rc.do("SETBIT", "target", "5599", "1")
 	if result.Type != resp.TypeError {
 		t.Fatalf("growth unexpectedly succeeded: %#v", result)
