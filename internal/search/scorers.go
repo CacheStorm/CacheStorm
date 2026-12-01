@@ -320,9 +320,9 @@ func (e *scoreEngine) offsets(r *rsResult, stream []streamWord) []int {
 		return out
 	}
 	var out []int
-	for i, sw := range stream {
+	for _, sw := range stream {
 		if e.idx.termAt(r.term, sw) {
-			out = append(out, i+1)
+			out = append(out, sw.pos)
 		}
 	}
 	return out

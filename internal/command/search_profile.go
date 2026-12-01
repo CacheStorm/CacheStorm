@@ -241,9 +241,21 @@ func countReplyRows(v *resp.Value, resp3 bool, req *searchRequest) int {
 func aggregateQueryOptions(ctx *Context) search.QueryOptions {
 	opts := search.QueryOptions{Params: map[string]string{}}
 	for i := 2; i < ctx.ArgCount(); i++ {
+		if comp := ctx.searchArgs; comp != nil {
+			// Only the request's own options, not a step's words.
+			if _, ok := comp.spans[i]; !ok || comp.steps[i] {
+				continue
+			}
+		}
 		switch strings.ToUpper(ctx.ArgString(i)) {
 		case "VERBATIM":
 			opts.Verbatim = true
+		case "SLOP":
+			if i+1 < ctx.ArgCount() {
+				slopOption(ctx, i, &opts)
+			}
+		case "INORDER":
+			opts.InOrder = true
 		case "DIALECT":
 			if i+1 < ctx.ArgCount() {
 				opts.Dialect = parseDialect(ctx.ArgString(i + 1))

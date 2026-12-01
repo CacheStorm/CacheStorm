@@ -67,6 +67,10 @@ type qnode struct {
 	// terms lie: SLOP and INORDER, or $slop and $inorder.
 	slop             int
 	hasSlop, inOrder bool
+	// slopAttr marks a $slop attribute of 0 or more, and inOrderSet an
+	// $inorder one, attrInOrder its value: FT.EXPLAIN prints them, and
+	// they check the node's fields' order as SLOP and INORDER do.
+	slopAttr, inOrderSet, attrInOrder bool
 	// prefix and suffix tell an affix's kind: both for an infix.
 	prefix, suffix bool
 	dist           int
@@ -442,8 +446,18 @@ func (idx *Index) dumpNode(b *strings.Builder, n *qnode, depth int, tagged map[i
 	case qFuzzy:
 		b.WriteString("FUZZY{" + n.str + "}")
 	}
-	if n.weight != 1 {
-		fmt.Fprintf(b, " => { $weight: %s; }", formatG(n.weight))
+	if n.weight != 1 || n.slopAttr || n.attrInOrder {
+		b.WriteString(" => {")
+		if n.weight != 1 {
+			fmt.Fprintf(b, " $weight: %s;", formatG(n.weight))
+		}
+		if n.slopAttr {
+			fmt.Fprintf(b, " $slop: %d;", n.slop)
+		}
+		if n.attrInOrder || n.slopAttr {
+			fmt.Fprintf(b, " $inorder: %t;", n.attrInOrder)
+		}
+		b.WriteString(" }")
 	}
 	b.WriteString("\n")
 }
@@ -806,21 +820,8 @@ func (idx *Index) matchTag(n *qnode, doc *Document, stats *Stats) (bool, float64
 	return matched, total * n.weight
 }
 
-// textStream is a document's indexed words in position order: RediSearch
-// numbers the words of all TEXT fields in one run, so a phrase may span
-// two fields.
-func (idx *Index) textStream(doc *Document) []string {
-	var out []string
-	for i := range idx.Fields {
-		if idx.Fields[i].Type == FieldText {
-			out = append(out, doc.field(i).strs...)
-		}
-	}
-	return out
-}
-
 func (idx *Index) exactPhrase(n *qnode, doc *Document) bool {
-	stream := idx.textStream(doc)
+	stream := idx.wordStream(doc)
 	children := n.children
 	if len(children) > 0 && children[0].typ == qIDs {
 		// INKEYS's id list has no positions to count.
@@ -831,9 +832,9 @@ func (idx *Index) exactPhrase(n *qnode, doc *Document) bool {
 		if c.typ != qToken {
 			return false
 		}
-		for j, w := range stream {
-			if w == c.str {
-				offsets[i] = append(offsets[i], j+1)
+		for _, sw := range stream {
+			if sw.w == c.str {
+				offsets[i] = append(offsets[i], sw.pos)
 			}
 		}
 	}
@@ -932,16 +933,18 @@ type streamWord struct {
 	f *Field
 	// lang is the document's language, which stemmed the word.
 	lang string
+	// pos is the word's position in the document, from 1.
+	pos int
 }
 
-// wordStream is the document's indexed words in position order, as
-// textStream, with their fields.
+// wordStream is the document's indexed words in position order:
+// RediSearch's term offsets, with their fields and positions.
 func (idx *Index) wordStream(doc *Document) []streamWord {
 	var out []streamWord
 	for i := range idx.Fields {
 		if f := &idx.Fields[i]; f.Type == FieldText {
 			for _, w := range doc.field(i).strs {
-				out = append(out, streamWord{w, f, doc.lang})
+				out = append(out, streamWord{w, f, doc.lang, doc.position(len(out))})
 			}
 		}
 	}
@@ -966,10 +969,10 @@ func (idx *Index) nodeOffsets(n *qnode, stream []streamWord) []int {
 	}
 	collect(n)
 	var out []int
-	for i, sw := range stream {
+	for _, sw := range stream {
 		for _, t := range terms {
 			if idx.termAt(t, sw) {
-				out = append(out, i+1)
+				out = append(out, sw.pos)
 				break
 			}
 		}
@@ -1049,19 +1052,21 @@ func withinRangeUnordered(offsets [][]int, maxSlop int) bool {
 func applySlopAttribute(n *qnode, name, v string) error {
 	if name == "slop" {
 		s, err := strconv.Atoi(v)
-		if err != nil {
+		if err != nil || s < -1 {
 			return errors.New("Invalid value (" + v + ") for `slop`") //nolint:staticcheck // RediSearch's reply text
 		}
 		if s >= 0 {
-			n.slop, n.hasSlop = s, true
+			n.slop, n.hasSlop, n.slopAttr = s, true, true
+		} else {
+			n.hasSlop, n.slopAttr = false, false
 		}
 		return nil
 	}
 	switch strings.ToLower(v) {
 	case "true", "1":
-		n.inOrder = true
+		n.inOrder, n.inOrderSet, n.attrInOrder = true, true, true
 	case "false", "0":
-		n.inOrder = false
+		n.inOrder, n.inOrderSet, n.attrInOrder = false, true, false
 	default:
 		return errors.New("Invalid value (" + v + ") for `inorder`") //nolint:staticcheck // RediSearch's reply text
 	}

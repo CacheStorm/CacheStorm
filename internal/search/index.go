@@ -56,6 +56,10 @@ type Field struct {
 	Vector      *VectorSpec
 	path        *store.JSONPath
 	pos         int
+	// alias marks a field named with AS, and undefinedOrder a JSON TEXT
+	// field whose path gives values in no defined order, which SLOP and
+	// INORDER refuse.
+	alias, undefinedOrder bool
 }
 
 // Index is an index definition. Args are the FT.CREATE arguments after the
@@ -207,6 +211,7 @@ func ParseIndex(name string, args []string) (*Index, error) {
 			if err != nil {
 				return nil, err
 			}
+			idx.markOrder(fields, false)
 			idx.Fields = fields
 			i = len(args)
 		}
@@ -243,7 +248,7 @@ func parseSchema(args []string, json bool) ([]Field, error) {
 			if i+1 >= len(args) {
 				return nil, errors.New("AS requires an argument") //nolint:staticcheck // RediSearch's reply text
 			}
-			f.Name = args[i+1]
+			f.Name, f.alias = args[i+1], true
 			i += 2
 		}
 		if i >= len(args) {
@@ -395,6 +400,11 @@ func (idx *Index) Alter(args []string, skip bool) (*Index, error) {
 		return nil, err
 	}
 	out := *idx
+	aliased := false
+	for k := range idx.Fields {
+		aliased = aliased || idx.Fields[k].alias
+	}
+	out.markOrder(added, aliased)
 	out.Fields = append([]Field(nil), idx.Fields...)
 	for _, f := range added {
 		for _, g := range out.Fields {
@@ -413,6 +423,20 @@ func (idx *Index) Alter(args []string, skip bool) (*Index, error) {
 		out.cacheSet.rebuildAll()
 	}
 	return &out, nil
+}
+
+// markOrder flags the JSON TEXT fields whose path may give several values
+// in no defined order (a wildcard, slice, union, filter or descent), as
+// RediSearch does from the first field named with AS on, in an index that
+// keeps term offsets.
+func (idx *Index) markOrder(fields []Field, aliased bool) {
+	for k := range fields {
+		f := &fields[k]
+		aliased = aliased || f.alias
+		if idx.JSON && f.Type == FieldText && aliased && !idx.NoOffsets && (f.path == nil || !f.path.Static()) {
+			f.undefinedOrder = true
+		}
+	}
 }
 
 func hasSchema(args []string) bool {

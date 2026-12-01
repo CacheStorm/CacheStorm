@@ -71,8 +71,11 @@ def doc():
         f += ["s", random.choice(["a", "b", "c", "zz", "B"])]
     if random.random() < 0.5:
         f += ["u", random.choice(WORDS)]
-    if not f:
-        f = ["n", "1"]
+    if not f or f[0] == "u":
+        # RediSearch 8.2 leaves out a document whose only field is u
+        # (NOINDEX SORTABLE): its indexer takes it as indexed already and
+        # gives it no id (later versions index it).
+        f = ["n", "1"] + f
     return ["HSET", k] + f
 
 

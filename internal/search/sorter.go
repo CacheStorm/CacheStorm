@@ -166,6 +166,21 @@ func sortRowsTop(rows []*Row, keep int, cmp func(a, b *sortItem) int) []*Row {
 	return out
 }
 
+// PageDocID is what the rows a pager read and dropped leave in the result
+// buffer RediSearch passes along: the first row it keeps, when a grouper
+// made it and so it sets no document id, holds the last id they had.
+func PageDocID(dropped []*Row, first *Row) {
+	if !first.noDocID {
+		return
+	}
+	for i := len(dropped) - 1; i >= 0; i-- {
+		if !dropped[i].noDocID {
+			first.docID, first.noDocID = dropped[i].docID, false
+			return
+		}
+	}
+}
+
 // bufferDocID is the document id a result RediSearch passes along holds
 // after these rows went through it: each row's own, but a grouped row's,
 // which sets none.

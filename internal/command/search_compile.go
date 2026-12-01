@@ -681,7 +681,8 @@ func spanArgs(ctx *Context, i, last int) []string {
 // SORTBY property that is neither in the schema nor the query's yields
 // nor written by a LOAD or APPLY before it. A LIMIT 0 0 builds no sorter.
 func (r *searchRequest) checkSortKey(ctx *Context, idx *search.Index, query search.Node) error {
-	if r.sortBy == "" || r.limit == 0 {
+	if r.sortAt == 0 || r.limit == 0 {
+		// No SORTBY (an empty property is one, which nothing names).
 		return nil
 	}
 	for i := range idx.Fields {

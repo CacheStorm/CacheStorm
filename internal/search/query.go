@@ -39,6 +39,8 @@ type Document struct {
 	// it files in the forward index's order.
 	termOrder []string
 	fwdChars  int
+	// gaps are where the document's positions skip, in token order.
+	gaps []posGap
 	// id orders documents as RediSearch's document ids do: by when the key
 	// was last indexed.
 	id int64
@@ -86,6 +88,25 @@ func (d *Document) field(pos int) *docField {
 	return &noField
 }
 
+// posGap is where a document's positions stop following its TEXT tokens
+// one by one: from the token at (counted over all TEXT fields from 0) on,
+// positions are extra more than the token's count.
+type posGap struct{ at, extra uint32 }
+
+// position is the document position, from 1, of its TEXT token at ord
+// (counted over all TEXT fields from 0): an empty value and the gap
+// between the values of a multi-value field take positions too.
+func (d *Document) position(ord int) int {
+	extra := uint32(0)
+	for _, g := range d.gaps {
+		if int(g.at) > ord {
+			break
+		}
+		extra = g.extra
+	}
+	return ord + 1 + int(extra)
+}
+
 // termWeight is what one occurrence adds to a term's frequency and the
 // document's length: the field weight, at least 1.
 func termWeight(w float64) uint32 {
@@ -125,6 +146,9 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 	doc := &Document{Key: key, entry: entry, value: value, full: full, fields: make([]docField, len(idx.Fields))}
 	values := make([][]string, len(idx.Fields))
 	var jsonVecs [][]*store.JNode
+	// lastPos is the tokenizer's last position in the document, and ord
+	// the TEXT tokens so far.
+	var lastPos, ord uint32
 	// language is the document's: its LANGUAGE_FIELD's, or the index's.
 	language := idx.Language
 	switch v := value.(type) {
@@ -341,16 +365,35 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 				continue
 			}
 			bit, w, sw := fieldBit(i), termWeight(f.Weight), stemWeight(f.Weight)
-			for _, raw := range values[i] {
-				if raw == "" && f.IndexEmpty {
-					// INDEXEMPTY: the empty value is the empty term,
-					// which '' and an empty parameter look for.
-					doc.addTerm("", w, bit)
+			// Positions run on across the document's fields; the values of
+			// a multi-value field lie MULTI_TEXT_SLOP apart.
+			gap := uint32(0)
+			if len(values[i]) > 1 {
+				gap = uint32(max(multiTextSlop()-1, 0))
+			}
+			for vi, raw := range values[i] {
+				if vi > 0 {
+					lastPos += gap
+				}
+				if raw == "" {
+					// The tokenizer gives an empty value one empty token,
+					// which takes a position, and with INDEXEMPTY is the
+					// empty term that '' and an empty parameter look for.
+					lastPos++
+					if f.IndexEmpty {
+						doc.addTerm("", w, bit)
+						doc.length += w
+					}
 				}
 				for _, t := range Tokenize(raw) {
 					if idx.Stopwords[t] {
 						continue
 					}
+					lastPos++
+					if extra := lastPos - ord - 1; extra != 0 && (len(doc.gaps) == 0 || doc.gaps[len(doc.gaps)-1].extra != extra) {
+						doc.gaps = append(doc.gaps, posGap{ord, extra})
+					}
+					ord++
 					df.strs = append(df.strs, t)
 					doc.addTerm(t, w, bit)
 					doc.length += w
@@ -825,7 +868,7 @@ func ParseQuery(idx *Index, q string, opts QueryOptions) (Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := idx.validate(n); err != nil {
+	if err := idx.validate(n, opts.HasSlop && opts.Slop >= 0 || opts.InOrder); err != nil {
 		return nil, err
 	}
 	if opts.Extra != nil && n != nil {
@@ -896,10 +939,21 @@ func hasEmptyToken(n *qnode) bool {
 	return false
 }
 
-// validate checks what RediSearch checks of a parsed query.
-func (idx *Index) validate(n Node) error {
+// validate checks what RediSearch checks of a parsed query; ordered tells
+// that the query has SLOP or INORDER.
+func (idx *Index) validate(n Node, ordered bool) error {
 	if n == nil {
 		return nil
+	}
+	if n.typ == qPhrase && (ordered || n.slopAttr || n.inOrderSet) {
+		// INFIELDS does not narrow the fields checked.
+		mask := n.mask
+		if n.inFields {
+			mask = n.scopeMask
+		}
+		if err := idx.checkOrder(mask); err != nil {
+			return err
+		}
 	}
 	// An empty term of a field without INDEXEMPTY is refused when the
 	// query is parsed; '' over every field is not (it matches nothing).
@@ -920,8 +974,19 @@ func (idx *Index) validate(n Node) error {
 		}
 	}
 	for _, c := range n.children {
-		if err := idx.validate(c); err != nil {
+		if err := idx.validate(c, ordered); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// checkOrder refuses SLOP and INORDER over a JSON TEXT field whose values
+// have no defined order.
+func (idx *Index) checkOrder(mask uint64) error {
+	for i := range idx.Fields {
+		if f := &idx.Fields[i]; f.undefinedOrder && mask&fieldBit(i) != 0 {
+			return errors.New("slop/inorder are not supported for field with undefined ordering `" + f.Name + "`") //nolint:staticcheck // RediSearch's reply text
 		}
 	}
 	return nil

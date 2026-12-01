@@ -238,17 +238,17 @@ func (h *DocHighlighter) fragmentize(name, text string) (*fragmentList, bool) {
 	// The field's positions in the document's word stream, and the byte
 	// offset in its text of each of its words.
 	first := int64(1)
-	var count int
+	var count, ord int
 	for i := range h.idx.Fields {
 		g := &h.idx.Fields[i]
 		if g.Type != FieldText {
 			continue
 		}
 		if g == f {
-			count = len(h.doc.field(i).strs)
+			first, count = int64(h.doc.position(ord)), len(h.doc.field(i).strs)
 			break
 		}
-		first += int64(len(h.doc.field(i).strs))
+		ord += len(h.doc.field(i).strs)
 	}
 	if count == 0 {
 		return nil, false

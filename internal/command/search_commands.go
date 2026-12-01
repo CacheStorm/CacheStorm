@@ -708,10 +708,7 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			payload := cString(ctx.ArgString(i + 1))
 			r.extra().Payload = &payload
 		case "SLOP":
-			c := &hcur{args: []string{ctx.ArgString(i + 1)}, end: 1}
-			v, _ := c.coalescedInt()
-			// A negative slop is no slop.
-			r.opts.Slop, r.opts.HasSlop = int(v), v >= 0
+			slopOption(ctx, i, &r.opts)
 		}
 		i = last
 	}
@@ -1426,6 +1423,10 @@ func cmdFTAGGREGATE(ctx *Context) error {
 			}
 		case "VERBATIM":
 			opts.Verbatim = true
+		case "SLOP":
+			slopOption(ctx, i, &opts)
+		case "INORDER":
+			opts.InOrder = true
 		case "PAYLOAD":
 			payload := cString(ctx.ArgString(i + 1))
 			opts.Extra = &search.QueryExtras{Payload: &payload}
@@ -1709,6 +1710,9 @@ func cmdFTAGGREGATE(ctx *Context) error {
 						if at, ok := read[rows[to-1]]; ok && (readCap < 0 || at < readCap) {
 							readCap = at
 						}
+					}
+					if from < to {
+						search.PageDocID(rows[:from], rows[from])
 					}
 					rows = rows[from:to]
 				}
@@ -2732,6 +2736,10 @@ func explainQuery(ctx *Context) (string, error) {
 			opts.Verbatim = true
 		case "NOSTOPWORDS":
 			opts.NoStopwords = true
+		case "SLOP":
+			slopOption(ctx, i, &opts)
+		case "INORDER":
+			opts.InOrder = true
 		case "INKEYS":
 			opts.InKeys = spanArgs(ctx, i, last)
 		case "PARAMS":
@@ -2871,4 +2879,12 @@ func (r *Router) TouchSearchKey(st *store.Store, key string) {
 	for _, idx := range m.All() {
 		idx.Touch(st, key)
 	}
+}
+
+// slopOption reads the value of the SLOP at i into opts; a negative slop
+// is no slop.
+func slopOption(ctx *Context, i int, opts *search.QueryOptions) {
+	c := &hcur{args: []string{ctx.ArgString(i + 1)}, end: 1}
+	v, _ := c.coalescedInt()
+	opts.Slop, opts.HasSlop = int(v), v >= 0
 }

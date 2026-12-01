@@ -697,7 +697,7 @@ func (idx *Index) TagValues(st *store.Store, f *Field) []string {
 
 // size estimates the memory a cached document and its postings take.
 func (d *Document) size() int64 {
-	n := int64(128 + len(d.Key))
+	n := int64(128+len(d.Key)) + int64(len(d.gaps))*8
 	for t := range d.terms {
 		n += 48 + int64(len(t))
 	}
