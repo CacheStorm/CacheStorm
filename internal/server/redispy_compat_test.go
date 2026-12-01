@@ -69,7 +69,8 @@ func TestRedisPySuiteRepliesX(t *testing.T) {
 		}
 	}
 	c.do("FT.SEARCH", "idx", "hello")
-	if after := c.str("FT.INFO", "idx"); !strings.Contains(after, "number_of_uses 3") || !strings.Contains(after, "dialect_1 1") {
+	// RediSearch 8.12 counts the queries alone, not FT.INFO.
+	if after := c.str("FT.INFO", "idx"); !strings.Contains(after, "number_of_uses 1") || !strings.Contains(after, "dialect_1 1") {
 		t.Errorf("FT.INFO after a search: %s", after)
 	}
 }

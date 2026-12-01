@@ -38,8 +38,7 @@ func runJSONAuto(t *testing.T, router *Router, st *store.Store, args ...string) 
 }
 
 // The replies and documents were recorded from Redis 8.12.0 (RedisJSON
-// 8.12) with json-auto-create-deep-paths yes, but "Err wrong static path",
-// which CacheStorm keeps as Redis 8.2 spells it.
+// 8.12) with json-auto-create-deep-paths yes.
 func TestJSONAutoCreateMatchesRedisJSON812(t *testing.T) {
 	setJSONAutoCreate(t, true)
 	router := jsonAutoCreateRouter()
@@ -67,7 +66,7 @@ func TestJSONAutoCreateMatchesRedisJSON812(t *testing.T) {
 		{"{\"p\":{},\"q\":{\"n\":3}}", []string{"JSON.SET", "k", "$..n", "1", "XX"}, "+OK\r\n", "$20\r\n{\"p\":{},\"q\":{\"n\":1}}\r\n"},
 		{"{\"p\":{\"n\":1},\"q\":{\"n\":3}}", []string{"JSON.SET", "k", "$.*.n", "1", "NX"}, "$-1\r\n", "$25\r\n{\"p\":{\"n\":1},\"q\":{\"n\":3}}\r\n"},
 		{"{\"p\":3}", []string{"JSON.SET", "k", "$.p.x.y", "1"}, "$-1\r\n", "$7\r\n{\"p\":3}\r\n"},
-		{"{\"p\":3}", []string{"JSON.SET", "k", "$.*.x.y", "1"}, "-Err wrong static path\r\n", "$7\r\n{\"p\":3}\r\n"},
+		{"{\"p\":3}", []string{"JSON.SET", "k", "$.*.x.y", "1"}, "-ERR wrong static path\r\n", "$7\r\n{\"p\":3}\r\n"},
 		{"{\"p\":[]}", []string{"JSON.SET", "k", "$.p[0]", "1"}, "-ERR array index out of range\r\n", "$8\r\n{\"p\":[]}\r\n"},
 		{"{\"p\":[]}", []string{"JSON.SET", "k", "$.p[0].x", "1"}, "$-1\r\n", "$8\r\n{\"p\":[]}\r\n"},
 		{"{\"p\":[{}]}", []string{"JSON.SET", "k", "$.p[0].x.y", "1"}, "+OK\r\n", "$21\r\n{\"p\":[{\"x\":{\"y\":1}}]}\r\n"},
@@ -110,7 +109,7 @@ func TestJSONAutoCreateMatchesRedisJSON812(t *testing.T) {
 		{"{\"a\":[{\"x\":1},{\"x\":2},{}]}", []string{"JSON.ARRAPPEND", "k", "$..t", "1"}, "*4\r\n:1\r\n:1\r\n:1\r\n:1\r\n", "$57\r\n{\"a\":[{\"x\":1,\"t\":[1]},{\"x\":2,\"t\":[1]},{\"t\":[1]}],\"t\":[1]}\r\n"},
 		{"{\"a\":{}}", []string{"JSON.MSET", "k", "$.a.b", "1", "k", "$..b.c", "4"}, "+OK\r\n", "$25\r\n{\"a\":{\"b\":1},\"b\":{\"c\":4}}\r\n"},
 		{"{\"a\":{}}", []string{"JSON.MSET", "k", "$..a.a", "1", "k", "$.z", "2"}, "$-1\r\n", "$14\r\n{\"a\":{},\"z\":2}\r\n"},
-		{"{\"a\":3}", []string{"JSON.MSET", "k", "$.*.n", "1", "k", "$.z", "2"}, "-Err wrong static path\r\n", "$7\r\n{\"a\":3}\r\n"},
+		{"{\"a\":3}", []string{"JSON.MSET", "k", "$.*.n", "1", "k", "$.z", "2"}, "-ERR wrong static path\r\n", "$7\r\n{\"a\":3}\r\n"},
 		{"{\"a\":3}", []string{"JSON.MSET", "k", "$.z", "2", "k", "$.*.n", "1"}, "$-1\r\n", "$13\r\n{\"a\":3,\"z\":2}\r\n"},
 		{"{\"a\":{}}", []string{"JSON.MSET", "k", "$", "{\"q\":{}}", "k", "$.q.r.s", "1"}, "+OK\r\n", "$19\r\n{\"q\":{\"r\":{\"s\":1}}}\r\n"},
 		{"-", []string{"JSON.MSET", "k", "$.a.b", "1", "k", "$.a.b.e", "3"}, "$-1\r\n", "$13\r\n{\"a\":{\"b\":1}}\r\n"},
@@ -143,8 +142,8 @@ func TestJSONAutoCreateOffCreatesNothing(t *testing.T) {
 		{"-", []string{"JSON.SET", "k", "$.a.b", "1"}, "-ERR new objects must be created at the root\r\n"},
 		{"-", []string{"JSON.MERGE", "k", "$.a.b", "1"}, "-ERR new objects must be created at the root\r\n"},
 		{"-", []string{"JSON.MSET", "k", "$.a.b", "1"}, "-ERR new objects must be created at the root\r\n"},
-		{`{"p":{},"q":{}}`, []string{"JSON.SET", "k", "$.*.n", "1"}, "-Err wrong static path\r\n"},
-		{`{"p":{},"q":{"n":3}}`, []string{"JSON.SET", "k", "..n", "1"}, "-Err wrong static path\r\n"},
+		{`{"p":{},"q":{}}`, []string{"JSON.SET", "k", "$.*.n", "1"}, "-ERR wrong static path\r\n"},
+		{`{"p":{},"q":{"n":3}}`, []string{"JSON.SET", "k", "..n", "1"}, "-ERR wrong static path\r\n"},
 		{`{"a":{}}`, []string{"JSON.NUMINCRBY", "k", "$.a.b.c", "5"}, "$2\r\n[]\r\n"},
 		{`{"a":{}}`, []string{"JSON.STRAPPEND", "k", "$.a.b", `"x"`}, "*0\r\n"},
 		{`{"a":{}}`, []string{"JSON.ARRAPPEND", "k", "$.a.b", "1"}, "*0\r\n"},

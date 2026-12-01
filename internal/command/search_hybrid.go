@@ -88,7 +88,6 @@ type hybridRequest struct {
 	expand    bool
 	noRows    bool
 	loadAll   bool
-	cursor    cursorSettings
 	grouped   bool
 
 	err error // the first error a callback set
@@ -123,7 +122,7 @@ func (h *hybridRequest) arrange() *hybridStep {
 func cmdFTHYBRID(ctx *Context) error {
 	start := time.Now()
 	name := ctx.ArgString(0)
-	idx, ok := searchIndexesFor(ctx).Get(name)
+	idx, ok := searchIndexesFor(ctx).GetForQuery(name)
 	if !ok {
 		return ctx.WriteError(hybridError(hcNoIndex, "Index not found: "+name))
 	}
@@ -399,25 +398,7 @@ func (h *hybridRequest) parseVector(c *hcur) error {
 }
 
 // formatCG is C's %g.
-func formatCG(f float64) string {
-	s := strconv.FormatFloat(f, 'g', 6, 64)
-	if strings.Contains(s, "e") {
-		mant, exp, _ := strings.Cut(s, "e")
-		if strings.Contains(mant, ".") {
-			mant = strings.TrimRight(strings.TrimRight(mant, "0"), ".")
-		}
-		sign := exp[0]
-		digits := exp[1:]
-		if len(digits) < 2 {
-			digits = "0" + digits
-		}
-		return mant + "e" + string(sign) + digits
-	}
-	if strings.Contains(s, ".") {
-		s = strings.TrimRight(strings.TrimRight(s, "0"), ".")
-	}
-	return s
-}
+func formatCG(f float64) string { return search.FormatCG(f) }
 
 // varArgsClause reads the counted block of COMBINE's method.
 func varArgsClause(c *hcur, clause string) (*hcur, error) {
@@ -587,29 +568,8 @@ func (h *hybridRequest) parseOptions(c *hcur) error {
 			}
 		}
 	}})
-	p.add(&apDef{name: "WITHCURSOR", typ: apFlag, callback: func(p *argParser, _ apValue) {
-		h.cursor.on = true
-		for !p.c.atEnd() {
-			w := strings.ToUpper(p.c.peek())
-			if w != "MAXIDLE" && w != "COUNT" {
-				break
-			}
-			p.c.pos++
-			n, rc := p.c.unsigned(true)
-			if rc != acOK {
-				h.setErr(hcParse, "Bad arguments for "+w+": "+acStrerror(rc))
-				return
-			}
-			if w == "COUNT" {
-				h.cursor.count = int(n)
-			} else {
-				h.cursor.maxIdle = time.Duration(n) * time.Millisecond
-			}
-		}
-		if h.cursor.maxIdle == 0 || h.cursor.maxIdle > search.CursorMaxIdle() {
-			h.cursor.maxIdle = search.CursorMaxIdle()
-		}
-	}})
+	// WITHCURSOR (and WITHSCORES) are a shard's, in the coordinator's
+	// internal _FT.HYBRID: RediSearch 8.12 refuses them here.
 	p.add(&apDef{name: "PARAMS", typ: apSubArgs, minArgs: 1, maxArgs: -1, callback: func(_ *argParser, v apValue) {
 		if v.sub.remaining()%2 != 0 {
 			h.setErr(hcAddArgs, "Parameters must be specified in PARAM VALUE pairs")
@@ -711,6 +671,19 @@ func (h *hybridRequest) parseOptions(c *hcur) error {
 				return
 			}
 			st.load = sub
+			// RediSearch 8.12 checks each AS has its name as it reads the
+			// step, before the arguments after it.
+			vc := &hcur{args: sub.args, pos: sub.pos, end: sub.end}
+			for !vc.atEnd() {
+				vc.pos++
+				if vc.advanceIf("AS") {
+					if vc.atEnd() {
+						h.setErr(hcParse, "LOAD path AS name - must be accompanied with NAME")
+						return
+					}
+					vc.pos++
+				}
+			}
 		}
 		st.loadAll = h.loadAll
 		h.plan = append(h.plan, st)
@@ -863,6 +836,10 @@ const missingValueMsg = "Could not find the value for a parameter name, consider
 
 // hybridQueryError gives a query error RediSearch 8.10's code and words.
 func hybridQueryError(err error) error {
+	var coded interface{ SearchCode() string }
+	if errors.As(err, &coded) {
+		return err
+	}
 	msg := err.Error()
 	switch {
 	case strings.HasPrefix(msg, "No such parameter "):
@@ -918,7 +895,7 @@ func (h *hybridRequest) prepare(ctx *Context, idx *search.Index) (*hybridRun, er
 	var filter search.Node
 	{
 		filter, err = search.ParseQuery(idx, filterText, fopts)
-		if err != nil && !strings.HasPrefix(err.Error(), "No such parameter") {
+		if err != nil && !strings.HasPrefix(err.Error(), "Parameter not found") {
 			return nil, hybridQueryError(err)
 		}
 	}
@@ -1064,49 +1041,32 @@ func (run *hybridRun) addLoads(l *hlookup) error {
 	return nil
 }
 
-// vectorOptions checks the vector iterator's options as the vector
-// library resolves them, in order.
+// vectorOptions resolves the vector iterator's options as the vector
+// library does: a FILTER makes a KNN a hybrid search, which alone takes a
+// policy and a batch size.
 func (h *hybridRequest) vectorOptions(f *search.Field, vq *search.HybridVectorQuery) error {
-	suffix := " (Error parsing vector similarity parameters)"
-	hnsw := f.Vector.Algorithm == "HNSW"
-	adhoc, batch := false, false
-	for _, p := range h.vecParams {
-		switch p[0] {
-		case "EF_RUNTIME", "EPSILON":
-			if !hnsw {
-				return hybridError(hcOption, "Invalid option"+suffix)
-			}
-		case "BATCH_SIZE":
-			if h.isRange {
-				return hybridError("SEARCH_HYBRID_ATTR_NON_HYBRID", "hybrid query attributes were sent for a non-hybrid query"+suffix)
-			}
-			n, ok := cStrtoll(p[1])
-			if !ok || n <= 0 || p[1] == "" {
-				return hybridError(hcBadVal, "Invalid value was given"+suffix)
-			}
-			if adhoc {
-				return hybridError("SEARCH_ADHOC_BATCH_SIZE_IRRELEVANT", "'batch size' is irrelevant for the selected policy"+suffix)
-			}
-			batch = true
-			vq.BatchSize = int(min(n, math.MaxInt32))
-		case "HYBRID_POLICY":
-			if h.isRange {
-				return hybridError("SEARCH_HYBRID_ATTR_NON_HYBRID", "hybrid query attributes were sent for a non-hybrid query"+suffix)
-			}
-			if strings.EqualFold(p[1], "ADHOC") {
-				if batch {
-					return hybridError("SEARCH_ADHOC_BATCH_SIZE_IRRELEVANT", "'batch size' is irrelevant for the selected policy"+suffix)
-				}
-				adhoc = true
-				vq.Batches = false
-			} else {
-				vq.Batches = true
-			}
+	qt := search.VecKNN
+	switch {
+	case h.isRange:
+		qt = search.VecRange
+	case h.hasFilter:
+		// A FILTER, even of every document, gives the vector iterator
+		// a child: the search is a hybrid one.
+		qt = search.VecHybrid
+	}
+	params := make([][2]string, len(h.vecParams))
+	for i, p := range h.vecParams {
+		params[i] = p
+		if p[0] == "HYBRID_POLICY" && strings.EqualFold(p[1], "ADHOC") {
+			params[i][1] = "adhoc_bf"
 		}
 	}
-	if batch && !adhoc {
-		vq.Batches = true
+	p, err := search.ResolveVectorParams(f.Vector, params, qt)
+	if err != nil {
+		return err
 	}
+	vq.Batches = !p.Adhoc() && (p.Batches() || p.BatchSize > 0)
+	vq.BatchSize = int(min(p.BatchSize, math.MaxInt32))
 	return nil
 }
 
@@ -1170,7 +1130,8 @@ func (run *hybridRun) buildTail() error {
 				return nil
 			})
 			if err != nil {
-				if strings.HasPrefix(err.Error(), "SEARCH_") {
+				var coded interface{ SearchCode() string }
+				if errors.As(err, &coded) {
 					return err
 				}
 				return hybridError(hcExpr, err.Error())
@@ -1393,7 +1354,6 @@ func (run *hybridRun) execute(ctx *Context, start time.Time) error {
 	merged := map[string]*mergedDoc{}
 	var order []string
 	tailKeys := run.tail
-	var subRows [2][]*search.Row
 	for s, hits := range sources {
 		l := run.textKeys
 		if s == 1 {
@@ -1417,7 +1377,6 @@ func (run *hybridRun) execute(ctx *Context, start time.Time) error {
 					}
 				}
 			}
-			subRows[s] = append(subRows[s], r)
 			m, ok := merged[hit.Doc.Key]
 			if !ok {
 				m = &mergedDoc{doc: hit.Doc}
@@ -1438,9 +1397,6 @@ func (run *hybridRun) execute(ctx *Context, start time.Time) error {
 				m.vals[s] = float64(rank + 1)
 			}
 		}
-	}
-	if h.cursor.on {
-		return run.replyCursors(ctx, subRows)
 	}
 	order = search.HybridOrder(order, 2*window)
 	rows := make([]*hrow, 0, len(order))
@@ -1546,10 +1502,7 @@ func (run *hybridRun) runTail(ctx *Context, rows []*hrow, total int) ([]*hrow, i
 			for end+1 < len(run.steps) && (run.steps[end+1].kind == hsApply || run.steps[end+1].kind == hsFilter) {
 				end++
 			}
-			// The reply's total is taken when its first row comes out:
-			// rows a last run of steps drops after that still count.
-			final := end == len(run.steps)-1
-			emitted := false
+			// Every row a FILTER drops comes off the reply's total.
 			kept := rows[:0]
 		rowLoop:
 			for _, hr := range rows {
@@ -1564,9 +1517,7 @@ func (run *hybridRun) runTail(ctx *Context, rows []*hrow, total int) ([]*hrow, i
 							break rowLoop
 						}
 						if !keep {
-							if !final || !emitted {
-								total--
-							}
+							total--
 							continue rowLoop
 						}
 						continue
@@ -1579,7 +1530,6 @@ func (run *hybridRun) runTail(ctx *Context, rows []*hrow, total int) ([]*hrow, i
 					}
 				}
 				kept = append(kept, hr)
-				emitted = true
 			}
 			rows = kept
 			si = end
@@ -1802,50 +1752,6 @@ func (run *hybridRun) reply(ctx *Context, rows []*hrow, total int, warning strin
 		resp.SimpleString("warnings"), resp.ArrayValue(warnings),
 		resp.SimpleString("execution_time"), execTime,
 	}
-	if resp3 {
-		return ctx.WriteValue(resp.PairsValue(kv))
-	}
-	return ctx.WriteValue(resp.ArrayValue(kv))
-}
-
-// replyCursors answers WITHCURSOR with a cursor on each subquery's rows,
-// which FT.CURSOR READ sends as FT.AGGREGATE rows.
-func (run *hybridRun) replyCursors(ctx *Context, subRows [2][]*search.Row) error {
-	resp3 := ctx.Writer.IsRESP3()
-	manager := searchIndexesFor(ctx)
-	var kv []*resp.Value
-	for s, name := range []string{"SEARCH", "VSIM"} {
-		l := run.textKeys
-		if s == 1 {
-			l = run.vecKeys
-		}
-		var order []string
-		for _, k := range l.keys {
-			if !k.hidden {
-				order = append(order, k.name)
-			}
-		}
-		entries := make([][]*resp.Value, 0, len(subRows[s]))
-		for _, r := range subRows[s] {
-			for _, k := range l.keys {
-				if k.hidden {
-					r.Remove(k.name)
-				}
-			}
-			entries = append(entries, []*resp.Value{aggregateRowReply(r, resp3, order)})
-		}
-		c, err := manager.ReserveCursor(run.idx, run.h.cursor.maxIdle, &searchResults{entries: entries, total: len(entries)})
-		if err != nil {
-			return ctx.WriteError(err)
-		}
-		c.Chunk = run.h.cursor.count
-		if c.Chunk == 0 {
-			c.Chunk = search.CursorReadSize
-		}
-		manager.PauseCursor(c)
-		kv = append(kv, resp.SimpleString(name), resp.IntegerValue(int64(c.ID)))
-	}
-	kv = append(kv, resp.SimpleString("warnings"), resp.ArrayValue([]*resp.Value{}))
 	if resp3 {
 		return ctx.WriteValue(resp.PairsValue(kv))
 	}

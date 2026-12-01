@@ -11,7 +11,9 @@ its hash table's, which CacheStorm reproduces), except that error texts lose
 the SEARCH_* prefix RediSearch 8.10 added, and the property a "Could not find
 the value" error names is not compared (RediSearch names a property a later
 step wrote over "(null)"). FUZZ_ROWSETS=1 compares the rows
-of a reply as a multiset instead. FUZZ_DUMP=file writes the commands run, up
+of a reply as a multiset instead (needed against Redis 8.12, whose GROUPBY
+and TOLIST orders follow a hash keyed per process), a cursor's rows across
+all its reads. FUZZ_DUMP=file writes the commands run, up
 to the one that diverged, as JSON. FUZZ_ERRORS=0 leaves out pipelines that
 refer to fields that are not loaded. FUZZ_RESP3=1 speaks RESP3.
 FUZZ_NOUPDATE=1 writes each document once and deletes none, and then
@@ -355,10 +357,65 @@ def norm(v):
     return v
 
 
+def canon_row(r):
+    """A row with its lists (TOLIST's, in the order of a hash table RediSearch
+    8.12 keys per process) sorted."""
+    if not isinstance(r, list):
+        return r
+    return [sorted(repr(x) for x in v) if isinstance(v, list) else v for v in r]
+
+
+def shape_err(v):
+    """An error with the values it quotes left out: which row fails first
+    after a GROUPBY follows the groups' per-process order."""
+    if isinstance(v, tuple) and v and v[0] == "-":
+        return ("-", re.sub(r"'[^']*'", "''", v[1]))
+    return repr(v)
+
+
 def rowsets(cmd, v):
+    if os.environ.get("FUZZ_ROWSETS") and cmd[0] == "FT.AGGREGATE" and "GROUPBY" in [str(x).upper() for x in cmd]:
+        if isinstance(v, tuple):
+            return shape_err(v)
+        if "WITHCURSOR" in cmd and isinstance(v, list) and any(isinstance(c, tuple) for c in v):
+            # Which read meets the failing group follows their order.
+            return [shape_err(c) for c in v if isinstance(c, tuple)]
     if not os.environ.get("FUZZ_ROWSETS") or cmd[0] != "FT.AGGREGATE" or not isinstance(v, list) or not v:
         return v
-    return [v[0], sorted(repr(r) for r in v[1:])]
+    upper = [str(x).upper() for x in cmd]
+    after_group = upper[upper.index("GROUPBY") + 1:] if "GROUPBY" in upper else []
+
+    def shape():
+        if "WITHCURSOR" in cmd and any(isinstance(c, tuple) for c in v):
+            # Which read meets the failing group is any as well.
+            return [[shape_err(c) for c in v if isinstance(c, tuple)]]
+        if "WITHCURSOR" in cmd:
+            return [[(c[0][0], len(c[0]) - 1, c[1]) if isinstance(c, list) and len(c) == 2 and isinstance(c[0], list) and c[0]
+                     else shape_err(c) for c in v]]
+        return [v[0], len(v) - 1] if isinstance(v[0], int) else shape_err(v)
+
+    if after_group and ("GROUPBY" in after_group and ("FIRST_VALUE" in after_group or "RANDOM_SAMPLE" in after_group)
+                        or "LIMIT" in after_group or "MAX" in after_group or "SORTBY" in after_group):
+        # The groups come in their per-process order: which a page (or the
+        # 10 rows a SORTBY keeps) holds, or which comes first to a later
+        # GROUPBY, is any; only the number of rows compares.
+        return shape()
+    if "GROUPBY" in upper and ("LIMIT" in upper or "MAX" in upper):
+        return shape()
+    if "WITHCURSOR" in cmd:
+        # The rows of all the reads as one multiset, with each read's total,
+        # row count and whether a cursor is left: RediSearch 8.12's groups
+        # come in a per-process order, so a read's rows are any of them.
+        reads, rows = [], []
+        for chunk in v:
+            page = chunk[0] if isinstance(chunk, list) and len(chunk) == 2 else None
+            if isinstance(page, list) and page and isinstance(page[0], int):
+                reads.append((page[0], len(page) - 1, chunk[1]))
+                rows += [repr(canon_row(r)) for r in page[1:]]
+            else:
+                reads.append(repr(chunk))
+        return [reads, sorted(rows)]
+    return [v[0], sorted(repr(canon_row(r)) for r in v[1:])]
 
 
 def main():

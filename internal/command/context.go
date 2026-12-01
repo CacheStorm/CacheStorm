@@ -3,6 +3,7 @@ package command
 import (
 	"errors"
 	"net"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -503,7 +504,46 @@ func (ctx *Context) WriteOK() error {
 
 func (ctx *Context) WriteError(err error) error {
 	ctx.lastError = err
-	return ctx.Writer.WriteError(err.Error())
+	return ctx.Writer.WriteError(ctx.errorReply(err))
+}
+
+// errorReply is the text an error is replied with: a search command's
+// carries its RediSearch code.
+func (ctx *Context) errorReply(err error) string {
+	msg := err.Error()
+	if isSearchCommandName(ctx.Command) {
+		var coded interface{ SearchCode() string }
+		switch {
+		case errors.As(err, &coded):
+			msg = coded.SearchCode() + msg
+		case !strings.HasPrefix(strings.ToUpper(ctx.Command), "FT.SUG"):
+			// The auto-complete commands reply their own errors; the ones
+			// RediSearch sets through QueryError are coded.
+			msg = searchErrorText(msg)
+		}
+	}
+	return msg
+}
+
+func isSearchCommandName(name string) bool {
+	return len(name) > 3 && (name[:3] == "FT." || name[:3] == "ft." || len(name) > 4 && (name[:4] == "_FT." || name[:4] == "_ft."))
+}
+
+// searchErrorText gives an error RediSearch 8.12 sets through QueryError the
+// prefix of its code (SEARCH_SYNTAX, SEARCH_PARSE_ARGS, ...).
+func searchErrorText(msg string) string {
+	for _, p := range searchErrorPrefixes {
+		if p.re.MatchString(msg) {
+			return p.prefix + msg
+		}
+	}
+	// The geo string errors RediSearch 8.12's Rust parser builds.
+	for _, p := range []string{"Invalid geo string", "Geo coordinates must be finite"} {
+		if strings.HasPrefix(msg, p) {
+			return "SEARCH_PARSE_ARGS " + msg
+		}
+	}
+	return msg
 }
 
 func (ctx *Context) WriteValue(v *resp.Value) error {

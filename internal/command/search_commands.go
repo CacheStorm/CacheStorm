@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cachestorm/cachestorm/internal/fpconv"
 	"github.com/cachestorm/cachestorm/internal/resp"
 	"github.com/cachestorm/cachestorm/internal/search"
 	"github.com/cachestorm/cachestorm/internal/store"
@@ -52,17 +53,16 @@ func searchIndexesFor(ctx *Context) *search.IndexManager {
 	return search.GetIndexManager()
 }
 
-func errNoSuchIndex(name string) error { return errors.New("No such index " + name) }
+// errNoSuchIndex is RediSearch 8.12's error for an index name it does not
+// know, in every FT command.
+func errNoSuchIndex(name string) error {
+	return search.CodedError("SEARCH_INDEX_NOT_FOUND ", "Index not found: "+name)
+}
 
-// ftArityError is RediSearch's arity error, which names its internal
-// command.
-func ftArityError(ctx *Context, name string) error {
-	// Without arguments Redis' own arity check (-2) answers, with the
-	// command's name; otherwise RediSearch's internal command does.
-	if ctx.ArgCount() == 0 {
-		return errors.New("ERR wrong number of arguments for '" + name + "' command")
-	}
-	return errors.New("ERR wrong number of arguments for '_" + name + "' command")
+// ftArityError is RediSearch's arity error, which RediSearch 8.12 gives
+// the command's own name (8.2 named its internal _FT command).
+func ftArityError(_ *Context, name string) error {
+	return errors.New("ERR wrong number of arguments for '" + name + "' command")
 }
 
 func cmdFTCREATE(ctx *Context) error {
@@ -123,7 +123,7 @@ func cmdFTALTER(ctx *Context) error {
 	manager := searchIndexesFor(ctx)
 	idx, ok := manager.Get(ctx.ArgString(0))
 	if !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	i := 1
 	skip := strings.EqualFold(ctx.ArgString(i), "SKIPINITIALSCAN")
@@ -155,12 +155,16 @@ func cmdFTALTER(ctx *Context) error {
 // [KEEPDOCS], which deletes the documents unless told to keep them.
 func cmdFTDROPINDEX(ctx *Context) error {
 	if ctx.ArgCount() < 1 || ctx.ArgCount() > 2 {
+		if ctx.ArgCount() > 2 {
+			// RediSearch 8.12 still names the internal command here.
+			return ctx.WriteError(errors.New("ERR wrong number of arguments for '_" + ctx.Command + "' command"))
+		}
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	manager := searchIndexesFor(ctx)
 	idx, ok := manager.Get(ctx.ArgString(0))
 	if !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	drop := ctx.Command == "FT.DROP"
 	delDocs := drop
@@ -245,7 +249,7 @@ func cmdFTEXPLAINCLI(ctx *Context) error {
 		return ctx.WriteError(moduleArityError(ctx))
 	}
 	if _, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0)); !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	tree, err := explainQuery(ctx)
 	if err != nil {
@@ -267,7 +271,7 @@ func cmdFTMGET(ctx *Context) error {
 	}
 	idx, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0))
 	if !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	out := make([]*resp.Value, 0, ctx.ArgCount()-1)
 	for i := 1; i < ctx.ArgCount(); i++ {
@@ -294,9 +298,12 @@ func cmdFTLIST(ctx *Context) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	names := searchIndexesFor(ctx).List()
-	// RediSearch 8.2 lists the indexes whatever the argument; 8.10's
-	// WITHCLUSTERSTATE adds each one's state.
-	if ctx.ArgCount() == 1 && strings.EqualFold(ctx.ArgString(0), "WITHCLUSTERSTATE") {
+	// WITHCLUSTERSTATE (RediSearch 8.10) adds each one's state; another
+	// argument is refused.
+	if ctx.ArgCount() == 1 && !strings.EqualFold(ctx.ArgString(0), "WITHCLUSTERSTATE") {
+		return ctx.WriteError(search.CodedError("SEARCH_ARG_UNRECOGNIZED ", "Unknown argument"))
+	}
+	if ctx.ArgCount() == 1 {
 		out := make([]*resp.Value, len(names))
 		for i, n := range names {
 			out[i] = resp.PairsValue([]*resp.Value{
@@ -319,7 +326,7 @@ func cmdFTINFO(ctx *Context) error {
 	}
 	idx, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0))
 	if !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	resp3 := ctx.Writer.IsRESP3()
 	keyType := "HASH"
@@ -331,7 +338,7 @@ func cmdFTINFO(ctx *Context) error {
 		prefixes[i] = resp.SimpleString(p)
 	}
 	ss := resp.SimpleString
-	num := func(f float64) *resp.Value { return resp.DoubleValue(search.FormatNumber(f)) }
+	num := func(f float64) *resp.Value { return resp.DoubleValue(fpconv.D2string(f)) }
 	attrs := make([]*resp.Value, 0, len(idx.Fields))
 	for _, f := range idx.Fields {
 		a := []*resp.Value{ss("identifier"), ss(f.Identifier), ss("attribute"), ss(f.Name), ss("type"), ss(f.Type.String())}
@@ -342,19 +349,34 @@ func cmdFTINFO(ctx *Context) error {
 			v := f.Vector
 			a = append(a, ss("algorithm"), ss(v.Algorithm), ss("data_type"), ss(v.Type),
 				ss("dim"), resp.IntegerValue(int64(v.Dim)), ss("distance_metric"), ss(v.Metric))
-			if v.Algorithm == "HNSW" {
-				m, ef := int64(16), int64(200)
+			param := func(name string, def int64) int64 {
 				for _, p := range v.Params {
-					if x, err := strconv.ParseInt(p[1], 10, 64); err == nil {
-						switch p[0] {
-						case "M":
-							m = x
-						case "EF_CONSTRUCTION":
-							ef = x
+					if p[0] == name {
+						if x, err := strconv.ParseInt(p[1], 10, 64); err == nil {
+							return x
 						}
 					}
 				}
-				a = append(a, ss("M"), resp.IntegerValue(m), ss("ef_construction"), resp.IntegerValue(ef))
+				return def
+			}
+			switch v.Algorithm {
+			case "HNSW":
+				a = append(a, ss("M"), resp.IntegerValue(param("M", 16)), ss("ef_construction"), resp.IntegerValue(param("EF_CONSTRUCTION", 200)),
+					ss("ef_runtime"), resp.IntegerValue(param("EF_RUNTIME", 10)))
+			case "SVS-VAMANA":
+				a = append(a, ss("graph_max_degree"), resp.IntegerValue(param("GRAPH_MAX_DEGREE", 32)),
+					ss("construction_window_size"), resp.IntegerValue(param("CONSTRUCTION_WINDOW_SIZE", 200)))
+				compressed := false
+				for _, p := range v.Params {
+					compressed = compressed || p[0] == "COMPRESSION"
+				}
+				if compressed {
+					// Without Intel's LVQ the vector library quantizes
+					// every compression to 8-bit scalars.
+					a = append(a, ss("compression"), ss("GlobalSQ8"), ss("training_threshold"), resp.IntegerValue(param("TRAINING_THRESHOLD", 10240)))
+				} else {
+					a = append(a, ss("compression"), ss("NO_COMPRESSION"))
+				}
 			}
 		case search.FieldTag:
 			sep := ""
@@ -404,13 +426,13 @@ func cmdFTINFO(ctx *Context) error {
 	}
 	in := idx.Info(ctx.Store)
 	idle, total, own := searchIndexesFor(ctx).CursorStats(idx)
-	records := in.TextRecords + in.TagRecords
+	records := in.TextRecords + in.TagRecords + in.NumericRecords
 	// RediSearch's memory figures, estimated from what this index keeps:
 	// its inverted lists (about a varint per record and a block header
 	// per term or tag value), positions, the document and key tables and
 	// the sortable values.
 	const mb = 1 << 20
-	blocks := in.Terms + in.TagValues
+	blocks := in.Terms + in.TagValues + in.NumericFields
 	inverted := float64(records*8 + blocks*48)
 	offsets := float64(in.TextRecords)
 	docTable := float64(in.Docs*96 + 16*1024)
@@ -422,11 +444,16 @@ func cmdFTINFO(ctx *Context) error {
 		}
 	}
 	tagOverhead, textOverhead := float64(in.TagValues*64), float64(in.Terms*32)
+	// RediSearch 8.12 divides in single precision and replies with a
+	// double.
+	num32 := func(a, b float64) *resp.Value {
+		return resp.DoubleValue(fpconv.D2string(float64(float32(a) / float32(b))))
+	}
 	ratio := func(a, b float64) *resp.Value {
 		if b == 0 {
 			return resp.DoubleValue("nan")
 		}
-		return num(a / b)
+		return num32(a, b)
 	}
 	dialects := make([]*resp.Value, 0, 8)
 	for d := 1; d <= 4; d++ {
@@ -435,7 +462,8 @@ func cmdFTINFO(ctx *Context) error {
 	indexErrors := func(es search.IndexErrorStats, withStatus bool) *resp.Value {
 		last, lastKey := "N/A", "N/A"
 		if es.Count > 0 {
-			last, lastKey = es.Last, es.LastKey
+			// RediSearch 8.12 keeps an indexing error with its code.
+			last, lastKey = searchErrorText(es.Last), es.LastKey
 		}
 		e := []*resp.Value{ss("indexing failures"), resp.IntegerValue(es.Count), ss("last indexing error"), ss(last),
 			ss("last indexing error key"), resp.BulkString(lastKey)}
@@ -449,7 +477,8 @@ func cmdFTINFO(ctx *Context) error {
 		st := []*resp.Value{ss("identifier"), ss(f.Identifier), ss("attribute"), ss(f.Name), ss("Index Errors"), indexErrors(idx.FieldErrors(i), false)}
 		if f.Type == search.FieldVector {
 			// A vector field's memory: its vectors and their graph.
-			st = append(st, ss("memory"), resp.IntegerValue(int64(in.Docs*f.Vector.Dim*8)), ss("marked_deleted"), resp.IntegerValue(0))
+			st = append(st, ss("memory"), resp.IntegerValue(int64(in.Vectors[i]*f.Vector.Dim*8)), ss("marked_deleted"), resp.IntegerValue(0),
+				ss("direct_hnsw_insertions"), resp.IntegerValue(0), ss("flat_buffer_size"), resp.IntegerValue(0))
 		}
 		fieldStats = append(fieldStats, resp.PairsValue(st))
 	}
@@ -462,16 +491,16 @@ func cmdFTINFO(ctx *Context) error {
 		ss("max_doc_id"), resp.IntegerValue(int64(in.Docs)),
 		ss("num_terms"), resp.IntegerValue(int64(in.Terms)),
 		ss("num_records"), resp.IntegerValue(int64(records)),
-		ss("inverted_sz_mb"), num(inverted / mb),
+		ss("inverted_sz_mb"), num32(inverted, mb),
 		ss("vector_index_sz_mb"), num(0),
 		ss("total_inverted_index_blocks"), resp.IntegerValue(int64(blocks)),
-		ss("offset_vectors_sz_mb"), num(offsets / mb),
-		ss("doc_table_size_mb"), num(docTable / mb),
-		ss("sortable_values_size_mb"), num(sortable / mb),
-		ss("key_table_size_mb"), num(keyTable / mb),
-		ss("tag_overhead_sz_mb"), num(tagOverhead / mb),
-		ss("text_overhead_sz_mb"), num(textOverhead / mb),
-		ss("total_index_memory_sz_mb"), num((inverted + offsets + docTable + sortable + keyTable + tagOverhead + textOverhead) / mb),
+		ss("offset_vectors_sz_mb"), num32(offsets, mb),
+		ss("doc_table_size_mb"), num32(docTable, mb),
+		ss("sortable_values_size_mb"), num32(sortable, mb),
+		ss("key_table_size_mb"), num32(keyTable, mb),
+		ss("tag_overhead_sz_mb"), num32(tagOverhead, mb),
+		ss("text_overhead_sz_mb"), num32(textOverhead, mb),
+		ss("total_index_memory_sz_mb"), num32(inverted+offsets+docTable+sortable+keyTable+tagOverhead+textOverhead, mb),
 		ss("geoshapes_sz_mb"), num(0),
 		ss("records_per_doc_avg"), ratio(float64(records), float64(in.Docs)),
 		ss("bytes_per_record_avg"), ratio(inverted, float64(records)),
@@ -482,6 +511,7 @@ func cmdFTINFO(ctx *Context) error {
 		ss("indexing"), resp.IntegerValue(0),
 		ss("percent_indexed"), num(1),
 		ss("number_of_uses"), resp.IntegerValue(in.Uses),
+		ss("number_of_admin_ops"), resp.IntegerValue(in.AdminOps),
 		ss("cleaning"), resp.IntegerValue(0),
 		ss("gc_stats"), resp.PairsValue([]*resp.Value{
 			ss("bytes_collected"), num(0), ss("total_ms_run"), num(0), ss("total_cycles"), num(0),
@@ -493,6 +523,7 @@ func cmdFTINFO(ctx *Context) error {
 			ss("global_total"), resp.IntegerValue(int64(total)),
 			ss("index_capacity"), resp.IntegerValue(int64(search.IndexCursorLimit())),
 			ss("index_total"), resp.IntegerValue(int64(own)),
+			ss("index_total_internal"), resp.IntegerValue(0),
 		}),
 		ss("dialect_stats"), resp.PairsValue(dialects),
 		ss("Index Errors"), indexErrors(idx.IndexErrors(), true),
@@ -523,7 +554,7 @@ var (
 // parseDialect reads a DIALECT argument; anything but a number is the
 // default dialect.
 func parseDialect(s string) int {
-	c := &hcur{args: []string{s}, end: 1}
+	c := &hcur{args: []string{s}, end: 1, rstr: true}
 	if d, rc := c.unsigned(true); rc == acOK && d <= 4 {
 		return int(d)
 	}
@@ -781,7 +812,7 @@ func cmdFTSEARCH(ctx *Context) error {
 	if ctx.ArgCount() < 2 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
-	idx, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0))
+	idx, ok := searchIndexesFor(ctx).GetForQuery(ctx.ArgString(0))
 	if !ok {
 		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
@@ -863,6 +894,7 @@ func cmdFTSEARCH(ctx *Context) error {
 		if err != nil {
 			return ctx.WriteError(err)
 		}
+		total -= stepPlan.drops
 		page := make([]hit, 0, len(order))
 		for _, i := range order {
 			page = append(page, hits[i])
@@ -1396,7 +1428,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 	if ctx.ArgCount() < 2 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
-	idx, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0))
+	idx, ok := searchIndexesFor(ctx).GetForQuery(ctx.ArgString(0))
 	if !ok {
 		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
@@ -1501,6 +1533,8 @@ func cmdFTAGGREGATE(ctx *Context) error {
 			pipeline.write("__score")
 		}
 		grouped, sorted, arranged, groups := false, false, false, 0
+		// countOnly marks a page of no rows: no step after it runs.
+		countOnly := false
 		offset, limit := 0, -1
 		// readCap is how many documents the query read before a LIMIT
 		// that pages rows mid-pipeline filled its page, or -1.
@@ -1515,12 +1549,44 @@ func cmdFTAGGREGATE(ctx *Context) error {
 		// error set after each row's last evaluation.
 		state := &search.EvalState{}
 		statusAt := make(map[*search.Row]error)
+		// rowErr holds the error each row's own evaluation set: RediSearch
+		// 8.12 clears its status after each cursor read, which then replies
+		// with an error a row it read set.
+		rowErr := make(map[*search.Row]rowStatus)
+		var lastRow *search.Row
+		lastHits, lastClears := 0, 0
+		settle := func() {
+			if lastRow == nil {
+				return
+			}
+			hits := state.Hits()
+			clears, atClear := state.Clears()
+			st := rowStatus{cleared: clears > lastClears}
+			if st.cleared && hits > atClear || !st.cleared && hits > lastHits {
+				st.err = state.LastErr()
+			}
+			// A row the steps after a GROUPBY or SORTBY ran on is read
+			// with the page it is on; one before them, with the first.
+			st.afterArrange = grouped || sorted
+			if st.cleared || st.err != nil {
+				rowErr[lastRow] = st
+			}
+			lastRow = nil
+		}
+		// failedAfter are the failed rows the steps after a GROUPBY or
+		// SORTBY failed on: a cursor reads them with their page.
+		failedAfter := make(map[*search.Row]bool)
+		// dropped are the rows a FILTER dropped.
+		dropped := make(map[*search.Row]bool)
 		evalFailed := func(r *search.Row) {
 			err := state.Err()
 			if err == nil {
 				err = errors.New("Generic error evaluating expression") //nolint:staticcheck // RediSearch's reply text
 			}
 			failed[r] = err
+			if grouped || sorted {
+				failedAfter[r] = true
+			}
 		}
 		barrier := func() error {
 			for _, r := range rows {
@@ -1539,6 +1605,17 @@ func cmdFTAGGREGATE(ctx *Context) error {
 		// rows a FILTER after a streamed page dropped.
 		consumed := make(map[int]int)
 		pageDropped := make(map[*search.Row]bool)
+		// pager is the last page an arrange step cut with steps after it:
+		// the rows that reached it, and its offset and limit.
+		var pager struct {
+			rows          []*search.Row
+			offset, limit int
+		}
+		// RediSearch 8.12 serializes every row before it replies; its total
+		// is the documents its index read then, less the rows a FILTER
+		// dropped (after the last GROUPBY, which sets it to its groups).
+		// With search-workers on, a LOAD buffers every row before it.
+		drops, loads := 0, false
 		for i := 2; i < n; i++ {
 			if last, ok := consumed[i]; ok {
 				i = last
@@ -1564,6 +1641,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 					}
 				}
 				if i+1 < n && ctx.ArgString(i+1) == "*" {
+					loads = true
 					// The query's keys are made before a row loads, so
 					// LOAD * leaves those a later APPLY writes too.
 					pipeline.prepareLoadAll(ctx, i)
@@ -1587,6 +1665,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 					if !pipeline.loadKey(as) {
 						continue
 					}
+					loads = loads || loadReadsDocument(idx, name)
 					for _, r := range rows {
 						r.LoadAs(name, as)
 					}
@@ -1638,6 +1717,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 					return nil, err
 				}
 				grouped, arranged, groups = true, false, len(rows)
+				drops = 0
 				if trace != nil {
 					trace.groups = append(trace.groups, len(rows))
 				}
@@ -1688,11 +1768,18 @@ func cmdFTAGGREGATE(ctx *Context) error {
 					// A page of no rows lets no row on to the next GROUPBY.
 					rows = rows[:0]
 				case arr.limited && arr.limit == 0:
+					// A page of no rows only counts them: the steps after
+					// it get none.
 					offset, limit = 0, 0
+					countOnly = true
 				case arr.offset == 0 && (arr.limit == 0 || arr.sorted):
 				case arr.last && !arr.filterAfter:
 					offset, limit = arr.offset, arr.limit
 				default:
+					if !grouped {
+						pager.rows = append(pager.rows[:0], rows...)
+						pager.offset, pager.limit = arr.offset, arr.limit
+					}
 					from := min(arr.offset, len(rows))
 					to := min(from+arr.limit, len(rows))
 					// The rows the page skips still came through the
@@ -1777,6 +1864,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 							consumed[j] = j + 1
 							pipeline.prepareLoadAll(ctx, j)
 							ops = append(ops, &streamOp{kind: opLoadAll})
+							loads = true
 							j += 2
 							continue
 						}
@@ -1796,6 +1884,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 							}
 							if pipeline.loadKey(as) {
 								op.loads = append(op.loads, [2]string{name, as})
+								loads = loads || loadReadsDocument(idx, name)
 							}
 						}
 						ops = append(ops, op)
@@ -1851,13 +1940,17 @@ func cmdFTAGGREGATE(ctx *Context) error {
 				var carry search.DocIDCarry
 			stream:
 				for ri, r := range rows {
-					// Rows a LIMIT the reply applies at its end drops, and
-					// rows after a full page, never reach the steps.
-					if limit > 0 && (ri < offset || ri >= offset+limit) || page != nil && pagePos >= page.offset+page.limit {
+					// Rows a LIMIT the reply applies at its end drops, rows
+					// after a full page, and every row after a page of none,
+					// never reach the steps.
+					if countOnly || limit > 0 && (ri < offset || ri >= offset+limit) || page != nil && pagePos >= page.offset+page.limit {
 						kept = append(kept, r)
 						continue
 					}
 					carry.Take(r)
+					settle()
+					lastRow, lastHits = r, state.Hits()
+					lastClears, _ = state.Clears()
 					if _, ok := failed[r]; ok {
 						for _, op := range ops {
 							if op.filter && op.trace.failAt < 0 {
@@ -1906,6 +1999,8 @@ func cmdFTAGGREGATE(ctx *Context) error {
 							}
 							statusAt[r] = state.Err()
 							if !keep {
+								drops++
+								dropped[r] = true
 								carry.Drop(r)
 								// The page counted the row: it goes once the
 								// page is cut.
@@ -1920,6 +2015,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 					}
 					kept = append(kept, r)
 				}
+				settle()
 				rows = kept
 				if trace != nil {
 					for _, op := range ops {
@@ -1948,7 +2044,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 		for i, h := range found {
 			hits[i] = h.Doc
 		}
-		agg := &aggregation{idx: idx, hits: hits, order: pipeline.replyOrder(), rows: rows, read: read, docs: docs, failed: failed, statusAt: statusAt, finalStatus: state.Err(), found: len(found), next: offset, end: len(rows), limitEnd: -1, withScores: comp.withScores, expand: comp.expand}
+		agg := &aggregation{idx: idx, hits: hits, order: pipeline.replyOrder(), rows: rows, read: read, docs: docs, failed: failed, failedAfter: failedAfter, dropped: dropped, statusAt: statusAt, rowErr: rowErr, finalStatus: state.Err(), found: len(found), next: offset, end: len(rows), limitEnd: -1, withScores: comp.withScores, expand: comp.expand}
 		if limit >= 0 {
 			agg.end, agg.limitEnd = min(len(rows), offset+limit), offset+limit
 		}
@@ -1960,6 +2056,21 @@ func cmdFTAGGREGATE(ctx *Context) error {
 			if grouped {
 				agg.total = groups
 			}
+		}
+		buffered := loads && searchWorkers() > 0
+		if buffered && !grouped && !sorted && limit < 0 && pager.limit > 0 {
+			// The page stands before steps that dropped some of its rows:
+			// the loader read as far as the page needed, and the rows a
+			// FILTER after it dropped come off the total.
+			after := make(map[*search.Row]bool)
+			for _, r := range pager.rows {
+				if dropped[r] {
+					after[r] = true
+				}
+			}
+			agg.fixedTotal = bufferedTotal812(len(found), pager.offset, pager.limit, pager.rows, read, after)
+		} else {
+			agg.fixedTotal = aggregateTotal812(len(found), groups, drops, readCap, grouped, sorted, buffered, offset, limit, rows, read, pageDropped)
 		}
 		return agg, nil
 	}
@@ -2021,6 +2132,14 @@ type aggregation struct {
 	hits   []*search.Document
 	read   map[*search.Row]int
 	failed map[*search.Row]error
+	// failedAfter are the failed rows a step after a GROUPBY or SORTBY
+	// failed on.
+	failedAfter map[*search.Row]bool
+	// dropped are the rows a FILTER dropped.
+	dropped map[*search.Row]bool
+	// rowErr are, by row, whether its evaluation cleared the status and the
+	// error it set after that.
+	rowErr map[*search.Row]rowStatus
 	// statusAt and finalStatus are the evaluator's error after each row
 	// and at the end, which the first reply sends instead of rows.
 	statusAt    map[*search.Row]error
@@ -2035,6 +2154,9 @@ type aggregation struct {
 	sent        bool
 	// withScores sends each row's score before it (WITHSCORES).
 	withScores bool
+	// fixedTotal is the total a reply of every row sends (RediSearch
+	// 8.12's, counted once the rows are serialized).
+	fixedTotal int
 	// expand marks FORMAT EXPAND's reply.
 	expand bool
 }
@@ -2047,39 +2169,97 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 	if !first && !a.ranked {
 		a.dropStale(ctx.Store, n)
 	}
-	from, scan := min(a.next, a.end), a.next
-	if first {
-		scan = 0
-	}
+	from := min(a.next, a.end)
 	to := max(from, min(a.end, from+min(n, a.end)))
-	var warning error
-	for i := scan; i < to; i++ {
-		if err, ok := a.failed[a.rows[i]]; ok {
-			if i <= from {
+	cursor := n != math.MaxInt
+	if !cursor {
+		// RediSearch 8.12 runs every row through the steps before it
+		// replies, so a step that failed on any is the reply.
+		for _, r := range a.rows {
+			if err, ok := a.failed[r]; ok {
 				return nil, false, err
 			}
-			to, warning = i, err
-			break
 		}
 	}
-	if first && (warning == nil || to > from) {
-		switch {
-		case to > from && a.statusAt[a.rows[from]] != nil:
-			return nil, false, a.statusAt[a.rows[from]]
-		case to == from && warning == nil && a.finalStatus != nil:
-			return nil, false, a.finalStatus
-		}
+	if first && !cursor && a.finalStatus != nil {
+		// RediSearch 8.12 serializes the rows before it replies: an error
+		// any of them set is the reply.
+		return nil, false, a.finalStatus
 	}
-	full := warning == nil && to-from == n
+	if first && !cursor && to > from && a.statusAt[a.rows[from]] != nil {
+		return nil, false, a.statusAt[a.rows[from]]
+	}
+	full := to-from == n
 	pos := a.pos
 	switch {
-	case warning != nil:
-		a.pos = a.read[a.rows[to]]
 	case to > from && (full || to == a.limitEnd):
 		a.pos = a.read[a.rows[to-1]]
 	case to == from && !first && from >= a.limitEnd && a.limitEnd >= 0:
 	default:
 		a.pos = a.found
+	}
+	if cursor {
+		// A cursor read replies with an error any row it read set, its
+		// own (RediSearch 8.12 clears the status between reads), or one
+		// a step failed with.
+		lo, hi := pos, a.pos
+		if a.ranked {
+			lo, hi = -1, math.MaxInt
+			if !first {
+				hi = -1
+			}
+		}
+		for _, r := range a.rows[from:to] {
+			if err, ok := a.failed[r]; ok {
+				return nil, false, err
+			}
+		}
+		var failAt *search.Row
+		for r := range a.failed {
+			if a.ranked && a.failedAfter[r] {
+				continue
+			}
+			if at, ok := a.read[r]; ok && at > lo && at <= hi && (failAt == nil || at < a.read[failAt]) {
+				failAt = r
+			}
+		}
+		if failAt != nil {
+			return nil, false, a.failed[failAt]
+		}
+		// The status the read's rows left: exists() clears it. Rows the
+		// steps after a GROUPBY or SORTBY ran on count on their page.
+		var inRead []*search.Row
+		onPage := make(map[*search.Row]int, to-from)
+		for i, r := range a.rows[from:to] {
+			onPage[r] = i
+		}
+		for r, st := range a.rowErr {
+			if at, ok := a.read[r]; ok && at > lo && at <= hi && (!a.ranked || !st.afterArrange) {
+				inRead = append(inRead, r)
+			} else if _, ok := onPage[r]; ok && st.afterArrange {
+				inRead = append(inRead, r)
+			}
+		}
+		key := func(r *search.Row) int {
+			if i, ok := onPage[r]; ok && a.rowErr[r].afterArrange {
+				return math.MaxInt32 + i
+			}
+			return a.read[r]
+		}
+		sort.Slice(inRead, func(i, j int) bool { return key(inRead[i]) < key(inRead[j]) })
+		var status error
+		for _, r := range inRead {
+			st := a.rowErr[r]
+			if st.cleared {
+				status = nil
+			}
+			if st.err != nil && (status == nil || st.cleared) {
+				status = st.err
+			}
+		}
+		if status != nil {
+			return nil, false, status
+		}
 	}
 	// Documents written or deleted since the query are skipped unread.
 	read := func(lo, hi int) int {
@@ -2097,12 +2277,28 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 	var total int
 	if !a.ranked {
 		total = read(pos, a.pos)
-		if !resp3 && to > from {
+		if cursor {
+			// RediSearch 8.12 counts a cursor read's documents read less
+			// those a FILTER dropped.
+			for r := range a.dropped {
+				if at, ok := a.read[r]; ok && at > pos && at <= a.pos {
+					total--
+				}
+			}
+		} else if !resp3 && to > from {
 			total = read(pos, a.read[a.rows[from]])
 		}
 	}
 	if a.ranked && first {
 		total = a.total
+		if cursor {
+			// RediSearch 8.12's total is less the rows a FILTER after the
+			// GROUPBY or SORTBY dropped.
+			total = a.fixedTotal
+		}
+	}
+	if first && n == math.MaxInt {
+		total = a.fixedTotal
 	}
 	a.next = to
 	results := make([]*resp.Value, 0, to-from)
@@ -2116,11 +2312,7 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 		}
 		results = append(results, row)
 	}
-	var warnings []string
-	if warning != nil {
-		warnings = append(warnings, warning.Error())
-	}
-	return expandFormat(searchReply(resp3, total, results, warnings...), a.expand), full, nil
+	return expandFormat(searchReply(resp3, total, results), a.expand), full, nil
 }
 
 // dropStale removes, from the next n rows, those whose document was
@@ -2226,7 +2418,7 @@ func parseCursorSettings(ctx *Context, i int, cs *cursorSettings) (int, error) {
 		if i+2 >= ctx.ArgCount() {
 			return i, errors.New("Bad arguments for " + name + ": Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
 		}
-		c := &hcur{args: []string{ctx.ArgString(i + 2)}, end: 1}
+		c := &hcur{args: []string{ctx.ArgString(i + 2)}, end: 1, rstr: true}
 		v, rc := c.unsigned(true)
 		if rc != acOK {
 			return i, badArgs(name, rc)
@@ -2275,26 +2467,35 @@ func readCursor(ctx *Context, manager *search.IndexManager, c *search.Cursor, co
 // cmdFTCURSOR reads and closes FT.AGGREGATE's cursors. Any existing index
 // may name a cursor, as in RediSearch, whose cursors are global.
 func cmdFTCURSOR(ctx *Context) error {
+	if ctx.ArgCount() == 0 {
+		return ctx.WriteError(arityError(ctx.Command))
+	}
+	sub := strings.ToUpper(ctx.ArgString(0))
+	switch sub {
+	case "READ", "DEL", "GC":
+	default:
+		return ctx.WriteError(errUnknownSubcommand(ctx.ArgString(0), "FT.CURSOR"))
+	}
 	if ctx.ArgCount() < 3 {
-		return ctx.WriteError(errors.New("ERR wrong number of arguments for 'FT.CURSOR' command"))
+		return ctx.WriteError(errors.New("ERR wrong number of arguments for 'FT.CURSOR|" + sub + "' command"))
 	}
 	manager := searchIndexesFor(ctx)
-	if _, ok := manager.Get(ctx.ArgString(1)); !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(1) + ": no such index"))
+	if _, ok := manager.Peek(ctx.ArgString(1)); !ok {
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(1)))
 	}
 	cid, err := strconv.ParseInt(ctx.ArgString(2), 10, 64)
 	if err != nil {
 		return ctx.WriteError(errors.New("Bad cursor ID")) //nolint:staticcheck // RediSearch's reply text
 	}
 	notFound := func() error {
-		return ctx.WriteError(fmt.Errorf("Cursor not found, id: %d", int32(cid))) //nolint:staticcheck // RediSearch's reply text
+		return ctx.WriteError(fmt.Errorf("Cursor not found, id: %d", cid)) //nolint:staticcheck // RediSearch's reply text
 	}
-	switch strings.ToUpper(ctx.ArgString(0)) {
+	switch sub {
 	case "READ":
 		var count int64
 		if ctx.ArgCount() > 4 {
 			if !strings.EqualFold(ctx.ArgString(3), "COUNT") {
-				return ctx.WriteError(fmt.Errorf("Unknown argument `%s`", ctx.ArgString(3))) //nolint:staticcheck // RediSearch's reply text
+				return ctx.WriteError(search.CodedError("", "Unknown argument `"+ctx.ArgString(3)+"`"))
 			}
 			if count, err = strconv.ParseInt(ctx.ArgString(4), 10, 64); err != nil {
 				return ctx.WriteError(fmt.Errorf("Bad value for COUNT: `%s`", ctx.ArgString(4))) //nolint:staticcheck // RediSearch's reply text
@@ -2308,23 +2509,15 @@ func cmdFTCURSOR(ctx *Context) error {
 			manager.FreeCursor(c)
 			return ctx.WriteError(errors.New("The index was dropped while the cursor was idle")) //nolint:staticcheck // RediSearch's reply text
 		}
+		manager.CountCursorQuery(c)
 		return readCursor(ctx, manager, c, count)
-	case "PROFILE":
-		c := manager.TakeCursor(uint64(cid))
-		if c == nil {
-			return notFound()
-		}
-		manager.PauseCursor(c)
-		return ctx.WriteError(fmt.Errorf("cursor request is not profile, id: %d", int32(cid)))
 	case "DEL":
 		if !manager.PurgeCursor(uint64(cid)) {
 			return ctx.WriteError(errors.New("Cursor does not exist")) //nolint:staticcheck // RediSearch's reply text
 		}
 		return ctx.WriteOK()
-	case "GC":
-		return ctx.WriteInteger(int64(manager.CollectCursors()))
 	}
-	return ctx.WriteError(errors.New("Unknown subcommand")) //nolint:staticcheck // RediSearch's reply text
+	return ctx.WriteInteger(int64(manager.CollectCursors()))
 }
 
 // cmdFTSYNUPDATE is FT.SYNUPDATE index group [SKIPINITIALSCAN] term ...
@@ -2334,7 +2527,7 @@ func cmdFTSYNUPDATE(ctx *Context) error {
 	}
 	idx, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0))
 	if !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	skip := strings.EqualFold(ctx.ArgString(2), "SKIPINITIALSCAN")
 	from := 2
@@ -2365,7 +2558,7 @@ func cmdFTSYNDUMP(ctx *Context) error {
 	}
 	idx, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0))
 	if !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	terms, groups := idx.Synonyms()
 	out := make([]*resp.Value, 0, 2*len(terms))
@@ -2434,9 +2627,9 @@ func cmdFTSPELLCHECK(ctx *Context) error {
 		return ctx.WriteError(moduleArityError(ctx))
 	}
 	manager := searchIndexesFor(ctx)
-	idx, ok := manager.Get(ctx.ArgString(0))
+	idx, ok := manager.GetForQuery(ctx.ArgString(0))
 	if !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	n := ctx.ArgCount() + 1 // argv positions as RediSearch counts them, the command at 0
 	arg := func(i int) string { return ctx.ArgString(i - 1) }
@@ -2563,8 +2756,18 @@ func cmdFTSPELLCHECK(ctx *Context) error {
 
 // cmdFTCONFIG is FT.CONFIG GET|SET|HELP option [value].
 func cmdFTCONFIG(ctx *Context) error {
-	if ctx.ArgCount() < 2 {
+	if ctx.ArgCount() == 0 {
 		return ctx.WriteError(moduleArityError(ctx))
+	}
+	// RediSearch 8.12 registers GET, SET and HELP as subcommands.
+	sub := strings.ToUpper(ctx.ArgString(0))
+	switch sub {
+	case "GET", "SET", "HELP":
+	default:
+		return ctx.WriteError(errUnknownSubcommand(ctx.ArgString(0), "FT.CONFIG"))
+	}
+	if ctx.ArgCount() < 2 {
+		return ctx.WriteError(errors.New("ERR wrong number of arguments for 'FT.CONFIG|" + sub + "' command"))
 	}
 	resp3 := ctx.Writer.IsRESP3()
 	value := func(v *string) *resp.Value {
@@ -2613,7 +2816,7 @@ func cmdFTCONFIG(ctx *Context) error {
 		}
 		return ctx.WriteOK()
 	}
-	return ctx.WriteSimpleString("No such configuration action")
+	return nil
 }
 
 func cmdFTTAGVALS(ctx *Context) error {
@@ -2626,14 +2829,14 @@ func cmdFTTAGVALS(ctx *Context) error {
 	}
 	idx, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0))
 	if !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	f := idx.Field(ctx.ArgString(1))
 	if f == nil {
-		return ctx.WriteError(errors.New("No such field")) //nolint:staticcheck // RediSearch's reply text
+		return ctx.WriteError(search.CodedError("SEARCH_ATTR_BAD ", "No such field"))
 	}
 	if f.Type != search.FieldTag {
-		return ctx.WriteError(errors.New("Not a tag field")) //nolint:staticcheck // RediSearch's reply text
+		return ctx.WriteError(search.CodedError("SEARCH_ATTR_BAD ", "Not a tag field"))
 	}
 	tags := idx.TagValues(ctx.Store, f)
 	out := make([]*resp.Value, len(tags))
@@ -2649,7 +2852,7 @@ func cmdFTALIASADD(ctx *Context) error {
 	}
 	// RediSearch checks the index before the alias.
 	if _, ok := searchIndexesFor(ctx).Get(ctx.ArgString(1)); !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(1) + ": no such index"))
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(1)))
 	}
 	if err := searchIndexesFor(ctx).AddAlias(ctx.ArgString(0), ctx.ArgString(1), false); err != nil {
 		return ctx.WriteError(err)
@@ -2663,7 +2866,7 @@ func cmdFTALIASUPDATE(ctx *Context) error {
 	}
 	// RediSearch checks the index before the alias.
 	if _, ok := searchIndexesFor(ctx).Get(ctx.ArgString(1)); !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(1) + ": no such index"))
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(1)))
 	}
 	if err := searchIndexesFor(ctx).AddAlias(ctx.ArgString(0), ctx.ArgString(1), true); err != nil {
 		return ctx.WriteError(err)
@@ -2680,7 +2883,7 @@ func cmdFTALIASLIST(ctx *Context) error {
 	}
 	aliases, ok := searchIndexesFor(ctx).Aliases(ctx.ArgString(0))
 	if !ok {
-		return ctx.WriteError(search.ErrUnknownIndex)
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	out := make([]*resp.Value, len(aliases))
 	for i, a := range aliases {
@@ -2777,6 +2980,11 @@ func explainQuery(ctx *Context) (string, error) {
 	if err := idx.CheckSuffixScope(query); err != nil {
 		return "", err
 	}
+	// RediSearch 8.12 builds the query's iterators before it describes
+	// them, and a vector iterator checks its query vector and parameters.
+	if err := idx.CheckVectors(ctx.Store, query, opts); err != nil {
+		return "", err
+	}
 	return idx.Explain(query, ctx.Store), nil
 }
 
@@ -2788,7 +2996,7 @@ func cmdFTADD(ctx *Context) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	if _, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0)); !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	score, err := strconv.ParseFloat(ctx.ArgString(2), 64)
 	if err != nil || score < 0 || score > 1 {
@@ -2832,7 +3040,7 @@ func cmdFTDEL(ctx *Context) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	if _, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0)); !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	if ctx.Store.Delete(ctx.ArgString(1)) {
 		touchSearchKey(ctx, ctx.ArgString(1))
@@ -2847,7 +3055,7 @@ func cmdFTGET(ctx *Context) error {
 	}
 	idx, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0))
 	if !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	entry, exists := ctx.Store.Get(ctx.ArgString(1))
 	if !exists {
@@ -2884,7 +3092,121 @@ func (r *Router) TouchSearchKey(st *store.Store, key string) {
 // slopOption reads the value of the SLOP at i into opts; a negative slop
 // is no slop.
 func slopOption(ctx *Context, i int, opts *search.QueryOptions) {
-	c := &hcur{args: []string{ctx.ArgString(i + 1)}, end: 1}
+	c := &hcur{args: []string{ctx.ArgString(i + 1)}, end: 1, rstr: true}
 	v, _ := c.coalescedInt()
 	opts.Slop, opts.HasSlop = int(v), v >= 0
+}
+
+// aggregateTotal812 is the total RediSearch 8.12 replies an aggregation
+// with, once its rows are serialized: the groups of the last GROUPBY, or
+// the documents its index read, less the rows a FILTER dropped since. A
+// SORTBY reads every document; a buffering loader (LOAD with search
+// workers) reads them all too, or as many as a page with an offset asks
+// for; else the index stops where the last page filled.
+func aggregateTotal812(found, groups, drops, readCap int, grouped, sorted, buffered bool, offset, limit int, rows []*search.Row, read map[*search.Row]int, pageDropped map[*search.Row]bool) int {
+	switch {
+	case grouped:
+		return groups - drops
+	case sorted:
+		return found - drops
+	}
+	n := found
+	switch {
+	case buffered:
+		// LIMIT 0 0 only counts: the query reads every document.
+		if limit > 0 {
+			return bufferedTotal812(found, offset, limit, rows, read, pageDropped)
+		}
+	case readCap >= 0:
+		n = readCap
+	case limit >= 0 && offset+limit <= len(rows) && offset+limit > 0:
+		n = read[rows[offset+limit-1]]
+	}
+	return n - drops
+}
+
+// loadReadsDocument reports whether RediSearch 8.12 reads a LOAD key from
+// the document, which puts a loader in the pipeline: a SORTABLE number,
+// or a SORTABLE UNF text or tag, comes from the sorting vector instead.
+func loadReadsDocument(idx *search.Index, name string) bool {
+	for i := range idx.Fields {
+		if f := &idx.Fields[i]; f.Name == name {
+			return !f.Sortable || f.Type != search.FieldNumeric && !f.UNF
+		}
+	}
+	return true
+}
+
+// rowStatus is what a row's evaluation did to RediSearch's error status:
+// whether exists() cleared it, and the error set after that.
+type rowStatus struct {
+	cleared      bool
+	err          error
+	afterArrange bool
+}
+
+// bufferedTotal812 is the total when Redis 8.12's safe loader reads the
+// index ahead of its FILTERs. While the pager skips the offset, the loader
+// reads in batches as big as what is left of offset+limit, one less for
+// each row skipped; once the offset is skipped, its next batch is the rest
+// of the index. The pager stops it at the page's last row, and the total
+// is what it read less the rows the FILTERs dropped before that.
+func bufferedTotal812(found, offset, limit int, rows []*search.Row, read map[*search.Row]int, pageDropped map[*search.Row]bool) int {
+	// kept are the rows that reached the pager; a FILTER after it dropped
+	// those in paged, which the pager still counted.
+	kept := make(map[int]bool, len(rows))
+	paged := make(map[int]bool, len(pageDropped))
+	for _, r := range rows {
+		if at, ok := read[r]; ok {
+			kept[at] = true
+			if pageDropped[r] {
+				paged[at] = true
+			}
+		}
+	}
+	budget, skipping := offset+limit, offset > 0
+	at, end, drops, emitted := 0, 0, 0, 0
+	for {
+		if at == end {
+			if end == found {
+				break
+			}
+			if skipping {
+				end = min(found, end+budget)
+			} else {
+				end = found
+			}
+		}
+		at++
+		switch {
+		case !kept[at]:
+			drops++
+		case skipping:
+			budget--
+			if offset--; offset == 0 {
+				skipping = false
+				if limit == 0 {
+					return end - drops
+				}
+			}
+		default:
+			if paged[at] {
+				drops++
+			}
+			if emitted++; emitted == limit {
+				return end - drops
+			}
+		}
+	}
+	return end - drops
+}
+
+// searchWorkers is search-workers (WORKERS), 16 by default as in Redis 8.12.
+func searchWorkers() int {
+	v, _ := search.ConfigValue("WORKERS")
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0
+	}
+	return n
 }

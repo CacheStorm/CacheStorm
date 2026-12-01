@@ -52,7 +52,7 @@ var rsLanguages = map[string]bool{
 }
 
 func badArgs(name string, rc int) error {
-	return errors.New("Bad arguments for " + cString(name) + ": " + acStrerror(rc)) //nolint:staticcheck // RediSearch's reply text
+	return search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for "+cString(name)+": "+acStrerror(rc))
 }
 
 // searchArgCursor is a cursor over the arguments after the index name,
@@ -62,7 +62,8 @@ func searchArgCursor(ctx *Context) *hcur {
 	for i := range args {
 		args[i] = ctx.ArgString(i + 1)
 	}
-	return &hcur{args: args, pos: 1, end: len(args)}
+	// RediSearch 8.12 reads the request through RedisModuleStrings.
+	return &hcur{args: args, pos: 1, end: len(args), rstr: true}
 }
 
 // advanceIfC is AC_AdvanceIfMatch: strcasecmp, which stops at a NUL.
@@ -74,21 +75,33 @@ func (c *hcur) advanceIfC(word string) bool {
 	return true
 }
 
-// coalescedInt is AC_GetInt with AC_F_COALESCE: a number C's strtod reads
-// is cut to an integer, as x86 converts it.
+// coalescedInt is AC_GetInt with AC_F_COALESCE: a number that reads only
+// as a double is cut to an integer, saturating out of range as RediSearch
+// 8.12 does; a NaN is no number.
 func (c *hcur) coalescedInt() (int64, int) {
 	if c.atEnd() {
 		return 0, acNoArg
 	}
 	v, ok := cStrtoll(c.args[c.pos])
+	if c.rstr {
+		v, ok = parseRedisInt([]byte(c.args[c.pos]))
+	}
 	if !ok {
 		d, ok := cStrtod(c.args[c.pos])
-		if !ok || math.IsInf(d, 0) {
+		if c.rstr {
+			d, ok = redisString2d(c.args[c.pos])
+		} else if math.IsInf(d, 0) {
+			ok = false
+		}
+		if !ok || d != d {
 			return 0, acParse
 		}
-		if d != d || d >= 9223372036854775808.0 || d < -9223372036854775808.0 {
+		switch {
+		case d >= 9223372036854775808.0:
+			v = math.MaxInt64
+		case d < -9223372036854775808.0:
 			v = math.MinInt64
-		} else {
+		default:
 			v = int64(d)
 		}
 	}
@@ -249,7 +262,7 @@ func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
 				return true, errors.New("Need an argument for BM25STD_TANH_FACTOR") //nolint:staticcheck // RediSearch's reply text
 			}
 			if _, rc := c.bounded(0, math.MaxInt64, true, true); rc != acOK {
-				return true, errors.New("BM25STD_TANH_FACTOR must be between 1 and 10000 inclusive") //nolint:staticcheck // RediSearch's reply text
+				return true, search.CodedError("SEARCH_PARSE_ARGS ", "BM25STD_TANH_FACTOR must be between 1 and 10000 inclusive")
 			}
 		default:
 			return false, nil
@@ -336,7 +349,7 @@ query:
 					emptyFilterValue = true
 				}
 				if _, _, ok := parseLegacyRange(s, k == 0); !ok {
-					return nil, errors.New(bound + ": " + strings.TrimPrefix(s, "(")) //nolint:staticcheck // RediSearch's reply text
+					return nil, search.CodedError("SEARCH_PARSE_ARGS ", bound+": "+strings.TrimPrefix(s, "("))
 				}
 			}
 		case isSearch && c.advanceIfC("GEOFILTER"):
@@ -361,9 +374,6 @@ query:
 				return nil, errors.New("Unknown distance unit " + cString(unit)) //nolint:staticcheck // RediSearch's reply text
 			}
 		case c.advanceIfC("WITHCOUNT"):
-			if isAggregate {
-				return nil, errors.New("FT.AGGREGATE + WITHCOUNT is not available when `ENABLE_UNSTABLE_FEATURES` is off") //nolint:staticcheck // RediSearch's reply text
-			}
 			out.optimize, out.optimizeSet = false, true
 		case c.advanceIfC("WITHOUTCOUNT"):
 			out.optimize, out.optimizeSet = true, true
@@ -479,7 +489,7 @@ query:
 				return nil, badArgs("LOAD", rc)
 			}
 		default:
-			return nil, fmt.Errorf("Unknown argument `%s` at position %d for <main>", cString(c.peek()), c.pos) //nolint:staticcheck // RediSearch's reply text
+			return nil, fmt.Errorf("Unknown argument `%s` at position %d for <main>", cString(c.peek()), c.pos+2) //nolint:staticcheck // RediSearch's reply text
 		}
 	}
 	mark()
@@ -660,7 +670,7 @@ func (r *searchRequest) checkLegacyFilters(idx *search.Index) error {
 			case geo && fs == nil:
 				return errors.New("Unknown Field, field: " + f.name) //nolint:staticcheck // RediSearch's reply text
 			case geo && fs.Type != search.FieldGeo:
-				return errors.New("Field is not a geo field, field: " + f.name) //nolint:staticcheck // RediSearch's reply text
+				return search.CodedError("SEARCH_QUERY_BAD ", "Field is not a geo field, field: "+f.name)
 			}
 		}
 	}
@@ -739,7 +749,7 @@ func checkLoadStep(ctx *Context, i int, grouped bool) error {
 	if err != nil {
 		return nil
 	}
-	c := &hcur{args: fields, end: len(fields)}
+	c := &hcur{args: fields, end: len(fields), rstr: true}
 	for !c.atEnd() {
 		c.pos++
 		if c.advanceIfC("AS") {

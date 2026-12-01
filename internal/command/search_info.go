@@ -22,6 +22,26 @@ var searchQueryStats struct {
 // Redis 8.2.11 bundles.
 const searchVersion = "8.2.13"
 
+// countSearchQueryError counts a refused query by its reply's code, as
+// RediSearch 8.12's QueryErrorsGlobalStats_UpdateError does: a syntax
+// error, or an argument one (SEARCH_PARSE_ARGS, SEARCH_ARG_UNRECOGNIZED);
+// no other code counts.
+func countSearchQueryError(ctx *Context, err error) {
+	if err == nil {
+		err = ctx.lastError
+	}
+	if err == nil {
+		return
+	}
+	msg := ctx.errorReply(err)
+	switch {
+	case strings.HasPrefix(msg, "SEARCH_SYNTAX "):
+		searchQueryStats.syntaxErrors.Add(1)
+	case strings.HasPrefix(msg, "SEARCH_PARSE_ARGS "), strings.HasPrefix(msg, "SEARCH_ARG_UNRECOGNIZED "):
+		searchQueryStats.argErrors.Add(1)
+	}
+}
+
 // countSearchQuery wraps FT.SEARCH, FT.AGGREGATE, FT.PROFILE, FT.CURSOR and
 // FT.SPELLCHECK with RediSearch's accounting: a query that ran counts, with
 // its time, and marks its dialect used; one refused counts as a syntax or
@@ -48,19 +68,9 @@ func countSearchQuery(name string, h func(*Context) error) func(*Context) error 
 			}
 			return err
 		case "FT.HYBRID":
-			// RediSearch 8.10 counts FT.HYBRID's syntax and argument
-			// errors by their codes, and its queries in dialect 2 or more.
+			// RediSearch counts FT.HYBRID's queries in dialect 2 or more.
 			if failed {
-				msg := ""
-				if ctx.lastError != nil {
-					msg = ctx.lastError.Error()
-				}
-				switch {
-				case strings.HasPrefix(msg, hcSyntax+" "):
-					searchQueryStats.syntaxErrors.Add(1)
-				case strings.HasPrefix(msg, hcParse+" "), strings.HasPrefix(msg, hcUnknownArg+" "):
-					searchQueryStats.argErrors.Add(1)
-				}
+				countSearchQueryError(ctx, err)
 				return err
 			}
 			searchQueryStats.commands.Add(1)
@@ -70,19 +80,7 @@ func countSearchQuery(name string, h func(*Context) error) func(*Context) error 
 			return err
 		}
 		if failed {
-			msg := ""
-			if err != nil {
-				msg = err.Error()
-			} else if ctx.lastError != nil {
-				msg = ctx.lastError.Error()
-			}
-			switch {
-			case strings.HasPrefix(msg, "Syntax error"):
-				searchQueryStats.syntaxErrors.Add(1)
-			case strings.HasPrefix(msg, "No such index") || strings.Contains(msg, "no such index") || msg == "":
-			default:
-				searchQueryStats.argErrors.Add(1)
-			}
+			countSearchQueryError(ctx, err)
 			return err
 		}
 		searchQueryStats.commands.Add(1)

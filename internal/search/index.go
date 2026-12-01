@@ -271,7 +271,7 @@ func parseSchema(args []string, json bool) ([]Field, error) {
 					i++
 				case is(i, "PHONETIC"):
 					if i+1 >= len(args) {
-						return nil, errors.New("PHONETIC requires an argument") //nolint:staticcheck // RediSearch's reply text
+						return nil, CodedError("SEARCH_PARSE_ARGS ", "PHONETIC requires an argument")
 					}
 					switch CString(args[i+1]) {
 					case "dm:en", "dm:fr", "dm:pt", "dm:es":
@@ -610,16 +610,40 @@ func (m *IndexManager) Exists(name string) bool {
 	return ok
 }
 
-// Get returns an index by name or alias.
+// Get returns an index by name or alias, counting an administrative use
+// of it: RediSearch 8.12 counts each command that opens an index, queries
+// (GetForQuery) apart from the rest.
 func (m *IndexManager) Get(name string) (*Index, bool) {
+	idx, ok := m.Peek(name)
+	if ok && idx.usage != nil {
+		idx.usage.admin.Add(1)
+	}
+	return idx, ok
+}
+
+// GetForQuery is Get for a query (FT.SEARCH, FT.AGGREGATE, FT.PROFILE,
+// FT.SPELLCHECK, FT.HYBRID), which counts as one of the index's uses.
+func (m *IndexManager) GetForQuery(name string) (*Index, bool) {
+	idx, ok := m.Peek(name)
+	if ok {
+		idx.CountQuery()
+	}
+	return idx, ok
+}
+
+// Peek is Get without counting a use.
+func (m *IndexManager) Peek(name string) (*Index, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	idx, ok := m.indexes[m.resolve(name)]
-	if ok && idx.usage != nil {
-		// RediSearch counts each command that opens the index.
+	return idx, ok
+}
+
+// CountQuery counts a query on the index, as a cursor's read does.
+func (idx *Index) CountQuery() {
+	if idx.usage != nil {
 		idx.usage.uses.Add(1)
 	}
-	return idx, ok
 }
 
 // List returns the index names, sorted.

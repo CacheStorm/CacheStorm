@@ -735,67 +735,58 @@ func (idx *Index) fieldByName(name string) *Field {
 	return nil
 }
 
-// CompareJSONSort is RSValue_Cmp with an error status: numbers compare
-// as numbers, strings as bytes, a pair by its first value, a null below
-// all; a number against something else converts that, failing on a
-// string fast_float cannot read whole; other mixes compare as strings.
+// CompareJSONSort is RediSearch 8.12's RSValue_Cmp with an error status:
+// numbers compare as numbers (a NaN equal to any), strings as bytes, a
+// null below all, a pair by its first value; a number against a string
+// reads the string as Rust parses an f64 and fails when it cannot, and a
+// string against a pair compares with the empty string.
 func CompareJSONSort(a, b JSONSortValue) (int, error) {
-	if a.Kind == b.Kind {
-		switch a.Kind {
-		case JSONSortNum:
-			return cmpNum(a.Num, b.Num), nil
-		case JSONSortStr:
-			return strings.Compare(a.Str, b.Str), nil
-		case JSONSortDuo:
-			return CompareJSONSort(*a.Inner, *b.Inner)
+	errConvert := errors.New("Error converting string") //nolint:staticcheck // RediSearch's reply text
+	num := func(x, y float64) int {
+		if x != x || y != y {
+			return 0
 		}
+		return cmpNum(x, y)
+	}
+	switch {
+	case a.Kind == JSONSortNull && b.Kind == JSONSortNull:
 		return 0, nil
-	}
-	if a.Kind == JSONSortNull {
+	case a.Kind == JSONSortNull:
 		return -1, nil
-	}
-	if b.Kind == JSONSortNull {
+	case b.Kind == JSONSortNull:
 		return 1, nil
+	case a.Kind == JSONSortDuo && b.Kind == JSONSortDuo:
+		return CompareJSONSort(*a.Inner, *b.Inner)
+	case a.Kind == JSONSortStr && b.Kind == JSONSortDuo:
+		return strings.Compare(a.Str, ""), nil
+	case a.Kind == JSONSortDuo && b.Kind == JSONSortStr:
+		return strings.Compare("", b.Str), nil
 	}
-	toNum := func(v JSONSortValue) (float64, error) {
+	toNum := func(v JSONSortValue) (float64, bool) {
 		if v.Kind == JSONSortDuo {
 			v = *v.Inner
 		}
 		switch v.Kind {
 		case JSONSortNum:
-			return v.Num, nil
+			return v.Num, true
 		case JSONSortStr:
-			if strings.TrimLeft(v.Str, " \t\n\v\f\r") != "" {
-				if f, ok := FastFloatWhole(v.Str); ok {
-					return f, nil
-				}
-			}
-			return 0, errors.New("Error converting string '" + v.Str + "' to number") //nolint:staticcheck // RediSearch's reply text
+			f, msg := rustParseFloat(v.Str)
+			return f, msg == ""
 		}
-		// A pair holding a null has no string: C prints it as (null).
-		return 0, errors.New("Error converting string '(null)' to number") //nolint:staticcheck // RediSearch's reply text
+		return 0, false
 	}
-	if a.Kind == JSONSortNum {
-		f, err := toNum(b)
-		if err != nil {
-			return 0, err
-		}
-		return cmpNum(a.Num, f), nil
+	switch {
+	case a.Kind == JSONSortStr && b.Kind == JSONSortStr:
+		return strings.Compare(a.Str, b.Str), nil
+	case a.Kind == JSONSortNum && b.Kind == JSONSortNum:
+		return num(a.Num, b.Num), nil
 	}
-	if b.Kind == JSONSortNum {
-		f, err := toNum(a)
-		if err != nil {
-			return 0, err
-		}
-		return cmpNum(f, b.Num), nil
+	x, okA := toNum(a)
+	y, okB := toNum(b)
+	if !okA || !okB {
+		return 0, errConvert
 	}
-	str := func(v JSONSortValue) string {
-		if v.Kind == JSONSortStr {
-			return v.Str
-		}
-		return ""
-	}
-	return strings.Compare(str(a), str(b)), nil
+	return num(x, y), nil
 }
 
 // JSONNull reports whether a JSON document's field or path first matches
@@ -896,37 +887,28 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 	}
 	// Groups come in the order RediSearch's hash table holds their hashes;
 	// each item of a list value makes its own group, an empty list a null.
+	// RediSearch 8.12 keys that hash per process, so its order differs
+	// from one server to the next and no two groups share a hash; the
+	// order here is the one its hash under a zero key gives.
 	var table khashOrder
-	groups := make(map[uint64]*group)
-	exactIDs := make(map[string]uint64)
-	var exactOrder []uint64
+	groups := make(map[string]*group)
+	byHash := make(map[uint64][]*group)
+	var order []*group
+	maxGroups := int(configInt("MAX_AGGREGATE_GROUPS", 1000000))
 	cells := make([]cell, len(props))
-	var extract func(r *Row, i int, h uint64)
-	extract = func(r *Row, i int, h uint64) {
+	var key []byte
+	var extract func(r *Row, i int, h uint64, expansion int) error
+	extract = func(r *Row, i int, h uint64, expansion int) error {
 		if i == len(props) {
-			if exact {
-				var b strings.Builder
-				for _, c := range cells {
-					switch {
-					case c.null || !c.present || c.dnull:
-						b.WriteString("n|")
-					case c.num:
-						b.WriteString("f" + strconv.FormatUint(math.Float64bits(c.f), 16) + "|")
-					case c.sduo:
-						b.WriteString("s" + strconv.Itoa(len(c.ds)) + ":" + c.ds + "|")
-					default:
-						b.WriteString("s" + strconv.Itoa(len(c.v)) + ":" + c.v + "|")
-					}
-				}
-				id, ok := exactIDs[b.String()]
-				if !ok {
-					id = uint64(len(exactIDs))
-					exactIDs[b.String()] = id
-				}
-				h = id
+			key = key[:0]
+			for _, c := range cells {
+				key = c.rsKey(key)
 			}
-			g, ok := groups[h]
+			g, ok := groups[string(key)]
 			if !ok {
+				if len(groups) >= maxGroups {
+					return groupLimitError(maxGroups)
+				}
 				g = &group{key: make([]string, len(props)), null: make([]bool, len(props)), ref: make([]bool, len(props)), num: make([]bool, len(props)), f: make([]float64, len(props)), duo: make([]bool, len(props)), ds: make([]*string, len(props)), dn: make([]bool, len(props))}
 				for j, c := range cells {
 					g.key[j], g.null[j], g.ref[j], g.num[j], g.f[j], g.duo[j] = c.v, c.null || !c.present, c.ref, c.num, c.f, c.duo
@@ -935,15 +917,18 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 					}
 					g.dn[j] = c.dnull
 				}
-				groups[h] = g
+				groups[string(key)] = g
 				if exact {
-					exactOrder = append(exactOrder, h)
+					order = append(order, g)
 				} else {
-					table.put(h)
+					if len(byHash[h]) == 0 {
+						table.put(h)
+					}
+					byHash[h] = append(byHash[h], g)
 				}
 			}
 			g.rows = append(g.rows, r)
-			return
+			return nil
 		}
 		c := r.cell(props[i])
 		if !c.present {
@@ -952,27 +937,38 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 		switch {
 		case !c.isArr:
 			cells[i] = c
-			extract(r, i+1, c.hash(h))
+			return extract(r, i+1, c.stableHash(h), expansion)
 		case len(c.arr) == 0:
 			cells[i] = cell{present: true, null: true}
-			extract(r, i+1, h+1)
+			return extract(r, i+1, cells[i].stableHash(h), expansion)
 		default:
+			if n := len(c.arr); n > 1 {
+				if expansion > maxGroups/n {
+					return groupLimitError(maxGroups)
+				}
+				expansion *= n
+			}
 			for _, item := range c.arr {
 				cells[i] = item
-				extract(r, i+1, item.hash(h))
+				if err := extract(r, i+1, item.stableHash(h), expansion); err != nil {
+					return err
+				}
 			}
 		}
+		return nil
 	}
 	for _, r := range rows {
-		extract(r, 0, 0)
+		if err := extract(r, 0, 0, 1); err != nil {
+			return nil, err
+		}
 	}
-	order := table.order()
-	if exact {
-		order = exactOrder
+	if !exact {
+		for _, h := range table.order() {
+			order = append(order, byHash[h]...)
+		}
 	}
 	out := make([]*Row, 0, len(order))
-	for _, k := range order {
-		g := groups[k]
+	for _, g := range order {
 		row := &Row{}
 		for i, p := range props {
 			name := strings.TrimPrefix(p, "@")
@@ -1022,6 +1018,10 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 		out[0].docID, out[0].noDocID = bufferDocID(rows), false
 	}
 	return out, nil
+}
+
+func groupLimitError(n int) error {
+	return CodedError("SEARCH_LIMIT_OVER ", "Aggregate GROUPBY exceeded MAX_AGGREGATE_GROUPS limit of "+strconv.Itoa(n)+" groups")
 }
 
 func trimAt(args []string) []string {

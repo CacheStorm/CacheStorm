@@ -3,6 +3,7 @@ package command
 import (
 	"bytes"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -19,13 +20,13 @@ func cmdFTPROFILE(ctx *Context) error {
 	if ctx.ArgCount() < 4 {
 		return ctx.WriteError(moduleArityError(ctx))
 	}
-	idx, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0))
+	idx, ok := searchIndexesFor(ctx).Peek(ctx.ArgString(0))
 	if !ok {
-		return ctx.WriteError(errors.New(ctx.ArgString(0) + ": no such index"))
+		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	kind := strings.ToUpper(ctx.ArgString(1))
 	if kind != "SEARCH" && kind != "AGGREGATE" {
-		return ctx.WriteError(errors.New("No `SEARCH` or `AGGREGATE` provided")) //nolint:staticcheck // RediSearch's reply text
+		return ctx.WriteError(errors.New("No `SEARCH`, `AGGREGATE`, or `HYBRID` provided")) //nolint:staticcheck // RediSearch's reply text
 	}
 	at := 2
 	limited := strings.EqualFold(ctx.ArgString(at), "LIMITED")
@@ -33,7 +34,7 @@ func cmdFTPROFILE(ctx *Context) error {
 		at++
 	}
 	if at >= ctx.ArgCount() || !strings.EqualFold(ctx.ArgString(at), "QUERY") || at+1 >= ctx.ArgCount() {
-		return ctx.WriteError(errors.New("The QUERY keyword is expected")) //nolint:staticcheck // RediSearch's reply text
+		return ctx.WriteError(search.CodedError("", "The QUERY keyword is expected"))
 	}
 	for i := at + 2; i < ctx.ArgCount(); i++ {
 		if strings.EqualFold(ctx.ArgString(i), "WITHCURSOR") {
@@ -63,6 +64,8 @@ func cmdFTPROFILE(ctx *Context) error {
 		return err
 	}
 	if results.Type == resp.TypeError {
+		// The query's error is the profile's, and counts as its.
+		ctx.lastError = inner.lastError
 		return ctx.WriteValue(results)
 	}
 	parsed := time.Since(start)
@@ -81,14 +84,16 @@ func cmdFTPROFILE(ctx *Context) error {
 	// an error can stop the query's iterators before their end.
 	readLimit := -1
 	var steps []profileStep
-	var counts []int
+	var counts, loads []int
+	// With search-workers on, RediSearch 8.12's loaders are safe loaders.
+	safeLoader := searchWorkers() > 0
 	if kind == "AGGREGATE" {
 		steps = aggregateProfileSteps(inner, idx)
 		if inner.searchArgs != nil && inner.searchArgs.addScores {
 			steps = append([]profileStep{{name: "Scorer"}}, steps...)
 		}
 		var indexRows int
-		counts, indexRows = simulateProcessors(steps, trace)
+		counts, indexRows, loads = simulateProcessors(steps, trace, safeLoader)
 		if counts[0] < indexRows {
 			readLimit = indexRows
 		}
@@ -105,6 +110,23 @@ func cmdFTPROFILE(ctx *Context) error {
 	rp := func(name string, n int) {
 		rps = append(rps, profileMap(resp3, "Type", resp.SimpleString(name), "Time", profileTime(resp3, 0), "Results processed", resp.IntegerValue(int64(n))))
 	}
+	// loader is a loader's entry: a safe loader's, with the time it held
+	// Redis' lock and, when it loads named fields, each field's loads.
+	loader := func(n int, fields []string, loaded int) {
+		if !safeLoader {
+			rp("Loader", n)
+			return
+		}
+		kv := []any{"Type", resp.SimpleString("Threadsafe-Loader"), "GIL-Time", profileTime(resp3, 0), "Time", profileTime(resp3, 0), "Results processed", resp.IntegerValue(int64(n))}
+		if len(fields) > 0 {
+			per := make([]*resp.Value, len(fields))
+			for i, f := range fields {
+				per[i] = profileMap(resp3, "Field", resp.BulkString(f), "Time", profileTime(resp3, 0), "Results processed", resp.IntegerValue(int64(loaded)))
+			}
+			kv = append(kv, "Field loads profile", resp.ArrayValue(per))
+		}
+		rps = append(rps, profileMap(resp3, kv...))
+	}
 	if kind == "SEARCH" && req != nil {
 		// RediSearch scores unless sorting by a field without WITHSCORES,
 		// loads a sort field that is not SORTABLE before sorting, keeps the
@@ -118,7 +140,7 @@ func cmdFTPROFILE(ctx *Context) error {
 		} else {
 			if req.sortBy != "" {
 				if f := idx.Field(req.sortBy); f == nil || !f.Sortable {
-					rp("Loader", matched)
+					loader(matched, []string{req.sortBy}, matched)
 				}
 			}
 			sorted := min(matched, req.offset+req.limit)
@@ -127,12 +149,16 @@ func cmdFTPROFILE(ctx *Context) error {
 				rp("Pager/Limiter", min(max(sorted-req.offset, 0), req.limit))
 			}
 			if !req.noContent {
-				rp("Loader", rows)
+				loader(rows, nil, rows)
 			}
 		}
 	} else {
 		rp("Index", counts[0])
 		for k, step := range steps {
+			if step.name == "Loader" {
+				loader(counts[k+1], step.fields, loads[k])
+				continue
+			}
 			rp(step.name, counts[k+1])
 		}
 	}
@@ -192,11 +218,16 @@ func iterProfileValue(p *search.IterProfile, resp3, limited bool) *resp.Value {
 		kv = append(kv, "Query type", resp.SimpleString(p.QueryType))
 	}
 	if p.HasTerm {
-		kv = append(kv, "Term", resp.SimpleString(p.Term))
+		// RediSearch 8.12 sends a text or tag term as a bulk string.
+		term := resp.SimpleString(p.Term)
+		if p.Type == "TEXT" || p.Type == "TAG" {
+			term = resp.BulkString(p.Term)
+		}
+		kv = append(kv, "Term", term)
 	}
 	kv = append(kv, "Time", profileTime(resp3, 0), "Number of reading operations", resp.IntegerValue(int64(p.Reads)))
 	switch {
-	case p.Container && p.Type == "UNION" && limited && !strings.HasPrefix(p.QueryType, "UNION"):
+	case p.Container && p.Type == "UNION" && limited && p.QueryType != "UNION" && !strings.HasPrefix(p.QueryType, "GEO"):
 		kv = append(kv, "Child iterators", resp.SimpleString("The number of iterators in the union is "+strconv.Itoa(len(p.Children))))
 	case p.Container:
 		children := make([]*resp.Value, len(p.Children))
@@ -299,16 +330,26 @@ const (
 // simulateProcessors replays RediSearch's result processor chain, each
 // pulling from the one before it, and returns each processor's "Results
 // processed" (calls less one, as RediSearch prints them), the Index first,
-// and how many rows the Index gave; it reached its end unless it reports
-// fewer.
-func simulateProcessors(steps []profileStep, tr *aggregateTrace) ([]int, int) {
+// how many rows the Index gave (it reached its end unless it reports
+// fewer) and how many rows each loader loaded. With search-workers on, a
+// loader is RediSearch 8.12's safe loader: it reads ahead as many rows as
+// the pipeline's result limit lets it, which a pager lowers to the rows it
+// still has to skip.
+func simulateProcessors(steps []profileStep, tr *aggregateTrace, safe bool) ([]int, int, []int) {
 	calls := make([]int, len(steps)+1)
+	loads := make([]int, len(steps))
 	indexRows := 0
+	const unlimited = math.MaxInt
+	limit := unlimited
 	type state struct {
 		in, out, ready int
 		pass           map[int]bool
 		failAt         int
 		drained        bool
+		skipping       bool
+		remaining      int
+		buffered       int
+		lastRC         int
 	}
 	states := make([]state, len(steps)+1)
 	fi, gi := 0, 0
@@ -330,6 +371,8 @@ func simulateProcessors(steps []profileStep, tr *aggregateTrace) ([]int, int) {
 				s.ready = tr.groups[gi]
 				gi++
 			}
+		case st.name == "Pager/Limiter":
+			s.skipping, s.remaining = true, st.limit
 		}
 	}
 	var next func(k int) int
@@ -359,23 +402,36 @@ func simulateProcessors(steps []profileStep, tr *aggregateTrace) ([]int, int) {
 				}
 			}
 		case st.name == "Pager/Limiter":
-			for s.in < st.offset {
-				if rc := next(k - 1); rc != pullOK {
-					return rc
+			if s.skipping {
+				s.skipping = false
+				downstream := limit
+				limit = st.offset + min(s.remaining, limit)
+				for s.in < st.offset {
+					if rc := next(k - 1); rc != pullOK {
+						return rc
+					}
+					s.in++
+					limit--
 				}
-				s.in++
+				limit = downstream
 			}
-			if s.in >= st.offset+st.limit {
+			if s.remaining == 0 {
 				return pullEOF
 			}
-			s.in++
-			return next(k - 1)
+			rc := next(k - 1)
+			if rc == pullOK {
+				s.remaining--
+			}
+			return rc
 		case st.name == "Sorter" || st.name == "Grouper":
 			if !s.drained {
+				saved := limit
+				limit = unlimited
 				n := 0
 				for {
 					rc := next(k - 1)
 					if rc == pullErr {
+						limit = saved
 						return rc
 					}
 					if rc == pullEOF {
@@ -383,6 +439,7 @@ func simulateProcessors(steps []profileStep, tr *aggregateTrace) ([]int, int) {
 					}
 					n++
 				}
+				limit = saved
 				s.drained = true
 				if st.name == "Sorter" {
 					keep := st.offset + st.limit
@@ -397,6 +454,41 @@ func simulateProcessors(steps []profileStep, tr *aggregateTrace) ([]int, int) {
 				return pullOK
 			}
 			return pullEOF
+		case st.name == "Loader" && safe:
+			for {
+				if s.buffered > 0 {
+					s.buffered--
+					return pullOK
+				}
+				if s.lastRC != pullOK {
+					return s.lastRC
+				}
+				saved := limit
+				rc := pullOK
+				for limit > 0 {
+					if rc = next(k - 1); rc != pullOK {
+						break
+					}
+					limit--
+					s.buffered++
+					loads[k-1]++
+				}
+				limit = saved
+				if rc == pullErr || s.buffered == 0 {
+					s.lastRC = rc
+					if rc == pullOK {
+						s.lastRC = pullEOF
+					}
+					return s.lastRC
+				}
+				s.lastRC = rc
+			}
+		case st.name == "Loader":
+			rc := next(k - 1)
+			if rc == pullOK {
+				loads[k-1]++
+			}
+			return rc
 		}
 		return next(k - 1)
 	}
@@ -406,12 +498,14 @@ func simulateProcessors(steps []profileStep, tr *aggregateTrace) ([]int, int) {
 	for k, c := range calls {
 		out[k] = max(c-1, 0)
 	}
-	return out, indexRows
+	return out, indexRows, loads
 }
 
 type profileStep struct {
 	name          string
 	offset, limit int
+	// fields are the keys a loader loads, none for LOAD *.
+	fields []string
 }
 
 // processed is a result processor's "Results processed": what it yielded,
@@ -434,7 +528,7 @@ func aggregateProfileSteps(ctx *Context, idx *search.Index) []profileStep {
 		if !first || all {
 			return
 		}
-		need := false
+		var need []string
 		for _, f := range fields {
 			if !strings.HasPrefix(f, "@") {
 				continue
@@ -447,10 +541,10 @@ func aggregateProfileSteps(ctx *Context, idx *search.Index) []profileStep {
 				continue
 			}
 			loaded[name] = true
-			need = true
+			need = append(need, name)
 		}
-		if need {
-			out = append(out, profileStep{name: "Loader"})
+		if need != nil {
+			out = append(out, profileStep{name: "Loader", fields: need})
 		}
 	}
 	for i := 2; i < ctx.ArgCount(); i++ {
@@ -463,7 +557,7 @@ func aggregateProfileSteps(ctx *Context, idx *search.Index) []profileStep {
 				break
 			}
 			if fields, _, err := countedArgs(ctx, i); err == nil {
-				step := false
+				var step []string
 				for j := 0; j < len(fields); j++ {
 					name := strings.TrimPrefix(fields[j], "@")
 					as := name
@@ -477,11 +571,11 @@ func aggregateProfileSteps(ctx *Context, idx *search.Index) []profileStep {
 					loaded[as] = true
 					f := idx.Field(name)
 					if f == nil || !f.Sortable || !f.UNF && f.Type != search.FieldNumeric {
-						step = true
+						step = append(step, as)
 					}
 				}
-				if step {
-					out = append(out, profileStep{name: "Loader"})
+				if step != nil {
+					out = append(out, profileStep{name: "Loader", fields: step})
 				}
 			}
 		case "GROUPBY":

@@ -27,6 +27,7 @@ const (
 	configOntimeout
 	configScorer
 	configRangeparents
+	configOnOOM
 )
 
 type configOption struct {
@@ -94,13 +95,13 @@ func ConfigGet(name string) []ConfigOption {
 	return out
 }
 
-//nolint:staticcheck // RediSearch's reply texts
+// FT.CONFIG SET's errors, with RediSearch 8.12's codes.
 var (
-	errConfigInvalid   = errors.New("Invalid option")
-	errConfigImmutable = errors.New("Not modifiable at runtime")
-	errConfigType      = errors.New("Could not convert argument to expected type")
-	errConfigBounds    = errors.New("Value is outside acceptable bounds")
-	errConfigNoArg     = errors.New("Expected an argument, but none provided")
+	errConfigInvalid   = CodedError("SEARCH_OPTION_INVALID ", "Invalid option")
+	errConfigImmutable = CodedError("SEARCH_OPTION_BAD ", "Not modifiable at runtime")
+	errConfigType      = CodedError("SEARCH_PARSE_ARGS ", "Could not convert argument to expected type")
+	errConfigBounds    = CodedError("SEARCH_PARSE_ARGS ", "Value is outside acceptable bounds")
+	errConfigNoArg     = CodedError("SEARCH_PARSE_ARGS ", "Expected an argument, but none provided")
 )
 
 // ConfigSet sets an option from args; excess reports arguments it did not
@@ -170,9 +171,15 @@ func (o *configOption) parse(arg string) (string, error) {
 			return strings.ToLower(arg), nil
 		}
 		return "", errConfigType
+	case configOnOOM:
+		switch strings.ToLower(arg) {
+		case "return", "fail", "ignore":
+			return strings.ToLower(arg), nil
+		}
+		return "", errors.New("Invalid ON_OOM value") //nolint:staticcheck // RediSearch's reply text
 	case configOntimeout:
 		switch strings.ToLower(arg) {
-		case "return", "fail":
+		case "return", "fail", "return-strict":
 			return strings.ToLower(arg), nil
 		}
 		return "", errors.New("Invalid ON_TIMEOUT value") //nolint:staticcheck // RediSearch's reply text
@@ -212,7 +219,7 @@ func (o *configOption) parse(arg string) (string, error) {
 			return "", errConfigBounds
 		}
 		if o.kind == configStemlen && n < 2 {
-			return "", errors.New("Minimum stem length cannot be lower than 2") //nolint:staticcheck // RediSearch's reply text
+			return "", CodedError("SEARCH_SYNTAX ", "Minimum stem length cannot be lower than 2")
 		}
 	}
 	return strconv.FormatInt(n, 10), nil
@@ -227,6 +234,11 @@ func minStemLength() int       { return int(configInt("MINSTEMLEN", 4)) }
 func minPhoneticLength() int   { return int(configInt("MIN_PHONETIC_TERM_LEN", 3)) }
 func unionHeapMin() int        { return int(configInt("UNION_ITERATOR_HEAP", 20)) }
 func multiTextSlop() int       { return int(configInt("MULTI_TEXT_SLOP", 100)) }
+
+func prioritizeUnionChildren() bool {
+	v := configValue("_PRIORITIZE_INTERSECT_UNION_CHILDREN")
+	return v != nil && *v == "true"
+}
 
 // CursorMaxIdle is the longest MAXIDLE a cursor may have.
 func CursorMaxIdle() time.Duration {

@@ -18,6 +18,8 @@ type scoreEngine struct {
 	// payload is the query's PAYLOAD, which HAMMING compares.
 	payload    string
 	hasPayload bool
+	// inNot is set while a NOT's child is built: its unions are quick.
+	inNot bool
 }
 
 func (e *scoreEngine) wrap(it rsIter) rsIter {
@@ -69,6 +71,10 @@ func needsEngine(n *qnode) bool {
 		return false
 	}
 	switch n.typ {
+	case qPrefix, qFuzzy, qWildcardQuery:
+		// A quick union scores the first term it finds a document in, in
+		// an order its reading changes.
+		return true
 	case qUnion, qPhrase, qOptional:
 		if len(n.children) > 1 || n.typ == qOptional {
 			return true
@@ -162,13 +168,36 @@ func (e *scoreEngine) tagReader(f *Field, value string, weight float64) rsIter {
 	return e.wrap(r)
 }
 
-// newUnion opens a union iterator, keeping every child a skip stops on
-// for RediSearch 8.10's scores.
-func (e *scoreEngine) newUnion(its []rsIter, quick bool, weight float64) *unionIter {
-	u := newUnionIter(its, quick, weight)
-	u.all = e.stats.v810
-	return u
+// newUnion is build_union: empty children are dropped, a quick union of
+// a wildcard is the wildcard, and a single child stands alone.
+func (e *scoreEngine) newUnion(its []rsIter, quick bool, weight float64, queryType string) rsIter {
+	var kept []rsIter
+	for _, it := range its {
+		if !isEmptyIter(it) {
+			kept = append(kept, it)
+		}
+	}
+	if quick {
+		for _, it := range kept {
+			if isWildcardIter(it) {
+				return it
+			}
+		}
+	}
+	switch len(kept) {
+	case 0:
+		return nil
+	case 1:
+		return kept[0]
+	}
+	u := newUnionIter(kept, quick, weight)
+	u.queryType = queryType
+	return e.wrap(u)
 }
+
+// quickUnion tells whether a union node's iterator stops at its first
+// child: under a NOT, or with a weight of 0.
+func (e *scoreEngine) quickUnion(n *qnode) bool { return e.inNot || n.weight == 0 }
 
 func (e *scoreEngine) list(n *qnode) rsIter {
 	var ids []int64
@@ -195,26 +224,41 @@ func (e *scoreEngine) build(n *qnode, mask uint64) rsIter {
 	case qToken:
 		return e.reader(n.str, mask, n.weight)
 	case qUnion:
-		var its []rsIter
-		for _, c := range n.children {
-			if it := e.build(c, mask); it != nil {
-				its = append(its, it)
-			}
+		its := make([]rsIter, len(n.children))
+		for i, c := range n.children {
+			its[i] = e.build(c, mask)
 		}
-		switch len(its) {
-		case 0:
-			return nil
-		case 1:
-			return its[0]
-		}
-		return e.wrap(e.newUnion(its, false, n.weight))
+		return e.newUnion(its, e.quickUnion(n), n.weight, "UNION")
 	case qPhrase:
 		if len(n.children) == 1 {
 			return e.build(n.children[0], mask)
 		}
-		its := make([]rsIter, len(n.children))
-		for i, c := range n.children {
-			its[i] = e.build(c, mask)
+		// new_intersection_iterator: wildcards go when anything else is
+		// there, an empty child empties it, a single child stands alone.
+		var kept []rsIter
+		var wildcard rsIter
+		seen := false
+		for _, c := range n.children {
+			it := e.build(c, mask)
+			if isWildcardIter(it) {
+				if !seen {
+					wildcard = it
+				}
+				continue
+			}
+			seen, wildcard = true, nil
+			kept = append(kept, it)
+		}
+		if len(kept) == 0 {
+			return wildcard
+		}
+		for _, it := range kept {
+			if isEmptyIter(it) {
+				return nil
+			}
+		}
+		if len(kept) == 1 {
+			return kept[0]
 		}
 		var relevant func(*rsResult) bool
 		switch {
@@ -229,7 +273,7 @@ func (e *scoreEngine) build(n *qnode, mask uint64) rsIter {
 			}
 			relevant = func(r *rsResult) bool { return e.withinRange(r, slop, n.inOrder) }
 		}
-		return e.wrap(newIntersectIter(its, n.exact || n.inOrder, mask, n.weight, relevant))
+		return e.wrap(newIntersectIter(kept, n.exact || n.inOrder, n.weight, relevant))
 	case qPrefix, qFuzzy, qWildcardQuery:
 		var its []rsIter
 		for _, t := range n.terms {
@@ -237,29 +281,33 @@ func (e *scoreEngine) build(n *qnode, mask uint64) rsIter {
 				its = append(its, it)
 			}
 		}
-		if len(its) == 0 {
-			return nil
-		}
-		u := e.newUnion(its, true, n.weight)
-		u.queryType = map[qtype]string{qPrefix: "PREFIX", qFuzzy: "FUZZY", qWildcardQuery: "WILDCARD"}[n.typ] + " - " + n.str
-		return e.wrap(u)
+		return e.newUnion(its, true, n.weight, map[qtype]string{qPrefix: "PREFIX", qFuzzy: "FUZZY", qWildcardQuery: "WILDCARD"}[n.typ]+" - "+n.str)
 	case qNot:
-		var child rsIter
-		if len(n.children) > 0 {
-			child = e.build(n.children[0], mask)
-		}
-		if child == nil {
-			child = e.wrap(newEmptyIter())
+		inNot := e.inNot
+		e.inNot = true
+		child := e.build(n.children[0], mask)
+		e.inNot = inNot
+		switch {
+		case isEmptyIter(child):
+			w := newWildcardIter(e.maxID(), n.weight)
+			w.cur.freq = 0
+			return e.wrap(w)
+		case isWildcardIter(child):
+			return nil
 		}
 		return e.wrap(newNotIter(child, e.maxID(), n.weight))
 	case qOptional:
 		child := e.build(n.children[0], mask)
-		if child == nil {
-			child = e.wrap(newEmptyIter())
+		switch {
+		case isEmptyIter(child):
+			return e.wrap(newWildcardIter(e.maxID(), 0))
+		case isWildcardIter(child):
+			child.base().cur.weight = n.weight
+			return child
 		}
 		return e.wrap(newOptionalIter(child, e.maxID(), n.weight))
 	case qWildcard:
-		return e.wrap(newWildcardIter(e.maxID(), len(e.c.docs)))
+		return e.wrap(newWildcardIter(e.maxID(), n.weight))
 	case qIDs:
 		var ids []int64
 		seen := make(map[int64]bool, len(n.keys))
@@ -338,33 +386,16 @@ func (e *scoreEngine) tag(n *qnode) rsIter {
 				its = append(its, it)
 			}
 		}
-		switch len(its) {
-		case 0:
-			return nil
-		case 1:
-			// RediSearch returns a single tag's reader itself (a text
-			// prefix stays a union).
-			return its[0]
-		}
-		u := e.newUnion(its, true, n.weight)
-		u.queryType = "PREFIX - " + want
-		return e.wrap(u)
+		return e.newUnion(its, true, n.weight, "PREFIX - "+want)
 	}
 	if len(n.children) == 1 {
 		return one(n.children[0])
 	}
-	var its []rsIter
-	for _, c := range n.children {
-		if it := one(c); it != nil {
-			its = append(its, it)
-		}
+	its := make([]rsIter, len(n.children))
+	for i, c := range n.children {
+		its[i] = one(c)
 	}
-	if len(its) == 0 {
-		return nil
-	}
-	u := e.newUnion(its, false, n.weight)
-	u.queryType = "TAG"
-	return e.wrap(u)
+	return e.newUnion(its, e.quickUnion(n), n.weight, "TAG")
 }
 
 // matchedTerms reads the root to its end and lists, for each document,

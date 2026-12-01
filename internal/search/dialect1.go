@@ -341,9 +341,7 @@ func (p *parser1) reduce(r int, v []pval) pval {
 	case ruleTermlistStopword:
 		out.node = v[0].node
 	case ruleNot:
-		if v[1].node != nil {
-			out.node = newNode(qNot).add(v[1].node)
-		}
+		out.node = notStep(v[1].node)
 	case ruleOptional:
 		if v[1].node != nil {
 			out.node = newNode(qOptional).add(v[1].node)
@@ -420,32 +418,11 @@ func fuzzyNode(s string, dist int) *qnode {
 	return n
 }
 
-var errAttribute = errors.New("Invalid attribute") //nolint:staticcheck // RediSearch's reply text
-
 // applyAttributes applies a node's => {$name: value} attributes.
 func (p *parser1) applyAttributes(n *qnode, attrs [][2]string) {
 	for _, a := range attrs {
-		switch strings.ToLower(a[0]) {
-		case "weight":
-			if w, err := strconv.ParseFloat(a[1], 64); err == nil && w >= 0 {
-				n.weight = w
-			} else if p.err == nil {
-				p.err = errAttribute
-			}
-		case "phonetic":
-			if v, err := phoneticAttribute(a[1]); err == nil {
-				n.phonetic = v
-			} else if p.err == nil {
-				p.err = err
-			}
-		case "slop", "inorder":
-			if err := applySlopAttribute(n, strings.ToLower(a[0]), a[1]); err != nil && p.err == nil {
-				p.err = err
-			}
-		default:
-			if p.err == nil {
-				p.err = errAttribute
-			}
+		if err := applyAttribute(n, a[0], a[1]); err != nil && p.err == nil {
+			p.err = err
 		}
 	}
 }

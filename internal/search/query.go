@@ -33,12 +33,10 @@ type Document struct {
 	length uint32
 	// lang is the language the document's text was stemmed in.
 	lang string
-	// termOrder holds the terms as the document first gave them, and
-	// fwdChars the characters of its fields, which RediSearch sizes its
-	// forward index by; kept for an index with a suffix trie, whose terms
-	// it files in the forward index's order.
+	// termOrder holds the terms as the document first gave them, the
+	// order RediSearch 8.12's forward index iterates them; kept for an
+	// index with a suffix trie, whose terms it files in that order.
 	termOrder []string
-	fwdChars  int
 	// gaps are where the document's positions skip, in token order.
 	gaps []posGap
 	// id orders documents as RediSearch's document ids do: by when the key
@@ -273,15 +271,6 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 		doc.termOrder = []string{}
 	}
 	for i := range idx.Fields {
-		if idx.JSON && idx.Fields[i].Type == FieldNumeric {
-			// A JSON number is no string to count.
-			continue
-		}
-		for _, v := range values[i] {
-			doc.fwdChars += len(v)
-		}
-	}
-	for i := range idx.Fields {
 		f := &idx.Fields[i]
 		df := &doc.fields[i]
 		if full || f.Sortable {
@@ -427,21 +416,11 @@ func parseIndexNumber(s string) (float64, error) {
 	return f, nil
 }
 
-// parseGeoValue is RediSearch's parseGeo and its geohash range check:
-// longitude and latitude split at the first space or comma, each read
-// whole by fast_float.
+// parseGeoValue is RediSearch 8.10's parseGeo and its geohash range
+// check.
 func parseGeoValue(s string) (lon, lat float64, msg string) {
-	if len(s) > 128 {
-		return 0, 0, "Geo string cannot be longer than 128 bytes"
-	}
-	i := strings.IndexAny(s, " ,")
-	if i < 0 {
-		return 0, 0, "Invalid geo string"
-	}
-	lon, ok1 := FastFloatWhole(s[:i])
-	lat, ok2 := FastFloatWhole(s[i+1:])
-	if !ok1 || !ok2 {
-		return 0, 0, "Invalid geo string"
+	if lon, lat, msg = parseGeoRS(s); msg != "" {
+		return 0, 0, msg
 	}
 	if lon > 180 || lon < -180 || lat > 85.05112878 || lat < -85.05112878 {
 		return 0, 0, "Invalid geo coordinates: " + cFormatF(lon) + ", " + cFormatF(lat)
@@ -838,6 +817,10 @@ type ErrSyntax struct {
 	Near   string
 }
 
+// SearchCode is the code prefix RediSearch 8.12 replies a query syntax
+// error with.
+func (e *ErrSyntax) SearchCode() string { return "SEARCH_SYNTAX " }
+
 func (e *ErrSyntax) Error() string {
 	return fmt.Sprintf("Syntax error at offset %d near %s", e.Offset, e.Near)
 }
@@ -892,7 +875,7 @@ func ParseQuery(idx *Index, q string, opts QueryOptions) (Node, error) {
 	return n, nil
 }
 
-var errIndexEmpty = errors.New("Use `INDEXEMPTY` in field creation in order to index and query for empty strings") //nolint:staticcheck // RediSearch's reply text
+var errIndexEmpty = &codedErr{"SEARCH_SYNTAX ", "Use `INDEXEMPTY` in field creation in order to index and query for empty strings"}
 
 // indexEmptyIn reports whether mask holds a TEXT field with INDEXEMPTY.
 func (idx *Index) indexEmptyIn(mask uint64) bool {
@@ -966,13 +949,6 @@ func (idx *Index) validate(n Node, ordered bool) error {
 	if n.typ == qNumeric && n.lo > n.hi {
 		return fmt.Errorf("Invalid numeric range (min > max): @%s:[%s %s]", n.field, cfmtF(n.lo), cfmtF(n.hi)) //nolint:staticcheck // RediSearch's reply text
 	}
-	if n.typ == qVector {
-		if f := idx.Field(n.field); f != nil && f.Vector != nil {
-			if err := checkVectorAttrs(f.Vector, n); err != nil {
-				return err
-			}
-		}
-	}
 	for _, c := range n.children {
 		if err := idx.validate(c, ordered); err != nil {
 			return err
@@ -993,7 +969,7 @@ func (idx *Index) checkOrder(mask uint64) error {
 }
 
 //nolint:staticcheck // RediSearch's reply texts
-var errGeoUnit = errors.New("Invalid GeoFilter unit")
+var errGeoUnit = CodedError("SEARCH_SYNTAX ", "Invalid GeoFilter unit")
 
 var geoUnits = map[string]float64{"m": 0.001, "km": 1, "mi": 1.609344, "ft": 0.0003048}
 
@@ -1038,13 +1014,9 @@ func (idx *Index) Match(n Node, doc *Document, opts QueryOptions, stats *Stats) 
 	case qWildcard:
 		return true, stats.bm25(1, 1, doc) * n.weight
 	case qPhrase:
-		if len(n.children) > 1 && n.mask == 0 {
-			// RediSearch's intersection keeps a match only if it is in one of
-			// the intersection's fields (a NOT, a number or a tag is in all):
-			// limited to no field (@title:(@body:(...))), it keeps none. A
-			// single clause is not an intersection there.
-			return false, 0
-		}
+		// RediSearch 8.10's intersection does not check the field mask: an
+		// intersection limited to no field (@title:(@body:(...))) keeps what
+		// its NOT, number and tag clauses match.
 		total := 0.0
 		for _, c := range n.children {
 			ok, s := idx.Match(c, doc, opts, stats)

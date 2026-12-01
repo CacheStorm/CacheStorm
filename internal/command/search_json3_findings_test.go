@@ -27,9 +27,9 @@ func TestSearchJSONDialect3AndExpand(t *testing.T) {
 	h.expect("*2\r\n:1\r\n*6\r\n$1\r\nt\r\n$9\r\n[\"hello\"]\r\n$3\r\narr\r\n$5\r\n[1,2]\r\n$3\r\n$.o\r\n$21\r\n[{\"k\":true,\"z\":null}]\r\n", "FT.AGGREGATE", "jx", "hello", "LOAD", "3", "@t", "@arr", "$.o", "DIALECT", "3")
 	h.expect("*2\r\n:1\r\n*4\r\n$1\r\nn\r\n$5\r\n[5.5]\r\n$1\r\nx\r\n$3\r\n6.5\r\n", "FT.AGGREGATE", "jx", "hello", "LOAD", "1", "@n", "APPLY", "@n + 1", "AS", "x", "DIALECT", "3")
 	h.expect("*2\r\n:1\r\n*2\r\n$1\r\n$\r\n$59\r\n[{\"t\":\"hello\",\"n\":5.5,\"arr\":[1,2],\"o\":{\"k\":true,\"z\":null}}]\r\n", "FT.AGGREGATE", "jx", "hello", "LOAD", "*", "DIALECT", "3")
-	h.expect("-EXPAND format is only supported with RESP3\r\n", "FT.SEARCH", "jx", "hello", "FORMAT", "EXPAND")
+	h.expect("-SEARCH_VALUE_BAD EXPAND format is only supported with RESP3\r\n", "FT.SEARCH", "jx", "hello", "FORMAT", "EXPAND")
 	h.resp3 = true
-	h.expect("-EXPAND format requires dialect 3 or greater\r\n", "FT.SEARCH", "jx", "hello", "FORMAT", "EXPAND", "DIALECT", "2")
+	h.expect("-SEARCH_LIMIT_OVER EXPAND format requires dialect 3 or greater\r\n", "FT.SEARCH", "jx", "hello", "FORMAT", "EXPAND", "DIALECT", "2")
 	h.expect("%5\r\n+attributes\r\n*0\r\n+format\r\n+EXPAND\r\n+results\r\n*1\r\n%3\r\n+id\r\n$4\r\njx:1\r\n+extra_attributes\r\n%1\r\n$1\r\n$\r\n*1\r\n%4\r\n$1\r\nt\r\n$5\r\nhello\r\n$1\r\nn\r\n,5.5\r\n$3\r\narr\r\n*2\r\n:1\r\n:2\r\n$1\r\no\r\n%2\r\n$1\r\nk\r\n:1\r\n$1\r\nz\r\n_\r\n+values\r\n*0\r\n+total_results\r\n:1\r\n+warning\r\n*0\r\n", "FT.SEARCH", "jx", "hello", "DIALECT", "2", "FORMAT", "EXPAND")
 	h.expect("%5\r\n+attributes\r\n*0\r\n+format\r\n+EXPAND\r\n+results\r\n*1\r\n%3\r\n+id\r\n$4\r\njx:1\r\n+extra_attributes\r\n%1\r\n$1\r\n$\r\n*1\r\n%4\r\n$1\r\nt\r\n$5\r\nhello\r\n$1\r\nn\r\n,5.5\r\n$3\r\narr\r\n*2\r\n:1\r\n:2\r\n$1\r\no\r\n%2\r\n$1\r\nk\r\n:1\r\n$1\r\nz\r\n_\r\n+values\r\n*0\r\n+total_results\r\n:1\r\n+warning\r\n*0\r\n", "FT.SEARCH", "jx", "hello", "FORMAT", "EXPAND")
 	h.expect("%5\r\n+attributes\r\n*0\r\n+format\r\n+EXPAND\r\n+results\r\n*1\r\n%3\r\n+id\r\n$4\r\njx:1\r\n+extra_attributes\r\n%3\r\n$1\r\nt\r\n*1\r\n$5\r\nhello\r\n$3\r\narr\r\n*2\r\n:1\r\n:2\r\n$3\r\n$.o\r\n*1\r\n%2\r\n$1\r\nk\r\n:1\r\n$1\r\nz\r\n_\r\n+values\r\n*0\r\n+total_results\r\n:1\r\n+warning\r\n*0\r\n", "FT.SEARCH", "jx", "hello", "FORMAT", "EXPAND", "RETURN", "3", "t", "arr", "$.o")

@@ -24,7 +24,7 @@
 {"cmd": ["FT.SPELLCHECK", "i", "helx", "DISTANCE", "0"], "want": "-bad distance given, distance must be a natural number between 1 to 4\r\n"}
 {"cmd": ["FT.SPELLCHECK", "i", "helx", "DISTANCE", "5"], "want": "-bad distance given, distance must be a natural number between 1 to 4\r\n"}
 {"cmd": ["FT.SPELLCHECK", "i", "helx", "DISTANCE"], "want": "-DISTANCE arg is given but no DISTANCE comes after\r\n"}
-{"cmd": ["FT.SPELLCHECK", "nosuch", "helx"], "want": "-nosuch: no such index\r\n"}
+{"cmd": ["FT.SPELLCHECK", "nosuch", "helx"], "want": "-SEARCH_INDEX_NOT_FOUND Index not found: nosuch\r\n"}
 {"cmd": ["FT.SPELLCHECK", "i"], "want": "-ERR wrong number of arguments for 'FT.SPELLCHECK' command\r\n"}
 {"cmd": ["FT.SPELLCHECK", "i", "-helo|wrld ~yelow"], "want": "*3\r\n*3\r\n+TERM\r\n$4\r\nhelo\r\n*4\r\n*2\r\n$18\r\n0.3333333333333333\r\n$4\r\nheld\r\n*2\r\n$18\r\n0.3333333333333333\r\n$4\r\nhell\r\n*2\r\n$18\r\n0.3333333333333333\r\n$5\r\nhello\r\n*2\r\n$18\r\n0.3333333333333333\r\n$4\r\nhelp\r\n*3\r\n+TERM\r\n$4\r\nwrld\r\n*1\r\n*2\r\n$18\r\n0.3333333333333333\r\n$5\r\nworld\r\n*3\r\n+TERM\r\n$5\r\nyelow\r\n*1\r\n*2\r\n$18\r\n0.3333333333333333\r\n$6\r\nyellow\r\n"}
 {"cmd": ["FT.SPELLCHECK", "i", "\"helo wrld\""], "want": "*2\r\n*3\r\n+TERM\r\n$4\r\nhelo\r\n*4\r\n*2\r\n$18\r\n0.3333333333333333\r\n$4\r\nheld\r\n*2\r\n$18\r\n0.3333333333333333\r\n$4\r\nhell\r\n*2\r\n$18\r\n0.3333333333333333\r\n$5\r\nhello\r\n*2\r\n$18\r\n0.3333333333333333\r\n$4\r\nhelp\r\n*3\r\n+TERM\r\n$4\r\nwrld\r\n*1\r\n*2\r\n$18\r\n0.3333333333333333\r\n$5\r\nworld\r\n"}
@@ -35,8 +35,8 @@
 {"cmd": ["FT.DICTDUMP", "nodict"], "want": "*0\r\n"}
 {"cmd": ["FT.DICTDEL", "dict", "Hellx", "xyz"], "want": ":2\r\n"}
 {"cmd": ["FT.DICTDUMP", "dict"], "want": "*0\r\n"}
-{"cmd": ["FT.DICTADD", "dict"], "want": "-ERR wrong number of arguments for '_FT.DICTADD' command\r\n"}
-{"cmd": ["FT.DICTDEL", "dict"], "want": "-ERR wrong number of arguments for '_FT.DICTDEL' command\r\n"}
+{"cmd": ["FT.DICTADD", "dict"], "want": "-ERR wrong number of arguments for 'FT.DICTADD' command\r\n"}
+{"cmd": ["FT.DICTDEL", "dict"], "want": "-ERR wrong number of arguments for 'FT.DICTDEL' command\r\n"}
 {"cmd": ["FT.DICTDUMP"], "want": "-ERR wrong number of arguments for 'FT.DICTDUMP' command\r\n"}
 {"cmd": ["FT.DICTADD", "d2", "b", "a", "c", "B", "ab"], "want": ":5\r\n"}
 {"cmd": ["FT.DICTDUMP", "d2"], "want": "*5\r\n$1\r\nB\r\n$1\r\na\r\n$2\r\nab\r\n$1\r\nb\r\n$1\r\nc\r\n"}
@@ -622,7 +622,7 @@
 {"cmd": ["ft.spellcheck", "idx", "-@b:happy cat dog", "DISTANCE", "2"], "want": "%1\r\n+results\r\n%1\r\n$5\r\nhappy\r\n*0\r\n"}
 {"cmd": ["ft.spellcheck", "idx", "hell", "FULLSCOREINFO"], "want": "%2\r\n+total_docs\r\n:5\r\n+results\r\n%1\r\n$4\r\nhell\r\n-term exists in index\r\n"}
 {"cmd": ["ft.spellcheck", "idx", "runnr runner", "DISTANCE", "2"], "want": "%1\r\n+results\r\n%1\r\n$5\r\nrunnr\r\n*2\r\n%1\r\n$6\r\nrunner\r\n,0.2\r\n%1\r\n$4\r\nruns\r\n,0.2\r\n"}
-{"cmd": ["ft.spellcheck", "idx", "@b:natxion rus", "DISTANCE", "4", "TERMS", "INCLUDE", "dict0"], "want": "%1\r\n+results\r\n%2\r\n$7\r\nnatxion\r\n*1\r\n%1\r\n$6\r\nnation\r\n,0.2\r\n$3\r\nrus\r\n*12\r\n%1\r\n$4\r\nheld\r\n,0.6\r\n%1\r\n$5\r\n+jump\r\n,0.4\r\n%1\r\n$4\r\n+fox\r\n,0.4\r\n%1\r\n$5\r\nfoxes\r\n,0.4\r\n%1\r\n$4\r\n+cat\r\n,0.2\r\n%1\r\n$4\r\n+run\r\n,0.2\r\n%1\r\n$3\r\ncat\r\n,0.2\r\n%1\r\n$4\r\ncats\r\n,0.2\r\n%1\r\n$3\r\ndog\r\n,0.2\r\n%1\r\n$5\r\nquick\r\n,0.2\r\n%1\r\n$4\r\nruns\r\n,0.2\r\n%1\r\n$4\r\ndogs\r\n,0\r\n"}
+{"cmd": ["ft.spellcheck", "idx", "@b:natxion rus", "DISTANCE", "4", "TERMS", "INCLUDE", "dict0"], "want": "%1\r\n+results\r\n%2\r\n$7\r\nnatxion\r\n*1\r\n%1\r\n$6\r\nnation\r\n,0.2\r\n$3\r\nrus\r\n*12\r\n%1\r\n$4\r\nheld\r\n,0.6\r\n%1\r\n$4\r\n+fox\r\n,0.4\r\n%1\r\n$5\r\n+jump\r\n,0.4\r\n%1\r\n$5\r\nfoxes\r\n,0.4\r\n%1\r\n$4\r\n+cat\r\n,0.2\r\n%1\r\n$4\r\n+run\r\n,0.2\r\n%1\r\n$3\r\ncat\r\n,0.2\r\n%1\r\n$4\r\ncats\r\n,0.2\r\n%1\r\n$3\r\ndog\r\n,0.2\r\n%1\r\n$5\r\nquick\r\n,0.2\r\n%1\r\n$4\r\nruns\r\n,0.2\r\n%1\r\n$4\r\ndogs\r\n,0\r\n"}
 {"cmd": ["ft.spellcheck", "idx", "@b:fopxes", "DISTANCE", "2", "TERMS", "EXCLUDE", "dict0"], "want": "%1\r\n+results\r\n%1\r\n$6\r\nfopxes\r\n*1\r\n%1\r\n$5\r\nfoxes\r\n,0.4\r\n"}
 {"cmd": ["ft.spellcheck", "idx", "jumped", "DISTANCE", "2", "TERMS", "EXCLUDE", "dict0"], "want": "%1\r\n+results\r\n%1\r\n$6\r\njumped\r\n*0\r\n"}
 {"cmd": ["ft.spellcheck", "idx", "@b:dog natin"], "want": "%1\r\n+results\r\n%1\r\n$5\r\nnatin\r\n*1\r\n%1\r\n$6\r\nnation\r\n,0.2\r\n"}

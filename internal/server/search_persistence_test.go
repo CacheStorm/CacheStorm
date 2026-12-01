@@ -191,7 +191,9 @@ func TestSearchReplicatesLiveAndRefusesReplicaWrites(t *testing.T) {
 	if got := r.do("FT.ADD", "articles", "local", "1", "FIELDS", "title", "hello"); got.Type != resp.TypeError || !strings.HasPrefix(got.Err, "READONLY") {
 		t.Fatalf("replica accepted FT.ADD: %s", str(got))
 	}
-	if got := r.do("FT.CREATE", "local"); got.Type != resp.TypeError || !strings.HasPrefix(got.Err, "READONLY") {
+	// RediSearch 8.12's FT.CREATE takes at least five arguments; a shorter
+	// one fails its arity before the replica refuses the write.
+	if got := r.do("FT.CREATE", "local", "SCHEMA", "t", "TEXT"); got.Type != resp.TypeError || !strings.HasPrefix(got.Err, "READONLY") {
 		t.Fatalf("replica accepted FT.CREATE: %s", str(got))
 	}
 }
@@ -223,7 +225,7 @@ func TestSearchFlushAllDropsIndexes(t *testing.T) {
 	if got := c.str("FLUSHALL"); got != "OK" {
 		t.Fatal(got)
 	}
-	if got := c.str("FT.SEARCH", "articles", "hello", "NOCONTENT"); got != "ERR:No such index articles" {
+	if got := c.str("FT.SEARCH", "articles", "hello", "NOCONTENT"); got != "ERR:SEARCH_INDEX_NOT_FOUND Index not found: articles" {
 		t.Fatalf("FT.SEARCH after FLUSHALL = %s, want no index", got)
 	}
 	stopReplServer(s)

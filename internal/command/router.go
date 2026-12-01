@@ -140,6 +140,13 @@ func loadContainerMeta() map[string]*commandMeta {
 				containerMeta[strings.ToUpper(name)] = m
 			}
 		}
+		// Module commands with subcommands (FT.CONFIG, FT.CURSOR) are
+		// containers too, checked as Redis checks them.
+		for key := range redisModuleCommands {
+			if mm := moduleCommand(key); mm != nil && len(mm.info.Array) > 9 && len(mm.info.Array[9].Array) > 0 {
+				containerMeta[strings.ToUpper(key)] = newCommandMeta(mm.info)
+			}
+		}
 	})
 	return containerMeta
 }
@@ -157,6 +164,10 @@ func subcommandError(m *commandMeta, cmd string, args [][]byte) error {
 		return errUnknownSubcommand(sub, cmd)
 	}
 	if !arityFits(sm.arity, len(args)+1) {
+		if moduleCommand(cmd) != nil {
+			// A module's subcommand keeps the name it registered.
+			return errors.New("ERR wrong number of arguments for '" + sm.name + "' command")
+		}
 		return arityError(sm.name)
 	}
 	return nil

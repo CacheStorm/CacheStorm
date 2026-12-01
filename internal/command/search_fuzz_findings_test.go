@@ -16,9 +16,6 @@ func newSearchHarness(t *testing.T) *cursorHarness {
 	RegisterKeyCommands(router)
 	search.GetIndexManager().Reset()
 	t.Cleanup(search.GetIndexManager().Reset)
-	// The order a suffix trie files terms in depends on the documents the
-	// process indexed before, as in RediSearch: start as a new process.
-	search.ResetForwardIndex()
 	return &cursorHarness{t: t, router: router, st: store.NewStore()}
 }
 
@@ -37,17 +34,17 @@ func TestSearchSuffixTrieQueries(t *testing.T) {
 	h.expect(":2\r\n", "HSET", "f:1", "title", "of database runs base", "tag", "Red")
 	h.expect(":4\r\n", "HSET", "f:2", "title", "base", "body", "a dog", "tag", "42", "n", "100")
 	h.expect(":3\r\n", "HSET", "f:3", "title", "dogs and cats", "body", "maple x", "tag", "c")
-	h.expect("*5\r\n:2\r\n$3\r\nf:1\r\n$18\r\n0.9808291934070797\r\n$3\r\nf:2\r\n$18\r\n0.5442147474063457\r\n", "FT.SEARCH", "ff", "*ase", "NOCONTENT", "WITHSCORES", "DIALECT", "2")
-	h.expect("*5\r\n:2\r\n$3\r\nf:1\r\n$18\r\n0.9808291934070797\r\n$3\r\nf:2\r\n$18\r\n0.5442147474063457\r\n", "FT.SEARCH", "ff", "*ase -fox", "NOCONTENT", "WITHSCORES", "DIALECT", "2")
+	h.expect("*5\r\n:2\r\n$3\r\nf:1\r\n$18\r\n0.9808292530117263\r\n$3\r\nf:2\r\n$18\r\n0.5442147301523697\r\n", "FT.SEARCH", "ff", "*ase", "NOCONTENT", "WITHSCORES", "DIALECT", "2")
+	h.expect("*5\r\n:2\r\n$3\r\nf:1\r\n$18\r\n0.9808292530117263\r\n$3\r\nf:2\r\n$18\r\n0.5442147301523697\r\n", "FT.SEARCH", "ff", "*ase -fox", "NOCONTENT", "WITHSCORES", "DIALECT", "2")
 	h.expect("*1\r\n:0\r\n", "FT.SEARCH", "ff", "*og", "NOCONTENT", "DIALECT", "2")
 	h.expect("*1\r\n:0\r\n", "FT.SEARCH", "ff", "w'*o?'", "NOCONTENT", "DIALECT", "2")
 	h.expect("*4\r\n:3\r\n$3\r\nf:1\r\n$3\r\nf:3\r\n$3\r\nf:2\r\n", "FT.SEARCH", "ff", "w'*'", "NOCONTENT", "DIALECT", "2")
-	h.expect("-Contains query on fields without WITHSUFFIXTRIE support\r\n", "FT.SEARCH", "ff", "@body:(*ple)", "NOCONTENT", "DIALECT", "2")
-	h.expect("-Contains query on fields without WITHSUFFIXTRIE support\r\n", "FT.EXPLAIN", "ff", "@body:(*ple)", "DIALECT", "2")
-	h.expect("-Contains query on fields without WITHSUFFIXTRIE support\r\n", "FT.SEARCH", "ff", "@title|body:(w'*pl?')", "NOCONTENT", "DIALECT", "2")
+	h.expect("-SEARCH_GENERIC Contains query on fields without WITHSUFFIXTRIE support\r\n", "FT.SEARCH", "ff", "@body:(*ple)", "NOCONTENT", "DIALECT", "2")
+	h.expect("-SEARCH_GENERIC Contains query on fields without WITHSUFFIXTRIE support\r\n", "FT.EXPLAIN", "ff", "@body:(*ple)", "DIALECT", "2")
+	h.expect("-SEARCH_GENERIC Contains query on fields without WITHSUFFIXTRIE support\r\n", "FT.SEARCH", "ff", "@title|body:(w'*pl?')", "NOCONTENT", "DIALECT", "2")
 	h.expect("*1\r\n:0\r\n", "FT.SEARCH", "ff", "@body:(*p)", "NOCONTENT", "DIALECT", "2")
 	h.expect("*2\r\n:1\r\n$3\r\nf:3\r\n", "FT.SEARCH", "ff", "@title:(*ats)", "NOCONTENT", "DIALECT", "2")
-	h.expect("*1\r\n:0\r\n", "FT.SEARCH", "ff", "@body:(@title:(@tag:{c} -cafe))", "NOCONTENT", "DIALECT", "1")
+	h.expect("*2\r\n:1\r\n$3\r\nf:3\r\n", "FT.SEARCH", "ff", "@body:(@title:(@tag:{c} -cafe))", "NOCONTENT", "DIALECT", "1")
 	h.expect("*4\r\n:3\r\n$3\r\nf:1\r\n$3\r\nf:2\r\n$3\r\nf:3\r\n", "FT.SEARCH", "ff", "@body:(@title:(-cafe))", "NOCONTENT", "DIALECT", "1")
 	h.expect("$62\r\n@body:TAG:@tag {\n  @body:red\n  @body:42\n  @body:PREFIX{ca*}\n}\n\r\n", "FT.EXPLAIN", "ff", "@body:(@tag:{Red | 42 | ca*})", "DIALECT", "1")
 }

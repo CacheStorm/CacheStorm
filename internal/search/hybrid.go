@@ -102,15 +102,20 @@ func HybridCheck(n Node) (vector, weight bool) {
 	return vector, weight
 }
 
-// HybridFilterEmpty reports whether RediSearch's iterators reduce a
-// vector subquery's filter to the empty iterator (a numeric range beyond
-// the field's values, a tag value no document has), when it makes no
-// vector iterator for it.
+// HybridFilterEmpty reports whether RediSearch 8.12 evaluates a vector
+// subquery's filter to no iterator at all (a term without an inverted
+// index, a numeric range beyond the field's values, a tag value no
+// document has), when it makes no vector iterator for it. A query of
+// stopwords alone is the null iterator, which is one.
 func (idx *Index) HybridFilterEmpty(st *store.Store, filter Node, opts QueryOptions) bool {
-	empty := func(n Node) bool {
+	var empty func(n Node) bool
+	empty = func(n Node) bool {
 		switch {
 		case n == nil:
-			return true
+			return false
+		case n.typ == qPhrase && len(n.children) == 1:
+			// A phrase of one term is that term.
+			return empty(n.children[0])
 		case n.typ == qNumeric:
 			// A numeric range reads nothing when no value of the field
 			// falls between its bounds' hull.
@@ -274,9 +279,13 @@ func (idx *Index) HybridVector(st *store.Store, q HybridVectorQuery, opts QueryO
 		}
 		return hybridBatches(vecs, out, q), nil
 	}
-	v := newVecHeap(q.K)
+	// The ad hoc search looks each match's distance up, and a NaN is a
+	// vector it cannot find.
+	v := newTopKHeap(q.K)
 	for _, h := range out {
-		v.offer(h)
+		if !math.IsNaN(h.Distance) {
+			v.push(h)
+		}
 	}
 	return v.drain(), nil
 }
@@ -305,108 +314,40 @@ func (idx *Index) vectorCount(st *store.Store, f *Field) int {
 	return n
 }
 
-// cmpVecSim is the hybrid iterator's heap order (cmpVecSimResByScore):
-// by distance, and a lower id above an equal distance (an equal one
-// otherwise, as RediSearch's comparison has it).
-func cmpVecSim(a, b *sortItem) int {
-	switch {
-	case a.row.score < b.row.score:
-		return -1
-	case a.row.score > b.row.score:
-		return 1
-	}
-	if a.docID < b.docID {
-		return 1
-	}
-	return 0
+// topKHeap is RediSearch 8.12's TopKHeap of vector distances: it keeps
+// the k best by distance, in Rust's total order (a NaN by its sign), then
+// the lower document id, and yields them best first.
+type topKHeap struct {
+	k    int
+	hits []Hit
 }
 
-// vecHeap keeps the k nearest results in the hybrid iterator's min-max
-// heap, which yields them by popping its minimum.
-type vecHeap struct {
-	h     *minMaxHeap
-	k     int
-	upper float64
-	hits  map[*sortItem]Hit
-}
+func newTopKHeap(k int) *topKHeap { return &topKHeap{k: k} }
 
-func newVecHeap(k int) *vecHeap {
-	return &vecHeap{h: &minMaxHeap{cmp: cmpVecSim, data: make([]*sortItem, 1, k+1)}, k: k, upper: math.Inf(1), hits: make(map[*sortItem]Hit)}
-}
+func (t *topKHeap) push(h Hit) { t.hits = append(t.hits, h) }
 
-func (v *vecHeap) offer(h Hit) {
-	if math.IsNaN(h.Distance) || (v.h.count() >= v.k && !(h.Distance < v.upper)) {
-		return
-	}
-	item := &sortItem{row: &Row{score: h.Distance}, docID: h.Doc.id}
-	v.hits[item] = h
-	if v.h.count() < v.k {
-		v.h.insert(item)
-	} else {
-		delete(v.hits, v.h.exchangeMax(item))
-	}
-	v.upper = v.h.peekMax().row.score
-}
+// count is how many results the heap holds.
+func (t *topKHeap) count() int { return min(len(t.hits), t.k) }
 
-func (v *vecHeap) drain() []Hit {
-	out := make([]Hit, 0, v.h.count())
-	for v.h.count() > 0 {
-		out = append(out, v.hits[v.h.popMin()])
-	}
-	return out
-}
-
-func (h *minMaxHeap) peekMax() *sortItem {
-	switch n := h.count(); {
-	case n > 2:
-		if h.gt(2, 3) {
-			return h.data[2]
+func (t *topKHeap) drain() []Hit {
+	sort.Slice(t.hits, func(i, j int) bool {
+		a, b := totalOrderKey(t.hits[i].Distance), totalOrderKey(t.hits[j].Distance)
+		if a != b {
+			return a < b
 		}
-		return h.data[3]
-	case n == 2:
-		return h.data[2]
+		return t.hits[i].Doc.id < t.hits[j].Doc.id
+	})
+	if len(t.hits) > t.k {
+		t.hits = t.hits[:t.k]
 	}
-	return h.data[1]
+	return t.hits
 }
 
-func (h *minMaxHeap) exchangeMax(v *sortItem) *sortItem {
-	switch n := h.count(); {
-	case n > 2:
-		idx := 2
-		if h.lt(2, 3) {
-			idx = 3
-		}
-		old := h.data[idx]
-		h.data[idx] = v
-		if h.lt(idx, 1) {
-			h.swap(idx, 1)
-		}
-		h.trickleDownMax(idx)
-		return old
-	case n == 2:
-		old := h.data[2]
-		h.data[2] = v
-		if h.lt(2, 1) {
-			h.swap(2, 1)
-		}
-		return old
-	}
-	old := h.data[1]
-	h.data[1] = v
-	return old
-}
-
-func (h *minMaxHeap) popMin() *sortItem {
-	n := h.count()
-	d := h.data[1]
-	if n > 1 {
-		h.data[1] = h.data[n]
-		h.data = h.data[:n]
-		h.trickleDownMin(1)
-		return d
-	}
-	h.data = h.data[:1]
-	return d
+// totalOrderKey orders floats as Rust's f64::total_cmp: negative NaNs
+// first, then the numbers, -0 before +0, then positive NaNs.
+func totalOrderKey(f float64) int64 {
+	b := int64(math.Float64bits(f))
+	return b ^ int64(uint64(b>>63)>>1)
 }
 
 // topK keeps the k nearest of the hits as RediSearch 8.10's top-k heap
@@ -441,7 +382,7 @@ func hybridBatches(vecs, cands []Hit, q HybridVectorQuery) []Hit {
 		match[h.Doc] = true
 	}
 	all := topK(vecs, len(vecs))
-	v := newVecHeap(q.K)
+	v := newTopKHeap(q.K)
 	left := q.K
 	estimate := max(min(len(cands), indexSize), 1)
 	for len(all) > 0 {
@@ -455,10 +396,10 @@ func hybridBatches(vecs, cands []Hit, q HybridVectorQuery) []Hit {
 		before := left
 		for _, h := range batch {
 			if match[h.Doc] {
-				v.offer(h)
+				v.push(h)
 			}
 		}
-		held := v.h.count()
+		held := v.count()
 		left = q.K - held
 		if held >= q.K {
 			break

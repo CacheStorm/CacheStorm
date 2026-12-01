@@ -61,10 +61,10 @@ func hybridVec(x, y float32) string {
 	return string(b)
 }
 
-// TestFTHYBRID checks RediSearch 8.10's FT.HYBRID: the fused results of a
-// text and a vector subquery (RRF and LINEAR), the vector clause's KNN,
-// RANGE and FILTER, the steps after it, EXPLAINSCORE, and the errors, in
-// RESP2 and RESP3. The replies are Redis 8.10.3's.
+// TestFTHYBRID checks RediSearch's FT.HYBRID: the fused results of a text
+// and a vector subquery (RRF and LINEAR), the vector clause's KNN, RANGE
+// and FILTER, the steps after it, EXPLAINSCORE, and the errors, in RESP2
+// and RESP3. The replies are Redis 8.12's (RediSearch 8.12.1).
 func TestFTHYBRID(t *testing.T) {
 	s := startReplServer(t, nil)
 	for _, proto := range []int{2, 3} {
@@ -97,36 +97,18 @@ func TestFTHYBRID(t *testing.T) {
 	}
 }
 
-// TestFTHYBRIDCursors checks WITHCURSOR: a cursor on each subquery's
-// rows, which FT.CURSOR READ sends as FT.AGGREGATE rows. The replies are
-// Redis 8.10.3's.
-func TestFTHYBRIDCursors(t *testing.T) {
+// TestFTHYBRIDRefusesCursors checks WITHCURSOR is a shard's argument: a
+// client's FT.HYBRID refuses it, as Redis 8.12 does.
+func TestFTHYBRIDRefusesCursors(t *testing.T) {
 	c := dialRepl(t, startReplServer(t, nil))
 	c.do("FT.CREATE", "hyb_t", "PREFIX", "1", "hyb_t:", "SCHEMA", "t", "TEXT", "v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2")
 	c.do("HSET", "hyb_t:1", "t", "red apple", "v", hybridVec(0, 0))
-	c.do("HSET", "hyb_t:2", "t", "green apple", "v", hybridVec(1, 0))
-	c.do("HSET", "hyb_t:3", "t", "apple pie", "v", hybridVec(.5, .5))
-	r := c.do("FT.HYBRID", "hyb_t", "SEARCH", "apple", "YIELD_SCORE_AS", "ts", "VSIM", "@v", "$q", "KNN", "2", "K", "2", "WITHCURSOR", "COUNT", "2", "PARAMS", "2", "q", hybridVec(0, 0))
-	if len(r.Array) != 6 || typedReply(r.Array[0]) != "+SEARCH" || typedReply(r.Array[2]) != "+VSIM" || typedReply(r.Array[4]) != "+warnings" {
-		t.Fatalf("WITHCURSOR = %s", typedReply(r))
-	}
-	read := func(id int64) string {
-		v := c.do("FT.CURSOR", "READ", "hyb_t", strconv.FormatInt(id, 10))
-		if len(v.Array) == 2 && v.Array[1].Int != 0 {
-			v.Array[1] = resp.IntegerValue(-1)
-		}
-		return typedReply(v)
-	}
-	want := []string{
-		"[[:3 [$ts $0.267062785249 $__key $hyb_t:1] [$ts $0.267062785249 $__key $hyb_t:2]] :-1]",
-		"[[:0 [$ts $0.267062785249 $__key $hyb_t:3]] :0]",
-		"[[:2 [$__key $hyb_t:1] [$__key $hyb_t:3]] :-1]",
-		"[[:0] :0]",
-	}
-	got := []string{read(r.Array[1].Int), read(r.Array[1].Int), read(r.Array[3].Int), read(r.Array[3].Int)}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("read %d = %q, want %q", i, got[i], want[i])
+	for _, extra := range [][]string{{"WITHCURSOR"}, {"WITHCURSOR", "COUNT", "2"}, {"WITHSCORES"}} {
+		args := append([]string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q"}, extra...)
+		args = append(args, "PARAMS", "2", "q", hybridVec(0, 0))
+		want := "-SEARCH_PARSE_ARGS " + extra[0] + ": Unknown argument"
+		if got := typedReply(c.do(args...)); got != want {
+			t.Errorf("%q = %q, want %q", extra, got, want)
 		}
 	}
 }
@@ -147,9 +129,9 @@ var hybridCases = []struct {
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "RANGE", "2", "RADIUS", "1.5", "FILTER", "@n:[2 5]", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"[+total_results :4 +results [[$__key $hyb_t:2 $__score $0.032522474881] [$__key $hyb_t:5 $__score $0.031746031746] [$__key $hyb_t:1 $__score $0.016393442623] [$__key $hyb_t:3 $__score $0.0161290322581]] +warnings [] +execution_time <t>]"},
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "3", "@n:[1 3]", "POLICY", "ADHOC", "PARAMS", "2", "q", hybridVec(0, 0)},
-		"[+total_results :4 +results [[$__key $hyb_t:1 $__score $0.0327868852459] [$__key $hyb_t:2 $__score $0.0320020481311] [$__key $hyb_t:3 $__score $0.0161290322581] [$__key $hyb_t:5 $__score $0.015873015873]] +warnings [] +execution_time <t>]"},
+		"[+total_results :4 +results [[$__key $hyb_t:1 $__score $0.0327868852459] [$__key $hyb_t:2 $__score $0.0322580645161] [$__key $hyb_t:3 $__score $0.015873015873] [$__key $hyb_t:5 $__score $0.015873015873]] +warnings [] +execution_time <t>]"},
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "-@t:red", "YIELD_SCORE_AS", "d", "PARAMS", "2", "q", hybridVec(0, 0)},
-		"[+total_results :5 +results [[$__key $hyb_t:5 $__score $0.032266458496 $d $0.666666666667] [$__key $hyb_t:2 $__score $0.0320020481311 $d $0.5] [$__key $hyb_t:1 $__score $0.016393442623] [$__key $hyb_t:6 $__score $0.0161290322581 $d $0.5] [$__key $hyb_t:4 $__score $0.015625 $d $0.0196078431373]] +warnings [] +execution_time <t>]"},
+		"[+total_results :5 +results [[$__key $hyb_t:5 $__score $0.032266458496 $d $0.666666666667] [$__key $hyb_t:2 $__score $0.0322580645161 $d $0.5] [$__key $hyb_t:1 $__score $0.016393442623] [$__key $hyb_t:6 $__score $0.015873015873 $d $0.5] [$__key $hyb_t:4 $__score $0.015625 $d $0.0196078431373]] +warnings [] +execution_time <t>]"},
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "YIELD_SCORE_AS", "ts", "VSIM", "@v", "$q", "YIELD_SCORE_AS", "vs", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"[+total_results :6 +results [[$ts $1.38629436112 $__key $hyb_t:1 $__score $0.0327868852459 $vs $1] [$ts $1.38629436112 $__key $hyb_t:2 $__score $0.0320020481311 $vs $0.5] [$ts $1.38629436112 $__key $hyb_t:5 $__score $0.0320020481311 $vs $0.666666666667] [$__key $hyb_t:3 $__score $0.015625 $vs $0.5] [$__key $hyb_t:6 $__score $0.0153846153846 $vs $0.5] [$__key $hyb_t:4 $__score $0.0151515151515 $vs $0.0196078431373]] +warnings [] +execution_time <t>]"},
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "SCORER", "TFIDF", "YIELD_SCORE_AS", "s", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
@@ -226,7 +208,7 @@ var hybridCases = []struct {
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "2", "EF_RUNTIME", "5", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"-SEARCH_PARSE_ARGS Missing required argument K"},
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "4", "K", "2", "EF_RUNTIME", "5", "PARAMS", "2", "q", hybridVec(0, 0)},
-		"-SEARCH_OPTION_INVALID Invalid option (Error parsing vector similarity parameters)"},
+		"-SEARCH_OPTION_INVALID Invalid option (EF_RUNTIME is only valid for HNSW indexes)"},
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "4", "K", "2", "K", "3", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"-SEARCH_PARAM_DUP Duplicate K argument"},
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "4", "K", "2", "SHARD_K_RATIO", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
@@ -234,11 +216,11 @@ var hybridCases = []struct {
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "RANGE", "2", "EPSILON", "1", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"-SEARCH_PARSE_ARGS Missing required argument RADIUS"},
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "RANGE", "2", "RADIUS", "1", "FILTER", "3", "*", "POLICY", "ADHOC", "PARAMS", "2", "q", hybridVec(0, 0)},
-		"-SEARCH_HYBRID_ATTR_NON_HYBRID hybrid query attributes were sent for a non-hybrid query (Error parsing vector similarity parameters)"},
+		"-SEARCH_HYBRID_ATTR_NON_HYBRID hybrid query attributes were sent for a non-hybrid query (HYBRID_POLICY is only valid for hybrid queries)"},
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "3", "*", "POLICY", "NOPE", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"-SEARCH_PARSE_ARGS POLICY: Invalid value for argument"},
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "5", "*", "POLICY", "ADHOC", "BATCH_SIZE", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
-		"-SEARCH_ADHOC_BATCH_SIZE_IRRELEVANT 'batch size' is irrelevant for the selected policy (Error parsing vector similarity parameters)"},
+		"-SEARCH_ADHOC_BATCH_SIZE_IRRELEVANT 'batch size' is irrelevant for the selected policy (BATCH_SIZE is irrelevant for the 'adhoc_bf' hybrid policy)"},
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "@t:red=>{$weight:2}", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"-SEARCH_WEIGHT_NOT_ALLOWED Weight attributes are not allowed in FT.HYBRID VSIM FILTER"},
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "YIELD_SCORE_AS", "t", "PARAMS", "2", "q", hybridVec(0, 0)},
@@ -306,9 +288,9 @@ var hybridCases = []struct {
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "RANGE", "2", "RADIUS", "1.5", "FILTER", "@n:[2 5]", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"{+total_results::4 +results:[{$__key:$hyb_t:2 $__score:$0.032522474881} {$__key:$hyb_t:5 $__score:$0.031746031746} {$__key:$hyb_t:1 $__score:$0.016393442623} {$__key:$hyb_t:3 $__score:$0.0161290322581}] +warnings:[] +execution_time:<t>}"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "3", "@n:[1 3]", "POLICY", "ADHOC", "PARAMS", "2", "q", hybridVec(0, 0)},
-		"{+total_results::4 +results:[{$__key:$hyb_t:1 $__score:$0.0327868852459} {$__key:$hyb_t:2 $__score:$0.0320020481311} {$__key:$hyb_t:3 $__score:$0.0161290322581} {$__key:$hyb_t:5 $__score:$0.015873015873}] +warnings:[] +execution_time:<t>}"},
+		"{+total_results::4 +results:[{$__key:$hyb_t:1 $__score:$0.0327868852459} {$__key:$hyb_t:2 $__score:$0.0322580645161} {$__key:$hyb_t:3 $__score:$0.015873015873} {$__key:$hyb_t:5 $__score:$0.015873015873}] +warnings:[] +execution_time:<t>}"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "-@t:red", "YIELD_SCORE_AS", "d", "PARAMS", "2", "q", hybridVec(0, 0)},
-		"{+total_results::5 +results:[{$__key:$hyb_t:5 $__score:$0.032266458496 $d:$0.666666666667} {$__key:$hyb_t:2 $__score:$0.0320020481311 $d:$0.5} {$__key:$hyb_t:1 $__score:$0.016393442623} {$__key:$hyb_t:6 $__score:$0.0161290322581 $d:$0.5} {$__key:$hyb_t:4 $__score:$0.015625 $d:$0.0196078431373}] +warnings:[] +execution_time:<t>}"},
+		"{+total_results::5 +results:[{$__key:$hyb_t:5 $__score:$0.032266458496 $d:$0.666666666667} {$__key:$hyb_t:2 $__score:$0.0322580645161 $d:$0.5} {$__key:$hyb_t:1 $__score:$0.016393442623} {$__key:$hyb_t:6 $__score:$0.015873015873 $d:$0.5} {$__key:$hyb_t:4 $__score:$0.015625 $d:$0.0196078431373}] +warnings:[] +execution_time:<t>}"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "YIELD_SCORE_AS", "ts", "VSIM", "@v", "$q", "YIELD_SCORE_AS", "vs", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"{+total_results::6 +results:[{$ts:$1.38629436112 $__key:$hyb_t:1 $__score:$0.0327868852459 $vs:$1} {$ts:$1.38629436112 $__key:$hyb_t:2 $__score:$0.0320020481311 $vs:$0.5} {$ts:$1.38629436112 $__key:$hyb_t:5 $__score:$0.0320020481311 $vs:$0.666666666667} {$__key:$hyb_t:3 $__score:$0.015625 $vs:$0.5} {$__key:$hyb_t:6 $__score:$0.0153846153846 $vs:$0.5} {$__key:$hyb_t:4 $__score:$0.0151515151515 $vs:$0.0196078431373}] +warnings:[] +execution_time:<t>}"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "SCORER", "TFIDF", "YIELD_SCORE_AS", "s", "VSIM", "@v", "$q", "PARAMS", "2", "q", hybridVec(0, 0)},
@@ -378,7 +360,7 @@ var hybridCases = []struct {
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "2", "EF_RUNTIME", "5", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"-SEARCH_PARSE_ARGS Missing required argument K"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "4", "K", "2", "EF_RUNTIME", "5", "PARAMS", "2", "q", hybridVec(0, 0)},
-		"-SEARCH_OPTION_INVALID Invalid option (Error parsing vector similarity parameters)"},
+		"-SEARCH_OPTION_INVALID Invalid option (EF_RUNTIME is only valid for HNSW indexes)"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "4", "K", "2", "K", "3", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"-SEARCH_PARAM_DUP Duplicate K argument"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "KNN", "4", "K", "2", "SHARD_K_RATIO", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
@@ -386,11 +368,11 @@ var hybridCases = []struct {
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "RANGE", "2", "EPSILON", "1", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"-SEARCH_PARSE_ARGS Missing required argument RADIUS"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "RANGE", "2", "RADIUS", "1", "FILTER", "3", "*", "POLICY", "ADHOC", "PARAMS", "2", "q", hybridVec(0, 0)},
-		"-SEARCH_HYBRID_ATTR_NON_HYBRID hybrid query attributes were sent for a non-hybrid query (Error parsing vector similarity parameters)"},
+		"-SEARCH_HYBRID_ATTR_NON_HYBRID hybrid query attributes were sent for a non-hybrid query (HYBRID_POLICY is only valid for hybrid queries)"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "3", "*", "POLICY", "NOPE", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"-SEARCH_PARSE_ARGS POLICY: Invalid value for argument"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "5", "*", "POLICY", "ADHOC", "BATCH_SIZE", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
-		"-SEARCH_ADHOC_BATCH_SIZE_IRRELEVANT 'batch size' is irrelevant for the selected policy (Error parsing vector similarity parameters)"},
+		"-SEARCH_ADHOC_BATCH_SIZE_IRRELEVANT 'batch size' is irrelevant for the selected policy (BATCH_SIZE is irrelevant for the 'adhoc_bf' hybrid policy)"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "FILTER", "@t:red=>{$weight:2}", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"-SEARCH_WEIGHT_NOT_ALLOWED Weight attributes are not allowed in FT.HYBRID VSIM FILTER"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "YIELD_SCORE_AS", "t", "PARAMS", "2", "q", hybridVec(0, 0)},
@@ -447,4 +429,51 @@ var hybridCases = []struct {
 		"-SEARCH_ADD_ARGS Parameters must be specified in PARAM VALUE pairs"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "PARAMS", "4", "q", hybridVec(0, 0), "q", hybridVec(0, 0)},
 		"-SEARCH_ADD_ARGS Duplicate parameter `q`"},
+}
+
+// hybrid812Cases are FT.HYBRID replies of Redis 8.12 the fuzzer found:
+// every row a FILTER drops comes off the total; a LOAD's AS without its
+// name is refused as the step is read; a filter of a stopword alone builds
+// no vector iterator; equal distances rank by document id.
+var hybrid812Cases = []struct {
+	args []string
+	want string
+}{
+	{[]string{"FT.HYBRID", "hyb_f", "SEARCH", "red", "SCORER", "DISMAX", "VSIM", "@v", "$q", "KNN", "2", "K", "5", "FILTER", "1", "-@t:red", "APPLY", "floor(@__score*1000)", "AS", "x", "SORTBY", "3", "@g", "DESC", "@u", "FILTER", "@n*2", "PARAMS", "2", "q", hybridVec(0, -1)}, "[+total_results :6 +results [[$__key $hyb_f:7 $__score $0.015873015873 $x $15 $g $b $u $apple apple $n $3]] +warnings [+SEARCH_VALUE_NOT_FOUND Could not find the value for a parameter name, consider using EXISTS if applicable for n (POST PROCESSING)] +execution_time <t>]"},
+	{[]string{"FT.HYBRID", "hyb_f", "SEARCH", "red", "VSIM", "@v", "$q", "LOAD", "3", "@u", "@zz", "AS", "n", "PARAMS", "2", "q", hybridVec(0, 0)}, "-SEARCH_PARSE_ARGS LOAD path AS name - must be accompanied with NAME"},
+	{[]string{"FT.HYBRID", "hyb_f", "SEARCH", "red", "VSIM", "@v", "$q", "FILTER", "'a'", "PARAMS", "2", "q", "abc"}, "[+total_results :2 +results [[$__key $hyb_f:2 $__score $0.016393442623] [$__key $hyb_f:4 $__score $0.0161290322581]] +warnings [] +execution_time <t>]"},
+	{[]string{"FT.HYBRID", "hyb_f", "SEARCH", "red", "VSIM", "@v", "$q", "FILTER", "a", "PARAMS", "2", "q", "abc"}, "-SEARCH_QUERY_BAD Error parsing vector similarity query: query vector blob size (3) does not match index's expected size (8)."},
+	{[]string{"FT.HYBRID", "hyb_f", "SEARCH", "zzz", "VSIM", "@v", "$q", "FILTER", "1", "@n:[1 3]", "YIELD_SCORE_AS", "d", "PARAMS", "2", "q", hybridVec(1, 1)}, "[+total_results :3 +results [[$__key $hyb_f:1 $__score $0.016393442623 $d $0.333333333333] [$__key $hyb_f:7 $__score $0.0161290322581 $d $0.333333333333] [$__key $hyb_f:8 $__score $0.015873015873 $d $0.333333333333]] +warnings [] +execution_time <t>]"},
+	{[]string{"FT.HYBRID", "hyb_f", "SEARCH", "zzz", "VSIM", "@v", "$q", "FILTER", "3", "@n:[1 3]", "POLICY", "BATCHES", "YIELD_SCORE_AS", "d", "PARAMS", "2", "q", hybridVec(1, 1)}, "[+total_results :3 +results [[$__key $hyb_f:1 $__score $0.016393442623 $d $0.333333333333] [$__key $hyb_f:7 $__score $0.0161290322581 $d $0.333333333333] [$__key $hyb_f:8 $__score $0.015873015873 $d $0.333333333333]] +warnings [] +execution_time <t>]"},
+	{[]string{"FT.HYBRID", "hyb_f", "SEARCH", "red", "VSIM", "@v", "$q", "FILTER", "3", "*", "POLICY", "ADHOC", "PARAMS", "2", "q", hybridVec(0, 0)}, "[+total_results :7 +results [[$__key $hyb_f:2 $__score $0.032522474881] [$__key $hyb_f:1 $__score $0.016393442623] [$__key $hyb_f:4 $__score $0.0161290322581] [$__key $hyb_f:7 $__score $0.015873015873] [$__key $hyb_f:8 $__score $0.015625] [$__key $hyb_f:5 $__score $0.0153846153846] [$__key $hyb_f:3 $__score $0.0151515151515]] +warnings [] +execution_time <t>]"},
+}
+
+// hyb812Setup builds the index hybrid812Cases run on.
+func hyb812Setup(c *replClient) {
+	c.do("FT.DROPINDEX", "hyb_f", "DD")
+	c.do("FT.CREATE", "hyb_f", "PREFIX", "1", "hyb_f:", "SCHEMA", "t", "TEXT", "u", "TEXT", "n", "NUMERIC", "SORTABLE", "g", "TAG", "SORTABLE",
+		"v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2")
+	for i, d := range [][]string{
+		{"t", "running", "n", "10", "g", "a"},
+		{"t", "runs", "n", "3", "g", "b", "v", hybridVec(0, 0)},
+		{"t", "apples red blue apples", "n", "0", "g", "c", "v", hybridVec(0, .5)},
+		{"t", "pie fast green running", "n", "0", "g", "A b", "v", hybridVec(3, 1)},
+		{"t", "the apples red runs", "u", "apple car", "g", "b"},
+		{"t", "fast", "u", "apples pie apple the", "n", "10", "g", "a", "v", hybridVec(2, 1)},
+		{"n", "2", "g", "A b"},
+		{"u", "apple apple", "n", "3", "g", "b", "v", hybridVec(0, 2)},
+		{"t", "a", "n", "3", "g", "b", "v", hybridVec(0, 2)},
+	} {
+		c.do(append([]string{"HSET", "hyb_f:" + strconv.Itoa(i)}, d...)...)
+	}
+}
+
+func TestFTHYBRID812(t *testing.T) {
+	c := dialRepl(t, startReplServer(t, nil))
+	hyb812Setup(c)
+	for _, tc := range hybrid812Cases {
+		if got := typedReply(c.do(tc.args...)); got != tc.want {
+			t.Errorf("%q\n got %q\nwant %q", tc.args, got, tc.want)
+		}
+	}
 }

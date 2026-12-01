@@ -158,7 +158,8 @@ func sortRowsTop(rows []*Row, keep int, cmp func(a, b *sortItem) int) []*Row {
 	for h.count() > 0 {
 		item := h.popMax()
 		r := item.row
-		r.terms, r.hasTerms = nil, false
+		// RediSearch 8.12 keeps the index result of a sorted row when an
+		// APPLY or FILTER calls matched_terms(); 8.2 dropped it.
 		// The sorter copies its result out, document id and all.
 		r.docID, r.noDocID = item.docID, false
 		out = append(out, r)

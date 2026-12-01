@@ -329,6 +329,9 @@ func (l *lexer2) next() (int, qtoken) {
 				l.kind = qtParamWildcard
 			}
 			l.tok = qtoken{s: q[i+2+a : best-1], pos: i + 2}
+		case v2TokQUOTE:
+			// RediSearch 8.12's lexer gives a quote its own text.
+			l.tok.s, l.tok.pos = text, i
 		default:
 			l.tok.pos = i
 		}
@@ -355,9 +358,7 @@ func (l *lexer2) splitNumericOp(start, end, opStart, opLen, valStart, op int) (i
 	valTok := qtoken{s: q[v:end], pos: start}
 	valKind := v2TokNUMBER
 	if q[v] == '$' {
-		// RediSearch takes the parameter's name one byte too long, and
-		// then drops trailing spaces.
-		valTok.s = strings.TrimRight(q[v+1:min(end+1, len(q))], " \t\n\v\f\r")
+		valTok.s = q[v+1 : end]
 		valKind = v2TokATTRIBUTE
 	} else if f, err := strconv.ParseFloat(valTok.s, 64); err == nil || errors.Is(err, strconv.ErrRange) {
 		valTok.num = f
@@ -412,18 +413,29 @@ func (p *parser2) fail(err error) {
 func syntaxErr(msg string, tok qtoken, kind int) error {
 	switch kind {
 	case qtTerm, qtTermCase:
-		return fmt.Errorf("%s at offset %d near %s", msg, tok.pos, tok.s)
+		return &codedErr{"SEARCH_SYNTAX ", fmt.Sprintf("%s at offset %d near %s", msg, tok.pos, tok.s)}
 	case qtNumeric:
-		return fmt.Errorf("%s at offset %d near %s", msg, tok.pos, cfmtF(tok.num))
+		return &codedErr{"SEARCH_SYNTAX ", fmt.Sprintf("%s at offset %d near %s", msg, tok.pos, cfmtF(tok.num))}
 	}
-	return fmt.Errorf("%s at offset %d", msg, tok.pos)
+	return &codedErr{"SEARCH_SYNTAX ", fmt.Sprintf("%s at offset %d", msg, tok.pos)}
 }
+
+// codedErr is an error with the code prefix RediSearch 8.12 replies it
+// with.
+type codedErr struct{ code, msg string }
+
+func (e *codedErr) Error() string      { return e.msg }
+func (e *codedErr) SearchCode() string { return e.code }
+
+// CodedError makes an error RediSearch 8.12 replies with a code prefix
+// ("SEARCH_SYNTAX ", ...).
+func CodedError(code, msg string) error { return &codedErr{code, msg} }
 
 // param returns a parameter's value, failing the query when it is absent.
 func (p *parser2) param(name string) (string, bool) {
 	v, ok := p.opts.Params[name]
 	if !ok && p.paramErr == nil {
-		p.paramErr = errors.New("No such parameter `" + name + "`") //nolint:staticcheck // RediSearch's reply text
+		p.paramErr = CodedError("SEARCH_PARAM_NOT_FOUND ", "Parameter not found `"+name+"`")
 	}
 	return v, ok
 }
@@ -647,9 +659,6 @@ func (p *parser2) reduce(r int, v []pval2) pval2 {
 			ph.add(tokenNode(normalize(w)))
 		}
 		out.node = ph
-	case v2RuleQuoteAttr, v2RuleSquoteAttr:
-		out.node = tokenNode(normalize("$" + v[1].tok.s))
-		out.node.verbatim = true
 	case v2RuleTextTerm:
 		if v[0].kind != qtTerm || p.opts.NoStopwords || !p.idx.Stopwords[strings.ToLower(v[0].tok.s)] {
 			out.node = p.tokenFor(&v[0])
@@ -659,9 +668,7 @@ func (p *parser2) reduce(r int, v []pval2) pval2 {
 	case v2RuleTermlistAdd:
 		out.node = v[0].node.add(p.tokenFor(&v[1]))
 	case v2RuleNot, v2RuleTextNot:
-		if v[1].node != nil {
-			out.node = newNode(qNot).add(v[1].node)
-		}
+		out.node = notStep(v[1].node)
 	case v2RuleOptional, v2RuleTextOptional:
 		if v[1].node != nil {
 			out.node = newNode(qOptional).add(v[1].node)
@@ -759,7 +766,7 @@ func (p *parser2) reduce(r int, v []pval2) pval2 {
 		f := v[0].field
 		switch r {
 		case v2RuleNumNe:
-			out.node = newNode(qNot).add(p.numericNode(f, x, x, true, true))
+			out.node = notStep(p.numericNode(f, x, x, true, true))
 		case v2RuleNumEq:
 			out.node = p.numericNode(f, x, x, true, true)
 		case v2RuleNumGt:
@@ -794,7 +801,7 @@ func (p *parser2) reduce(r int, v []pval2) pval2 {
 	case v2RuleGeometryQuery:
 		pred, ok := geoPredicates[strings.ToUpper(v[1].tok.s)]
 		if !ok {
-			p.fail(fmt.Errorf("Syntax error: Expecting a geoshape predicate at offset %d", v[2].tok.pos)) //nolint:staticcheck // RediSearch's reply text
+			p.fail(CodedError("SEARCH_SYNTAX ", fmt.Sprintf("Syntax error: Expecting a geoshape predicate at offset %d", v[2].tok.pos)))
 			break
 		}
 		wkt, _ := p.param(v[2].tok.s)
@@ -975,31 +982,8 @@ var exactSeparators = func() (t [256]bool) {
 // applyAttributes applies a node's => {$name: value} attributes.
 func (p *parser2) applyAttributes(n *qnode, attrs [][2]string) {
 	for _, a := range attrs {
-		name := strings.ToLower(a[0])
-		switch {
-		case name == "weight":
-			if w, err := strconv.ParseFloat(a[1], 64); err == nil && w >= 0 {
-				n.weight, n.weighted = w, true
-				continue
-			}
-			p.fail(errAttribute)
-		case n.typ == qVector && name == "yield_distance_as":
-			n.yield = a[1]
-		case n.typ == qVector:
-			n.vecAttrs = append(n.vecAttrs, [2]string{a[0], a[1]})
-		case name == "phonetic":
-			v, err := phoneticAttribute(a[1])
-			if err != nil {
-				p.fail(err)
-				continue
-			}
-			n.phonetic = v
-		case name == "slop" || name == "inorder":
-			if err := applySlopAttribute(n, name, a[1]); err != nil {
-				p.fail(err)
-			}
-		default:
-			p.fail(errAttribute)
+		if err := applyAttribute(n, a[0], a[1]); err != nil {
+			p.fail(err)
 		}
 	}
 }

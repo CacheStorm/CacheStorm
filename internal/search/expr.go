@@ -16,14 +16,15 @@ import (
 // grammar, and its evaluator, whose error status persists from row to row
 // of a query.
 
-// Value types, numbered as RediSearch's RSValueType for its messages.
+// Value types, numbered as RediSearch 8.12's RSValueType for its messages
+// (a Redis string, owned or not, is RedisString).
 const (
 	xUndef = 0
 	xNum   = 1
-	xStr   = 3
-	xNull  = 4
-	xArr   = 6
-	xOwn   = 7
+	xStr   = 2
+	xNull  = 3
+	xOwn   = 4
+	xArr   = 5
 )
 
 // xval is an RSValue. A missing property evaluates to a null that exists()
@@ -59,28 +60,11 @@ func (v xval) toNumber() (float64, bool) {
 	return 0, false
 }
 
-// parseCNumber reads a whole string as strtod does, an empty one as 0.
+// parseCNumber is RediSearch 8.12's str_to_float, Rust's f64 parse of a
+// whole string: no spaces, no hex, an empty string no number.
 func parseCNumber(s string) (float64, bool) {
-	s = strings.TrimLeft(s, " \t\n\v\f\r")
-	if s == "" {
-		return 0, false
-	}
-	// strtod takes a sign before nan, as in the "-nan" printf writes.
-	if len(s) == 4 && (s[0] == '-' || s[0] == '+') && strings.EqualFold(s[1:], "nan") {
-		return math.Copysign(math.NaN(), float64(44-int(s[0]))), true
-	}
-	f, err := strconv.ParseFloat(s, 64)
-	if err != nil {
-		var ne *strconv.NumError
-		if errors.As(err, &ne) && ne.Err == strconv.ErrRange && !math.IsInf(f, 0) && f != 0 {
-			return f, true
-		}
-		return 0, false
-	}
-	if strings.ContainsAny(s, "_xXpP") {
-		return 0, false
-	}
-	return f, true
+	f, msg := rustParseFloat(s)
+	return f, msg == ""
 }
 
 func (v xval) boolTest() bool {
@@ -110,16 +94,6 @@ func (v xval) toString() xval {
 }
 
 // convertString is RSValue_ConvertStringPtrLen: numbers as %f.
-func (v xval) convertString() string {
-	switch v.t {
-	case xStr, xOwn:
-		return v.s
-	case xNum:
-		return fmt.Sprintf("%f", v.n)
-	}
-	return ""
-}
-
 // ptrString is RSValue_StringPtrLen, which has no string for anything
 // but a string; C prints its absence as (null).
 func (v xval) ptrString() (string, bool) {
@@ -134,9 +108,28 @@ func (v xval) ptrString() (string, bool) {
 type exprStatus struct {
 	set bool
 	msg string
+	// code is the error's RediSearch 8.12 code prefix, if it has one.
+	code string
+	// hits counts the errors set, the first one kept or not, and last
+	// is the latest: RediSearch 8.12 clears the status after each cursor
+	// read, so a later read replies with the error its own rows set.
+	hits           int
+	last, lastCode string
+	// clears counts exists()'s clearing of the status, hitsAtClear the
+	// errors set by the latest one.
+	clears, hitsAtClear int
+}
+
+// setCoded sets an error that replies with a code prefix.
+func (st *exprStatus) setCoded(code, msg string) {
+	st.hits, st.last, st.lastCode = st.hits+1, msg, code
+	if !st.set {
+		st.set, st.msg, st.code = true, msg, code
+	}
 }
 
 func (st *exprStatus) setError(msg string) {
+	st.hits, st.last, st.lastCode = st.hits+1, msg, ""
 	if !st.set {
 		st.set, st.msg = true, msg
 	}
@@ -151,11 +144,42 @@ func (s *EvalState) Err() error {
 	if s == nil || !s.st.set {
 		return nil
 	}
+	if s.st.code != "" {
+		return &codedErr{s.st.code, s.st.msg}
+	}
 	return errors.New(s.st.msg)
 }
 
 // Set reports whether an error is set.
 func (s *EvalState) Set() bool { return s != nil && s.st.set }
+
+// Hits counts the errors the steps set so far.
+func (s *EvalState) Hits() int {
+	if s == nil {
+		return 0
+	}
+	return s.st.hits
+}
+
+// Clears counts the times exists() cleared the status, and HitsAtClear
+// the errors set when it last did.
+func (s *EvalState) Clears() (n, hitsAtClear int) {
+	if s == nil {
+		return 0, 0
+	}
+	return s.st.clears, s.st.hitsAtClear
+}
+
+// LastErr is the latest error the steps set, or nil.
+func (s *EvalState) LastErr() error {
+	if s == nil || s.st.hits == 0 {
+		return nil
+	}
+	if s.st.lastCode != "" {
+		return &codedErr{s.st.lastCode, s.st.last}
+	}
+	return errors.New(s.st.last)
+}
 
 const (
 	evalOK = iota
@@ -188,16 +212,15 @@ const (
 var condNames = map[int]string{cEq: "==", cNe: "!=", cLt: "<", cLe: "<=", cGt: ">", cGe: ">=", cAnd: "&&", cOr: "||"}
 
 type xnode struct {
-	kind  int
-	name  string
-	lit   xval
-	null  bool
-	op    byte
-	cond  int
-	fn    *exprFunc
-	args  []*xnode
-	l, r  *xnode
-	decay bool
+	kind int
+	name string
+	lit  xval
+	null bool
+	op   byte
+	cond int
+	fn   *exprFunc
+	args []*xnode
+	l, r *xnode
 }
 
 // Expr is a parsed APPLY or FILTER expression.
@@ -502,6 +525,10 @@ type exprStop struct{ msg string }
 
 func (e *exprStop) Error() string { return e.msg }
 
+// SearchCode is the code prefix RediSearch 8.12 replies an expression's
+// parse error with.
+func (e *exprStop) SearchCode() string { return "SEARCH_EXPR " }
+
 func (p *exprParser) peek() xtoken {
 	if p.i < len(p.toks) {
 		return p.toks[p.i]
@@ -596,7 +623,7 @@ func ParseExpr(s string) (*Expr, error) {
 		return nil, p.syntaxError()
 	}
 	if n == nil {
-		return nil, errors.New(p.reason)
+		return nil, &exprStop{p.reason}
 	}
 	return &Expr{root: n}, nil
 }
@@ -872,14 +899,6 @@ func (ev *exprEval) eval(n *xnode, temp bool) (xval, int) {
 		v.ref = true
 		return v, evalOK
 	case nLit:
-		if n.null {
-			if n.decay {
-				return xval{t: xUndef}, evalOK
-			}
-			if temp {
-				n.decay = true
-			}
-		}
 		return n.lit, evalOK
 	case nFunc:
 		return ev.call(n, temp)
@@ -920,7 +939,7 @@ func (ev *exprEval) op(n *xnode) (xval, int) {
 	a, okA := l.toNumber()
 	b, okB := r.toNumber()
 	if !okA || !okB {
-		ev.st.setError("Could not convert value to a number")
+		ev.st.setCoded("SEARCH_NUMERIC_VALUE_INVALID ", "Invalid numeric value")
 		return xval{}, evalErr
 	}
 	return xnum(arith(n.op, a, b)), evalOK
@@ -1021,76 +1040,99 @@ func cmpNum(a, b float64) int {
 	return 0
 }
 
-// cmpSame is RSValue_CmpNC for values of one type.
-func cmpSame(a, b xval, st *exprStatus) int {
-	switch a.t {
-	case xNum:
-		return cmpNum(a.n, b.n)
-	case xStr, xOwn:
-		return strings.Compare(a.s, b.s)
-	case xArr:
-		if len(a.arr) > 0 && len(b.arr) > 0 {
-			return valueCmp(a.arr[0], b.arr[0], st)
+// cmpOutcome is how RediSearch 8.12's compare ends when it has no order.
+type cmpOutcome int
+
+const (
+	cmpOK cmpOutcome = iota
+	cmpNaN
+	cmpNoFallback
+	cmpAgainstString
+	cmpIncompatible
+)
+
+// rsCompare is RediSearch 8.12's compare, with no number-to-string
+// fallback: a null is below everything, a number against a string reads
+// the string as Rust's f64 parse does, lists compare by their first items,
+// and a JSON pair is its first value except against a string.
+func rsCompare(a, b xval) (int, cmpOutcome) {
+	switch {
+	case a.isNull() && b.isNull():
+		return 0, cmpOK
+	case a.isNull():
+		return -1, cmpOK
+	case b.isNull():
+		return 1, cmpOK
+	}
+	pairA, pairB := a.duo != "", b.duo != ""
+	strA, strB := a.isString() && !pairA, b.isString() && !pairB
+	switch {
+	case strA && pairB:
+		return strings.Compare(a.s, ""), cmpAgainstString
+	case pairA && strB:
+		return strings.Compare("", b.s), cmpAgainstString
+	case a.t == xNum && b.t == xNum:
+		return numOrder(a.n, b.n)
+	case a.isString() && b.isString():
+		return strings.Compare(a.s, b.s), cmpOK
+	case a.t == xNum && b.isString():
+		y, ok := parseCNumber(b.s)
+		if !ok {
+			return 0, cmpNoFallback
 		}
-		return len(a.arr) - len(b.arr)
+		return numOrder(a.n, y)
+	case a.isString() && b.t == xNum:
+		x, ok := parseCNumber(a.s)
+		if !ok {
+			return 0, cmpNoFallback
+		}
+		return numOrder(x, b.n)
+	case a.t == xArr && b.t == xArr:
+		if len(a.arr) > 0 && len(b.arr) > 0 {
+			return rsCompare(a.arr[0], b.arr[0])
+		}
+		return cmpNum(float64(len(a.arr)), float64(len(b.arr))), cmpOK
+	case a.t == xNum || b.t == xNum:
+		return 0, cmpNoFallback
+	case a.isString():
+		return strings.Compare(a.s, ""), cmpAgainstString
+	case b.isString():
+		return strings.Compare("", b.s), cmpAgainstString
+	}
+	return 0, cmpIncompatible
+}
+
+func numOrder(a, b float64) (int, cmpOutcome) {
+	if a != a || b != b {
+		return 0, cmpNaN
+	}
+	return cmpNum(a, b), cmpOK
+}
+
+// valueCmp is RSValue_Cmp: a number against what is not one is an error.
+func valueCmp(a, b xval, st *exprStatus) int {
+	c, out := rsCompare(a, b)
+	switch out {
+	case cmpOK, cmpAgainstString:
+		return c
+	case cmpNoFallback:
+		// RediSearch 8.12 names neither the string nor the value.
+		st.setError("Error converting string")
 	}
 	return 0
 }
 
-// valueCmp is RSValue_Cmp with an error status.
-func valueCmp(a, b xval, st *exprStatus) int {
-	if a.t == b.t {
-		return cmpSame(a, b, st)
-	}
-	switch {
-	case a.isNull():
-		return -1
-	case b.isNull():
-		return 1
-	case a.t == xNum:
-		y, ok := b.toNumber()
-		if !ok {
-			s, has := b.ptrString()
-			if !has {
-				s = "(null)"
-			}
-			st.setError("Error converting string '" + s + "' to number")
-			return 0
-		}
-		return cmpNum(a.n, y)
-	case b.t == xNum:
-		x, ok := a.toNumber()
-		if !ok {
-			s, has := a.ptrString()
-			if !has {
-				s = "(null)"
-			}
-			st.setError("Error converting string '" + s + "' to number")
-			return 0
-		}
-		return cmpNum(x, b.n)
-	}
-	return strings.Compare(a.convertString(), b.convertString())
-}
-
-// valueEqual is RSValue_Equal: a number against a string that is not one
-// is unequal without an error; numbers compare by < and >, so a NaN equals
-// any number.
-func valueEqual(a, b xval, st *exprStatus) bool {
-	if a.t == b.t {
-		return cmpSame(a, b, st) == 0
-	}
-	switch {
-	case a.isNull() || b.isNull():
+// valueEqual is RSValue_Equal, which raises no error: a number against a
+// string that is not one is unequal, a NaN equals any number.
+func valueEqual(a, b xval, _ *exprStatus) bool {
+	c, out := rsCompare(a, b)
+	switch out {
+	case cmpOK, cmpAgainstString:
+		return c == 0
+	case cmpNoFallback:
 		return false
-	case a.t == xNum:
-		y, ok := b.toNumber()
-		return ok && cmpNum(a.n, y) == 0
-	case b.t == xNum:
-		x, ok := a.toNumber()
-		return ok && cmpNum(x, b.n) == 0
 	}
-	return a.convertString() == b.convertString()
+	return true
 }
 
 func (ev *exprEval) call(n *xnode, temp bool) (xval, int) {
@@ -1301,9 +1343,9 @@ func validate(ev *exprEval, fname string, a []xval, idx int, wantNumber bool) bo
 	}
 	check := "VALIDATE_ARG__STRING(v, 0)"
 	if wantNumber {
-		check = "VALIDATE_ARG__TYPE(v, RSValue_Number)"
+		check = "VALIDATE_ARG__TYPE(v, RSValueType_Number)"
 	}
-	ev.st.setError(fmt.Sprintf("Invalid type (%d) for argument %d in function '%s'. %s was false.", v.t, idx, fname, check))
+	ev.st.setCoded("SEARCH_PARSE_ARGS ", fmt.Sprintf("Invalid type (%d) for argument %d in function '%s'. %s was false.", v.t, idx, fname, check))
 	return false
 }
 
@@ -1476,7 +1518,9 @@ func inCSet(set string, c byte) bool { return c == 0 || strings.IndexByte(set, c
 
 func fnExists(ev *exprEval, a []xval) (xval, int) {
 	if a[0].missing {
-		ev.st.set, ev.st.msg = false, ""
+		// RediSearch's exists() clears the query's error status.
+		ev.st.set, ev.st.msg, ev.st.code = false, "", ""
+		ev.st.clears, ev.st.hitsAtClear = ev.st.clears+1, ev.st.hits
 		return xnum(0), evalOK
 	}
 	return xnum(1), evalOK
@@ -1590,40 +1634,30 @@ func fnGeodistance(ev *exprEval, a []xval) (xval, int) {
 	return xnum(math.Round(d*100) / 100), evalOK
 }
 
-// parseGeoString is RediSearch's parseGeo: "lon,lat" or "lon lat".
+// parseGeoString is RediSearch 8.10's parseGeo of a geodistance()
+// argument; its error is a SEARCH_PARSE_ARGS one.
 func parseGeoString(s string, st *exprStatus) (float64, float64, bool) {
-	if len(s) > 128 {
-		st.setError("Geo string cannot be longer than 128 bytes")
-		return 0, 0, false
-	}
-	s = cString(s)
-	i := strings.IndexAny(s, " ,")
-	if i < 0 {
-		st.setError("Invalid geo string")
-		return 0, 0, false
-	}
-	lon, okA := parseGeoNumber(s[:i])
-	lat, okB := parseGeoNumber(s[i+1:])
-	if !okA || !okB {
-		st.setError("Invalid geo string")
+	lon, lat, msg := parseGeoRS(s)
+	if msg != "" {
+		st.setCoded("SEARCH_PARSE_ARGS ", msg)
 		return 0, 0, false
 	}
 	return lon, lat, true
 }
 
-func parseGeoNumber(s string) (float64, bool) {
-	if s == "" {
-		return 0, true
-	}
-	return parseCNumber(s)
-}
-
-// decodeGeoScore is RediSearch's decodeGeo of a 52-bit geohash.
+// decodeGeoScore is RediSearch 8.12's decodeGeo of a 52-bit geohash,
+// which takes the number's bits as Rust's saturating cast does: a NaN or
+// anything below 1 is 0, anything past the top the top.
 func decodeGeoScore(f float64) (store.GeoPoint, bool) {
-	if f != f {
-		f = math.Inf(-1)
+	var bits uint64
+	switch {
+	case f != f || f < 1:
+	case f >= math.Exp2(64):
+		bits = math.MaxUint64
+	default:
+		bits = uint64(f)
 	}
-	return store.GeoPointFromScore(f), true
+	return store.GeoPointFromBits(bits), true
 }
 
 // fnMatchedTerms lists the query terms the row's document matched, at most

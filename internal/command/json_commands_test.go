@@ -227,7 +227,7 @@ func TestJSONRepliesMatchRedisJSON(t *testing.T) {
 		{[]string{"json.forget", "nokey"}, ":0\r\n"},
 		{[]string{"json.set", "x", "$.a", "1"}, "-ERR new objects must be created at the root\r\n"},
 		{[]string{"json.set", "x", ".", "1"}, "+OK\r\n"},
-		{[]string{"json.set", "x", "..a", "1"}, "-Err wrong static path\r\n"},
+		{[]string{"json.set", "x", "..a", "1"}, "-ERR wrong static path\r\n"},
 		{[]string{"json.set", "d", "$", "{\"a\":1}"}, "+OK\r\n"},
 		{[]string{"json.set", "d", "a", "2"}, "+OK\r\n"},
 		{[]string{"json.set", "d", "b", "3"}, "+OK\r\n"},

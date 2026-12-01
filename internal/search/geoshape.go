@@ -1,7 +1,6 @@
 package search
 
 import (
-	"errors"
 	"math"
 	"sort"
 	"strconv"
@@ -61,7 +60,7 @@ const (
 
 var geoPredicates = map[string]int{"CONTAINS": geoContains, "WITHIN": geoWithin, "DISJOINT": geoDisjoint, "INTERSECTS": geoIntersects}
 
-var errGeometryType = errors.New("Error querying geoshape index: unknown geometry type") //nolint:staticcheck // RediSearch's reply text
+var errGeometryType = CodedError("SEARCH_VALUE_BAD ", "Error querying geoshape index: unknown geometry type")
 
 // parseWKT reads a WKT POINT or POLYGON.
 func parseWKT(s string) (*geoShape, error) {
@@ -359,7 +358,7 @@ func (idx *Index) prepareShapes(n *qnode) error {
 			s.sph = true
 		}
 		if why := s.invalidity(); why != "" {
-			return errors.New("Error querying geoshape index: invalid geometry: " + why) //nolint:staticcheck // RediSearch's reply text
+			return CodedError("SEARCH_VALUE_BAD ", "Error querying geoshape index: invalid geometry: "+why)
 		}
 		n.shape = s
 	}

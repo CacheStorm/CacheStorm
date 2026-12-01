@@ -109,6 +109,18 @@ type qnode struct {
 
 func newNode(t qtype) *qnode { return &qnode{typ: t, mask: allFields, weight: 1} }
 
+// notStep is the parsers' not_step (RediSearch 8.10): the negation of a
+// negation is its child.
+func notStep(child *qnode) *qnode {
+	if child == nil {
+		return nil
+	}
+	if child.typ == qNot {
+		return child.children[0]
+	}
+	return newNode(qNot).add(child)
+}
+
 func tokenNode(s string) *qnode {
 	n := newNode(qToken)
 	n.str = s
@@ -526,6 +538,38 @@ func lessSign(incl bool) string {
 
 func formatG(f float64) string { return strconv.FormatFloat(f, 'g', 6, 64) }
 
+// FormatCG is C's %g.
+func FormatCG(f float64) string {
+	switch {
+	case f != f:
+		if math.Signbit(f) {
+			return "-nan"
+		}
+		return "nan"
+	case math.IsInf(f, 1):
+		return "inf"
+	case math.IsInf(f, -1):
+		return "-inf"
+	}
+	s := strconv.FormatFloat(f, 'g', 6, 64)
+	if strings.Contains(s, "e") {
+		mant, exp, _ := strings.Cut(s, "e")
+		if strings.Contains(mant, ".") {
+			mant = strings.TrimRight(strings.TrimRight(mant, "0"), ".")
+		}
+		sign := exp[0]
+		digits := exp[1:]
+		if len(digits) < 2 {
+			digits = "0" + digits
+		}
+		return mant + "e" + string(sign) + digits
+	}
+	if strings.Contains(s, ".") {
+		s = strings.TrimRight(strings.TrimRight(s, "0"), ".")
+	}
+	return s
+}
+
 // cfmtF formats like C's %f.
 func cfmtF(f float64) string {
 	switch {
@@ -582,7 +626,7 @@ func (c *docCache) fillTerms(idx *Index, n *qnode) error {
 	return nil
 }
 
-var errContainsNoSuffixTrie = errors.New("Contains query on fields without WITHSUFFIXTRIE support") //nolint:staticcheck // RediSearch's reply text
+var errContainsNoSuffixTrie = CodedError("SEARCH_GENERIC ", "Contains query on fields without WITHSUFFIXTRIE support")
 
 // eachAffixTerm calls f with each term a suffix, infix, w'...', prefix or
 // fuzzy node is matched against, and reports whether it gave them in
@@ -841,46 +885,28 @@ func (idx *Index) exactPhrase(n *qnode, doc *Document) bool {
 	return withinRangeInOrder(offsets, 0)
 }
 
-// withinRangeInOrder is RediSearch's in-order slop test over each term's
-// positions. A term may reuse the position of the term before it, so a
-// phrase that repeats a word matches the word alone.
+// withinRangeInOrder and withinRangeUnordered are RediSearch 8.10's range
+// checks over each term's positions; a single list is always within.
 func withinRangeInOrder(offsets [][]int, maxSlop int) bool {
-	next := make([]int, len(offsets))
-	read := func(i int) int {
-		if next[i] >= len(offsets[i]) {
-			return -1
-		}
-		next[i]++
-		return offsets[i][next[i]-1]
+	return withinRangeInts(offsets, maxSlop, true)
+}
+
+func withinRangeUnordered(offsets [][]int, maxSlop int) bool {
+	return withinRangeInts(offsets, maxSlop, false)
+}
+
+func withinRangeInts(offsets [][]int, maxSlop int, inOrder bool) bool {
+	if len(offsets) <= 1 {
+		return true
 	}
-	positions := make([]int, len(offsets))
-	for {
-		span := 0
-		for i := range offsets {
-			pos, lastPos := positions[i], 0
-			if i == 0 {
-				pos = read(0)
-			} else {
-				lastPos = positions[i-1]
-			}
-			for pos != -1 && pos < lastPos {
-				pos = read(i)
-			}
-			if pos == -1 {
-				return false
-			}
-			positions[i] = pos
-			if i > 0 {
-				span += pos - lastPos - 1
-				if span > maxSlop {
-					break
-				}
-			}
-		}
-		if span <= maxSlop {
-			return true
+	lists := make([][]uint32, len(offsets))
+	for i, o := range offsets {
+		lists[i] = make([]uint32, len(o))
+		for k, p := range o {
+			lists[i][k] = uint32(p)
 		}
 	}
+	return withinRangeLists(lists, maxSlop, inOrder)
 }
 
 // applySlop gives the intersections of a query SLOP and INORDER, where
@@ -1001,54 +1027,59 @@ func (idx *Index) termAt(t string, sw streamWord) bool {
 	return false
 }
 
-// withinRangeUnordered is RediSearch's unordered slop test: some position
-// of each term such that the span between the first and the last, less the
-// terms themselves, is at most maxSlop.
-func withinRangeUnordered(offsets [][]int, maxSlop int) bool {
-	num := len(offsets)
-	next := make([]int, num)
-	positions := make([]int, num)
-	const eof = math.MaxInt32
-	read := func(i int) int {
-		if next[i] >= len(offsets[i]) {
-			return eof
-		}
-		next[i]++
-		return offsets[i][next[i]-1]
-	}
-	for i := range offsets {
-		positions[i] = read(i)
-	}
-	maxIdx := 0
-	for i := range positions {
-		if positions[i] > positions[maxIdx] {
-			maxIdx = i
-		}
-	}
-	for {
-		minIdx := 0
-		for i := range positions {
-			if positions[i] < positions[minIdx] {
-				minIdx = i
-			}
-		}
-		if minIdx != maxIdx {
-			if positions[maxIdx]-positions[minIdx]-(num-1) <= maxSlop {
-				return true
-			}
-		}
-		positions[minIdx] = read(minIdx)
-		if positions[minIdx] != eof && positions[minIdx] > positions[maxIdx] {
-			maxIdx = minIdx
-		}
-		if positions[minIdx] == eof {
-			return false
-		}
-	}
-}
-
 // applySlopAttribute applies $slop (a number, negative for none) or
 // $inorder (true/1 or false/0) to a node.
+// applyAttribute applies one => {$name: value} attribute as RediSearch
+// 8.12's QueryNode_ApplyAttribute does: an empty value is refused first;
+// a vector node takes its search parameters, kept for its iterator to
+// resolve, and SHARD_K_RATIO; an attribute nothing takes is refused.
+func applyAttribute(n *qnode, name, v string) error {
+	invalid := func() error {
+		return CodedError("SEARCH_SYNTAX ", "Invalid value ("+v+") for `"+name+"`")
+	}
+	if v == "" {
+		return invalid()
+	}
+	lname := strings.ToLower(name)
+	switch {
+	case lname == "slop" || lname == "inorder":
+		if applySlopAttribute(n, lname, v) != nil {
+			return invalid()
+		}
+		return nil
+	case lname == "weight":
+		w, ok := FastFloatWhole(CString(v))
+		if !ok || w < 0 {
+			return invalid()
+		}
+		n.weight, n.weighted = w, true
+		return nil
+	case lname == "phonetic":
+		ph, err := phoneticAttribute(v)
+		if err != nil {
+			return invalid()
+		}
+		n.phonetic = ph
+		return nil
+	case lname == "yield_distance_as" && n.typ == qVector:
+		n.yield = v
+		return nil
+	case n.typ == qVector && lname == "shard_k_ratio":
+		r, ok := FastFloatWhole(CString(v))
+		if !ok {
+			return CodedError("SEARCH_QUERY_BAD ", "Invalid shard k ratio value '"+CString(v)+"'")
+		}
+		if r <= 0 || r > 1 {
+			return CodedError("SEARCH_QUERY_BAD ", "Invalid shard k ratio value: Shard k ratio must be greater than 0 and at most 1 (got "+FormatCG(r)+")")
+		}
+		return nil
+	case n.typ == qVector && (lname == "ef_runtime" || lname == "epsilon" || lname == "hybrid_policy" || lname == "batch_size" || lname == "rerank"):
+		n.vecAttrs = append(n.vecAttrs, [2]string{name, v})
+		return nil
+	}
+	return CodedError("SEARCH_OPTION_INVALID ", "Invalid attribute "+name)
+}
+
 func applySlopAttribute(n *qnode, name, v string) error {
 	if name == "slop" {
 		s, err := strconv.Atoi(v)

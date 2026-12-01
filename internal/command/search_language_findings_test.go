@@ -31,7 +31,7 @@ func TestSearchLanguageStemming(t *testing.T) {
 	h.expect("*2\r\n:1\r\n$4\r\nde:3\r\n", "FT.SEARCH", "de", "@u:gelaufen", "NOCONTENT")
 	h.expect("*2\r\n:1\r\n$4\r\nde:1\r\n", "FT.SEARCH", "de", "laufen", "NOCONTENT", "LANGUAGE", "english")
 	h.expect("*2\r\n:1\r\n$4\r\nde:1\r\n", "FT.SEARCH", "de", "laufen", "NOCONTENT", "VERBATIM")
-	h.expect("*3\r\n:1\r\n$4\r\nde:1\r\n$17\r\n2.215459544286331\r\n", "FT.SEARCH", "de", "laufen", "WITHSCORES", "NOCONTENT")
+	h.expect("*3\r\n:1\r\n$4\r\nde:1\r\n$18\r\n2.2154596789190317\r\n", "FT.SEARCH", "de", "laufen", "WITHSCORES", "NOCONTENT")
 	h.expect("*3\r\n:1\r\n$4\r\nde:1\r\n*4\r\n$1\r\nt\r\n$32\r\nDie Kinder <b>laufen</b> schnell\r\n$1\r\nu\r\n$13\r\n<b>laufen</b>\r\n", "FT.SEARCH", "de", "laufen", "HIGHLIGHT", "LIMIT", "0", "5")
 	h.expect("*3\r\n:2\r\n$4\r\nml:1\r\n$4\r\nml:2\r\n", "FT.SEARCH", "ml", "kitap", "NOCONTENT", "LANGUAGE", "turkish")
 	h.expect("*3\r\n:2\r\n$4\r\nml:1\r\n$4\r\nml:2\r\n", "FT.SEARCH", "ml", "kitap", "NOCONTENT")

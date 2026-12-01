@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generates the LALR(1) tables of RediSearch's query grammars
-(src/query_parser/v1/parser.y and v2/parser.y), with conflicts, default
+(src/query_parser/v1/parser.y and v2/parser.y, v2 as of RediSearch 8.12), with conflicts, default
 reductions and fallback tokens resolved the way lemon resolves them, so
 queries parse as Redis parses them.
 
@@ -125,13 +125,11 @@ RULES2 = [
     ("attributes", "expr", ["expr", "ARROW", "LB", "attribute_list", "RB"], None),
     ("text_attributes", "text_expr", ["text_expr", "ARROW", "LB", "attribute_list", "RB"], None),
     ("exact", "text_expr", ["EXACT"], "TERMLIST"),
-    ("quote_attr", "text_expr", ["QUOTE", "ATTRIBUTE", "QUOTE"], "TERMLIST"),
-    ("squote_attr", "text_expr", ["SQUOTE", "ATTRIBUTE", "SQUOTE"], "TERMLIST"),
     ("text_term", "text_expr", ["param_term"], "LOWEST"),
     ("text_affix", "text_expr", ["affix"], "PREFIX"),
     ("text_verbatim", "text_expr", ["verbatim"], "VERBATIM"),
-    ("termlist_new", "termlist", ["param_term", "param_term"], "TERMLIST"),
-    ("termlist_add", "termlist", ["termlist", "param_term"], "TERMLIST"),
+    ("termlist_new", "tag_termlist", ["param_term_case", "param_term_case"], "TERMLIST"),
+    ("termlist_add", "tag_termlist", ["tag_termlist", "param_term_case"], "TERMLIST"),
     ("not", "expr", ["MINUS", "expr"], None),
     ("text_not", "text_expr", ["MINUS", "text_expr"], None),
     ("optional", "expr", ["TILDE", "expr"], None),
@@ -151,11 +149,11 @@ RULES2 = [
     ("tags_term", "tag_list", ["param_term_case"], "TAGLIST"),
     ("tags_affix", "tag_list", ["affix"], "TAGLIST"),
     ("tags_verbatim", "tag_list", ["verbatim"], "TAGLIST"),
-    ("tags_termlist", "tag_list", ["termlist"], "TAGLIST"),
+    ("tags_termlist", "tag_list", ["tag_termlist"], "TAGLIST"),
     ("tags_add_term", "tag_list", ["tag_list", "OR", "param_term_case"], "TAGLIST"),
     ("tags_add_affix", "tag_list", ["tag_list", "OR", "affix"], "TAGLIST"),
     ("tags_add_verbatim", "tag_list", ["tag_list", "OR", "verbatim"], "TAGLIST"),
-    ("tags_add_termlist", "tag_list", ["tag_list", "OR", "termlist"], "TAGLIST"),
+    ("tags_add_termlist", "tag_list", ["tag_list", "OR", "tag_termlist"], "TAGLIST"),
     ("numeric_expr", "expr", ["modifier", "COLON", "numeric_range"], None),
     ("range_incl_incl", "numeric_range", ["LSQB", "param_num", "param_num", "RSQB"], "NUMBER"),
     ("range_excl_incl", "numeric_range", ["LSQB", "exclusive_param_num", "param_num", "RSQB"], "NUMBER"),

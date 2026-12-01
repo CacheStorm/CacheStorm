@@ -192,7 +192,11 @@ func (c *docCache) spellTerm(q *qnode, terms []string, include [][]string, exclu
 		}
 		if !incr {
 			if !ok {
-				sugg.Insert([]byte(s), score, false, nil)
+				// Too many suggestions under one prefix drop this one, as
+				// RediSearch's trie refuses it.
+				if err := sugg.Insert([]byte(s), score, false, nil); err != nil {
+					return
+				}
 			}
 			return
 		}
@@ -202,7 +206,9 @@ func (c *docCache) spellTerm(q *qnode, terms []string, include [][]string, exclu
 		if !ok || cur == -1 {
 			incr = false
 		}
-		sugg.Insert([]byte(s), score, incr, nil)
+		if err := sugg.Insert([]byte(s), score, incr, nil); err != nil {
+			return
+		}
 	}
 	score := func(s string) float64 {
 		docs, ok := c.terms[s]

@@ -1,11 +1,11 @@
 package search
 
+import "math"
+
 // IndexResult_IsWithinRange, as RediSearch checks an intersection's SLOP
 // and INORDER on the result its iterator read: over the children that can
 // have positions, a term's merged with its union's or intersection's, in
 // uint32 with RediSearch's end-of-list value.
-
-const offsetsEOF = uint32(0xffffffff)
 
 // resultHasOffsets is RSIndexResult_HasOffsets: a term with positions, or an
 // aggregate that is not only virtual results.
@@ -18,9 +18,9 @@ func resultHasOffsets(r *rsResult) bool {
 		for _, c := range r.children {
 			mask |= c.typ
 		}
-		// RS_RESULT_NUMERIC is numeric|metric: a union of numbers alone
-		// counts as having positions, and gives none.
-		return mask != resVirtual
+		// An aggregate of virtual records alone, or of numbers alone, has
+		// none (RediSearch 8.10's has_offsets).
+		return mask != resVirtual && mask != resNumeric
 	}
 	return false
 }
@@ -47,85 +47,112 @@ func (e *scoreEngine) withinRange(r *rsResult, slop int, inOrder bool) bool {
 		}
 		iters = append(iters, list)
 	}
-	if len(iters) == 0 {
+	if len(iters) <= 1 {
 		return true
 	}
-	next := make([]int, len(iters))
-	read := func(i int) uint32 {
-		if next[i] >= len(iters[i]) {
-			return offsetsEOF
-		}
-		next[i]++
-		return iters[i][next[i]-1]
-	}
-	positions := make([]uint32, len(iters))
-	if inOrder {
-		return withinRangeInOrderC(len(iters), positions, read, slop)
-	}
-	return withinRangeUnorderedC(len(iters), positions, read, slop)
+	return withinRangeLists(iters, slop, inOrder)
 }
 
-func withinRangeInOrderC(num int, positions []uint32, read func(int) uint32, maxSlop int) bool {
+// withinRangeLists runs RediSearch 8.10's range check over position lists.
+func withinRangeLists(iters [][]uint32, slop int, inOrder bool) bool {
+	next := make([]int, len(iters))
+	read := func(i int) (uint32, bool) {
+		if next[i] >= len(iters[i]) {
+			return 0, false
+		}
+		next[i]++
+		return iters[i][next[i]-1], true
+	}
+	maxSlop := uint32(math.MaxUint32)
+	if slop >= 0 && slop < math.MaxInt32 {
+		maxSlop = uint32(slop)
+	}
+	if inOrder {
+		return withinRangeInOrderRS(len(iters), read, maxSlop)
+	}
+	return withinRangeUnorderedRS(len(iters), read, maxSlop)
+}
+
+// withinRangeInOrderRS is within_range_in_order: each term at or after
+// the one before it, the gaps between them adding up to no more than the
+// slop.
+func withinRangeInOrderRS(n int, read func(int) (uint32, bool), maxSlop uint32) bool {
+	positions := make([]uint32, n)
 	for {
-		span := 0
-		for i := 0; i < num; i++ {
-			var pos, lastPos uint32
+		var span int32
+		over := false
+		for i := 0; i < n; i++ {
+			pos := positions[i]
 			if i == 0 {
-				pos = read(0)
-			} else {
-				pos, lastPos = positions[i], positions[i-1]
+				p, ok := read(0)
+				if !ok {
+					return false
+				}
+				pos = p
 			}
-			for pos != offsetsEOF && pos < lastPos {
-				pos = read(i)
+			var last uint32
+			if i > 0 {
+				last = positions[i-1]
 			}
-			if pos == offsetsEOF {
-				return false
+			for pos < last {
+				p, ok := read(i)
+				if !ok {
+					return false
+				}
+				pos = p
 			}
 			positions[i] = pos
 			if i > 0 {
-				span += int(int32(pos)) - int(int32(lastPos)) - 1
-				if span > maxSlop {
+				span += int32(pos) - int32(last) - 1
+				if span > 0 && uint32(span) > maxSlop {
+					over = true
 					break
 				}
 			}
 		}
-		if span <= maxSlop {
+		if !over {
 			return true
 		}
 	}
 }
 
-func withinRangeUnorderedC(num int, positions []uint32, read func(int) uint32, maxSlop int) bool {
-	for i := 0; i < num; i++ {
-		positions[i] = read(i)
+// withinRangeUnorderedRS is within_range_unordered: the span from the
+// lowest to the highest current position, less the terms between, no more
+// than the slop.
+func withinRangeUnorderedRS(n int, read func(int) (uint32, bool), maxSlop uint32) bool {
+	positions := make([]uint32, n)
+	for i := range positions {
+		p, ok := read(i)
+		if !ok {
+			return false
+		}
+		positions[i] = p
 	}
-	maxPos := 0
-	for i := 1; i < num; i++ {
-		if positions[i] >= positions[maxPos] {
-			maxPos = i
+	var maxPos uint32
+	for _, v := range positions {
+		if v >= maxPos {
+			maxPos = v
 		}
 	}
-	maxV := positions[maxPos]
 	for {
-		minPos := 0
-		for i := 1; i < num; i++ {
-			if positions[i] < positions[minPos] {
-				minPos = i
+		minIdx := 0
+		for i, v := range positions {
+			if v < positions[minIdx] {
+				minIdx = i
 			}
 		}
-		minV := positions[minPos]
-		if minV != maxV {
-			span := int(int32(maxV)) - int(int32(minV)) - (num - 1)
-			if span <= maxSlop {
+		if minPos := positions[minIdx]; minPos != maxPos {
+			span := int32(maxPos) - int32(minPos) - int32(n-1)
+			if span < 0 || uint32(span) <= maxSlop {
 				return true
 			}
 		}
-		positions[minPos] = read(minPos)
-		if positions[minPos] != offsetsEOF && positions[minPos] > maxV {
-			maxV = positions[minPos]
-		} else if positions[minPos] == offsetsEOF {
+		p, ok := read(minIdx)
+		if !ok {
 			return false
 		}
+		positions[minIdx] = p
+		maxPos = max(maxPos, p)
 	}
 }
 

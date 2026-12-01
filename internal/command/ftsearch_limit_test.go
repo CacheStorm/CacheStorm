@@ -104,7 +104,7 @@ func TestProofFTSearchRejectsNegativeLimit(t *testing.T) {
 	if panicked {
 		t.Fatalf("CONTROL 2 broken harness: a missing index panicked: %s", out)
 	}
-	if !strings.Contains(out, "No such index") {
+	if !strings.Contains(out, "Index not found") {
 		t.Fatalf("CONTROL 2 broken harness: missing index returned %q, want an index-not-found error", out)
 	}
 	t.Log("CONTROL 2 ok: a missing index errors before any search runs")

@@ -599,7 +599,7 @@ func appendChildren(m JSONMatch, out []JSONMatch, keep func(*JNode) bool) []JSON
 
 // ErrJSONStaticPath is a write to a path that selects nothing and is not
 // static, so there is nowhere to create the value.
-var ErrJSONStaticPath = errors.New("Err wrong static path") //nolint:staticcheck // RedisJSON's reply text
+var ErrJSONStaticPath = errors.New("ERR wrong static path")
 
 // ErrJSONPathEndKey is JSON.SET NX to a path to the root other than "$".
 var ErrJSONPathEndKey = errors.New("Err path must end with object key to set") //nolint:staticcheck // RedisJSON's reply text

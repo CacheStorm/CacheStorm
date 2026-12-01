@@ -104,8 +104,6 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 	if add {
 		if idx.suffixMask() != 0 && d.termOrder != nil {
 			c.addSuffixTerms(idx, d)
-		} else {
-			forwardObserve(len(d.terms), d.fwdChars)
 		}
 	}
 	for i := range idx.Fields {
@@ -133,15 +131,15 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 }
 
 // addSuffixTerms files d's terms of TEXT fields WITHSUFFIXTRIE in the
-// suffix trie, in the order RediSearch's forward index holds them (see
-// forwardOrder).
+// suffix trie, in the order RediSearch 8.12's forward index iterates them:
+// as the document first gave them (8.2 read them from a hash table).
 func (c *docCache) addSuffixTerms(idx *Index, d *Document) {
 	mask := idx.suffixMask()
 	if mask == 0 {
 		return
 	}
 	if d.termOrder != nil {
-		for _, t := range forwardOrder(d.termOrder, d.fwdChars) {
+		for _, t := range d.termOrder {
 			tf := d.terms[t]
 			if tf.mask&mask == 0 || t == "" || t[0] == '+' || t[0] == '<' || t[0] == '~' || c.suffix.has(t) {
 				continue
@@ -413,7 +411,7 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 		return nil, nil
 	}
 	qs := make(map[*qnode][]float64)
-	if err := idx.checkVectors(n, qs); err != nil {
+	if err := idx.checkVectors(st, n, opts, qs); err != nil {
 		return nil, err
 	}
 	c := idx.cache(st)
@@ -432,7 +430,7 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 		return nil, err
 	}
 	c.stats.vectors = qs
-	c.stats.v810, c.stats.noTagScore = opts.RediSearch810, opts.NoTagScore
+	c.stats.v810, c.stats.noTagScore = true, opts.NoTagScore
 	defer func() { c.stats.v810, c.stats.noTagScore = false, false }()
 	defer func() { c.stats.vectors = nil }()
 	if hasSlopPhrase(root) {
@@ -628,6 +626,7 @@ func (idx *Index) Summary(st *store.Store) (docs, terms, records int) {
 // indexUsage is what FT.INFO reports of an index's use.
 type indexUsage struct {
 	uses     atomic.Int64
+	admin    atomic.Int64
 	dialects atomic.Uint32
 }
 
@@ -636,8 +635,13 @@ type IndexInfo struct {
 	Docs, Terms             int
 	TextRecords, TagRecords int
 	TagValues               int
-	Bytes                   int64
-	Uses                    int64
+	// NumericRecords are the values NUMERIC and GEO fields index (a
+	// document's each), NumericFields the fields that hold any.
+	NumericRecords, NumericFields int
+	// Vectors counts, by schema position, the documents holding a vector.
+	Vectors        map[int]int
+	Bytes          int64
+	Uses, AdminOps int64
 	// Dialects has bit d-1 set when a query used dialect d.
 	Dialects uint32
 }
@@ -658,8 +662,30 @@ func (idx *Index) Info(st *store.Store) IndexInfo {
 			in.TagRecords += len(list)
 		}
 	}
+	numeric := make(map[int]bool)
+	in.Vectors = make(map[int]int)
+	for _, d := range c.docs {
+		for i, f := range idx.Fields {
+			n := 0
+			switch f.Type {
+			case FieldVector:
+				if len(d.field(i).vec) > 0 {
+					in.Vectors[i]++
+				}
+			case FieldNumeric:
+				n = len(d.field(i).nums)
+			case FieldGeo:
+				n = len(d.field(i).nums) / 2
+			}
+			if n > 0 {
+				in.NumericRecords += n
+				numeric[i] = true
+			}
+		}
+	}
+	in.NumericFields = len(numeric)
 	if idx.usage != nil {
-		in.Uses, in.Dialects = idx.usage.uses.Load(), idx.usage.dialects.Load()
+		in.Uses, in.AdminOps, in.Dialects = idx.usage.uses.Load(), idx.usage.admin.Load(), idx.usage.dialects.Load()
 	}
 	return in
 }

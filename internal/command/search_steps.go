@@ -130,6 +130,9 @@ type searchStepPlan struct {
 	hits      []stepHit
 	byRow     map[*search.Row]int
 	keys      []search.SortKey
+	// drops are the rows a FILTER dropped: RediSearch 8.12's total counts
+	// the documents it read less those.
+	drops int
 }
 
 // buildSearchSteps builds a search's steps over hits, given in index order,
@@ -298,8 +301,11 @@ func buildSearchSteps(ctx *Context, idx *search.Index, req *searchRequest, query
 			return nil, err
 		}
 	}
-	// RETURN's loader makes its keys after the steps.
+	// RETURN's loader makes its keys after the steps; NOCONTENT has none.
 	for _, r := range req.returns {
+		if req.noContent {
+			break
+		}
 		if _, ok := allRead[r[1]]; ok || svRead[r[1]] && normalized(r[1]) {
 			plan.takenOver[r[1]] = true
 		}
@@ -371,6 +377,8 @@ func (plan *searchStepPlan) run(req *searchRequest) ([]int, *searchPipe, error) 
 		}
 		if keep {
 			rows = append(rows, r)
+		} else {
+			plan.drops++
 		}
 	}
 	pipe := &searchPipe{order: pipeline.order, owned: make(map[string]bool), loaded: make(map[string]bool),
@@ -413,35 +421,25 @@ func (plan *searchStepPlan) run(req *searchRequest) ([]int, *searchPipe, error) 
 		sorted = search.SortRowsTopByScore(rows, len(rows))
 	}
 	// The pager passes the page on to the steps after the sorter.
+	// RediSearch 8.12 runs the whole page before it replies, so a step
+	// that fails, or a missing value, anywhere in it is the reply.
 	var out []*search.Row
-	sent := false
 	for i, r := range sorted {
 		if i < req.offset || i-req.offset >= req.limit {
 			continue
 		}
 		keep, ok := through(r, after)
 		if !ok {
-			if !sent {
-				return nil, nil, failed()
-			}
-			// After the first row the reply ends where a step failed.
-			break
+			return nil, nil, failed()
 		}
-		if !keep {
-			continue
+		if keep {
+			out = append(out, r)
+		} else {
+			plan.drops++
 		}
-		if !sent {
-			if err := queryError(plan, state); err != nil {
-				return nil, nil, err
-			}
-			sent = true
-		}
-		out = append(out, r)
 	}
-	if !sent {
-		if err := queryError(plan, state); err != nil {
-			return nil, nil, err
-		}
+	if err := queryError(plan, state); err != nil {
+		return nil, nil, err
 	}
 	// LOAD * made keys for the fields of the rows it loaded, in the order
 	// it loaded them.

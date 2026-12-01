@@ -132,7 +132,10 @@ func (m *IndexManager) PauseCursor(c *Cursor) {
 		return
 	}
 	c.deadline = now.Add(c.maxIdle)
-	if cl.nextIdle.IsZero() || c.deadline.Before(cl.nextIdle) {
+	// RediSearch 8.12 keeps the earliest deadline only while it knows it:
+	// once the cursor holding it left the idle list, it stays unknown until
+	// the next sweep looks again.
+	if !cl.nextIdle.IsZero() && c.deadline.Before(cl.nextIdle) {
 		cl.nextIdle = c.deadline
 	}
 	c.idle = true
@@ -173,7 +176,28 @@ func (m *IndexManager) CollectCursors() int {
 	cl := m.cursorList()
 	cl.mu.Lock()
 	defer cl.mu.Unlock()
-	return cl.collect(time.Now(), true)
+	n := cl.collect(time.Now(), true)
+	// Rescheduling the sweep finds the earliest deadline again.
+	cl.nextIdle = time.Time{}
+	for _, c := range cl.cursors {
+		if c.idle && (cl.nextIdle.IsZero() || c.deadline.Before(cl.nextIdle)) {
+			cl.nextIdle = c.deadline
+		}
+	}
+	return n
+}
+
+// CountCursorQuery counts a read of the cursor as a query on its index,
+// as RediSearch 8.12 does.
+func (m *IndexManager) CountCursorQuery(c *Cursor) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, idx := range m.indexes {
+		if idx.cacheSet == c.owner {
+			idx.CountQuery()
+			return
+		}
+	}
 }
 
 // CursorIndexAlive reports whether the cursor's index still exists.

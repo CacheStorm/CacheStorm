@@ -1,6 +1,7 @@
 package search
 
 import (
+	"errors"
 	"math"
 	"sort"
 	"unicode"
@@ -115,17 +116,27 @@ func updateScore(n *trieNode, v float32) {
 	}
 }
 
-// Insert adds s, or sets (with incr, adds to) its score; a zero score or
-// an empty or over-long string is ignored, as in RediSearch.
-func (t *Trie) Insert(s []byte, score float64, incr bool, payload []byte) {
+// ErrTooManyChildren is TRIE_ERR_TOO_MANY_CHILDREN: a node of the trie
+// holds at most 65535 children.
+var ErrTooManyChildren = errors.New("Too many suggestions branch from a common prefix") //nolint:staticcheck // RediSearch's reply text
+
+// Insert adds s, or sets (with incr, adds to) its score; an empty or
+// over-long string is ignored, as in RediSearch (8.10 adds a zero score
+// too).
+func (t *Trie) Insert(s []byte, score float64, incr bool, payload []byte) error {
 	if len(s) > trieMaxString*2 {
-		return
+		return nil
 	}
 	r := utf8Runes(s, false)
 	if len(r) == 0 || len(r) >= trieMaxString {
-		return
+		return nil
 	}
-	t.size += trieAdd(&t.root, r, payload, float32(score), incr)
+	rc := trieAdd(&t.root, r, payload, float32(score), incr)
+	if rc < 0 {
+		return ErrTooManyChildren
+	}
+	t.size += rc
+	return nil
 }
 
 func newTrieNode(str []uint16, score float32, terminal bool, payload []byte) *trieNode {
@@ -136,8 +147,10 @@ func newTrieNode(str []uint16, score float32, terminal bool, payload []byte) *tr
 	return n
 }
 
+// trieAdd is RediSearch 8.12's __trieNode_Add in score mode: 1 for a new
+// string, 0 for an updated one, -1 when a node would pass 65535 children.
 func trieAdd(np **trieNode, str []uint16, payload []byte, score float32, incr bool) int {
-	if score == 0 || len(str) == 0 {
+	if len(str) == 0 {
 		return 0
 	}
 	n := *np
@@ -154,10 +167,11 @@ func trieAdd(np **trieNode, str []uint16, payload []byte, score float32, incr bo
 			if len(payload) > 0 {
 				n.payload = append([]byte(nil), payload...)
 			}
+			updateScore(n, n.score)
 		} else {
-			idx := 0
-			if str[offset] > n.children[0].str[0] {
-				idx = 1
+			idx := 1
+			if score > n.children[0].maxChild {
+				idx = 0
 			}
 			trieAddChild(n, str[offset:], payload, score, idx)
 			updateScore(n, score)
@@ -165,7 +179,6 @@ func trieAdd(np **trieNode, str []uint16, payload []byte, score float32, incr bo
 		*np = n
 		return 1
 	}
-	updateScore(n, score)
 	if offset == len(str) {
 		existed := n.terminal && !n.deleted
 		if incr {
@@ -173,37 +186,53 @@ func trieAdd(np **trieNode, str []uint16, payload []byte, score float32, incr bo
 		} else {
 			n.score = score
 		}
+		updateScore(n, n.score)
 		if len(payload) > 0 {
 			n.payload = append([]byte(nil), payload...)
 		}
 		n.terminal, n.deleted = true, false
+		*np = n
 		if existed {
 			return 0
 		}
 		return 1
 	}
 	scoreIdx := -1
-	idx := 0
-	for ; idx < len(n.children); idx++ {
-		child := n.children[idx]
+	for idx, child := range n.children {
 		if str[offset] == child.str[0] {
 			rc := trieAdd(&n.children[idx], str[offset:], payload, score, incr)
-			child = n.children[idx]
-			if k := len(n.children); k > 1 && (idx > 0 && child.maxChild > n.children[idx-1].maxChild ||
-				idx < k-2 && child.maxChild < n.children[idx+1].maxChild) {
-				sortTrieChildren(n)
-			}
+			updateScore(n, n.children[idx].maxChild)
+			rotateChildIntoPlace(n, idx)
 			return rc
 		}
 		if child.maxChild < score && scoreIdx == -1 {
 			scoreIdx = idx
 		}
 	}
+	if len(n.children) == math.MaxUint16 {
+		return -1
+	}
+	idx := len(n.children)
 	if scoreIdx != -1 {
 		idx = scoreIdx
 	}
 	trieAddChild(n, str[offset:], payload, score, idx)
+	updateScore(n, score)
 	return 1
+}
+
+// rotateChildIntoPlace moves a child whose best score rose left, past the
+// siblings with a lower one, keeping equal ones in their order.
+func rotateChildIntoPlace(n *trieNode, idx int) {
+	child := n.children[idx]
+	dst := idx
+	for dst > 0 && n.children[dst-1].maxChild < child.maxChild {
+		dst--
+	}
+	if dst < idx {
+		copy(n.children[dst+1:idx+1], n.children[dst:idx])
+		n.children[dst] = child
+	}
 }
 
 func trieAddChild(n *trieNode, str []uint16, payload []byte, score float32, idx int) {
@@ -488,7 +517,7 @@ func (it *trieIter) step(dist *int) int {
 	if cur.childOff < len(cur.n.children) {
 		ch := cur.n.children[cur.childOff]
 		cur.childOff++
-		if ch.maxChild >= it.minScore || ch.score >= it.minScore {
+		if ch.maxChild >= it.minScore {
 			it.push(ch)
 		}
 	} else {
@@ -521,10 +550,11 @@ func (t *Trie) Search(q []byte, num, maxDist int, trim bool) ([]Suggestion, bool
 		return nil, false
 	}
 	runes := utf8Runes(q, true)
-	if len(runes) >= trieMaxPrefix {
+	if len(runes) > trieMaxPrefix {
 		return nil, false
 	}
-	h := &suggestHeap{size: num}
+	// The heap holds no more entries than the trie has strings.
+	h := &suggestHeap{size: min(num, max(t.size, 1), math.MaxInt32)}
 	it := newTrieIter(t.root, newDFAFilter(runes, maxDist, true))
 	dist := maxDist + 1
 	for {
@@ -560,7 +590,7 @@ func (t *Trie) Search(q []byte, num, maxDist int, trim bool) ([]Suggestion, bool
 			}
 		}
 	}
-	out := make([]Suggestion, len(h.items))
+	out := make([]Suggestion, min(len(h.items), num))
 	for i := len(out) - 1; i >= 0; i-- {
 		out[i] = *h.poll()
 	}

@@ -188,7 +188,7 @@ func (p *pipelineKeys) read(rows []*search.Row, name string, load bool) bool {
 func (p *pipelineKeys) readExpr(rows []*search.Row, expr *search.Expr) error {
 	return expr.Lookup(func(name string) error {
 		if !p.read(rows, name, false) {
-			return errors.New("Property `" + name + "` not loaded nor in pipeline") //nolint:staticcheck // RediSearch's reply text
+			return search.CodedError("SEARCH_PROP_NOT_FOUND ", "Property not loaded nor in pipeline: `"+name+"`")
 		}
 		return nil
 	})
@@ -301,7 +301,7 @@ func scanArrange(ctx *Context, i int) (*aggregateArrange, error) {
 				if i+2 >= n {
 					return nil, errors.New("Bad arguments for MAX: Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
 				}
-				c := &hcur{args: []string{ctx.ArgString(i + 2)}, end: 1}
+				c := &hcur{args: []string{ctx.ArgString(i + 2)}, end: 1, rstr: true}
 				m, rc := c.unsigned(false)
 				if rc != acOK {
 					return nil, errors.New("Bad arguments for MAX: Could not convert argument to expected type") //nolint:staticcheck // RediSearch's reply text
@@ -417,7 +417,7 @@ func buildReducer(red *search.Reducer, read func(string) bool) error {
 		}
 		return nil
 	}
-	c := &hcur{args: append(append([]string{}, red.Args...), red.Tail...), end: len(red.Args)}
+	c := &hcur{args: append(append([]string{}, red.Args...), red.Tail...), end: len(red.Args), rstr: true}
 	key := func() error {
 		s, rc := c.str()
 		if rc != acOK {
@@ -425,7 +425,7 @@ func buildReducer(red *search.Reducer, read func(string) bool) error {
 		}
 		s = strings.TrimPrefix(cString(s), "@")
 		if !read(s) {
-			return errors.New("Property is not present in document or pipeline: `" + s + "`") //nolint:staticcheck // RediSearch's reply text
+			return search.CodedError("SEARCH_PROP_NOT_FOUND ", "Property not loaded nor in pipeline: `"+s+"`")
 		}
 		return nil
 	}

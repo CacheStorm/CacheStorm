@@ -100,7 +100,7 @@ func fnTimefmt(ev *exprEval, a []xval) (xval, int) {
 	format := "%FT%TZ"
 	if len(a) == 2 {
 		if a[1].t != xStr {
-			ev.st.setError(fmt.Sprintf("Invalid type (%d) for argument 1 in function 'time'. VALIDATE_ARG__TYPE(v, RSValue_String) was false.", a[1].t))
+			ev.st.setCoded("SEARCH_PARSE_ARGS ", fmt.Sprintf("Invalid type (%d) for argument 1 in function 'time'. VALIDATE_ARG__TYPE(v, RSValueType_String) was false.", a[1].t))
 			return xval{}, evalErr
 		}
 		format = cString(a[1].s)

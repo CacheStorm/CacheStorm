@@ -16,7 +16,7 @@ import (
 // Redis 8 exposes its bundled modules' settings as CONFIG parameters:
 // search-* (RediSearch, the same settings FT.CONFIG reads and writes),
 // ts-* (RedisTimeSeries) and bf-*/cf-* (RedisBloom). Their values,
-// ranges and errors are Redis 8.2's; the ones that set defaults for new
+// ranges and errors are Redis 8.12's; the ones that set defaults for new
 // series and filters take effect.
 
 // searchMaxResults is RediSearch's ceiling for MAXSEARCHRESULTS and
@@ -38,18 +38,28 @@ const configLongMaxStr = math.MaxInt64
 var searchConfigs = []searchConfig{
 	{"search-_bg-index-mem-pct-thr", cfgInt, "100", 0, 100, false, "_BG_INDEX_MEM_PCT_THR"},
 	{"search-_bg-index-oom-pause-time", cfgInt, "0", 0, math.MaxUint32, false, "_BG_INDEX_OOM_PAUSE_TIME"},
+	{"search-_disk-async-read-pool-size", cfgInt, "16", 1, 1024, false, ""},
+	{"search-_disk-async-read-queue-factor", cfgInt, "1", 1, 16, false, ""},
+	{"search-_fallback-to-main-thread-when-block-client-unavailable", cfgBool, "yes", 0, 0, false, ""},
 	{"search-_free-resource-on-thread", cfgBool, "yes", 0, 0, false, "_FREE_RESOURCE_ON_THREAD"},
 	{"search-_info-on-zero-indexes", cfgBool, "no", 0, 0, false, ""},
+	{"search-_max-foreground-timeout-limit", cfgInt, "60000", 0, configLongMaxStr, false, "_MAX_FOREGROUND_TIMEOUT_LIMIT"},
+	{"search-_max-trim-delay-ms", cfgInt, "5000", 1, math.MaxUint32, false, "_MAX_TRIM_DELAY_MS"},
+	{"search-_min-trim-delay-ms", cfgInt, "2000", 1, math.MaxUint32, false, "_MIN_TRIM_DELAY_MS"},
 	{"search-_numeric-compress", cfgBool, "no", 0, 0, false, "_NUMERIC_COMPRESS"},
 	{"search-_numeric-ranges-parents", cfgInt, "0", 0, 2, false, "_NUMERIC_RANGES_PARENTS"},
 	{"search-_print-profile-clock", cfgBool, "yes", 0, 0, false, "_PRINT_PROFILE_CLOCK"},
 	{"search-_prioritize-intersect-union-children", cfgBool, "no", 0, 0, false, "_PRIORITIZE_INTERSECT_UNION_CHILDREN"},
+	{"search-_simulate-in-flex", cfgBool, "no", 0, 0, true, "_SIMULATE_IN_FLEX"},
+	{"search-_trimming-state-check-delay-ms", cfgInt, "100", 1, math.MaxUint32, false, "_TRIMMING_STATE_CHECK_DELAY_MS"},
 	{"search-bg-index-sleep-duration-us", cfgInt, "1", 1, 999999, false, "BG_INDEX_SLEEP_DURATION_US"},
 	{"search-bg-index-sleep-gap", cfgInt, "100", 0, 0, true, "BG_INDEX_SLEEP_GAP"},
 	{"search-bm25std-tanh-factor", cfgInt, "4", 1, 10000, false, "BM25STD_TANH_FACTOR"},
 	{"search-cursor-max-idle", cfgInt, "300000", 1, configLongMaxStr, false, "CURSOR_MAX_IDLE"},
 	{"search-default-dialect", cfgInt, "1", 1, 4, false, "DEFAULT_DIALECT"},
 	{"search-default-scorer", cfgSpecial, "BM25STD", 0, 0, false, "DEFAULT_SCORER"},
+	{"search-disk-drop-read-cache", cfgBool, "no", 0, 0, true, "search-disk-drop-read-cache"},
+	{"search-disk-use-direct-reads", cfgBool, "no", 0, 0, true, "search-disk-use-direct-reads"},
 	{"search-enable-unstable-features", cfgBool, "no", 0, 0, false, "ENABLE_UNSTABLE_FEATURES"},
 	{"search-ext-load", cfgString, "", 0, 0, true, "EXTLOAD"},
 	{"search-fork-gc-clean-threshold", cfgInt, "100", 1, configLongMaxStr, false, "FORK_GC_CLEAN_THRESHOLD"},
@@ -60,10 +70,13 @@ var searchConfigs = []searchConfig{
 	{"search-gc-scan-size", cfgInt, "100", 0, 0, true, "GCSCANSIZE"},
 	{"search-index-cursor-limit", cfgInt, "128", 0, configLongMaxStr, false, "INDEX_CURSOR_LIMIT"},
 	{"search-indexer-yield-every-ops", cfgInt, "1000", 1, math.MaxUint32, false, "INDEXER_YIELD_EVERY_OPS"},
+	{"search-internal-resp-schema", cfgBool, "no", 0, 0, false, ""},
+	{"search-max-aggregate-groups", cfgInt, "1000000", 1, 67108864, false, "MAX_AGGREGATE_GROUPS"},
 	{"search-max-aggregate-results", cfgInt, searchMaxResults, 0, 1 << 31, false, "MAXAGGREGATERESULTS"},
 	{"search-max-doctablesize", cfgInt, "1000000", 0, 0, true, "MAXDOCTABLESIZE"},
 	{"search-max-prefix-expansions", cfgInt, "200", 1, configLongMaxStr, false, "MAXPREFIXEXPANSIONS"},
 	{"search-max-search-results", cfgInt, "1000000", 0, 1 << 31, false, "MAXSEARCHRESULTS"},
+	{"search-min-maintenance-workers", cfgInt, "1", 0, 16, false, ""},
 	{"search-min-operation-workers", cfgInt, "4", 0, 16, false, "MIN_OPERATION_WORKERS"},
 	{"search-min-phonetic-term-len", cfgInt, "3", 1, configLongMaxStr, false, "MIN_PHONETIC_TERM_LEN"},
 	{"search-min-prefix", cfgInt, "2", 1, configLongMaxStr, false, "MINPREFIX"},
@@ -72,14 +85,16 @@ var searchConfigs = []searchConfig{
 	{"search-multi-text-slop", cfgInt, "100", 0, 0, true, "MULTI_TEXT_SLOP"},
 	{"search-no-gc", cfgBool, "no", 0, 0, true, "NOGC"},
 	{"search-no-mem-pools", cfgBool, "no", 0, 0, true, "NO_MEM_POOLS"},
+	{"search-on-oom", cfgEnum, "return", 0, 0, false, "ON_OOM"},
 	{"search-on-timeout", cfgEnum, "return", 0, 0, false, "ON_TIMEOUT"},
+	{"search-optimize-partial-update", cfgBool, "yes", 0, 0, false, "OPTIMIZE_PARTIAL_UPDATE"},
 	{"search-partial-indexed-docs", cfgBool, "no", 0, 0, true, "PARTIAL_INDEXED_DOCS"},
 	{"search-raw-docid-encoding", cfgBool, "no", 0, 0, true, "RAW_DOCID_ENCODING"},
 	{"search-tiered-hnsw-buffer-limit", cfgInt, "1024", 0, 0, true, "TIERED_HNSW_BUFFER_LIMIT"},
 	{"search-timeout", cfgInt, "500", 1, configLongMaxStr, false, "TIMEOUT"},
 	{"search-union-iterator-heap", cfgInt, "20", 1, configLongMaxStr, false, "UNION_ITERATOR_HEAP"},
 	{"search-vss-max-resize", cfgInt, "0", 0, math.MaxUint32, false, "VSS_MAX_RESIZE"},
-	{"search-workers", cfgInt, "0", 0, 16, false, "WORKERS"},
+	{"search-workers", cfgInt, "16", 0, 16, false, "WORKERS"},
 	{"search-workers-priority-bias-threshold", cfgInt, "1", 0, 0, true, "WORKERS_PRIORITY_BIAS_THRESHOLD"},
 }
 
@@ -117,7 +132,10 @@ func searchFTValue(sc searchConfig, v string) string {
 func searchParam(sc searchConfig) *configParam {
 	p := &configParam{kind: sc.kind, def: sc.def, lo: sc.lo, hi: sc.hi, immutable: sc.imm, strict: true}
 	if sc.kind == cfgEnum {
-		p.enum = []string{"return", "fail"}
+		p.enum = []string{"return", "fail", "return-strict"}
+		if sc.ft == "ON_OOM" {
+			p.enum = []string{"return", "fail", "ignore"}
+		}
 	}
 	if sc.ft == "" {
 		return p
@@ -298,6 +316,8 @@ func init() {
 	configParams["cf-max-iterations"] = bloomIntParam("20", 1, 65535, func(v int64) { md.cfMaxIterations = v })
 
 	configParams["ts-num-threads"] = &configParam{kind: cfgInt, def: "3", immutable: true}
+	configParams["ts-libmr-protocol"] = &configParam{kind: cfgString, def: "INTERNAL", immutable: true}
+	configParams["ts-topology-events"] = &configParam{kind: cfgBool, def: "yes", immutable: true}
 	configParams["ts-retention-policy"] = &configParam{kind: cfgInt, def: "0", lo: 0, hi: math.MaxInt64, strict: true, apply: func(v int64) {
 		md.Lock()
 		md.tsRetention = v

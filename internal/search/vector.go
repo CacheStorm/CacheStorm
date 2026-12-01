@@ -269,31 +269,49 @@ func term32(a, b float64, l2 bool) float32 {
 
 func fma32(x, y, z float32) float32 { return float32(math.FMA(float64(x), float64(y), float64(z))) }
 
-// kernel32 sums a single-precision inner product or squared distance: in
-// order below 16 dimensions, else in 8 AVX or 16 AVX-512 lanes the way the
-// library's SIMD kernels do.
+// kernel32 sums a single-precision inner product or squared distance as
+// RediSearch 8.12's vector library does: in order below 8 dimensions, else
+// with its AVX kernel (four 8-lane sums, no fused multiply-add) or its
+// AVX-512 one (two 16-lane sums, fused). Either reads the dimensions past
+// a multiple of 32 first: a partial vector, then whole ones into the sums
+// after the first.
 func kernel32(a, b []float64, l2 bool) float32 {
 	dim := len(a)
-	if dim < 16 || !vecAVX && !vecAVX512 {
+	if dim < 8 || !vecAVX && !vecAVX512 {
 		var sum float32
 		for i := range a {
 			sum += term32(a[i], b[i], l2)
 		}
 		return sum
 	}
+	r := dim % 32
 	if vecAVX512 {
-		var lanes [16]float32
-		r := dim % 16
-		for i := range r {
-			lanes[i] = term32(a[i], b[i], l2)
+		var sums [2][16]float32
+		p := r % 16
+		for i := range p {
+			sums[0][i] = term32(a[i], b[i], l2)
 		}
-		for i := r; i < dim; i++ {
-			x, y := float32(a[i]), float32(b[i])
-			if l2 {
-				x -= y
-				y = x
+		step := func(k int) {
+			for j := range 16 {
+				x, y := float32(a[p+j]), float32(b[p+j])
+				if l2 {
+					x -= y
+					y = x
+				}
+				sums[k][j] = fma32(x, y, sums[k][j])
 			}
-			lanes[(i-r)%16] = fma32(x, y, lanes[(i-r)%16])
+			p += 16
+		}
+		if r >= 16 {
+			step(1)
+		}
+		for p < dim {
+			step(0)
+			step(1)
+		}
+		var lanes [16]float32
+		for i := range lanes {
+			lanes[i] = sums[0][i] + sums[1][i]
 		}
 		var t [8]float32
 		for i := range t {
@@ -305,17 +323,29 @@ func kernel32(a, b []float64, l2 bool) float32 {
 		}
 		return (u[0] + u[2]) + (u[1] + u[3])
 	}
-	var lanes [8]float32
-	r := dim % 16 % 8
-	for i := range r {
-		lanes[i] = term32(a[i], b[i], l2)
+	var sums [4][8]float32
+	p := r % 8
+	for i := range p {
+		sums[0][i] = term32(a[i], b[i], l2)
 	}
-	for i := r; i < dim; i++ {
-		lanes[(i-r)%8] += term32(a[i], b[i], l2)
+	step := func(k int) {
+		for j := range 8 {
+			sums[k][j] += term32(a[p+j], b[p+j], l2)
+		}
+		p += 8
 	}
-	sum := lanes[0]
-	for _, l := range lanes[1:] {
-		sum += l
+	for k := 1; k <= r/8; k++ {
+		step(k)
+	}
+	for p < dim {
+		step(0)
+		step(1)
+		step(2)
+		step(3)
+	}
+	sum := (sums[0][0] + sums[1][0]) + (sums[2][0] + sums[3][0])
+	for i := 1; i < 8; i++ {
+		sum += (sums[0][i] + sums[1][i]) + (sums[2][i] + sums[3][i])
 	}
 	return sum
 }
@@ -328,44 +358,60 @@ func term64(a, b float64, l2 bool) float64 {
 	return a * b
 }
 
-// kernel64 is kernel32's double-precision counterpart: in order below 8
-// dimensions, else in 4 AVX or 8 AVX-512 lanes.
+// kernel64 is kernel32's double-precision counterpart: in order below 4
+// dimensions, else two 4-lane AVX sums or two 8-lane AVX-512 ones, past a
+// multiple of 8 or 16 dimensions first.
 func kernel64(a, b []float64, l2 bool) float64 {
 	dim := len(a)
-	if dim < 8 || !vecAVX && !vecAVX512 {
+	if dim < 4 || !vecAVX && !vecAVX512 {
 		var sum float64
 		for i := range a {
 			sum += term64(a[i], b[i], l2)
 		}
 		return sum
 	}
+	width := 4
 	if vecAVX512 {
-		var lanes [8]float64
-		r := dim % 8
-		for i := range r {
-			lanes[i] = term64(a[i], b[i], l2)
-		}
-		for i := r; i < dim; i++ {
-			x, y := a[i], b[i]
-			if l2 {
-				x -= y
-				y = x
+		width = 8
+	}
+	var sums [2][8]float64
+	r := dim % (2 * width)
+	p := r % width
+	for i := range p {
+		sums[0][i] = term64(a[i], b[i], l2)
+	}
+	step := func(k int) {
+		for j := range width {
+			if vecAVX512 {
+				x, y := a[p+j], b[p+j]
+				if l2 {
+					x -= y
+					y = x
+				}
+				sums[k][j] = math.FMA(x, y, sums[k][j])
+			} else {
+				sums[k][j] += term64(a[p+j], b[p+j], l2)
 			}
-			lanes[(i-r)%8] = math.FMA(x, y, lanes[(i-r)%8])
 		}
+		p += width
+	}
+	if r >= width {
+		step(1)
+	}
+	for p < dim {
+		step(0)
+		step(1)
+	}
+	var lanes [8]float64
+	for i := range width {
+		lanes[i] = sums[0][i] + sums[1][i]
+	}
+	if vecAVX512 {
 		var t [4]float64
 		for i := range t {
 			t[i] = lanes[i+4] + lanes[i]
 		}
 		return (t[0] + t[2]) + (t[1] + t[3])
-	}
-	var lanes [4]float64
-	r := dim % 8 % 4
-	for i := range r {
-		lanes[i] = term64(a[i], b[i], l2)
-	}
-	for i := r; i < dim; i++ {
-		lanes[(i-r)%4] += term64(a[i], b[i], l2)
 	}
 	return ((lanes[0] + lanes[1]) + lanes[2]) + lanes[3]
 }
@@ -381,65 +427,67 @@ func FormatDistance(d float64) string {
 	return FormatNumber(d)
 }
 
-//nolint:staticcheck // RediSearch's reply texts
-var errVectorOption = errors.New("Error parsing vector similarity parameters: Invalid option")
-
-// vectorQuery checks a vector node against its field and returns the query
-// vector.
-func (idx *Index) vectorQuery(n *qnode) (*VectorSpec, []float64, error) {
+// vectorQuery checks a vector node as RediSearch 8.12's NewVectorIterator
+// does, in order: the query vector's size, a range's radius, then the
+// query parameters, resolved for the kind of search; it returns the query
+// vector and the resolved parameters.
+func (idx *Index) vectorQuery(n *qnode, qt VecQueryType) (*VectorSpec, []float64, error) {
 	f := idx.Field(n.field)
 	if f == nil || f.Vector == nil {
 		return nil, nil, errors.New("Error parsing vector similarity query: field is not a vector field") //nolint:staticcheck // RediSearch's reply text
 	}
 	spec := f.Vector
-	if err := checkVectorAttrs(spec, n); err != nil {
-		return nil, nil, err
-	}
-	if !n.knn && n.radius < 0 {
-		return nil, nil, errors.New("Error parsing vector similarity query: negative radius") //nolint:staticcheck // RediSearch's reply text
-	}
 	q, ok := spec.decode([]byte(n.blob))
 	if !ok {
 		return nil, nil, fmt.Errorf("Error parsing vector similarity query: query vector blob size (%d) does not match index's expected size (%d).", len(n.blob), spec.blobSize()) //nolint:staticcheck // RediSearch's reply text
 	}
+	if !n.knn && n.radius < 0 {
+		return nil, nil, CodedError("SEARCH_QUERY_BAD ", "Error parsing vector similarity query: negative radius ("+FormatCG(n.radius)+") given in a range query")
+	}
+	if _, err := ResolveVectorParams(spec, n.vecAttrs, qt); err != nil {
+		return nil, nil, err
+	}
 	return spec, q, nil
 }
 
-// checkVectorAttrs checks a vector query's options against its field's
-// algorithm.
-func checkVectorAttrs(spec *VectorSpec, n *qnode) error {
-	for _, a := range n.vecAttrs {
-		name := strings.ToUpper(a[0])
-		switch {
-		case name == "EF_RUNTIME" && spec.Algorithm == "HNSW" && n.knn:
-		case name == "EPSILON" && spec.Algorithm == "HNSW" && !n.knn:
-		case name == "BATCH_SIZE" || name == "HYBRID_POLICY" || name == "SHARD_K_RATIO":
-		default:
-			return errVectorOption
-		}
-	}
-	return nil
-}
-
-// checkVectors validates the vector nodes of a query and fills in their
-// query vectors.
-func (idx *Index) checkVectors(n *qnode, out map[*qnode][]float64) error {
+// checkVectors validates the vector nodes of a query as its iterators are
+// built, a node's children first, and fills in their query vectors. A KNN
+// whose filter evaluates to no iterator builds no vector iterator, so its
+// vector and parameters go unchecked.
+func (idx *Index) checkVectors(st *store.Store, n *qnode, opts QueryOptions, out map[*qnode][]float64) error {
 	if n == nil {
 		return nil
 	}
-	if n.typ == qVector {
-		_, q, err := idx.vectorQuery(n)
-		if err != nil {
-			return err
-		}
-		out[n] = q
-	}
 	for _, c := range n.children {
-		if err := idx.checkVectors(c, out); err != nil {
+		if err := idx.checkVectors(st, c, opts, out); err != nil {
 			return err
 		}
 	}
+	if n.typ != qVector {
+		return nil
+	}
+	qt := VecRange
+	if n.knn {
+		qt = VecKNN
+		if len(n.children) > 0 {
+			if idx.HybridFilterEmpty(st, n.children[0], opts) {
+				return nil
+			}
+			qt = VecHybrid
+		}
+	}
+	_, q, err := idx.vectorQuery(n, qt)
+	if err != nil {
+		return err
+	}
+	out[n] = q
 	return nil
+}
+
+// CheckVectors validates a query's vector nodes, as FT.EXPLAIN builds the
+// query's iterators before it describes them.
+func (idx *Index) CheckVectors(st *store.Store, n Node, opts QueryOptions) error {
+	return idx.checkVectors(st, n, opts, make(map[*qnode][]float64))
 }
 
 // knn picks the k documents among hits whose field vectors are nearest to

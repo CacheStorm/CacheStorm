@@ -38,7 +38,7 @@ func TestVRANGE(t *testing.T) {
 	expect("[v]", "COMMAND", "GETKEYS", "VRANGE", "v", "-", "+")
 }
 
-// RediSearch 8.10's FT.ALIASLIST lists an index's aliases in RediSearch's
+// RediSearch's FT.ALIASLIST lists an index's aliases in RediSearch's
 // order (appended, a removed one replaced by the last), which a replica and
 // a restart keep.
 func TestFTALIASLIST(t *testing.T) {
@@ -73,7 +73,8 @@ func TestFTALIASLIST(t *testing.T) {
 	c.do("FT.ALIASUPDATE", "b", "idx")
 	c.do("FT.ALIASUPDATE", "c", "idx")
 	expect(c, "[d b c]", "FT.ALIASLIST", "idx")
-	expect(c, "ERR:Unknown index name", "FT.ALIASLIST", "c")
+	// RediSearch 8.12 names the index it did not find.
+	expect(c, "ERR:SEARCH_INDEX_NOT_FOUND Index not found: c", "FT.ALIASLIST", "c")
 	expect(c, "ERR:ERR wrong number of arguments for 'FT.ALIASLIST' command", "FT.ALIASLIST")
 
 	waitSynced(t, replica, master)
@@ -152,9 +153,9 @@ func TestTSNRANGE(t *testing.T) {
 	}
 }
 
-// RediSearch 8.10's FT._LIST WITHCLUSTERSTATE: each index with its state
-// ("ok" outside a cluster). Other arguments are refused; Redis 8.2 ignored
-// one and refused two.
+// RediSearch's FT._LIST WITHCLUSTERSTATE: each index with its state ("ok"
+// outside a cluster). Any other argument is refused, as Redis 8.12 refuses
+// it (Redis 8.2 ignored one and refused two).
 func TestFTLISTWithClusterState(t *testing.T) {
 	c := dialRepl(t, startReplServer(t, nil))
 	expect := func(want string, args ...string) {
@@ -166,8 +167,7 @@ func TestFTLISTWithClusterState(t *testing.T) {
 	expect("OK", "FT.CREATE", "lstate", "PREFIX", "1", "ls:", "SCHEMA", "t", "TEXT")
 	expect("[[index lstate status ok]]", "FT._LIST", "WITHCLUSTERSTATE")
 	expect("[[index lstate status ok]]", "FT._LIST", "withclusterstate")
-	// Any other argument lists the indexes, as RediSearch 8.2 does.
-	expect("[lstate]", "FT._LIST", "x")
+	expect("ERR:SEARCH_ARG_UNRECOGNIZED Unknown argument", "FT._LIST", "x")
 	expect("ERR:ERR wrong number of arguments for 'FT._LIST' command", "FT._LIST", "WITHCLUSTERSTATE", "x")
 	c.do("HELLO", "3")
 	expect("[{index:lstate status:ok}]", "FT._LIST", "WITHCLUSTERSTATE")

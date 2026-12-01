@@ -28,6 +28,12 @@ func GeoPointFromScore(score float64) GeoPoint {
 	} else if score < 0 {
 		bits = 1 << 63
 	}
+	return GeoPointFromBits(bits)
+}
+
+// GeoPointFromBits decodes a 52-bit geohash, as Redis does, to the middle
+// of its cell.
+func GeoPointFromBits(bits uint64) GeoPoint {
 	var lat, lon uint32
 	for bit := uint(0); bit < 32; bit++ {
 		lat |= uint32((bits>>(2*bit))&1) << bit

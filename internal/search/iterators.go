@@ -5,13 +5,15 @@ import (
 	"sort"
 )
 
-// The query iterators of RediSearch 8.2 (index.c and inverted_index.c),
-// ported to score documents as Redis does. Scores depend on more than
-// what a document matches: a union that skips past a document keeps one
-// child's result, an aggregate keeps pointers to its children's records,
-// which later reads overwrite, and an intersection sums its children in
-// the order of their estimated sizes. Matching stays with Match; these
-// iterators only give the scores.
+// The query iterators of RediSearch 8.12 (its rqe_iterators crate),
+// ported to score documents as Redis does. Scores depend on more than what
+// a document matches: a union in quick mode keeps the first child it finds
+// at a document, and swaps a child that ran out with its last active one,
+// so the order it looks at its children in changes as it reads; an
+// aggregate keeps pointers to its children's records, which later reads
+// overwrite; an intersection sums its children in the order of their
+// estimated sizes. Matching stays with Match; these iterators only give
+// the scores.
 
 const (
 	readOK = iota
@@ -26,6 +28,10 @@ const (
 	resIntersect
 	resNumeric
 )
+
+// maxDocID is the sentinel a union's search for its lowest child starts
+// from (DocId::MAX).
+const maxDocID = math.MaxInt64
 
 type rsResult struct {
 	// term is a term reader's term, which matched_terms() lists.
@@ -42,11 +48,15 @@ type rsResult struct {
 	typ       int
 }
 
+// reset is reset_aggregate.
 func (r *rsResult) reset() {
 	r.docID = 0
+	r.freq = 0
+	r.fieldMask = 0
 	r.children = r.children[:0]
 }
 
+// addChild is push_borrowed.
 func (r *rsResult) addChild(c *rsResult) {
 	r.children = append(r.children, c)
 	r.freq += c.freq
@@ -59,15 +69,16 @@ type rsIter interface {
 	skipTo(id int64) (int, *rsResult)
 	lastDocID() int64
 	estimate() int
-	hasNext() bool
+	atEOF() bool
+	// current is the iterator's result at its last document, nil at its
+	// end.
+	current() *rsResult
 	base() *iterBase
 }
 
 type iterBase struct {
-	cur     *rsResult
-	minID   int64
-	invalid bool
-	kind    int
+	cur  *rsResult
+	kind int
 }
 
 func (b *iterBase) base() *iterBase { return b }
@@ -85,8 +96,9 @@ type postingEntry struct {
 	freq uint32
 }
 
-// termReader is an IndexReader over a term's (or tag value's) postings,
-// returning the entries whose field mask meets the query's.
+// termReader is an inverted index reader over a term's (or tag value's)
+// postings, returning the entries whose field mask meets the query's
+// (FilterMaskReader).
 type termReader struct {
 	iterBase
 	profType string
@@ -102,62 +114,61 @@ func newTermReader(entries []postingEntry, mask uint64, weight, idf float64) *te
 	r := &termReader{entries: entries, mask: mask, profType: "TEXT"}
 	r.cur = &rsResult{typ: resTerm, weight: weight, idf: idf}
 	r.kind = kindRead
-	if len(entries) > 0 {
-		r.lastID = entries[0].id
-	}
 	return r
 }
 
-func (r *termReader) setEnd() {
-	r.atEnd = true
-	r.invalid = true
-}
-
-func (r *termReader) read() (int, *rsResult) {
-	if r.atEnd {
-		r.setEnd()
-		return readEOF, nil
-	}
+func (r *termReader) next() bool {
 	for r.pos < len(r.entries) {
 		e := r.entries[r.pos]
 		r.pos++
-		r.lastID = e.id
 		if e.mask&r.mask == 0 {
 			continue
 		}
 		r.cur.docID, r.cur.freq, r.cur.fieldMask = e.id, e.freq, e.mask
-		return readOK, r.cur
+		return true
 	}
-	r.setEnd()
-	return readEOF, nil
+	return false
 }
 
-func (r *termReader) skipTo(id int64) (int, *rsResult) {
-	if id == 0 {
-		return r.read()
-	}
-	if r.atEnd || len(r.entries) == 0 || id > r.entries[len(r.entries)-1].id {
-		r.setEnd()
+func (r *termReader) read() (int, *rsResult) {
+	if r.atEnd {
 		return readEOF, nil
 	}
-	for {
-		rc, res := r.read()
-		if rc == readEOF {
-			return readEOF, nil
-		}
-		if res.docID < id {
-			continue
-		}
-		if res.docID == id {
-			return readOK, res
-		}
-		return readNotFound, res
+	if !r.next() {
+		r.atEnd = true
+		return readEOF, nil
 	}
+	r.lastID = r.cur.docID
+	return readOK, r.cur
+}
+
+// skipTo is seek_record: the first entry at id or after it that meets the
+// mask.
+func (r *termReader) skipTo(id int64) (int, *rsResult) {
+	if r.atEnd {
+		return readEOF, nil
+	}
+	r.pos += sort.Search(len(r.entries)-r.pos, func(i int) bool { return r.entries[r.pos+i].id >= id })
+	if !r.next() {
+		r.atEnd = true
+		return readEOF, nil
+	}
+	r.lastID = r.cur.docID
+	if r.cur.docID == id {
+		return readOK, r.cur
+	}
+	return readNotFound, r.cur
 }
 
 func (r *termReader) lastDocID() int64 { return r.lastID }
 func (r *termReader) estimate() int    { return len(r.entries) }
-func (r *termReader) hasNext() bool    { return !r.invalid }
+func (r *termReader) atEOF() bool      { return r.atEnd }
+func (r *termReader) current() *rsResult {
+	if r.atEnd {
+		return nil
+	}
+	return r.cur
+}
 
 // listIter walks a sorted list of documents with a fixed record: numeric,
 // geo, missing-field and vector-range filters, which score nothing.
@@ -177,516 +188,596 @@ func newListIter(ids []int64) *listIter {
 
 type emptyIter struct{ iterBase }
 
-func newEmptyIter() *emptyIter {
-	e := &emptyIter{}
-	e.invalid = true
-	e.kind = kindOther
-	return e
-}
-
 func (e *emptyIter) read() (int, *rsResult)        { return readEOF, nil }
 func (e *emptyIter) skipTo(int64) (int, *rsResult) { return readEOF, nil }
 func (e *emptyIter) lastDocID() int64              { return 0 }
 func (e *emptyIter) estimate() int                 { return 0 }
-func (e *emptyIter) hasNext() bool                 { return false }
+func (e *emptyIter) atEOF() bool                   { return true }
+func (e *emptyIter) current() *rsResult            { return nil }
 
+// isEmptyIter and isWildcardIter tell the iterator types the reducers
+// look for (Empty, Wildcard).
+func isEmptyIter(it rsIter) bool {
+	if it == nil {
+		return true
+	}
+	_, ok := unwrap(it).(*emptyIter)
+	return ok
+}
+
+func isWildcardIter(it rsIter) bool {
+	if it == nil {
+		return false
+	}
+	_, ok := unwrap(it).(*wildcardIter)
+	return ok
+}
+
+// unionIter is RediSearch 8.12's union: flat up to UNION_ITERATOR_HEAP
+// children, a min-heap on their last ids above; in quick mode it reports
+// the first child it finds at a document, else every child there.
 type unionIter struct {
 	iterBase
 	queryType string
-	orig      []rsIter
-	its       []rsIter
-	heap      []rsIter
-	minDocID  int64
-	quick     bool
-	// all keeps, when a skip finds no child at the id, every child at
-	// the next one (RediSearch 8.10) rather than the first.
-	all      bool
+	// orig is the children in their first order, for FT.PROFILE; its
+	// holds them with the active ones first.
+	orig     []rsIter
+	its      []rsIter
+	active   int
+	quick    bool
+	useHeap  bool
+	heap     []heapEntry
 	expected int
-	weight   float64
+	eof      bool
+}
+
+type heapEntry struct {
+	id  int64
+	idx int
 }
 
 func newUnionIter(its []rsIter, quick bool, weight float64) *unionIter {
-	u := &unionIter{its: append([]rsIter(nil), its...), orig: its, quick: quick, weight: weight, queryType: "UNION"}
+	u := &unionIter{its: append([]rsIter(nil), its...), orig: its, quick: quick, active: len(its)}
 	u.kind = kindUnion
 	u.cur = &rsResult{typ: resUnion, weight: weight}
 	for _, it := range its {
-		it.base().minID = 0
 		u.expected += it.estimate()
 	}
-	if len(its) > unionHeapMin() {
-		for _, it := range u.its {
-			u.heapOffer(it)
-		}
-	}
+	u.useHeap = len(its) > unionHeapMin()
+	u.eof = len(its) == 0
 	return u
 }
 
 func (u *unionIter) estimate() int    { return u.expected }
-func (u *unionIter) lastDocID() int64 { return u.minDocID }
-func (u *unionIter) hasNext() bool    { return !u.invalid }
+func (u *unionIter) lastDocID() int64 { return u.cur.docID }
+func (u *unionIter) atEOF() bool      { return u.eof }
+func (u *unionIter) current() *rsResult {
+	if u.eof {
+		return nil
+	}
+	return u.cur
+}
 
-func (u *unionIter) remove(i int) int {
-	u.its = append(u.its[:i], u.its[i+1:]...)
-	return i - 1
+func (u *unionIter) swapRemove(i int) {
+	u.active--
+	if i < u.active {
+		u.its[i], u.its[u.active] = u.its[u.active], u.its[i]
+	}
+}
+
+func (u *unionIter) push(it rsIter) {
+	if r := it.current(); r != nil {
+		u.cur.addChild(r)
+	}
 }
 
 func (u *unionIter) read() (int, *rsResult) {
-	if u.heap != nil {
-		return u.readHeap()
-	}
-	if len(u.its) == 0 || !hasNext(u) {
-		u.invalid = true
+	if u.eof {
 		return readEOF, nil
 	}
-	u.cur.reset()
-	for {
-		var minDocID int64 = math.MaxInt64
-		var minIt rsIter
-		active := 0
-		for i := 0; i < len(u.its); i++ {
+	if u.quick {
+		rc, r := u.skipTo(u.cur.docID + 1)
+		if rc == readEOF {
+			return readEOF, nil
+		}
+		return readOK, r
+	}
+	if u.useHeap {
+		return u.readHeapFull()
+	}
+	prev := u.cur.docID
+	var minID int64 = maxDocID
+	if prev == 0 {
+		for i := 0; i < u.active; {
 			it := u.its[i]
-			res := it.base().cur
-			rc := readOK
-			for it.base().minID <= u.minDocID && rc != readEOF {
-				rc = readNotFound
-				for rc == readNotFound {
-					var r *rsResult
-					rc, r = it.read()
-					if r != nil {
-						res = r
-						it.base().minID = r.docID
-					}
+			if it.lastDocID() == 0 {
+				if it.atEOF() {
+					u.swapRemove(i)
+					continue
+				}
+				if rc, _ := it.read(); rc == readEOF {
+					u.swapRemove(i)
+					continue
 				}
 			}
-			if rc == readEOF {
-				i = u.remove(i)
-				continue
-			}
-			active++
-			if rc == readOK && res.docID <= minDocID {
-				minDocID, minIt = res.docID, it
-			}
+			minID = min(minID, it.lastDocID())
+			i++
 		}
-		if minIt != nil {
-			u.skipTo(minIt.base().minID)
-			u.minDocID = minIt.base().minID
-			return readOK, u.cur
-		}
-		if active == 0 {
-			break
+	} else {
+		for i := 0; i < u.active; {
+			it := u.its[i]
+			if it.lastDocID() == prev {
+				if rc, _ := it.read(); rc == readEOF {
+					u.swapRemove(i)
+					continue
+				}
+			}
+			minID = min(minID, it.lastDocID())
+			i++
 		}
 	}
-	u.invalid = true
-	return readEOF, nil
+	if minID == maxDocID {
+		u.eof = true
+		return readEOF, nil
+	}
+	u.aggregate(minID)
+	return readOK, u.cur
+}
+
+// aggregate is build_aggregate_result: every active child at id, in
+// their current order.
+func (u *unionIter) aggregate(id int64) {
+	u.cur.reset()
+	u.cur.docID = id
+	for _, it := range u.its[:u.active] {
+		if it.lastDocID() == id {
+			u.push(it)
+		}
+	}
+}
+
+func (u *unionIter) quickSet(i int) {
+	it := u.its[i]
+	u.cur.reset()
+	u.cur.docID = it.lastDocID()
+	u.push(it)
 }
 
 func (u *unionIter) skipTo(id int64) (int, *rsResult) {
-	if id == 0 {
-		return u.read()
+	if u.eof {
+		return readEOF, nil
 	}
-	if u.heap != nil {
+	if u.useHeap {
 		return u.skipToHeap(id)
 	}
-	if !hasNext(u) {
-		return readEOF, nil
+	var minID int64 = maxDocID
+	if u.quick {
+		minIdx := 0
+		for i := 0; i < u.active; {
+			it := u.its[i]
+			last := it.lastDocID()
+			switch {
+			case last < id:
+				rc, r := it.skipTo(id)
+				switch rc {
+				case readOK:
+					u.quickSet(i)
+					return readOK, u.cur
+				case readNotFound:
+					if r.docID < minID {
+						minID, minIdx = r.docID, i
+					}
+				default:
+					u.swapRemove(i)
+					continue
+				}
+			case last == id:
+				u.quickSet(i)
+				return readOK, u.cur
+			default:
+				if last < minID {
+					minID, minIdx = last, i
+				}
+			}
+			i++
+		}
+		if minID == maxDocID {
+			u.eof = true
+			return readEOF, nil
+		}
+		u.quickSet(minIdx)
+		return readNotFound, u.cur
 	}
 	u.cur.reset()
-	u.cur.weight = u.weight
-	active, found := 0, 0
-	var minDocID int64 = math.MaxUint32
-	var minResult *rsResult
-	for i := 0; i < len(u.its); i++ {
+	for i := 0; i < u.active; {
 		it := u.its[i]
-		var res *rsResult
-		var rc int
-		if it.base().minID < id {
-			if rc, res = it.skipTo(id); rc == readEOF {
-				i = u.remove(i)
-				continue
+		if last := it.lastDocID(); last >= id {
+			minID = min(minID, last)
+			if last == id {
+				u.push(it)
 			}
-			if res != nil {
-				it.base().minID = res.docID
-			}
-		} else {
-			rc = readNotFound
-			if it.base().minID == id {
-				rc = readOK
-			}
-			res = it.base().cur
+			i++
+			continue
 		}
-		if it.base().minID != 0 {
-			if it.base().minID < minDocID || minResult == nil {
-				minResult, minDocID = res, it.base().minID
-			}
+		rc, r := it.skipTo(id)
+		switch rc {
+		case readOK:
+			minID = min(minID, r.docID)
+			u.push(it)
+		case readNotFound:
+			minID = min(minID, r.docID)
+		default:
+			u.swapRemove(i)
+			continue
 		}
-		if rc == readOK {
-			if res == nil {
-				res = it.base().cur
-			}
-			u.cur.addChild(res)
-			u.minDocID = it.base().minID
-			found++
-		}
-		active++
-		if found > 0 && u.quick {
-			break
-		}
+		i++
 	}
-	if active == 0 {
-		u.invalid = true
+	if minID == maxDocID {
+		u.eof = true
 		return readEOF, nil
 	}
-	if found > 0 {
+	if minID == id {
+		u.cur.docID = minID
 		return readOK, u.cur
 	}
-	if u.all && !u.quick {
-		for _, it := range u.its {
-			if it.base().minID == minDocID {
-				u.cur.addChild(it.base().cur)
-			}
-		}
-	} else if minResult != nil {
-		u.cur.addChild(minResult)
-	}
-	u.minDocID = minDocID
+	u.aggregate(minID)
 	return readNotFound, u.cur
 }
 
-// The heap variants serve unions of more than 20 children, as RediSearch's
-// do, with its binary heap on each child's last id.
-func heapCmp(a, b rsIter) int {
-	switch x, y := a.base().minID, b.base().minID; {
-	case x < y:
-		return 1
-	case x > y:
-		return -1
-	}
-	return 0
-}
+// The heap union (union_heap.rs) keeps the active children in
+// DocIdMinHeap, by last id.
 
-func (u *unionIter) heapOffer(it rsIter) {
-	u.heap = append(u.heap, it)
-	for i := len(u.heap) - 1; i != 0; {
+func (u *unionIter) heapPush(id int64, idx int) {
+	u.heap = append(u.heap, heapEntry{id, idx})
+	for i := len(u.heap) - 1; i > 0; {
 		p := (i - 1) / 2
-		if heapCmp(u.heap[i], u.heap[p]) < 0 {
-			return
+		if u.heap[i].id >= u.heap[p].id {
+			break
 		}
 		u.heap[i], u.heap[p] = u.heap[p], u.heap[i]
 		i = p
 	}
 }
 
-func (u *unionIter) heapPushDown(i int) {
-	h := u.heap
-	for {
-		l, r := 2*i+1, 2*i+2
-		var c int
-		switch {
-		case r >= len(h):
-			if l >= len(h) {
-				return
-			}
-			c = l
-		case heapCmp(h[l], h[r]) < 0:
-			c = r
-		default:
-			c = l
-		}
-		if heapCmp(h[i], h[c]) < 0 {
-			h[i], h[c] = h[c], h[i]
-			i = c
-		} else {
-			return
-		}
-	}
-}
-
-func (u *unionIter) heapPoll() {
+func (u *unionIter) heapPop() {
 	last := len(u.heap) - 1
-	u.heap[0] = u.heap[last]
+	if last > 0 {
+		u.heap[0], u.heap[last] = u.heap[last], u.heap[0]
+		u.heap = u.heap[:last]
+		u.heapSiftDown(0)
+		return
+	}
 	u.heap = u.heap[:last]
-	if len(u.heap) > 1 {
-		u.heapPushDown(0)
-	}
 }
 
-func (u *unionIter) heapReplace(it rsIter) {
-	u.heap[0] = it
-	u.heapPushDown(0)
+func (u *unionIter) heapReplaceRoot(id int64, idx int) {
+	u.heap[0] = heapEntry{id, idx}
+	u.heapSiftDown(0)
 }
 
-func (u *unionIter) heapCollect() {
-	root := u.heap[0]
-	u.cur.addChild(root.base().cur)
-	var walk func(i int)
-	walk = func(i int) {
-		if i >= len(u.heap) || heapCmp(root, u.heap[i]) != 0 {
-			return
-		}
-		u.cur.addChild(u.heap[i].base().cur)
-		walk(2*i + 1)
-		walk(2*i + 2)
+func (u *unionIter) heapSiftDown(i int) {
+	n := len(u.heap)
+	if n <= 1 {
+		return
 	}
-	walk(1)
-	walk(2)
-}
-
-func (u *unionIter) readHeap() (int, *rsResult) {
-	if !hasNext(u) {
-		u.invalid = true
-		return readEOF, nil
-	}
-	u.cur.reset()
-	next := u.minDocID + 1
-	var it rsIter
-	var res *rsResult
-	for len(u.heap) > 0 {
-		it = u.heap[0]
-		res = it.base().cur
-		if it.base().minID >= next && it.base().minID != 0 {
+	e := u.heap[i]
+	for {
+		l := 2*i + 1
+		if l >= n {
 			break
 		}
-		rc, r := it.skipTo(next)
-		if rc == readEOF {
-			u.heapPoll()
+		s := l
+		if r := l + 1; r < n && u.heap[r].id < u.heap[l].id {
+			s = r
+		}
+		if e.id <= u.heap[s].id {
+			break
+		}
+		u.heap[i] = u.heap[s]
+		i = s
+	}
+	u.heap[i] = e
+}
+
+// heapAggregate visits the heap entries at id as for_each_contributor
+// does: depth first from the root, right child first.
+func (u *unionIter) heapAggregate(id int64) {
+	u.cur.reset()
+	u.cur.docID = id
+	if len(u.heap) == 0 {
+		return
+	}
+	stack := []int{0}
+	for len(stack) > 0 {
+		hi := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if hi >= len(u.heap) || u.heap[hi].id != id {
 			continue
 		}
-		res = r
-		it.base().minID = r.docID
-		u.heapReplace(it)
-		if u.quick && it.base().minID == next {
-			break
+		u.push(u.its[u.heap[hi].idx])
+		if l := 2*hi + 1; l < len(u.heap) {
+			stack = append(stack, l)
+		}
+		if r := 2*hi + 2; r < len(u.heap) {
+			stack = append(stack, r)
+		}
+	}
+}
+
+func (u *unionIter) readHeapFull() (int, *rsResult) {
+	prev := u.cur.docID
+	if prev == 0 {
+		u.heap = u.heap[:0]
+		for idx, it := range u.its {
+			if it.lastDocID() == 0 && !it.atEOF() {
+				if rc, _ := it.read(); rc != readEOF {
+					u.heapPush(it.lastDocID(), idx)
+				}
+			} else if it.lastDocID() > 0 {
+				u.heapPush(it.lastDocID(), idx)
+			}
+		}
+		u.active = len(u.heap)
+	} else {
+		for len(u.heap) > 0 {
+			root := u.heap[0]
+			if root.id != prev {
+				break
+			}
+			it := u.its[root.idx]
+			if rc, _ := it.read(); rc != readEOF {
+				u.heapReplaceRoot(it.lastDocID(), root.idx)
+			} else {
+				u.heapPop()
+				u.active--
+			}
 		}
 	}
 	if len(u.heap) == 0 {
-		u.invalid = true
+		u.eof = true
 		return readEOF, nil
 	}
-	u.minDocID = it.base().minID
-	if u.quick {
-		u.cur.addChild(res)
-	} else {
-		u.heapCollect()
-	}
+	u.heapAggregate(u.heap[0].id)
 	return readOK, u.cur
 }
 
-func (u *unionIter) skipToHeap(id int64) (int, *rsResult) {
-	if !hasNext(u) {
-		return readEOF, nil
+// heapAdvance is advance_to: the index of the child a quick union found at
+// id, or -1.
+func (u *unionIter) heapAdvance(id int64) int {
+	if len(u.heap) == 0 && u.cur.docID == 0 {
+		for idx, it := range u.its {
+			if it.atEOF() {
+				continue
+			}
+			if rc, r := it.skipTo(id); rc != readEOF {
+				u.heapPush(r.docID, idx)
+			} else {
+				u.active--
+			}
+		}
+		return -1
 	}
-	u.cur.reset()
-	u.cur.weight = u.weight
-	var it rsIter
 	for len(u.heap) > 0 {
-		it = u.heap[0]
-		if it.base().minID >= id {
+		root := u.heap[0]
+		if root.id >= id {
 			break
 		}
-		rc, r := it.skipTo(id)
-		if rc == readEOF {
-			u.heapPoll()
-			continue
+		rc, r := u.its[root.idx].skipTo(id)
+		switch rc {
+		case readOK:
+			u.heapReplaceRoot(r.docID, root.idx)
+			if u.quick {
+				return root.idx
+			}
+		case readNotFound:
+			u.heapReplaceRoot(r.docID, root.idx)
+		default:
+			u.heapPop()
+			u.active--
 		}
-		it.base().minID = r.docID
-		u.heapReplace(it)
-		if u.quick && it.base().minID == id {
-			break
-		}
+	}
+	return -1
+}
+
+func (u *unionIter) skipToHeap(id int64) (int, *rsResult) {
+	if early := u.heapAdvance(id); u.quick && early >= 0 {
+		u.quickSet(early)
+		return readOK, u.cur
 	}
 	if len(u.heap) == 0 {
-		u.invalid = true
+		u.eof = true
 		return readEOF, nil
 	}
-	rc := readNotFound
-	if it.base().minID == id {
-		rc = readOK
-	}
+	m := u.heap[0]
 	if u.quick {
-		u.cur.addChild(it.base().cur)
+		u.quickSet(m.idx)
 	} else {
-		u.heapCollect()
+		u.heapAggregate(m.id)
 	}
-	u.minDocID = it.base().minID
-	return rc, u.cur
+	if m.id == id {
+		return readOK, u.cur
+	}
+	return readNotFound, u.cur
 }
 
-func hasNext(it rsIter) bool { return !it.base().invalid || it.hasNext() }
-
+// intersectIter is RediSearch 8.12's intersection: its children sorted by
+// their estimates (unless in order), agreeing on a document by skipping
+// the others to the first one's; relevant checks SLOP and INORDER.
 type intersectIter struct {
 	iterBase
-	its         []rsIter
-	docIDs      []int64
-	lastDocID_  int64
-	lastFoundID int64
-	expected    int
-	fieldMask   uint64
-	relevant    func(r *rsResult) bool
-	broken      bool
+	its      []rsIter
+	last     int64
+	expected int
+	eof      bool
+	relevant func(r *rsResult) bool
 }
 
-const invalidEstimate = min(math.MaxUint32, math.MaxInt)
-
-func newIntersectIter(its []rsIter, inOrder bool, fieldMask uint64, weight float64, relevant func(*rsResult) bool) *intersectIter {
-	ii := &intersectIter{its: its, docIDs: make([]int64, len(its)), fieldMask: fieldMask, relevant: relevant, expected: invalidEstimate}
+func newIntersectIter(its []rsIter, inOrder bool, weight float64, relevant func(*rsResult) bool) *intersectIter {
+	ii := &intersectIter{its: its, relevant: relevant}
 	ii.kind = kindIntersect
 	ii.cur = &rsResult{typ: resIntersect, weight: weight}
-	for _, it := range its {
-		if it == nil {
-			ii.broken = true
-		}
-	}
 	if !inOrder {
-		sort.SliceStable(ii.its, func(a, b int) bool { return iterCmp(ii.its[a], ii.its[b]) < 0 })
+		sort.SliceStable(ii.its, func(a, b int) bool {
+			return float64(ii.its[a].estimate())*intersectionSortWeight(ii.its[a]) < float64(ii.its[b].estimate())*intersectionSortWeight(ii.its[b])
+		})
 	}
-	if ii.broken {
+	if len(its) == 0 {
+		ii.eof = true
 		return ii
 	}
+	ii.expected = math.MaxInt
 	for _, it := range ii.its {
-		if n := it.estimate(); n < ii.expected {
-			ii.expected = n
-		}
+		ii.expected = min(ii.expected, it.estimate())
 	}
 	return ii
 }
 
-// iterCmp is RediSearch's cmpIter: estimates, an intersection's divided by
-// its children (in integer arithmetic, so by zero for two or more), the
-// difference cut to an int.
-func iterCmp(a, b rsIter) int {
-	if a == nil && b == nil {
-		return 0
+// intersectionSortWeight weighs a union by its children when
+// PRIORITIZE_INTERSECT_UNION_CHILDREN is set.
+func intersectionSortWeight(it rsIter) float64 {
+	if u, ok := unwrap(it).(*unionIter); ok && prioritizeUnionChildren() {
+		return float64(max(len(u.its), 1))
 	}
-	if a == nil {
-		return -1
-	}
-	if b == nil {
-		return 1
-	}
-	factor := func(it rsIter) float64 {
-		if ii, ok := unwrap(it).(*intersectIter); ok {
-			return float64(1 / max(1, len(ii.its)))
-		}
-		return 1
-	}
-	return int(float64(a.estimate())*factor(a) - float64(b.estimate())*factor(b))
+	return 1
 }
 
 func (ii *intersectIter) estimate() int    { return ii.expected }
-func (ii *intersectIter) lastDocID() int64 { return ii.lastFoundID }
-func (ii *intersectIter) hasNext() bool    { return !ii.invalid }
+func (ii *intersectIter) lastDocID() int64 { return ii.last }
+func (ii *intersectIter) atEOF() bool      { return ii.eof }
+func (ii *intersectIter) current() *rsResult {
+	if ii.eof {
+		return nil
+	}
+	return ii.cur
+}
 
-func (ii *intersectIter) skipTo(id int64) (int, *rsResult) {
-	if id == 0 {
-		return ii.read()
+func (ii *intersectIter) readFirst() (int64, bool) {
+	rc, r := ii.its[0].read()
+	if rc == readEOF {
+		ii.eof = true
+		return 0, false
 	}
+	return r.docID, true
+}
+
+// consensus is find_consensus: the first document from target on that
+// every child has.
+func (ii *intersectIter) consensus(target int64) (int64, bool) {
+	for {
+		ahead := false
+		for _, it := range ii.its {
+			if it.lastDocID() == target {
+				continue
+			}
+			rc, r := it.skipTo(target)
+			if rc == readEOF {
+				ii.eof = true
+				return 0, false
+			}
+			if rc == readNotFound {
+				target, ahead = r.docID, true
+				break
+			}
+		}
+		if !ahead {
+			return target, true
+		}
+	}
+}
+
+func (ii *intersectIter) aggregate(id int64) {
 	ii.cur.reset()
-	nfound := 0
-	for i, it := range ii.its {
-		if it == nil || !hasNext(it) {
-			return readEOF, nil
-		}
-		res := it.base().cur
-		rc := readOK
-		if ii.docIDs[i] != id {
-			var r *rsResult
-			rc, r = it.skipTo(id)
-			if rc != readEOF && r != nil {
-				res = r
-				id = r.docID
-				ii.docIDs[i] = id
-			}
-		}
-		if rc == readEOF {
-			ii.invalid = true
-			return readEOF, nil
-		}
-		if rc == readOK {
-			if res != nil && res.docID == id {
-				ii.cur.addChild(res)
-			}
-			ii.lastDocID_ = id
-			nfound++
-		} else if ii.docIDs[i] > ii.lastDocID_ {
-			ii.lastDocID_ = ii.docIDs[i]
-			break
+	ii.cur.docID = id
+	for _, it := range ii.its {
+		if r := it.current(); r != nil {
+			ii.cur.addChild(r)
 		}
 	}
-	if nfound == len(ii.its) && (ii.relevant == nil || ii.relevant(ii.cur)) {
-		ii.lastFoundID = ii.cur.docID
-		ii.lastDocID_++
+}
+
+func (ii *intersectIter) isRelevant() bool { return ii.relevant == nil || ii.relevant(ii.cur) }
+
+func (ii *intersectIter) relevantConsensus(target int64) bool {
+	for {
+		id, ok := ii.consensus(target)
+		if !ok {
+			return false
+		}
+		ii.aggregate(id)
+		if ii.isRelevant() {
+			ii.last = id
+			return true
+		}
+		if target, ok = ii.readFirst(); !ok {
+			return false
+		}
+	}
+}
+
+func (ii *intersectIter) read() (int, *rsResult) {
+	if ii.eof {
+		return readEOF, nil
+	}
+	target, ok := ii.readFirst()
+	if !ok {
+		return readEOF, nil
+	}
+	if ii.relevant != nil {
+		if !ii.relevantConsensus(target) {
+			return readEOF, nil
+		}
 		return readOK, ii.cur
 	}
-	if rc, _ := ii.read(); rc == readEOF {
+	id, ok := ii.consensus(target)
+	if !ok {
+		return readEOF, nil
+	}
+	ii.aggregate(id)
+	ii.last = id
+	return readOK, ii.cur
+}
+
+func (ii *intersectIter) skipTo(id int64) (int, *rsResult) {
+	if ii.eof {
+		return readEOF, nil
+	}
+	found, ok := ii.consensus(id)
+	if !ok {
+		return readEOF, nil
+	}
+	ii.aggregate(found)
+	if ii.relevant == nil {
+		ii.last = found
+		if found == id {
+			return readOK, ii.cur
+		}
+		return readNotFound, ii.cur
+	}
+	relevant := ii.isRelevant()
+	if relevant {
+		ii.last = found
+		if found == id {
+			return readOK, ii.cur
+		}
+		return readNotFound, ii.cur
+	}
+	next, ok := ii.readFirst()
+	if !ok || !ii.relevantConsensus(next) {
 		return readEOF, nil
 	}
 	return readNotFound, ii.cur
 }
 
-func (ii *intersectIter) read() (int, *rsResult) {
-	if len(ii.its) == 0 {
-		return readEOF, nil
-	}
-	for {
-		nh := 0
-		ii.cur.reset()
-		for i, it := range ii.its {
-			if it == nil {
-				ii.invalid = true
-				return readEOF, nil
-			}
-			h := it.base().cur
-			rc := readOK
-			if ii.docIDs[i] != ii.lastDocID_ || ii.lastDocID_ == 0 {
-				var r *rsResult
-				if i == 0 && ii.docIDs[i] >= ii.lastDocID_ {
-					rc, r = it.read()
-				} else {
-					rc, r = it.skipTo(ii.lastDocID_)
-				}
-				if rc == readEOF {
-					ii.invalid = true
-					return readEOF, nil
-				}
-				h = r
-				ii.docIDs[i] = h.docID
-			}
-			if ii.docIDs[i] > ii.lastDocID_ {
-				ii.lastDocID_ = ii.docIDs[i]
-				break
-			}
-			if rc == readOK {
-				nh++
-				ii.cur.addChild(h)
-			} else {
-				ii.lastDocID_++
-			}
-		}
-		if nh == len(ii.its) {
-			ii.lastFoundID = ii.cur.docID
-			ii.lastDocID_++
-			if ii.cur.fieldMask&ii.fieldMask == 0 {
-				continue
-			}
-			if ii.relevant != nil && !ii.relevant(ii.cur) {
-				continue
-			}
-			return readOK, ii.cur
-		}
-	}
-}
-
+// notIter is RediSearch 8.12's Not: every document id up to the last that
+// its child does not hold, as a virtual record.
 type notIter struct {
 	iterBase
-	child  rsIter
-	lastID int64
-	maxID  int64
+	child   rsIter
+	maxID   int64
+	pastEnd bool
 }
 
 func newNotIter(child rsIter, maxID int64, weight float64) *notIter {
-	if child == nil {
-		child = newEmptyIter()
-	}
 	n := &notIter{child: child, maxID: maxID}
 	n.kind = kindOther
 	n.cur = &rsResult{typ: resVirtual, weight: weight, fieldMask: math.MaxUint64}
@@ -694,251 +785,268 @@ func newNotIter(child rsIter, maxID int64, weight float64) *notIter {
 }
 
 func (n *notIter) estimate() int    { return int(n.maxID) }
-func (n *notIter) lastDocID() int64 { return n.lastID }
-func (n *notIter) hasNext() bool    { return n.lastID <= n.maxID }
-
-func (n *notIter) skipTo(id int64) (int, *rsResult) {
-	if id > n.maxID {
-		n.invalid = true
-		return readEOF, nil
+func (n *notIter) lastDocID() int64 { return n.cur.docID }
+func (n *notIter) atEOF() bool      { return n.pastEnd }
+func (n *notIter) current() *rsResult {
+	if n.pastEnd {
+		return nil
 	}
-	var childID int64
-	if n.lastID != 0 {
-		childID = n.child.lastDocID()
-	}
-	if childID > id || !hasNext(n.child) {
-		n.cur.docID, n.lastID = id, id
-		return readOK, n.cur
-	}
-	if childID == id {
-		n.cur.docID, n.lastID = id, id
-		return readNotFound, n.cur
-	}
-	if rc, r := n.child.skipTo(id); rc == readOK {
-		return readNotFound, r
-	}
-	n.cur.docID, n.lastID = id, id
-	return readOK, n.cur
+	return n.cur
 }
 
 func (n *notIter) read() (int, *rsResult) {
-	if n.lastID > n.maxID {
-		n.invalid = true
+	if n.pastEnd {
 		return readEOF, nil
 	}
-	cr := n.child.base().cur
-	if cr == nil || cr.docID == 0 {
-		_, r := n.child.read()
-		if r != nil {
-			cr = r
+	for n.cur.docID < n.maxID {
+		n.cur.docID++
+		childEOF := false
+		if n.cur.docID > n.child.lastDocID() {
+			rc, _ := n.child.read()
+			childEOF = rc == readEOF
+		}
+		if childEOF || n.cur.docID != n.child.lastDocID() {
+			return readOK, n.cur
 		}
 	}
-	n.cur.docID++
-	if cr != nil && cr.docID <= n.cur.docID && hasNext(n.child) {
-		for cr.docID == n.cur.docID {
-			n.cur.docID++
-			rc, r := n.child.read()
-			if rc == readEOF {
-				break
-			}
-			cr = r
-		}
-	}
-	if n.cur.docID > n.maxID {
-		n.invalid = true
-		return readEOF, nil
-	}
-	n.lastID = n.cur.docID
-	return readOK, n.cur
+	n.pastEnd = true
+	return readEOF, nil
 }
 
+func (n *notIter) skipTo(id int64) (int, *rsResult) {
+	if n.pastEnd || n.cur.docID >= n.maxID || id > n.maxID {
+		n.pastEnd = true
+		return readEOF, nil
+	}
+	if n.child.lastDocID() > id || n.child.atEOF() && id > n.child.lastDocID() {
+		n.cur.docID = id
+		return readOK, n.cur
+	}
+	if n.child.lastDocID() < id {
+		if rc, _ := n.child.skipTo(id); rc != readOK {
+			n.cur.docID = id
+			return readOK, n.cur
+		}
+	}
+	resume := n.cur.docID
+	n.cur.docID = id
+	if rc, _ := n.read(); rc == readEOF {
+		n.cur.docID = resume
+		return readEOF, nil
+	}
+	return readNotFound, n.cur
+}
+
+// optionalIter is RediSearch 8.12's Optional: every document id up to the
+// last, its child's record where it has one (weighted by the node), a
+// virtual one of weight 0 elsewhere.
 type optionalIter struct {
 	iterBase
-	child  rsIter
-	virt   *rsResult
-	lastID int64
-	maxID  int64
-	nextID int64
-	weight float64
+	child   rsIter
+	virt    *rsResult
+	maxID   int64
+	weight  float64
+	pastEnd bool
 }
 
 func newOptionalIter(child rsIter, maxID int64, weight float64) *optionalIter {
-	if child == nil {
-		child = newEmptyIter()
-	}
 	o := &optionalIter{child: child, maxID: maxID, weight: weight}
 	o.kind = kindOther
-	o.virt = &rsResult{typ: resVirtual, weight: weight, freq: 1, fieldMask: math.MaxUint64}
+	o.virt = &rsResult{typ: resVirtual, freq: 1, fieldMask: math.MaxUint64}
 	o.cur = o.virt
 	return o
 }
 
 func (o *optionalIter) estimate() int    { return int(o.maxID) }
-func (o *optionalIter) lastDocID() int64 { return o.lastID }
-func (o *optionalIter) hasNext() bool    { return o.lastID <= o.maxID }
+func (o *optionalIter) lastDocID() int64 { return o.virt.docID }
+func (o *optionalIter) atEOF() bool      { return o.pastEnd }
+func (o *optionalIter) current() *rsResult {
+	if o.pastEnd {
+		return nil
+	}
+	if o.child.lastDocID() == o.virt.docID {
+		if r := o.child.current(); r != nil {
+			return r
+		}
+	}
+	return o.virt
+}
 
-func (o *optionalIter) skipTo(id int64) (int, *rsResult) {
-	o.lastID = id
-	if o.lastID > o.maxID {
-		o.invalid = true
-		return readEOF, nil
+func (o *optionalIter) exhausted() bool {
+	if o.pastEnd || o.virt.docID >= o.maxID {
+		o.pastEnd = true
 	}
-	if id == 0 {
-		return o.read()
-	}
-	found := false
-	if id == o.nextID {
-		found = true
-		o.cur = o.child.base().cur
-	} else if id > o.nextID {
-		rc, r := o.child.skipTo(id)
-		if r != nil {
-			o.cur = r
-		}
-		if rc == readOK {
-			found = true
-		}
-		if o.cur != nil {
-			o.nextID = o.cur.docID
-		}
-	}
-	if found {
-		o.cur.weight = o.weight
-	} else {
-		o.virt.docID = id
-		o.virt.weight = 0
-		o.cur = o.virt
-	}
-	return readOK, o.cur
+	return o.pastEnd
 }
 
 func (o *optionalIter) read() (int, *rsResult) {
-	if o.lastID >= o.maxID {
+	if o.exhausted() {
 		return readEOF, nil
 	}
-	o.lastID++
-	if o.lastID > o.nextID {
-		rc, r := o.child.read()
-		if rc == readEOF {
-			o.nextID = o.maxID + 1
-		} else {
-			o.cur = r
-			o.nextID = r.docID
+	var real *rsResult
+	switch last := o.child.lastDocID(); {
+	case last < o.virt.docID+1:
+		if rc, r := o.child.read(); rc != readEOF {
+			real = r
 		}
+	case last == o.virt.docID+1:
+		real = o.child.current()
 	}
-	if o.lastID != o.nextID {
-		o.cur = o.virt
-		o.cur.weight = 0
-	} else {
-		o.cur = o.child.base().cur
-		o.cur.weight = o.weight
+	o.virt.docID++
+	if real != nil && real.docID == o.virt.docID {
+		real.weight = o.weight
+		o.cur = real
+		return readOK, real
 	}
-	o.cur.docID = o.lastID
-	return readOK, o.cur
+	o.cur = o.virt
+	return readOK, o.virt
 }
 
+func (o *optionalIter) skipTo(id int64) (int, *rsResult) {
+	if o.exhausted() {
+		return readEOF, nil
+	}
+	if id > o.maxID {
+		o.pastEnd = true
+		return readEOF, nil
+	}
+	if id > o.child.lastDocID() {
+		o.child.skipTo(id)
+	}
+	if real := o.child.current(); real != nil && real.docID == id {
+		real.weight = o.weight
+		o.virt.docID = id
+		o.cur = real
+		return readOK, real
+	}
+	o.virt.docID = id
+	o.cur = o.virt
+	return readOK, o.virt
+}
+
+// wildcardIter is RediSearch 8.12's Wildcard: every document id up to the
+// last, as a virtual record of frequency 1.
 type wildcardIter struct {
 	iterBase
-	top, current int64
-	numDocs      int
+	top     int64
+	pastEnd bool
 }
 
-func newWildcardIter(top int64, numDocs int) *wildcardIter {
-	w := &wildcardIter{top: top, numDocs: numDocs}
+func newWildcardIter(top int64, weight float64) *wildcardIter {
+	w := &wildcardIter{top: top}
 	w.kind = kindOther
-	w.cur = &rsResult{typ: resVirtual, weight: 1, freq: 1, fieldMask: math.MaxUint64}
+	w.cur = &rsResult{typ: resVirtual, weight: weight, freq: 1, fieldMask: math.MaxUint64}
 	return w
 }
 
-func (w *wildcardIter) estimate() int    { return w.numDocs }
-func (w *wildcardIter) lastDocID() int64 { return w.current }
-func (w *wildcardIter) hasNext() bool    { return w.current <= w.top }
+func (w *wildcardIter) estimate() int    { return int(w.top) }
+func (w *wildcardIter) lastDocID() int64 { return w.cur.docID }
+func (w *wildcardIter) atEOF() bool      { return w.pastEnd }
+func (w *wildcardIter) current() *rsResult {
+	if w.pastEnd {
+		return nil
+	}
+	return w.cur
+}
+
+func (w *wildcardIter) exhausted() bool {
+	if w.pastEnd || w.cur.docID >= w.top {
+		w.pastEnd = true
+	}
+	return w.pastEnd
+}
 
 func (w *wildcardIter) read() (int, *rsResult) {
-	w.current++
-	w.cur.docID = w.current
-	if w.current > w.top {
+	if w.exhausted() {
 		return readEOF, nil
 	}
+	w.cur.docID++
 	return readOK, w.cur
 }
 
 func (w *wildcardIter) skipTo(id int64) (int, *rsResult) {
-	if w.current > w.top {
+	if w.exhausted() {
 		return readEOF, nil
 	}
-	if id == 0 {
-		return w.read()
+	if id > w.top {
+		w.pastEnd = true
+		return readEOF, nil
 	}
-	w.current = id
 	w.cur.docID = id
 	return readOK, w.cur
 }
 
-// idListIter is RediSearch's IdListIterator (INKEYS): sorted document ids
-// read as virtual results.
+// idListIter is RediSearch 8.12's IdList (INKEYS): sorted document ids
+// read as virtual records of weight 1 and frequency 0.
 type idListIter struct {
 	iterBase
 	ids    []int64
 	offset int
-	lastID int64
-	eof    bool
 }
 
 func newIDListIter(ids []int64) *idListIter {
 	it := &idListIter{ids: ids}
 	it.kind = kindOther
-	it.cur = &rsResult{typ: resVirtual, weight: 1, fieldMask: math.MaxUint64}
+	it.cur = &rsResult{typ: resVirtual, weight: 1}
 	return it
 }
 
 func (it *idListIter) estimate() int    { return len(it.ids) }
-func (it *idListIter) lastDocID() int64 { return it.lastID }
-func (it *idListIter) hasNext() bool    { return !it.eof && it.offset < len(it.ids) }
+func (it *idListIter) lastDocID() int64 { return it.cur.docID }
+func (it *idListIter) atEOF() bool      { return it.offset > len(it.ids) }
+func (it *idListIter) current() *rsResult {
+	if it.atEOF() {
+		return nil
+	}
+	return it.cur
+}
 
 func (it *idListIter) read() (int, *rsResult) {
-	if it.eof || it.offset >= len(it.ids) {
-		it.eof = true
+	if it.offset >= len(it.ids) {
+		it.offset = len(it.ids) + 1
 		return readEOF, nil
 	}
-	it.lastID = it.ids[it.offset]
+	it.cur.docID = it.ids[it.offset]
 	it.offset++
-	it.cur.docID = it.lastID
 	return readOK, it.cur
 }
 
-// skipTo is IL_SkipTo, binary search and all.
+// skipTo is _skip_to: a binary search no further than the target's
+// distance from the last id.
 func (it *idListIter) skipTo(id int64) (int, *rsResult) {
-	if it.eof || it.offset >= len(it.ids) {
+	n := len(it.ids)
+	if it.offset >= n || it.ids[n-1] < id {
+		it.offset = n + 1
+		if n > 0 {
+			it.cur.docID = it.ids[n-1]
+		}
 		return readEOF, nil
 	}
-	if id > it.ids[len(it.ids)-1] {
-		it.eof = true
-		return readEOF, nil
-	}
-	top, bottom, i := len(it.ids)-1, it.offset, 0
-	for bottom <= top {
-		i = (bottom + top) / 2
-		did := it.ids[i]
-		if did == id {
-			break
-		}
-		if id < did {
-			if i == 0 {
-				break
-			}
-			top = i - 1
-		} else {
-			bottom = i + 1
+	bottom := it.offset
+	top := min(it.offset+int(id-it.cur.docID), n)
+	i, undershot := 0, false
+	var cur int64
+	for bottom < top {
+		i = (bottom + top) >> 1
+		cur = it.ids[i]
+		switch {
+		case cur == id:
+			undershot = false
+			bottom = top
+			continue
+		case cur < id:
+			bottom, undershot = i+1, true
+		default:
+			top, undershot = i, false
 		}
 	}
+	if undershot {
+		i++
+		cur = it.ids[i]
+	}
+	it.cur.docID = cur
 	it.offset = i + 1
-	if it.offset >= len(it.ids) {
-		it.eof = true
-	}
-	it.lastID = it.ids[i]
-	it.cur.docID = it.lastID
-	if it.lastID == id {
+	if cur == id {
 		return readOK, it.cur
 	}
 	return readNotFound, it.cur

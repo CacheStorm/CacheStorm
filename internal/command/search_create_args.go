@@ -107,7 +107,7 @@ specs:
 		c.pos++
 	}
 	if o.wide && o.noFields {
-		return nil, errors.New("MAXTEXTFIELDS cannot be used with NOFIELDS") //nolint:staticcheck // RediSearch's reply text
+		return nil, search.CodedError("SEARCH_QUERY_BAD ", "MAXTEXTFIELDS cannot be used with NOFIELDS")
 	}
 	// The rule (SchemaRule_Create).
 	isJSON := false
@@ -256,7 +256,7 @@ func (s *schemaCheck) field(c *hcur, name string) (text, indexable bool, err err
 				}
 			case c.advanceIfC("PHONETIC"):
 				if c.atEnd() {
-					return false, false, errors.New("PHONETIC requires an argument") //nolint:staticcheck // RediSearch's reply text
+					return false, false, search.CodedError("SEARCH_PARSE_ARGS ", "PHONETIC requires an argument")
 				}
 				m, _ := c.str()
 				m = cString(m)
@@ -273,7 +273,7 @@ func (s *schemaCheck) field(c *hcur, name string) (text, indexable bool, err err
 			switch {
 			case c.advanceIfC("SEPARATOR"):
 				if c.atEnd() {
-					return false, false, errors.New("SEPARATOR requires an argument") //nolint:staticcheck // RediSearch's reply text
+					return false, false, search.CodedError("SEARCH_PARSE_ARGS ", "SEPARATOR requires an argument")
 				}
 				sep, _ := c.str()
 				if sep = cString(sep); len(sep) != 1 {
@@ -459,7 +459,7 @@ func checkVectorField(c *hcur, name string) error {
 	}
 	if alg == "SVS-VAMANA" {
 		if !compressed && training {
-			return errors.New("TRAINING_THRESHOLD is irrelevant when compression was not requested") //nolint:staticcheck // RediSearch's reply text
+			return search.CodedError("SEARCH_PARSE_ARGS ", "TRAINING_THRESHOLD is irrelevant when compression was not requested")
 		}
 		if !leanVec && reduce {
 			return errors.New("REDUCE is irrelevant when compression is not of type LeanVec") //nolint:staticcheck // RediSearch's reply text

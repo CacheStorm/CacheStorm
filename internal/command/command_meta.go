@@ -122,7 +122,7 @@ func newCommandMeta(info *resp.Value) *commandMeta {
 		for _, s := range a[9].Array {
 			sub := newCommandMeta(s)
 			_, short, _ := strings.Cut(sub.name, "|")
-			m.subs[short] = sub
+			m.subs[strings.ToLower(short)] = sub
 		}
 	}
 	return m

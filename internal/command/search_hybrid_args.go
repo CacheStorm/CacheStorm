@@ -1,7 +1,6 @@
 package command
 
 import (
-	"errors"
 	"math"
 	"strings"
 
@@ -60,7 +59,7 @@ const (
 	hcGeneric    = "SEARCH_GENERIC"
 )
 
-func hybridError(code, msg string) error { return errors.New(code + " " + msg) }
+func hybridError(code, msg string) error { return search.CodedError(code+" ", msg) }
 
 // hcur is an argument cursor over args[pos:end]; a double read past its
 // end reads on into args, as rmutil's AC_GetDouble does.
@@ -97,7 +96,7 @@ func (c *hcur) slice(n uint64) (*hcur, int) {
 	if n > uint64(c.remaining()) {
 		return nil, acNoArg
 	}
-	s := &hcur{args: c.args, pos: c.pos, end: c.pos + int(n)}
+	s := &hcur{args: c.args, pos: c.pos, end: c.pos + int(n), rstr: c.rstr}
 	c.pos += int(n)
 	return s, acOK
 }

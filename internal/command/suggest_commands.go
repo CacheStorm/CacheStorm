@@ -93,7 +93,9 @@ func decodeSuggest(data []byte) (store.Value, error) {
 		if !ok || !ok2 || !ok3 || !ok4 || !ok5 {
 			return nil, store.ErrExtensionFormat
 		}
-		t.Insert(s, math.Float64frombits(bits), false, payload)
+		if err := t.Insert(s, math.Float64frombits(bits), false, payload); err != nil {
+			return nil, store.ErrExtensionFormat
+		}
 	}
 	if len(data) != 0 {
 		return nil, store.ErrExtensionFormat
@@ -160,9 +162,12 @@ func cmdFTSUGADD(ctx *Context) error {
 		}
 	}
 	v.mu.Lock()
-	v.trie.Insert(ctx.Arg(1), score, incr, payload)
+	err = v.trie.Insert(ctx.Arg(1), score, incr, payload)
 	size := v.trie.Size()
 	v.mu.Unlock()
+	if err != nil {
+		return ctx.WriteError(err)
+	}
 	valueWritten(ctx, key)
 	return ctx.WriteInteger(int64(size))
 }
@@ -232,20 +237,20 @@ func cmdFTSUGGET(ctx *Context) error {
 		case "OPTIMIZE":
 		case "MAX":
 			if i+1 >= ctx.ArgCount() {
-				return ctx.WriteError(errors.New("MAX: Expected an argument, but none provided"))
+				return ctx.WriteError(search.CodedError("SEARCH_PARSE_ARGS ", "MAX: Expected an argument, but none provided"))
 			}
 			c := &hcur{args: []string{ctx.ArgString(i + 1)}, end: 1}
 			m, rc := c.coalescedUnsigned(true)
 			switch rc {
 			case acParse:
-				return ctx.WriteError(errors.New("MAX: Could not convert argument to expected type"))
+				return ctx.WriteError(search.CodedError("SEARCH_PARSE_ARGS ", "MAX: Could not convert argument to expected type"))
 			case acELimit:
-				return ctx.WriteError(errors.New("MAX: Value is outside acceptable bounds"))
+				return ctx.WriteError(search.CodedError("SEARCH_PARSE_ARGS ", "MAX: Value is outside acceptable bounds"))
 			}
 			num = int(m)
 			i++
 		default:
-			return ctx.WriteError(errors.New("Unrecognized argument: " + ctx.ArgString(i))) //nolint:staticcheck // RediSearch's reply text
+			return ctx.WriteError(search.CodedError("SEARCH_PARSE_ARGS ", "Unrecognized argument: "+ctx.ArgString(i)))
 		}
 	}
 	v, err := getSuggest(ctx, ctx.ArgString(0))

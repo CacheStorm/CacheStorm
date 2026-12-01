@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -207,6 +209,10 @@ func replayRedisCorpus(t *testing.T, router *Router, file string) {
 			Cmd  []string `json:"cmd"`
 			Hex  []int    `json:"hex"`
 			Want *string  `json:"want"`
+			// Unordered marks a reply whose rows Redis gives in an order of
+			// its own (RediSearch 8.12 hashes groups with a per-process
+			// random seed): the rows are compared as a multiset.
+			Unordered bool `json:"unordered"`
 		}
 		if err := json.Unmarshal(sc.Bytes(), &c); err != nil {
 			t.Fatal(err)
@@ -236,11 +242,110 @@ func replayRedisCorpus(t *testing.T, router *Router, file string) {
 			t.Fatalf("line %d %v: %v", n, c.Cmd, err)
 		}
 		ctx.Writer.Flush()
-		if got := out.String(); c.Want != nil && got != *c.Want {
+		if got := out.String(); c.Want != nil && got != *c.Want && (!c.Unordered || !sameRows(got, *c.Want)) {
 			t.Errorf("line %d %v:\n got %q\nwant %q", n, c.Cmd, got, *c.Want)
 		}
 	}
 	if err := sc.Err(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// sameRows reports whether two RESP replies hold the same rows: an array
+// (its first element, the total, kept in place) or a map, its elements
+// compared as a multiset.
+func sameRows(a, b string) bool {
+	ea, oka := respElements(a)
+	eb, okb := respElements(b)
+	if !oka || !okb || len(ea) != len(eb) || len(ea) == 0 || a[0] != b[0] {
+		return false
+	}
+	head := 0
+	if a[0] == '*' {
+		if ea[0] != eb[0] {
+			return false
+		}
+		head = 1
+	}
+	ra, rb := append([]string(nil), ea[head:]...), append([]string(nil), eb[head:]...)
+	sort.Strings(ra)
+	sort.Strings(rb)
+	for i := range ra {
+		if ra[i] != rb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// respElements splits a RESP array or map reply into its elements' raw
+// encodings (a map's pairs as one element each).
+func respElements(s string) ([]string, bool) {
+	if s == "" || (s[0] != '*' && s[0] != '%') {
+		return nil, false
+	}
+	e := strings.Index(s, "\r\n")
+	n, err := strconv.Atoi(s[1:e])
+	if err != nil || n < 0 {
+		return nil, false
+	}
+	pos := e + 2
+	var out []string
+	per := 1
+	if s[0] == '%' {
+		per = 2
+	}
+	for i := 0; i < n; i++ {
+		start := pos
+		for k := 0; k < per; k++ {
+			end, ok := respEnd(s, pos)
+			if !ok {
+				return nil, false
+			}
+			pos = end
+		}
+		out = append(out, s[start:pos])
+	}
+	return out, pos == len(s)
+}
+
+// respEnd returns where the RESP value at pos ends.
+func respEnd(s string, pos int) (int, bool) {
+	if pos >= len(s) {
+		return 0, false
+	}
+	e := strings.Index(s[pos:], "\r\n")
+	if e < 0 {
+		return 0, false
+	}
+	e += pos
+	switch s[pos] {
+	case '+', '-', ':', '_', ',', '#', '(':
+		return e + 2, true
+	}
+	n, err := strconv.Atoi(s[pos+1 : e])
+	if err != nil {
+		return 0, false
+	}
+	switch s[pos] {
+	case '$', '=', '!':
+		if n < 0 {
+			return e + 2, true
+		}
+		return e + 2 + n + 2, true
+	case '*', '~', '>', '%', '|':
+		cnt := n
+		if s[pos] == '%' || s[pos] == '|' {
+			cnt = 2 * n
+		}
+		p := e + 2
+		for i := 0; i < cnt; i++ {
+			var ok bool
+			if p, ok = respEnd(s, p); !ok {
+				return 0, false
+			}
+		}
+		return p, true
+	}
+	return 0, false
 }
