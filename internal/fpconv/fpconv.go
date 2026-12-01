@@ -1,6 +1,9 @@
 package fpconv
 
-import "math"
+import (
+	"math"
+	"strconv"
+)
 
 // Dtoa is Redis' fpconv_dtoa, the Grisu2 conversion its replies use
 // for doubles. Grisu2 does not always find the shortest digits that read
@@ -271,4 +274,27 @@ func emitDigits(dest, digits []byte, k int, neg bool) []byte {
 		dest = append(dest, '0')
 	}
 	return append(dest, byte(exp%10)+'0')
+}
+
+// D2string is Redis' d2string, which addReplyDouble (and so a module's
+// RedisModule_ReplyWithDouble) formats a double with: NaN is "nan"
+// whatever its sign, an integral value below 2^62 its integer digits.
+func D2string(d float64) string {
+	switch {
+	case math.IsNaN(d):
+		return "nan"
+	case math.IsInf(d, 1):
+		return "inf"
+	case math.IsInf(d, -1):
+		return "-inf"
+	case d == 0:
+		if math.Signbit(d) {
+			return "-0"
+		}
+		return "0"
+	}
+	if d >= -4.611686018427387904e18 && d <= 4.611686018427387904e18 && d == math.Trunc(d) {
+		return strconv.FormatInt(int64(d), 10)
+	}
+	return Dtoa(d)
 }

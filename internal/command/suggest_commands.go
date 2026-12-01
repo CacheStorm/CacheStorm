@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -148,8 +147,10 @@ func cmdFTSUGADD(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	score, err := strconv.ParseFloat(ctx.ArgString(2), 64)
-	if err != nil && !errors.Is(err, strconv.ErrRange) || math.IsNaN(score) || strings.TrimSpace(ctx.ArgString(2)) != ctx.ArgString(2) {
+	// RedisModule_StringToDouble: Redis' string2d, which refuses an
+	// overflow, NaN and spaces.
+	score, ok := search.RedisString2d(ctx.ArgString(2))
+	if !ok {
 		return ctx.WriteError(errors.New("ERR invalid score"))
 	}
 	if v == nil {
@@ -233,11 +234,12 @@ func cmdFTSUGGET(ctx *Context) error {
 			if i+1 >= ctx.ArgCount() {
 				return ctx.WriteError(errors.New("MAX: Expected an argument, but none provided"))
 			}
-			m, err := strconv.ParseInt(ctx.ArgString(i+1), 10, 64)
-			if err != nil {
+			c := &hcur{args: []string{ctx.ArgString(i + 1)}, end: 1}
+			m, rc := c.coalescedUnsigned(true)
+			switch rc {
+			case acParse:
 				return ctx.WriteError(errors.New("MAX: Could not convert argument to expected type"))
-			}
-			if m < 1 || m > math.MaxUint32 {
+			case acELimit:
 				return ctx.WriteError(errors.New("MAX: Value is outside acceptable bounds"))
 			}
 			num = int(m)

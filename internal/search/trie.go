@@ -107,8 +107,10 @@ func runesUTF8(r []uint16) []byte {
 	return out
 }
 
+// updateScore is RediSearch's MAX(maxChildScore, v): a > b ? a : b, so a
+// NaN on either side decides by which side it is on.
 func updateScore(n *trieNode, v float32) {
-	if v > n.maxChild {
+	if !(n.maxChild > v) {
 		n.maxChild = v
 	}
 }
@@ -233,14 +235,46 @@ func runeCmp(a, b []uint16) int {
 	return len(a) - len(b)
 }
 
+// sortTrieChildren is RediSearch's qsort of a node's children by their
+// best score, then their string: glibc's merge sort, which a NaN score (no
+// order against any other) leaves where its merges put it.
 func sortTrieChildren(n *trieNode) {
-	sort.SliceStable(n.children, func(i, j int) bool {
-		a, b := n.children[i], n.children[j]
-		if a.maxChild != b.maxChild {
-			return a.maxChild > b.maxChild
+	if len(n.children) > 1 {
+		msortGlibc(n.children, make([]*trieNode, 0, len(n.children)), func(a, b *trieNode) int {
+			switch {
+			case a.maxChild < b.maxChild:
+				return 1
+			case a.maxChild > b.maxChild:
+				return -1
+			}
+			return runeCmp(a.str, b.str)
+		})
+	}
+}
+
+// msortGlibc is glibc 2.36's qsort for small arrays (msort_with_tmp): a
+// top-down merge sort taking the left element unless it compares above
+// the right one. tmp needs room for len(b) elements.
+func msortGlibc[T any](b, tmp []T, cmp func(a, b T) int) {
+	n := len(b)
+	if n <= 1 {
+		return
+	}
+	b1, b2 := b[:n/2], b[n/2:]
+	msortGlibc(b1, tmp, cmp)
+	msortGlibc(b2, tmp, cmp)
+	t := tmp[:0]
+	for len(b1) > 0 && len(b2) > 0 {
+		if cmp(b1[0], b2[0]) <= 0 {
+			t = append(t, b1[0])
+			b1 = b1[1:]
+		} else {
+			t = append(t, b2[0])
+			b2 = b2[1:]
 		}
-		return runeCmp(a.str, b.str) < 0
-	})
+	}
+	t = append(t, b1...)
+	copy(b, t)
 }
 
 // Delete removes s and reports whether it was there. Like RediSearch, it

@@ -94,25 +94,7 @@ func arrayFloat(s string) (float64, bool) {
 }
 
 // d2string is Redis' d2string.
-func d2string(d float64) string {
-	switch {
-	case math.IsNaN(d):
-		return "nan"
-	case math.IsInf(d, 1):
-		return "inf"
-	case math.IsInf(d, -1):
-		return "-inf"
-	case d == 0:
-		if math.Signbit(d) {
-			return "-0"
-		}
-		return "0"
-	}
-	if d >= -4.611686018427387904e18 && d <= 4.611686018427387904e18 && d == math.Trunc(d) {
-		return strconv.FormatInt(int64(d), 10)
-	}
-	return fpconv.Dtoa(d)
-}
+func d2string(d float64) string { return fpconv.D2string(d) }
 
 // FormatArrayFloat is arFormatFloat: how an array's double reads back,
 // "1.0" rather than "1".

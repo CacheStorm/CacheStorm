@@ -130,6 +130,34 @@ func (c *hcur) longLong(ge0, ge1, noAdvance bool) (int64, int) {
 	return v, acOK
 }
 
+// coalescedUnsigned is AC_GetUnsigned with AC_F_COALESCE over a Redis
+// string: a number that reads only as a double (2.5, 0x3, 1e1) is cut to
+// an integer.
+func (c *hcur) coalescedUnsigned(ge1 bool) (int64, int) {
+	if c.atEnd() {
+		return 0, acNoArg
+	}
+	v, ok := parseRedisInt([]byte(c.args[c.pos]))
+	if !ok {
+		// AC_GetDouble checks the bounds itself, and a failure there is a
+		// parse error to AC_GetLongLong.
+		d, ok := redisString2d(c.args[c.pos])
+		if !ok || d < 0 || ge1 && d < 1 {
+			return 0, acParse
+		}
+		if d >= 9223372036854775808.0 {
+			// x86's conversion of a double out of range: LLONG_MIN.
+			return 0, acELimit
+		}
+		v = int64(d)
+	}
+	if v < 0 || ge1 && v < 1 || v > math.MaxUint32 {
+		return 0, acELimit
+	}
+	c.pos++
+	return v, acOK
+}
+
 // bounded is rmutil's GEN_AC_FUNC: a long long within [lo, hi].
 func (c *hcur) bounded(lo, hi int64, unsigned, ge1 bool) (int64, int) {
 	v, rc := c.longLong(unsigned, ge1, true)

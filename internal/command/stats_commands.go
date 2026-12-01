@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cachestorm/cachestorm/internal/fpconv"
 	"github.com/cachestorm/cachestorm/internal/resp"
 	"github.com/cachestorm/cachestorm/internal/store"
 )
@@ -70,11 +71,12 @@ const tdigestDefaultCompression = 100
 
 // tdigestDouble is a double as RedisBloom replies with it, formatted by
 // Redis' fpconv (Grisu2), which is not always the shortest form.
+// tdigestDouble is RedisModule_ReplyWithDouble: Redis' addReplyDouble.
 func tdigestDouble(ctx *Context, v float64) *resp.Value {
 	if ctx.Writer.IsRESP3() {
-		return resp.DoubleValue(fpconvDtoa(v))
+		return resp.DoubleValue(fpconv.D2string(v))
 	}
-	return resp.BulkString(fpconvDtoa(v))
+	return resp.BulkString(fpconv.D2string(v))
 }
 
 func parseTDigestCompression(b []byte) (int64, error) {
