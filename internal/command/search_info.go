@@ -126,10 +126,12 @@ func infoSearch(w *infoWriter, ctx *Context) {
 	w.field("search_redis_version", infoRedisVersion+" - oss")
 	w.end()
 
-	var docs, used, smallest, largest int64
+	var docs, used, smallest, largest, blocks int64
 	for i, idx := range indexes {
 		n, _, _ := idx.Summary(ctx.Store)
 		docs += int64(n)
+		in := idx.Info(ctx.Store)
+		blocks += int64(in.Blocks)
 		m := idx.MemoryUsage()
 		used += m
 		if i == 0 || m < smallest {
@@ -145,12 +147,20 @@ func infoSearch(w *infoWriter, ctx *Context) {
 	}
 	w.field("search_total_indexing_time", "0")
 	w.int("search_total_num_docs_in_indexes", docs)
+	w.int("search_total_inverted_index_blocks", blocks)
 	w.end()
 
 	configs := configValues(ctx)
 	if len(indexes) > 0 || configs["search-_info-on-zero-indexes"] == "yes" {
 		infoSearchFields(w, indexes)
 		mb := func(n int64) string { return strconv.FormatFloat(float64(n)/(1<<20), 'g', 17, 64) }
+		zeros := func(section string, names ...string) {
+			w.section(section)
+			for _, n := range names {
+				w.int(n, 0)
+			}
+			w.end()
+		}
 		w.section("search_memory")
 		w.int("search_used_memory_indexes", used)
 		w.field("search_used_memory_indexes_human", mb(used))
@@ -158,8 +168,9 @@ func infoSearch(w *infoWriter, ctx *Context) {
 		w.field("search_smallest_memory_index_human", mb(smallest))
 		w.int("search_largest_memory_index", largest)
 		w.field("search_largest_memory_index_human", mb(largest))
-		w.int("search_used_memory_vector_index", 0)
 		w.end()
+		zeros("search_vector_index", "search_used_memory_vector_index", "search_hnsw_direct_main_thread_insertions",
+			"search_tiered_index_frontend_buffer_size")
 
 		idle, total := searchIndexesFor(ctx).CursorTotals()
 		w.section("search_cursors")
@@ -169,13 +180,6 @@ func infoSearch(w *infoWriter, ctx *Context) {
 		w.int("search_global_total_internal", 0)
 		w.end()
 
-		zeros := func(section string, names ...string) {
-			w.section(section)
-			for _, n := range names {
-				w.int(n, 0)
-			}
-			w.end()
-		}
 		zeros("search_garbage_collector", "search_gc_bytes_collected", "search_gc_total_cycles", "search_gc_total_ms_run",
 			"search_gc_total_docs_not_collected", "search_gc_marked_deleted_vectors")
 
@@ -185,6 +189,7 @@ func infoSearch(w *infoWriter, ctx *Context) {
 		w.int("search_total_query_commands", st.commands.Load())
 		w.int("search_total_query_execution_time_ms", st.nanos.Load()/int64(time.Millisecond))
 		w.int("search_total_active_queries", 0)
+		w.int("search_total_coord_dispatch_time_ms", 0)
 		w.end()
 
 		// Indexing failures: of all indexes, and of the index with most.
@@ -197,18 +202,27 @@ func infoSearch(w *infoWriter, ctx *Context) {
 		w.section("search_warnings_and_errors")
 		w.int("search_errors_indexing_failures", failures)
 		w.int("search_errors_for_index_with_max_failures", maxFailures)
-		for _, n := range []string{"search_OOM_indexing_failures_indexes_count", "search_shard_total_query_errors_syntax",
-			"search_shard_total_query_errors_arguments", "search_shard_total_query_errors_timeout",
-			"search_shard_total_query_warnings_timeout", "search_shard_total_query_warnings_max_prefix_expansions"} {
-			w.int(n, 0)
+		w.int("search_OOM_indexing_failures_indexes_count", 0)
+		// The query error and warning counters RediSearch 8.12 keeps by
+		// kind, on the shard and on the coordinator.
+		queryCounters := func(prefix string, syntax, arguments int64) {
+			w.int(prefix+"_errors_syntax", syntax)
+			w.int(prefix+"_errors_arguments", arguments)
+			for _, kind := range []string{"errors", "warnings"} {
+				w.int(prefix+"_"+kind+"_timeout", 0)
+				for _, when := range []string{"queued", "executing", "replying"} {
+					w.int(prefix+"_"+kind+"_timeout_while_"+when, 0)
+				}
+			}
+			for _, n := range []string{"_errors_oom", "_errors_unavailable_slots", "_warnings_oom",
+				"_warnings_max_prefix_expansions", "_warnings_asm_inaccurate_results"} {
+				w.int(prefix+n, 0)
+			}
 		}
+		queryCounters("search_shard_total_query", 0, 0)
 		w.end()
 		w.section("search_coordinator_warnings_and_errors")
-		w.int("search_coord_total_query_errors_syntax", st.syntaxErrors.Load())
-		w.int("search_coord_total_query_errors_arguments", st.argErrors.Load())
-		w.int("search_coord_total_query_errors_timeout", 0)
-		w.int("search_coord_total_query_warnings_timeout", 0)
-		w.int("search_coord_total_query_warnings_max_prefix_expansions", 0)
+		queryCounters("search_coord_total_query", st.syntaxErrors.Load(), st.argErrors.Load())
 		w.end()
 		zeros("search_multi_threading", "search_uv_threads_running_queries", "search_uv_threads_running_topology_update",
 			"search_active_worker_threads", "search_active_coord_threads", "search_workers_low_priority_pending_jobs",
@@ -247,11 +261,13 @@ func infoSearch(w *infoWriter, ctx *Context) {
 	w.field("search_maximal_prefix_expansions", ft("MAXPREFIXEXPANSIONS"))
 	w.field("search_query_timeout_ms", ft("TIMEOUT"))
 	w.field("search_timeout_policy", ft("ON_TIMEOUT"))
+	w.field("search_oom_policy", ft("ON_OOM"))
 	w.field("search_cursor_read_size", "1000")
 	w.field("search_cursor_max_idle_time", ft("CURSOR_MAX_IDLE"))
 	w.field("search_max_doc_table_size", ft("MAXDOCTABLESIZE"))
 	w.field("search_max_search_results", ft("MAXSEARCHRESULTS"))
 	w.field("search_max_aggregate_results", maxAgg)
+	w.field("search_max_aggregate_groups", ft("MAX_AGGREGATE_GROUPS"))
 	w.field("search_gc_scan_size", ft("GCSCANSIZE"))
 	w.field("search_min_phonetic_term_length", ft("MIN_PHONETIC_TERM_LEN"))
 	w.field("search_bm25std_tanh_factor", ft("BM25STD_TANH_FACTOR"))
@@ -332,5 +348,6 @@ func infoSearchFields(w *infoWriter, indexes []*search.Index) {
 	} {
 		w.int("search_total_indexing_ops_"+t.name+"_fields", search.IndexingOps(t.typ))
 	}
+	w.int("search_total_relabel_ops_vector_fields", 0)
 	w.end()
 }

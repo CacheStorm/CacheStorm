@@ -67,8 +67,15 @@ func TestBundledModulesReported(t *testing.T) {
 		"search_fields_numeric":            "Numeric=1,IndexErrors=0",
 		"search_fields_tag":                "Tag=1,CaseSensitive=1,IndexErrors=0",
 		"search_fields_vector":             "Vector=1,HNSW=1,IndexErrors=0",
-		"search_dialect_2":                 "1", // the default dialect, Redis 8's
+		"search_dialect_1":                 "1", // the default dialect
 		"search_dialect_3":                 "1",
+		// RediSearch 8.12's: blocks of 100 entries for terms and numbers
+		// (hello, world, n), of 1000 for tag values (a).
+		"search_total_inverted_index_blocks":                       "4",
+		"search_oom_policy":                                        "return",
+		"search_max_aggregate_groups":                              "1000000",
+		"search_shard_total_query_errors_timeout_while_queued":     "0",
+		"search_coord_total_query_warnings_asm_inaccurate_results": "0",
 	} {
 		if after[name] != want {
 			t.Fatalf("%s: %q, want %q", name, after[name], want)
@@ -88,6 +95,9 @@ func TestBundledModulesReported(t *testing.T) {
 		if err != nil || a-b != delta {
 			t.Fatalf("%s went from %q to %q, want +%d", name, before[name], after[name], delta)
 		}
+	}
+	if all := str(c.do("INFO", "search")); !strings.Contains(all, "# search_vector_index\r\nsearch_used_memory_vector_index:0\r\nsearch_hnsw_direct_main_thread_insertions:0\r\nsearch_tiered_index_frontend_buffer_size:0\r\n") {
+		t.Fatalf("INFO search lacks RediSearch 8.12's search_vector_index section:\n%s", all)
 	}
 	if _, ok := after["module"]; ok {
 		t.Fatal("INFO search must not list the modules")

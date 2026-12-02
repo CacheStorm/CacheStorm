@@ -432,7 +432,7 @@ func cmdFTINFO(ctx *Context) error {
 	// per term or tag value), positions, the document and key tables and
 	// the sortable values.
 	const mb = 1 << 20
-	blocks := in.Terms + in.TagValues + in.NumericFields
+	blocks := in.Blocks
 	inverted := float64(records*8 + blocks*48)
 	offsets := float64(in.TextRecords)
 	docTable := float64(in.Docs*96 + 16*1024)

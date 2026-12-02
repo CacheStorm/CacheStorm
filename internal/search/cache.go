@@ -784,7 +784,10 @@ type indexUsage struct {
 type IndexInfo struct {
 	Docs, Terms int
 	// MaxDocID is the highest document id given, deleted ones included.
-	MaxDocID                int64
+	MaxDocID int64
+	// Blocks counts the inverted indexes' blocks: a term's and a numeric
+	// field's hold 100 entries, a tag value's 1000, as RediSearch's do.
+	Blocks                  int
 	TextRecords, TagRecords int
 	TagValues               int
 	// NumericRecords are the values NUMERIC and GEO fields index (a
@@ -807,14 +810,16 @@ func (idx *Index) Info(st *store.Store) IndexInfo {
 	in := IndexInfo{Docs: len(c.docs), Terms: len(c.terms), Bytes: c.bytes.Load(), MaxDocID: c.maxDocID}
 	for _, list := range c.terms {
 		in.TextRecords += len(list)
+		in.Blocks += (len(list) + 99) / 100
 	}
 	for _, vals := range c.tags {
 		in.TagValues += len(vals)
 		for _, list := range vals {
 			in.TagRecords += len(list)
+			in.Blocks += (len(list) + 999) / 1000
 		}
 	}
-	numeric := make(map[int]bool)
+	numeric := make(map[int]int)
 	in.Vectors = make(map[int]int)
 	for _, d := range c.docs {
 		for i, f := range idx.Fields {
@@ -831,11 +836,14 @@ func (idx *Index) Info(st *store.Store) IndexInfo {
 			}
 			if n > 0 {
 				in.NumericRecords += n
-				numeric[i] = true
+				numeric[i] += n
 			}
 		}
 	}
 	in.NumericFields = len(numeric)
+	for _, n := range numeric {
+		in.Blocks += (n + 99) / 100
+	}
 	if idx.usage != nil {
 		in.Uses, in.AdminOps, in.Dialects = idx.usage.uses.Load(), idx.usage.admin.Load(), idx.usage.dialects.Load()
 	}
