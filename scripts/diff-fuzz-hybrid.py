@@ -6,7 +6,9 @@ stops at the first reply that differs.
     CACHESTORM_PORT=6422 REDIS_PORT=6413 python3 scripts/diff-fuzz-hybrid.py SEED COUNT
 
 COUNT is the number of corpora; each gets FUZZ_QUERIES (40) queries.
-FUZZ_RESP3=1 speaks RESP3. Nothing is flushed: every index and key is
+FUZZ_RESP3=1 speaks RESP3. FUZZ_PROFILE=1 sends each query as
+FT.PROFILE index HYBRID QUERY ... and compares the profiles too, their
+times masked (checked against Redis 8.12, whose FT.PROFILE takes HYBRID). Nothing is flushed: every index and key is
 named hyb_f<seed>_<n> and deleted afterwards, so a shared Redis is safe.
 
 execution_time is wall time and is masked. Some orders are not
@@ -32,6 +34,7 @@ df = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(df)
 
 RESP3 = bool(os.environ.get("FUZZ_RESP3"))
+PROFILE = bool(os.environ.get("FUZZ_PROFILE"))
 QUERIES = int(os.environ.get("FUZZ_QUERIES", "40"))
 WORDS = ["red", "green", "blue", "apple", "apples", "car", "sky", "pie", "fast", "the", "running", "runs"]
 TAGS = ["a", "b", "c", "A b"]
@@ -257,6 +260,40 @@ def counted(cmd):
     return ("GROUPBY" in up and "LIMIT" in up) or batches
 
 
+def split_profile(r):
+    """An FT.PROFILE's reply as the FT.HYBRID one and its profile, whose
+    times are masked: the profile follows the fields in RESP2 and is the
+    "Profile" field in RESP3."""
+    def timekey(k):
+        return isinstance(k, tuple) and k[0] == "+" and "time" in k[1].lower()
+
+    def mask(x):
+        if isinstance(x, tuple) and x and x[0] == "map":
+            return ("map", [(k, "<t>" if timekey(k) else mask(v)) for k, v in x[1]])
+        if isinstance(x, list):
+            return ["<t>" if i > 0 and timekey(x[i - 1]) else mask(y) for i, y in enumerate(x)]
+        return x
+    if isinstance(r, list) and len(r) == 9 and r[0] == ("+", "total_results"):
+        return r[:8], mask(r[8])
+    if isinstance(r, tuple) and r and r[0] == "map" and r[1] and r[1][-1][0] == ("+", "Profile"):
+        return ("map", r[1][:-1]), mask(r[1][-1][1])
+    return r, None
+
+
+def first_diff(a, b, path=()):
+    """Where two replies first differ, and their values there."""
+    if type(a) is not type(b) or not isinstance(a, (list, tuple)) or len(a) != len(b):
+        if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and type(a) is type(b):
+            for i, (x, y) in enumerate(zip(a, b)):
+                if x != y:
+                    return first_diff(x, y, path + (i,))
+        return path, a, b
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return first_diff(x, y, path + (i,))
+    return path, a, b
+
+
 def nrows(r):
     if isinstance(r, list) and len(r) == 8:
         return len(r[3])
@@ -332,24 +369,31 @@ def main():
         try:
             for _ in range(QUERIES):
                 cmd = hybrid(idx)
+                if PROFILE:
+                    cmd = ["FT.PROFILE", idx, "HYBRID", "QUERY"] + cmd[2:]
                 ra = cs.cmd(*cmd)
                 try:
                     rb = rd.cmd(*cmd)
                 except (RuntimeError, OSError):
                     print("seed", seed, "REDIS DIED:", cmd)
                     return 2
+                (ra, pa), (rb, pb) = split_profile(ra), split_profile(rb)
                 queries += 1
                 loose = unordered(cmd)
                 # The implicit sort after a GROUPBY keeps 10 of its randomly
                 # ordered groups: which 10 is random too.
                 count = counted(cmd) or ("GROUPBY" in cmd and nrows(ra) == nrows(rb) == 10)
-                if canon(ra, loose, count) != canon(rb, loose, count):
+                if canon(ra, loose, count) != canon(rb, loose, count) or pa != pb:
                     print("seed", seed, "corpus", n, "DIVERGE:", cmd)
                     print("  schema:", schema)
                     for i, fields in enumerate(docs):
                         print("  doc %d:" % i, fields)
                     print("  cachestorm:", ra)
                     print("  redis     :", rb)
+                    if pa != pb:
+                        print("  cachestorm profile:", pa)
+                        print("  redis profile     :", pb)
+                        print("  first difference  :", first_diff(pa, pb))
                     return 1
         finally:
             for c in (cs, rd):

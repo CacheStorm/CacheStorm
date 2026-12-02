@@ -215,7 +215,10 @@ func (e *scoreEngine) list(n *qnode) rsIter {
 	if n.typ == qVector {
 		// A vector range is a lazy iterator, empty or not until it is
 		// read.
-		if n.yield != "" {
+		switch {
+		case n.byScore:
+			l.profType = "METRIC SORTED BY SCORE - VECTOR DISTANCE"
+		case n.yield != "":
 			l.profType = vectorMetricType
 		}
 		if f := e.idx.Field(n.field); f != nil {

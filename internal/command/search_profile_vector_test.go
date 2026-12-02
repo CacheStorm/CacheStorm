@@ -166,3 +166,30 @@ func TestFTProfileVectorSearchModeHeuristic(t *testing.T) {
 		}
 	}
 }
+
+// A document that fails to index (a vector of the wrong size) takes no
+// document id in RediSearch, so the ids stay dense and a wildcard or a
+// negation reads the indexed documents only; and a union of a term's
+// expansions names its query type as a bulk string (Redis 8.12).
+func TestFTProfileFailedDocumentTakesNoID(t *testing.T) {
+	h := newSearchHarness(t)
+	h.expect("+OK\r\n", "FT.CREATE", "i", "SCHEMA", "t", "TEXT", "v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2")
+	for i := range 6 {
+		v := float32Pair(1, float32(i))
+		if i == 2 {
+			v = "bad"
+		}
+		h.do("HSET", fmt.Sprintf("k%d", i), "t", []string{"apple", "red", "apples", "car", "red", "app"}[i], "v", v)
+	}
+	for _, c := range []struct{ query, want string }{
+		{"*", "WILDCARD Number of reading operations=5\nRP Index:5 | Scorer:5 | Sorter:5"},
+		{"-red", "NOT Number of reading operations=3\n  TEXT Term=red Number of reading operations=2 Estimated number of matches=2\nRP Index:3 | Scorer:3 | Sorter:3"},
+	} {
+		if got := profileOutline(t, h.do("FT.PROFILE", "i", "SEARCH", "QUERY", c.query, "NOCONTENT")); got != c.want {
+			t.Errorf("%q:\n got %s\nwant %s", c.query, got, c.want)
+		}
+	}
+	if got := h.do("FT.PROFILE", "i", "SEARCH", "QUERY", "app*", "NOCONTENT"); !strings.Contains(got, "+Query type\r\n$12\r\nPREFIX - app\r\n") {
+		t.Errorf("app*: %q", got)
+	}
+}

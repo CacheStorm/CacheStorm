@@ -26,9 +26,13 @@ type docCache struct {
 	// counted their documents' failures, so it counts none.
 	overflowed bool
 	// dirty holds the keys written since the last query, each with the
-	// sequence number of its last write: the document id it takes.
+	// sequence number of its last write, the order they take ids in.
 	dirty map[string]int64
 	seq   int64
+	// lastID is the last document id given: only a document indexed
+	// takes one (a write that fails to index, or a deletion, takes none,
+	// as in RediSearch), so ids leave gaps only where documents went.
+	lastID int64
 	// minID is the lowest document id the last rebuild gave.
 	minID int64
 	// engine holds what the score engine reads, rebuilt after writes.
@@ -302,7 +306,7 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 		// by their writes, after the others.
 		c.reset()
 		c.stats.score = idx.Score
-		var rest []*Document
+		var all, rest, written []*Document
 		st.ForEachLive(func(key string, entry *store.Entry) error { //nolint:errcheck // the callback never fails
 			if idx.Covers(key) {
 				doc, f := idx.load(key, entry, false, false)
@@ -313,12 +317,12 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 					doc = nil
 				}
 				if doc != nil {
-					if seq, ok := dirty[key]; ok {
-						doc.id = seq
+					all = append(all, doc)
+					if _, ok := dirty[key]; ok {
+						written = append(written, doc)
 					} else {
 						rest = append(rest, doc)
 					}
-					c.index(idx, doc, true)
 				}
 			}
 			return nil
@@ -326,6 +330,15 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 		sort.Slice(rest, func(i, j int) bool { return rest[i].Key < rest[j].Key })
 		for i, d := range rest {
 			d.id = int64(i - len(rest))
+		}
+		sort.Slice(written, func(i, j int) bool { return dirty[written[i].Key] < dirty[written[j].Key] })
+		c.lastID = 0
+		for _, d := range written {
+			c.lastID++
+			d.id = c.lastID
+		}
+		for _, d := range all {
+			c.index(idx, d, true)
 		}
 		c.minID = int64(-len(rest))
 		c.generation = gen
@@ -337,16 +350,15 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 	}
 	sort.Slice(keys, func(i, j int) bool { return dirty[keys[i]] < dirty[keys[j]] })
 	for _, key := range keys {
-		c.refreshLocked(idx, st, key, dirty[key])
+		c.refreshLocked(idx, st, key)
 	}
 }
 
-// refreshLocked reads key again. The document read takes id, the sequence
-// number of the key's last write, or the next one when id is 0. (Taking a
-// number for a write already numbered left a gap in the ids, which
-// RediSearch does not have and which changes how its iterators meet the
-// documents.)
-func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string, id int64) *Document {
+// refreshLocked reads key again. The document read takes the next id: the
+// keys are read in the order of their last writes, and a key that is gone
+// or fails to index takes none, as RediSearch numbers only the documents
+// it indexes (a gap changes how its iterators meet the documents).
+func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string) *Document {
 	if old, ok := c.docs[key]; ok {
 		c.index(idx, old, false)
 	}
@@ -358,13 +370,8 @@ func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string, id int
 	if !ok {
 		return nil
 	}
-	if id == 0 {
-		c.dirtyMu.Lock()
-		c.seq++
-		id = c.seq
-		c.dirtyMu.Unlock()
-	}
-	doc.id = id
+	c.lastID++
+	doc.id = c.lastID
 	c.index(idx, doc, true)
 	return doc
 }
@@ -379,7 +386,7 @@ func (idx *Index) Fresh(st *store.Store, doc *Document) *Document {
 	c := idx.cache(st)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.refreshLocked(idx, st, doc.Key, 0)
+	return c.refreshLocked(idx, st, doc.Key)
 }
 
 func hasFieldTTLs(v store.Value) bool {

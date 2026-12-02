@@ -12,7 +12,7 @@ import (
 	"github.com/cachestorm/cachestorm/internal/search"
 )
 
-// cmdFTPROFILE is FT.PROFILE index SEARCH|AGGREGATE [LIMITED] QUERY query
+// cmdFTPROFILE is FT.PROFILE index SEARCH|AGGREGATE|HYBRID [LIMITED] QUERY query
 // [args]: the command's reply and RediSearch's profile of it, its iterators
 // (with their read counts) and result processors. Times are measured
 // here; per-iterator and per-processor times are not, and read 0.
@@ -25,7 +25,7 @@ func cmdFTPROFILE(ctx *Context) error {
 		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	kind := strings.ToUpper(ctx.ArgString(1))
-	if kind != "SEARCH" && kind != "AGGREGATE" {
+	if kind != "SEARCH" && kind != "AGGREGATE" && kind != "HYBRID" {
 		return ctx.WriteError(errors.New("No `SEARCH`, `AGGREGATE`, or `HYBRID` provided")) //nolint:staticcheck // RediSearch's reply text
 	}
 	at := 2
@@ -42,6 +42,13 @@ func cmdFTPROFILE(ctx *Context) error {
 		}
 	}
 	start := time.Now()
+	if kind == "HYBRID" {
+		hargs := make([]string, ctx.ArgCount()-at-1)
+		for i := range hargs {
+			hargs[i] = ctx.ArgString(at + 1 + i)
+		}
+		return runHybrid(ctx, ctx.ArgString(0), hargs, &hybridProfile{limited: limited}, start)
+	}
 	args := append([][]byte{ctx.Arg(0)}, ctx.Args[at+1:]...)
 	var out bytes.Buffer
 	w := resp.NewWriter(&out)
@@ -117,19 +124,7 @@ func cmdFTPROFILE(ctx *Context) error {
 	// loader is a loader's entry: a safe loader's, with the time it held
 	// Redis' lock and, when it loads named fields, each field's loads.
 	loader := func(n int, fields []string, loaded int) {
-		if !safeLoader {
-			rp("Loader", n)
-			return
-		}
-		kv := []any{"Type", resp.SimpleString("Threadsafe-Loader"), "GIL-Time", profileTime(resp3, 0), "Time", profileTime(resp3, 0), "Results processed", resp.IntegerValue(int64(n))}
-		if len(fields) > 0 {
-			per := make([]*resp.Value, len(fields))
-			for i, f := range fields {
-				per[i] = profileMap(resp3, "Field", resp.BulkString(f), "Time", profileTime(resp3, 0), "Results processed", resp.IntegerValue(int64(loaded)))
-			}
-			kv = append(kv, "Field loads profile", resp.ArrayValue(per))
-		}
-		rps = append(rps, profileMap(resp3, kv...))
+		rps = append(rps, loaderProfile(resp3, safeLoader, n, fields, loaded))
 	}
 	if kind == "SEARCH" && req != nil {
 		// RediSearch scores unless sorting by a field without WITHSCORES,
@@ -173,20 +168,44 @@ func cmdFTPROFILE(ctx *Context) error {
 		}
 	}
 	total := profileTime(resp3, float64(time.Since(start).Microseconds())/1000)
-	shard := profileMap(resp3,
-		"Total profile time", total,
-		"Parsing time", profileTime(resp3, float64(parsed.Microseconds())/1000),
-		"Workers queue time", profileTime(resp3, 0),
-		"Pipeline creation time", profileTime(resp3, 0),
-		"Total GIL time", total,
-		"Warning", resp.ArrayValue([]*resp.Value{resp.SimpleString("None")}),
+	shard := profileMap(resp3, profileHeader(resp3, total, profileTime(resp3, float64(parsed.Microseconds())/1000), safeLoader,
 		"Iterators profile", iterProfileValue(iters, resp3, limited),
-		"Result processors profile", resp.ArrayValue(rps))
+		"Result processors profile", resp.ArrayValue(rps))...)
 	profile := profileMap(resp3, "Shards", resp.ArrayValue([]*resp.Value{shard}), "Coordinator", emptyProfileMap(resp3))
 	if resp3 {
 		return ctx.WriteValue(resp.PairsValue([]*resp.Value{resp.SimpleString("Results"), results, resp.SimpleString("Profile"), profile}))
 	}
 	return ctx.WriteArray([]*resp.Value{results, profile})
+}
+
+// profileHeader is a profile's times and warnings, then rest: the time
+// the query held Redis' lock only when search-workers run it (RediSearch
+// 8.12 leaves it out otherwise).
+func profileHeader(resp3 bool, total, parsing *resp.Value, workers bool, rest ...any) []any {
+	kv := []any{"Total profile time", total, "Parsing time", parsing, "Workers queue time", profileTime(resp3, 0), "Pipeline creation time", profileTime(resp3, 0)}
+	if workers {
+		kv = append(kv, "Total GIL time", total)
+	}
+	kv = append(kv, "Warning", resp.ArrayValue([]*resp.Value{resp.SimpleString("None")}))
+	return append(kv, rest...)
+}
+
+// loaderProfile is a loader's entry: RediSearch 8.12's safe loader's
+// with search-workers, with the time it held Redis' lock, and, when it
+// loads named fields, each field's loads.
+func loaderProfile(resp3, safe bool, n int, fields []string, loaded int) *resp.Value {
+	kv := []any{"Type", resp.SimpleString("Loader"), "Time", profileTime(resp3, 0), "Results processed", resp.IntegerValue(int64(n))}
+	if safe {
+		kv = []any{"Type", resp.SimpleString("Threadsafe-Loader"), "GIL-Time", profileTime(resp3, 0), "Time", profileTime(resp3, 0), "Results processed", resp.IntegerValue(int64(n))}
+	}
+	if len(fields) > 0 {
+		per := make([]*resp.Value, len(fields))
+		for i, f := range fields {
+			per[i] = profileMap(resp3, "Field", resp.BulkString(f), "Time", profileTime(resp3, 0), "Results processed", resp.IntegerValue(int64(loaded)))
+		}
+		kv = append(kv, "Field loads profile", resp.ArrayValue(per))
+	}
+	return profileMap(resp3, kv...)
 }
 
 func profileMap(resp3 bool, kv ...any) *resp.Value {
@@ -225,7 +244,13 @@ func iterProfileValue(p *search.IterProfile, resp3, limited bool) *resp.Value {
 	}
 	kv := []any{"Type", resp.SimpleString(p.Type)}
 	if p.QueryType != "" {
-		kv = append(kv, "Query type", resp.SimpleString(p.QueryType))
+		// RediSearch 8.12 sends a union of a term's expansions, which
+		// names the term, as a bulk string.
+		qt := resp.SimpleString(p.QueryType)
+		if strings.Contains(p.QueryType, " - ") {
+			qt = resp.BulkString(p.QueryType)
+		}
+		kv = append(kv, "Query type", qt)
 	}
 	if p.HasTerm {
 		// RediSearch 8.12 sends a text or tag term as a bulk string.
@@ -330,6 +355,9 @@ type aggregateTrace struct {
 	matched int
 	filters []filterTrace
 	groups  []int
+	// applies are the input positions each APPLY failed at (-1 for
+	// none), when traced.
+	applies []int
 }
 
 type filterTrace struct {
@@ -368,11 +396,16 @@ func simulateProcessors(steps []profileStep, tr *aggregateTrace, safe bool) ([]i
 		lastRC         int
 	}
 	states := make([]state, len(steps)+1)
-	fi, gi := 0, 0
+	fi, gi, ai := 0, 0, 0
 	for k, st := range steps {
 		s := &states[k+1]
 		s.failAt = -1
 		switch {
+		case strings.HasPrefix(st.name, "Projector"):
+			if ai < len(tr.applies) {
+				s.failAt = tr.applies[ai]
+				ai++
+			}
 		case strings.HasPrefix(st.name, "Filter"):
 			if fi < len(tr.filters) {
 				s.pass = make(map[int]bool, len(tr.filters[fi].passed))
@@ -417,6 +450,30 @@ func simulateProcessors(steps []profileStep, tr *aggregateTrace, safe bool) ([]i
 					return pullOK
 				}
 			}
+		case strings.HasPrefix(st.name, "Projector"):
+			rc := next(k - 1)
+			if rc == pullOK {
+				if s.in == s.failAt {
+					return pullErr
+				}
+				s.in++
+			}
+			return rc
+		case st.name == "Counter":
+			// It counts every row, then gives the count as one.
+			if s.drained {
+				return pullEOF
+			}
+			for {
+				if rc := next(k - 1); rc != pullOK {
+					if rc == pullErr {
+						return rc
+					}
+					break
+				}
+			}
+			s.drained = true
+			return pullOK
 		case st.name == "Pager/Limiter":
 			if s.skipping {
 				s.skipping = false

@@ -120,15 +120,19 @@ func (h *hybridRequest) arrange() *hybridStep {
 // [YIELD_SCORE_AS a] VSIM @field $param [KNN n K k ...|RANGE n RADIUS r ...]
 // [FILTER [n] expr ...] [YIELD_SCORE_AS a] [options].
 func cmdFTHYBRID(ctx *Context) error {
-	start := time.Now()
-	name := ctx.ArgString(0)
-	idx, ok := searchIndexesFor(ctx).GetForQuery(name)
-	if !ok {
-		return ctx.WriteError(hybridError(hcNoIndex, "Index not found: "+name))
-	}
 	args := make([]string, ctx.ArgCount()-1)
 	for i := range args {
 		args[i] = ctx.ArgString(i + 1)
+	}
+	return runHybrid(ctx, ctx.ArgString(0), args, nil, time.Now())
+}
+
+// runHybrid runs FT.HYBRID on the named index with the arguments after
+// its name; with prof, FT.PROFILE's, its reply carries the profile.
+func runHybrid(ctx *Context, name string, args []string, prof *hybridProfile, start time.Time) error {
+	idx, ok := searchIndexesFor(ctx).GetForQuery(name)
+	if !ok {
+		return ctx.WriteError(hybridError(hcNoIndex, "Index not found: "+name))
 	}
 	h, err := parseHybrid(args)
 	if err != nil {
@@ -138,6 +142,7 @@ func cmdFTHYBRID(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
+	run.prof = prof
 	return run.execute(ctx, start)
 }
 
@@ -819,6 +824,17 @@ type hybridRun struct {
 	scoreKey   *hkey
 	steps      []*tailStep
 	resultKeys *hlookup
+	// What FT.PROFILE describes: the subqueries' queries and options,
+	// the text matches before the window, and the tail's trace.
+	prof        *hybridProfile
+	textNode    search.Node
+	vecNode     search.Node
+	textOpts    search.QueryOptions
+	vecOpts     search.QueryOptions
+	textMatched int
+	trace       aggregateTrace
+	textLoaders []loaderStep
+	vecLoaders  []loaderStep
 }
 
 // tailStep is a built step of the tail pipeline.
@@ -946,7 +962,7 @@ func (h *hybridRequest) prepare(ctx *Context, idx *search.Index) (*hybridRun, er
 	if h.hasTAlias {
 		run.textKeys.write(cString(h.textAlias), false)
 	}
-	if err := run.addLoads(run.textKeys); err != nil {
+	if run.textLoaders, err = run.addLoads(run.textKeys); err != nil {
 		return nil, err
 	}
 	// A filter of every document is no filter: the vector index is
@@ -976,7 +992,7 @@ func (h *hybridRequest) prepare(ctx *Context, idx *search.Index) (*hybridRun, er
 	if h.hasVAlias {
 		*vk = hkey{name: cString(h.vecAlias)}
 	}
-	if err := run.addLoads(run.vecKeys); err != nil {
+	if run.vecLoaders, err = run.addLoads(run.vecKeys); err != nil {
 		return nil, err
 	}
 	run.metric = f.Vector.Metric
@@ -990,6 +1006,12 @@ func (h *hybridRequest) prepare(ctx *Context, idx *search.Index) (*hybridRun, er
 	if err != nil {
 		return nil, hybridQueryError(err)
 	}
+	run.textNode, run.textOpts, run.vecOpts, run.textMatched = text, opts, fopts, len(hits)
+	var vecFilter search.Node
+	if h.hasFilter {
+		vecFilter = filter
+	}
+	run.vecNode = search.HybridVectorNode(h.field, blob, int(h.k), h.isRange, h.radius, h.vecSimParams(), vecFilter, "__"+h.field+"_score")
 	sort.SliceStable(hits, func(i, j int) bool {
 		if a, b := hits[i].Score, hits[j].Score; a > b || a < b {
 			return a > b
@@ -1012,33 +1034,48 @@ func (h *hybridRequest) prepare(ctx *Context, idx *search.Index) (*hybridRun, er
 }
 
 // addLoads adds the LOAD steps' keys to a subquery's lookup.
-func (run *hybridRun) addLoads(l *hlookup) error {
+func (run *hybridRun) addLoads(l *hlookup) ([]loaderStep, error) {
+	var loaders []loaderStep
 	for _, st := range run.loads {
 		if st.load == nil {
+			loaders = append(loaders, loaderStep{all: true})
 			continue
 		}
+		var fields []string
 		c := &hcur{args: st.load.args, pos: st.load.pos, end: st.load.end}
 		for !c.atEnd() {
 			raw, _ := c.str()
 			path, err := extractKeyName(raw, "LOAD")
 			if err != nil {
-				return err
+				return nil, err
 			}
 			name := path
 			if c.advanceIf("AS") {
 				as, rc := c.str()
 				if rc != acOK {
-					return hybridError(hcParse, "LOAD path AS name - must be accompanied with NAME")
+					return nil, hybridError(hcParse, "LOAD path AS name - must be accompanied with NAME")
 				}
 				if strings.EqualFold(as, "AS") {
-					return hybridError(hcParse, "Alias for LOAD cannot be `AS`")
+					return nil, hybridError(hcParse, "Alias for LOAD cannot be `AS`")
 				}
 				name = as
 			}
-			l.load(cString(name), cString(path))
+			if k, need := l.load(cString(name), cString(path)); need {
+				fields = append(fields, k.path)
+			}
+		}
+		if fields != nil {
+			loaders = append(loaders, loaderStep{fields: fields})
 		}
 	}
-	return nil
+	return loaders, nil
+}
+
+// loaderStep is a loader a subquery's LOAD step adds: the fields it is
+// the first to load, or every field for LOAD *.
+type loaderStep struct {
+	fields []string
+	all    bool
 }
 
 // vectorOptions resolves the vector iterator's options as the vector
@@ -1054,6 +1091,18 @@ func (h *hybridRequest) vectorOptions(f *search.Field, vq *search.HybridVectorQu
 		// a child: the search is a hybrid one.
 		qt = search.VecHybrid
 	}
+	p, err := search.ResolveVectorParams(f.Vector, h.vecSimParams(), qt)
+	if err != nil {
+		return err
+	}
+	vq.Batches = !p.Adhoc() && (p.Batches() || p.BatchSize > 0)
+	vq.BatchSize = int(min(p.BatchSize, math.MaxInt32))
+	return nil
+}
+
+// vecSimParams are the vector clause's parameters as the vector library
+// takes them.
+func (h *hybridRequest) vecSimParams() [][2]string {
 	params := make([][2]string, len(h.vecParams))
 	for i, p := range h.vecParams {
 		params[i] = p
@@ -1061,13 +1110,7 @@ func (h *hybridRequest) vectorOptions(f *search.Field, vq *search.HybridVectorQu
 			params[i][1] = "adhoc_bf"
 		}
 	}
-	p, err := search.ResolveVectorParams(f.Vector, params, qt)
-	if err != nil {
-		return err
-	}
-	vq.Batches = !p.Adhoc() && (p.Batches() || p.BatchSize > 0)
-	vq.BatchSize = int(min(p.BatchSize, math.MaxInt32))
-	return nil
+	return params
 }
 
 // buildTail builds the tail's lookup table and steps.
@@ -1488,6 +1531,22 @@ func (run *hybridRun) runTail(ctx *Context, rows []*hrow, total int) ([]*hrow, i
 		failed, warning = true, w
 		return nil
 	}
+	tr := &run.trace
+	tr.matched = len(rows)
+	// traceOf is where a FILTER or APPLY step records its passing input
+	// positions or the one it failed at.
+	traceOf := map[*tailStep]int{}
+	for _, ts := range run.steps {
+		switch ts.kind {
+		case hsFilter:
+			traceOf[ts] = len(tr.filters)
+			tr.filters = append(tr.filters, filterTrace{failAt: -1})
+		case hsApply:
+			traceOf[ts] = len(tr.applies)
+			tr.applies = append(tr.applies, -1)
+		}
+	}
+	inputs := map[*tailStep]int{}
 	for si := 0; si < len(run.steps); si++ {
 		ts := run.steps[si]
 		if failed && (ts.kind == hsGroup || ts.kind == hsArrange) {
@@ -1507,10 +1566,14 @@ func (run *hybridRun) runTail(ctx *Context, rows []*hrow, total int) ([]*hrow, i
 		rowLoop:
 			for _, hr := range rows {
 				for _, st := range run.steps[si : end+1] {
+					pos := inputs[st]
+					inputs[st]++
 					if st.kind == hsFilter {
 						lastID = hr.id
+						ft := &tr.filters[traceOf[st]]
 						keep, ok := st.expr.Keep(hr.r, state)
 						if !ok {
+							ft.failAt = pos
 							if err := fail(run.evalErr(state)); err != nil {
 								return nil, total, "", err
 							}
@@ -1520,9 +1583,11 @@ func (run *hybridRun) runTail(ctx *Context, rows []*hrow, total int) ([]*hrow, i
 							total--
 							continue rowLoop
 						}
+						ft.passed = append(ft.passed, pos)
 						continue
 					}
 					if !st.expr.Apply(hr.r, st.out.name, state) {
+						tr.applies[traceOf[st]] = pos
 						if err := fail(run.evalErr(state)); err != nil {
 							return nil, total, "", err
 						}
@@ -1556,6 +1621,7 @@ func (run *hybridRun) runTail(ctx *Context, rows []*hrow, total int) ([]*hrow, i
 			if err != nil {
 				return nil, total, "", hybridError(hcReducerNF, err.Error())
 			}
+			tr.groups = append(tr.groups, len(out))
 			rows = make([]*hrow, len(out))
 			for i, r := range out {
 				r.Detach()
@@ -1751,6 +1817,16 @@ func (run *hybridRun) reply(ctx *Context, rows []*hrow, total int, warning strin
 		resp.SimpleString("results"), resp.ArrayValue(results),
 		resp.SimpleString("warnings"), resp.ArrayValue(warnings),
 		resp.SimpleString("execution_time"), execTime,
+	}
+	if run.prof != nil {
+		// FT.PROFILE's: under "Profile" in RESP3, after the reply's
+		// fields in RESP2.
+		profile := run.profile(ctx, resp3, start)
+		if resp3 {
+			kv = append(kv, resp.SimpleString("Profile"), profile)
+		} else {
+			kv = append(kv, profile)
+		}
 	}
 	if resp3 {
 		return ctx.WriteValue(resp.PairsValue(kv))

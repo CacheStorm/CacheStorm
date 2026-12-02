@@ -155,7 +155,7 @@ func describeIter(it rsIter) *IterProfile {
 		switch x.profType {
 		case "ID-LIST-SORTED":
 			p.Type = x.profType
-		case vectorMetricType:
+		case vectorMetricType, "METRIC SORTED BY SCORE - VECTOR DISTANCE":
 			p.Type, p.Mode = x.profType, "RANGE_QUERY"
 		default:
 			p.Type, p.Term, p.HasTerm, p.Estimate = x.profType, x.profTerm, true, x.estimate()

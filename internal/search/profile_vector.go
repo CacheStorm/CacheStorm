@@ -275,3 +275,26 @@ func preferAdhoc(spec *VectorSpec, size, subset, k int) bool {
 	}
 	return r <= 0.17
 }
+
+// HybridVectorNode is FT.HYBRID's vector subquery as RediSearch 8.12
+// builds it, for FT.PROFILE: a KNN of k (the window caps it) with the
+// filter as its child, or a range, intersected with the filter when there
+// is one and otherwise sorted by distance. It yields its distance as
+// yield.
+func HybridVectorNode(field, blob string, k int, isRange bool, radius float64, params [][2]string, filter Node, yield string) Node {
+	n := newNode(qVector)
+	n.field, n.blob, n.vecAttrs, n.yield = field, blob, params, yield
+	if !isRange {
+		n.knn, n.k = true, k
+		if filter != nil {
+			n.add(filter)
+		}
+		return n
+	}
+	n.radius = radius
+	if filter == nil {
+		n.byScore = true
+		return n
+	}
+	return newNode(qPhrase).add(filter).add(n)
+}
