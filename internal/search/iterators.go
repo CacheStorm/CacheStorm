@@ -174,6 +174,17 @@ func (r *termReader) current() *rsResult {
 // geo, missing-field and vector-range filters, which score nothing.
 type listIter struct {
 	termReader
+	// hint, when positive, is the estimate of a vector range, which runs
+	// its query on its first read: until then RediSearch takes the
+	// vector index's size for it.
+	hint int
+}
+
+func (l *listIter) estimate() int {
+	if l.hint > 0 {
+		return l.hint
+	}
+	return l.termReader.estimate()
 }
 
 func newListIter(ids []int64) *listIter {

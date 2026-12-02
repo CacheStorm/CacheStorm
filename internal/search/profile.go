@@ -16,12 +16,38 @@ type IterProfile struct {
 	Type      string
 	Term      string
 	QueryType string
-	Children  []*IterProfile
-	Reads     int
-	Estimate  int
+	// Mode is a vector iterator's search mode, and Batches, for a batches
+	// search, its number of batches, largest batch and that batch's
+	// iteration.
+	Mode     string
+	Children []*IterProfile
+	Batches  []int64
+	Reads    int
+	Estimate int
+	// raw is the reads with the one that found the end, eof whether one
+	// did: an iterator read again from its start adds to its counts.
+	raw       int
 	HasTerm   bool
 	Container bool
 	Null      bool
+	eof       bool
+}
+
+// add sums the counts of the same iterator built again into p.
+func (p *IterProfile) add(o *IterProfile) {
+	if p == nil || o == nil {
+		return
+	}
+	p.raw += o.raw
+	p.eof = p.eof || o.eof
+	p.Reads = p.raw
+	if p.eof {
+		p.Reads--
+	}
+	p.Child.add(o.Child)
+	for i := range min(len(p.Children), len(o.Children)) {
+		p.Children[i].add(o.Children[i])
+	}
 }
 
 // profIter counts the reads of an iterator as RediSearch's profile
@@ -59,7 +85,11 @@ func unwrap(it rsIter) rsIter {
 
 // Profile runs a query's iterators, to their end when limit is negative or
 // until limit results, as FT.PROFILE does, and describes them.
-func (idx *Index) Profile(st *store.Store, n Node, limit int) *IterProfile {
+func (idx *Index) Profile(st *store.Store, n Node, opts QueryOptions, limit int) *IterProfile {
+	qs := make(map[*qnode][]float64)
+	if n == nil || idx.checkVectors(st, n, opts, qs) != nil {
+		return &IterProfile{Type: "EMPTY", Estimate: -1}
+	}
 	c := idx.cache(st)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -68,8 +98,13 @@ func (idx *Index) Profile(st *store.Store, n Node, limit int) *IterProfile {
 		// The search that ran the query first has failed with it.
 		return &IterProfile{Type: "EMPTY", Estimate: -1}
 	}
+	c.stats.vectors = qs
+	defer func() { c.stats.vectors = nil }()
 	e := newScoreEngine(idx, c, c.stats)
 	e.profile = true
+	if n.typ == qVector && n.knn {
+		return e.profileKNN(n, qs[n], limit)
+	}
 	root := e.build(n, allFields)
 	if root == nil {
 		return &IterProfile{Type: "EMPTY", Estimate: -1}
@@ -92,7 +127,7 @@ func describeIter(it rsIter) *IterProfile {
 	}
 	p := &IterProfile{Estimate: -1}
 	if w, ok := it.(*profIter); ok {
-		p.Reads = w.count
+		p.raw, p.eof, p.Reads = w.count, w.eof, w.count
 		if w.eof {
 			p.Reads--
 		}
@@ -117,11 +152,40 @@ func describeIter(it rsIter) *IterProfile {
 	case *wildcardIter:
 		p.Type = "WILDCARD"
 	case *listIter:
-		p.Type, p.Term, p.HasTerm, p.Estimate = x.profType, x.profTerm, true, x.estimate()
+		switch x.profType {
+		case "ID-LIST-SORTED":
+			p.Type = x.profType
+		case vectorMetricType:
+			p.Type, p.Mode = x.profType, "RANGE_QUERY"
+		default:
+			p.Type, p.Term, p.HasTerm, p.Estimate = x.profType, x.profTerm, true, x.estimate()
+		}
 	default:
 		p.Type = "EMPTY"
 	}
 	return p
+}
+
+// vectorMetricType is how FT.PROFILE names a vector range that yields
+// its distances; one that does not is a plain sorted id list.
+const vectorMetricType = "METRIC SORTED BY ID - VECTOR DISTANCE"
+
+// YieldsMetrics reports whether a query's vector nodes yield distances, a
+// KNN's always, which RediSearch applies to the results with its Metrics
+// Applier.
+func YieldsMetrics(n Node) bool {
+	if n == nil {
+		return false
+	}
+	if n.typ == qVector && n.yield != "" {
+		return true
+	}
+	for _, c := range n.children {
+		if YieldsMetrics(c) {
+			return true
+		}
+	}
+	return false
 }
 
 // numericRangeTerm is how FT.PROFILE names a numeric range: its lowest and

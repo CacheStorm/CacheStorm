@@ -206,12 +206,26 @@ func (e *scoreEngine) list(n *qnode) rsIter {
 			ids = append(ids, e.docID(d))
 		}
 	}
-	if len(ids) == 0 {
+	if len(ids) == 0 && n.typ != qVector {
 		return nil
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	l := newListIter(ids)
-	l.profType = map[qtype]string{qGeo: "GEO", qMissing: "MISSING", qVector: "METRIC - VECTOR DISTANCE"}[n.typ]
+	l.profType = map[qtype]string{qGeo: "GEO", qMissing: "MISSING", qVector: "ID-LIST-SORTED"}[n.typ]
+	if n.typ == qVector {
+		// A vector range is a lazy iterator, empty or not until it is
+		// read.
+		if n.yield != "" {
+			l.profType = vectorMetricType
+		}
+		if f := e.idx.Field(n.field); f != nil {
+			for _, d := range e.view.byID {
+				if d.field(f.pos).vec != nil {
+					l.hint++
+				}
+			}
+		}
+	}
 	return e.wrap(l)
 }
 

@@ -1,0 +1,168 @@
+package command
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+
+	"github.com/cachestorm/cachestorm/internal/resp"
+)
+
+// profileOutline renders an FT.PROFILE reply's iterators, one per line
+// and indented by depth, with their fields but the time, and then its
+// result processors with what they processed.
+func profileOutline(t *testing.T, raw string) string {
+	t.Helper()
+	v, err := resp.NewReader(strings.NewReader(raw)).ReadValue()
+	if err != nil {
+		t.Fatalf("reading %q: %v", raw, err)
+	}
+	if v.Type == resp.TypeError || len(v.Array) != 2 {
+		return raw
+	}
+	get := func(m *resp.Value, key string) *resp.Value {
+		for i := 0; i+1 < len(m.Array); i += 2 {
+			if m.Array[i].Str == key {
+				return m.Array[i+1]
+			}
+		}
+		return nil
+	}
+	scalar := func(x *resp.Value) string {
+		switch {
+		case x.Type == resp.TypeInteger:
+			return fmt.Sprint(x.Int)
+		case x.Bulk != nil:
+			return string(x.Bulk)
+		}
+		return x.Str
+	}
+	var b strings.Builder
+	var walk func(it *resp.Value, depth int)
+	walk = func(it *resp.Value, depth int) {
+		var fields []string
+		var children []*resp.Value
+		for i := 0; i+1 < len(it.Array); i += 2 {
+			k, x := it.Array[i].Str, it.Array[i+1]
+			switch k {
+			case "Time":
+			case "Type":
+				fields = append(fields, scalar(x))
+			case "Child iterator":
+				children = []*resp.Value{x}
+			case "Child iterators":
+				children = x.Array
+			default:
+				fields = append(fields, k+"="+scalar(x))
+			}
+		}
+		b.WriteString(strings.Repeat("  ", depth) + strings.Join(fields, " ") + "\n")
+		for _, c := range children {
+			walk(c, depth+1)
+		}
+	}
+	shard := get(v.Array[1], "Shards").Array[0]
+	walk(get(shard, "Iterators profile"), 0)
+	var rps []string
+	for _, rp := range get(shard, "Result processors profile").Array {
+		rps = append(rps, get(rp, "Type").Str+":"+scalar(get(rp, "Results processed")))
+	}
+	b.WriteString("RP " + strings.Join(rps, " | "))
+	return b.String()
+}
+
+func float32Pair(a, b float32) string {
+	var buf [8]byte
+	binary.LittleEndian.PutUint32(buf[:4], math.Float32bits(a))
+	binary.LittleEndian.PutUint32(buf[4:], math.Float32bits(b))
+	return string(buf[:])
+}
+
+// The profiles are Redis 8.12's (RediSearch 8.12.1): a KNN is a VECTOR
+// iterator with its search mode, a filtered one reads its filter as the
+// ad hoc or the batches search does (the batches one again for every
+// batch), a vector range is a lazy id list, a metric one when it yields
+// its distances, and a query that yields distances has them applied by a
+// Metrics Applier right after the index.
+func TestFTProfileVectorIterators(t *testing.T) {
+	h := newSearchHarness(t)
+	h.expect("+OK\r\n", "FT.CREATE", "hi", "SCHEMA", "v", "VECTOR", "HNSW", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2", "t", "TEXT", "n", "NUMERIC")
+	h.expect("+OK\r\n", "FT.CREATE", "fi", "SCHEMA", "v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2", "t", "TEXT")
+	for i := range 12 {
+		word := "world"
+		if i%2 == 1 {
+			word = "hello"
+		}
+		h.expect(":3\r\n", "HSET", fmt.Sprintf("d%d", i), "v", float32Pair(float32(i), float32(i)*0.5), "t", word, "n", fmt.Sprint(i))
+	}
+	h.expect(":1\r\n", "HSET", "nov", "t", "hello")
+	blob := float32Pair(1, 1)
+	for _, c := range []struct{ index, query, want string }{
+		{"hi", "*=>[KNN 3 @v $b]", "VECTOR Number of reading operations=3 Vector search mode=STANDARD_KNN\nRP Index:3 | Metrics Applier:3 | Scorer:3 | Sorter:3"},
+		{"hi", "hello=>[KNN 3 @v $b]", "VECTOR Number of reading operations=3 Vector search mode=HYBRID_ADHOC_BF\n  TEXT Term=hello Number of reading operations=7 Estimated number of matches=7\nRP Index:3 | Metrics Applier:3 | Scorer:3 | Sorter:3"},
+		{"fi", "hello=>[KNN 3 @v $b HYBRID_POLICY BATCHES]", "VECTOR Number of reading operations=3 Vector search mode=HYBRID_BATCHES Batches number=1 Largest batch size=6 Largest batch iteration (zero based)=0\n  TEXT Term=hello Number of reading operations=3 Estimated number of matches=7\nRP Index:3 | Metrics Applier:3 | Scorer:3 | Sorter:3"},
+		{"hi", "hello=>[KNN 2 @v $b HYBRID_POLICY BATCHES BATCH_SIZE 1]", "VECTOR Number of reading operations=2 Vector search mode=HYBRID_BATCHES Batches number=4 Largest batch size=1 Largest batch iteration (zero based)=0\n  TEXT Term=hello Number of reading operations=6 Estimated number of matches=7\nRP Index:2 | Metrics Applier:2 | Scorer:2 | Sorter:2"},
+		{"hi", "nosuch=>[KNN 3 @v $b]", "EMPTY Number of reading operations=0\nRP Index:0 | Metrics Applier:0 | Scorer:0 | Sorter:0"},
+		{"hi", "@v:[VECTOR_RANGE 2 $b] hello", "INTERSECT Number of reading operations=1\n  TEXT Term=hello Number of reading operations=2 Estimated number of matches=7\n  ID-LIST-SORTED Number of reading operations=1\nRP Index:1 | Scorer:1 | Sorter:1"},
+		{"hi", "(@v:[VECTOR_RANGE 2 $b] | world)", "UNION Query type=UNION Number of reading operations=7\n  ID-LIST-SORTED Number of reading operations=3\n  TEXT Term=world Number of reading operations=6 Estimated number of matches=6\nRP Index:7 | Scorer:7 | Sorter:7"},
+		{"hi", "@v:[VECTOR_RANGE 3 $b]=>{$YIELD_DISTANCE_AS: d}", "METRIC SORTED BY ID - VECTOR DISTANCE Number of reading operations=3 Vector search mode=RANGE_QUERY\nRP Index:3 | Metrics Applier:3 | Scorer:3 | Sorter:3"},
+		{"hi", "-@v:[VECTOR_RANGE 0 $b]", "NOT Number of reading operations=13\n  ID-LIST-SORTED Number of reading operations=12\nRP Index:13 | Scorer:13 | Sorter:10"},
+	} {
+		raw := h.do("FT.PROFILE", c.index, "SEARCH", "QUERY", c.query, "PARAMS", "2", "b", blob, "DIALECT", "2", "NOCONTENT")
+		if got := profileOutline(t, raw); got != c.want {
+			t.Errorf("%s %q:\n got %s\nwant %s", c.index, c.query, got, c.want)
+		}
+	}
+	raw := h.do("FT.PROFILE", "hi", "AGGREGATE", "QUERY", "hello=>[KNN 3 @v $b]", "PARAMS", "2", "b", blob, "DIALECT", "2")
+	if got, want := profileOutline(t, raw), "VECTOR Number of reading operations=3 Vector search mode=HYBRID_ADHOC_BF\n  TEXT Term=hello Number of reading operations=7 Estimated number of matches=7\nRP Index:3 | Metrics Applier:3"; got != want {
+		t.Errorf("aggregate:\n got %s\nwant %s", got, want)
+	}
+}
+
+// Past 5500 vectors the vector library's heuristic decides between the
+// ad hoc and the batches search, and a batches search that finds too few
+// matches turns to the ad hoc one (RediSearch 8.12, 6000 vectors).
+func TestFTProfileVectorSearchModeHeuristic(t *testing.T) {
+	h := newSearchHarness(t)
+	h.expect("+OK\r\n", "FT.CREATE", "hi", "SCHEMA", "v", "VECTOR", "HNSW", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2", "t", "TEXT", "g", "TAG")
+	h.expect("+OK\r\n", "FT.CREATE", "fi", "SCHEMA", "v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2", "t", "TEXT", "g", "TAG")
+	for i := range 6000 {
+		var words []string
+		for _, w := range []struct {
+			m    int
+			word string
+		}{{2, "aa"}, {10, "bb"}, {4, "cc"}, {3, "dd"}} {
+			if i%w.m == 0 {
+				words = append(words, w.word)
+			}
+		}
+		if len(words) == 0 {
+			words = []string{"zz"}
+		}
+		v := float32Pair(float32(float64(i*7919%1000)/10), float32(float64(i*104729%997)/10))
+		h.do("HSET", fmt.Sprintf("d%d", i), "v", v, "t", strings.Join(words, " "), "g", fmt.Sprintf("x%d", i%5))
+	}
+	blob := float32Pair(50, 50)
+	for _, c := range []struct{ index, query, want string }{
+		{"hi", "aa=>[KNN 10 @v $b]", "VECTOR Number of reading operations=10 Vector search mode=HYBRID_BATCHES Batches number=2 Largest batch size=21 Largest batch iteration (zero based)=0\n  TEXT Term=aa Number of reading operations=39 Estimated number of matches=3000"},
+		{"hi", "bb=>[KNN 10 @v $b]", "VECTOR Number of reading operations=10 Vector search mode=HYBRID_ADHOC_BF\n  TEXT Term=bb Number of reading operations=600 Estimated number of matches=600"},
+		{"hi", "dd=>[KNN 20 @v $b]", "VECTOR Number of reading operations=20 Vector search mode=HYBRID_ADHOC_BF\n  TEXT Term=dd Number of reading operations=2000 Estimated number of matches=2000"},
+		{"fi", "dd=>[KNN 20 @v $b]", "VECTOR Number of reading operations=20 Vector search mode=HYBRID_BATCHES Batches number=1 Largest batch size=61 Largest batch iteration (zero based)=0\n  TEXT Term=dd Number of reading operations=74 Estimated number of matches=2000"},
+		{"hi", "zz=>[KNN 10 @v $b]", "VECTOR Number of reading operations=10 Vector search mode=HYBRID_BATCHES_TO_ADHOC_BF Batches number=2 Largest batch size=31 Largest batch iteration (zero based)=0\n  TEXT Term=zz Number of reading operations=2046 Estimated number of matches=2000"},
+		{"fi", "zz=>[KNN 10 @v $b]", "VECTOR Number of reading operations=10 Vector search mode=HYBRID_BATCHES Batches number=3 Largest batch size=31 Largest batch iteration (zero based)=0\n  TEXT Term=zz Number of reading operations=56 Estimated number of matches=2000"},
+		{"hi", "(aa -cc)=>[KNN 10 @v $b]", "VECTOR Number of reading operations=10 Vector search mode=HYBRID_BATCHES Batches number=3 Largest batch size=21 Largest batch iteration (zero based)=0\n  INTERSECT Number of reading operations=51\n    TEXT Term=aa Number of reading operations=84 Estimated number of matches=3000\n    NOT Number of reading operations=84\n      TEXT Term=cc Number of reading operations=73 Estimated number of matches=1500"},
+		{"hi", "@g:{x1|x2}=>[KNN 5 @v $b]", "VECTOR Number of reading operations=5 Vector search mode=HYBRID_BATCHES Batches number=1 Largest batch size=13 Largest batch iteration (zero based)=0\n  UNION Query type=TAG Number of reading operations=21\n    TAG Term=x1 Number of reading operations=17 Estimated number of matches=1200\n    TAG Term=x2 Number of reading operations=18 Estimated number of matches=1200"},
+		{"hi", "bb=>[KNN 100 @v $b HYBRID_POLICY BATCHES]", "VECTOR Number of reading operations=100 Vector search mode=HYBRID_BATCHES Batches number=2 Largest batch size=1001 Largest batch iteration (zero based)=0\n  TEXT Term=bb Number of reading operations=366 Estimated number of matches=600"},
+	} {
+		raw := h.do("FT.PROFILE", c.index, "SEARCH", "QUERY", c.query, "PARAMS", "2", "b", blob, "DIALECT", "2", "NOCONTENT")
+		got := profileOutline(t, raw)
+		if i := strings.LastIndex(got, "\nRP "); i >= 0 {
+			got = got[:i]
+		}
+		if got != c.want {
+			t.Errorf("%s %q:\n got %s\nwant %s", c.index, c.query, got, c.want)
+		}
+	}
+}

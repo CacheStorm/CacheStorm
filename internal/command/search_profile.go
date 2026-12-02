@@ -99,8 +99,12 @@ func cmdFTPROFILE(ctx *Context) error {
 		}
 	}
 	var iters *search.IterProfile
+	// A query whose vector nodes yield distances has them applied to its
+	// results right after the index reads them.
+	metrics := false
 	if query, err := search.ParseQuery(idx, inner.ArgString(1), opts); err == nil {
-		iters = idx.Profile(ctx.Store, query, readLimit)
+		iters = idx.Profile(ctx.Store, query, opts, readLimit)
+		metrics = search.YieldsMetrics(query)
 	} else {
 		iters = &search.IterProfile{Type: "EMPTY", Estimate: -1}
 	}
@@ -132,6 +136,9 @@ func cmdFTPROFILE(ctx *Context) error {
 		// loads a sort field that is not SORTABLE before sorting, keeps the
 		// top offset+num results and pages them when there is an offset.
 		rp("Index", matched)
+		if metrics {
+			rp("Metrics Applier", matched)
+		}
 		if req.sortBy == "" && req.limit != 0 || req.withScores {
 			rp("Scorer", matched)
 		}
@@ -154,6 +161,9 @@ func cmdFTPROFILE(ctx *Context) error {
 		}
 	} else {
 		rp("Index", counts[0])
+		if metrics {
+			rp("Metrics Applier", counts[0])
+		}
 		for k, step := range steps {
 			if step.name == "Loader" {
 				loader(counts[k+1], step.fields, loads[k])
@@ -226,6 +236,12 @@ func iterProfileValue(p *search.IterProfile, resp3, limited bool) *resp.Value {
 		kv = append(kv, "Term", term)
 	}
 	kv = append(kv, "Time", profileTime(resp3, 0), "Number of reading operations", resp.IntegerValue(int64(p.Reads)))
+	if p.Mode != "" {
+		kv = append(kv, "Vector search mode", resp.SimpleString(p.Mode))
+	}
+	if len(p.Batches) == 3 {
+		kv = append(kv, "Batches number", resp.IntegerValue(p.Batches[0]), "Largest batch size", resp.IntegerValue(p.Batches[1]), "Largest batch iteration (zero based)", resp.IntegerValue(p.Batches[2]))
+	}
 	switch {
 	case p.Container && p.Type == "UNION" && limited && p.QueryType != "UNION" && !strings.HasPrefix(p.QueryType, "GEO"):
 		kv = append(kv, "Child iterators", resp.SimpleString("The number of iterators in the union is "+strconv.Itoa(len(p.Children))))
