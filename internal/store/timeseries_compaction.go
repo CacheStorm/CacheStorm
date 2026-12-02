@@ -27,11 +27,17 @@ type TSAggContext struct {
 	PrevTS, BucketStart, BucketEnd, FirstTS, LastTS uint64
 	FirstBucket, Reverse                            bool
 	Iteration                                       int64
+	// TS is the timestamp of first's or last's value, which keep the
+	// oldest and the newest sample whatever the order they come in
+	// (RedisTimeSeries 8.12); Fresh marks a bucket last has taken no
+	// sample of yet.
+	TS    uint64
+	Fresh bool
 }
 
 // Init puts the context in the state RedisTimeSeries creates it in.
 func (c *TSAggContext) Init() {
-	*c = TSAggContext{Ready: true, Reset: true, Min: math.MaxFloat64, Max: -math.MaxFloat64, FirstBucket: true, Reverse: c.Reverse}
+	*c = TSAggContext{Ready: true, Reset: true, Fresh: true, Min: math.MaxFloat64, Max: -math.MaxFloat64, FirstBucket: true, Reverse: c.Reverse}
 }
 
 func (c *TSAggContext) ready() {
@@ -46,7 +52,9 @@ func (c *TSAggContext) ResetFor(agg string) {
 	c.ready()
 	if agg != "last" {
 		c.Init()
+		return
 	}
+	c.Fresh = true
 }
 
 // Add appends a sample as the aggregation's appendValue does.
@@ -58,10 +66,12 @@ func (c *TSAggContext) Add(agg string, value float64, ts uint64) {
 	case "count", "countnan", "countall":
 		c.Value++
 	case "last":
-		c.Value = value
+		if c.Fresh || ts >= c.TS {
+			c.Value, c.TS, c.Fresh = value, ts, false
+		}
 	case "first":
-		if c.Reset {
-			c.Reset, c.Value = false, value
+		if c.Reset || ts < c.TS {
+			c.Reset, c.Value, c.TS = false, value, ts
 		}
 	case "min":
 		if value < c.Min {

@@ -9,7 +9,8 @@ import (
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
-// The expected replies were recorded from Redis 8.2: RESP3 shapes, the
+// The expected replies were recorded from Redis 8.2, and from 8.12 where
+// it changed (marked): RESP3 shapes, the
 // FILTER/GROUPBY order of TS.MRANGE, aggregations summed in RedisTimeSeries'
 // order, TWA interpolation at bucket edges, and compaction recomputed after
 // out-of-order writes and deletions.
@@ -53,11 +54,15 @@ func TestTimeSeriesAggregationsAndRESP3MatchRedisTimeSeries(t *testing.T) {
 		{[]string{"TS.RANGE", "v", "-", "+", "AGGREGATION", "twa", "7"}, "*5\r\n*2\r\n:0\r\n+24.5475\r\n*2\r\n:7\r\n+4.266071428571428\r\n*2\r\n:14\r\n+6.251785714285715\r\n*2\r\n:28\r\n+387.21811224489795\r\n*2\r\n:35\r\n+360.3571428571429\r\n"},
 		{[]string{"TS.REVRANGE", "v", "-", "+", "AGGREGATION", "twa", "7"}, "*5\r\n*2\r\n:35\r\n+360.3571428571429\r\n*2\r\n:28\r\n+387.21811224489795\r\n*2\r\n:14\r\n+6.251785714285715\r\n*2\r\n:7\r\n+4.266071428571428\r\n*2\r\n:0\r\n+24.5475\r\n"},
 		{[]string{"TS.RANGE", "v", "4", "35", "AGGREGATION", "twa", "5", "EMPTY"}, "*8\r\n*2\r\n:0\r\n+73.1875\r\n*2\r\n:5\r\n+22.375\r\n*2\r\n:10\r\n+3.55\r\n*2\r\n:15\r\n+6.4375\r\n*2\r\n:20\r\n+3.3125\r\n*2\r\n:25\r\n+1.875E-1\r\n*2\r\n:30\r\n+542.4053571428572\r\n*2\r\n:35\r\n+715.7142857142858\r\n"},
-		{[]string{"TS.RANGE", "v", "4", "35", "AGGREGATION", "twa", "5", "BUCKETTIMESTAMP", "end", "EMPTY"}, "*7\r\n*2\r\n:5\r\n+73.1875\r\n*2\r\n:10\r\n+22.375\r\n*2\r\n:15\r\n+3.55\r\n*2\r\n:20\r\n+6.4375\r\n*2\r\n:25\r\n+3.3125\r\n*2\r\n:30\r\n+1.875E-1\r\n*2\r\n:35\r\n+542.4053571428572\r\n"},
+		// RedisTimeSeries 8.12 fills an EMPTY range to the bucket its end
+		// is in, when a sample lies beyond (8.2 stopped at the last one).
+		{[]string{"TS.RANGE", "v", "4", "35", "AGGREGATION", "twa", "5", "BUCKETTIMESTAMP", "end", "EMPTY"}, "*8\r\n*2\r\n:5\r\n+73.1875\r\n*2\r\n:10\r\n+22.375\r\n*2\r\n:15\r\n+3.55\r\n*2\r\n:20\r\n+6.4375\r\n*2\r\n:25\r\n+3.3125\r\n*2\r\n:30\r\n+1.875E-1\r\n*2\r\n:35\r\n+542.4053571428572\r\n*2\r\n:40\r\n+715.7142857142858\r\n"},
 		{[]string{"TS.RANGE", "v", "-", "+", "AGGREGATION", "var.s", "7"}, "*5\r\n*2\r\n:0\r\n+55428.8833\r\n*2\r\n:7\r\n+27.91583333333333\r\n*2\r\n:14\r\n+0\r\n*2\r\n:28\r\n+502002\r\n*2\r\n:35\r\n+0\r\n"},
 		{[]string{"TS.RANGE", "v", "-", "+", "AGGREGATION", "std.p", "7"}, "*5\r\n*2\r\n:0\r\n+192.23056173945562\r\n*2\r\n:7\r\n+4.313995312416965\r\n*2\r\n:14\r\n+0\r\n*2\r\n:28\r\n+501\r\n*2\r\n:35\r\n+0\r\n"},
 		{[]string{"TS.REVRANGE", "v", "-", "+", "AGGREGATION", "avg", "7"}, "*5\r\n*2\r\n:35\r\n+5\r\n*2\r\n:28\r\n+499\r\n*2\r\n:14\r\n+8\r\n*2\r\n:7\r\n+-1.3833333333333335\r\n*2\r\n:0\r\n+-77.31\r\n"},
-		{[]string{"TS.REVRANGE", "v", "-", "+", "AGGREGATION", "last", "7"}, "*5\r\n*2\r\n:35\r\n+5\r\n*2\r\n:28\r\n+-2\r\n*2\r\n:14\r\n+8\r\n*2\r\n:7\r\n+-7.25\r\n*2\r\n:0\r\n+-344.43\r\n"},
+		// In 8.12 last is the newest sample whatever the order (8.2's
+		// reverse query gave the oldest).
+		{[]string{"TS.REVRANGE", "v", "-", "+", "AGGREGATION", "last", "7"}, "*5\r\n*2\r\n:35\r\n+5\r\n*2\r\n:28\r\n+1000\r\n*2\r\n:14\r\n+8\r\n*2\r\n:7\r\n+1E-1\r\n*2\r\n:0\r\n+100\r\n"},
 		{[]string{"TS.RANGE", "v", "-", "+", "AGGREGATION", "last", "5", "EMPTY"}, "*9\r\n*2\r\n:0\r\n+100\r\n*2\r\n:5\r\n+-7.25\r\n*2\r\n:10\r\n+1E-1\r\n*2\r\n:15\r\n+8\r\n*2\r\n:20\r\n+8\r\n*2\r\n:25\r\n+8\r\n*2\r\n:30\r\n+1000\r\n*2\r\n:35\r\n+1000\r\n*2\r\n:40\r\n+5\r\n"},
 		{[]string{"TS.RANGE", "v", "-", "25", "ALIGN", "9", "AGGREGATION", "count", "10"}, "*2\r\n*2\r\n:0\r\n+3\r\n*2\r\n:9\r\n+4\r\n"},
 		{[]string{"flushall"}, ""},

@@ -1233,17 +1233,35 @@ func (q *tsRangeQuery) samples(ts *store.TimeSeriesValue, open store.TimeSeriesS
 	if len(q.filterTS) > 0 || q.filterMin != nil {
 		kept := make([]store.TimeSeriesSample, 0, len(samples))
 		for _, s := range samples {
-			if len(q.filterTS) > 0 && !containsInt64(q.filterTS, s.Timestamp) {
-				continue
+			if q.keeps(s) {
+				kept = append(kept, s)
 			}
-			if q.filterMin != nil && (math.IsNaN(s.Value) || s.Value < *q.filterMin || s.Value > q.filterMax) {
-				continue
-			}
-			kept = append(kept, s)
 		}
 		samples = kept
 	}
 	return samples
+}
+
+// keeps reports whether the query's FILTER_BY_TS and FILTER_BY_VALUE keep
+// a sample.
+func (q *tsRangeQuery) keeps(s store.TimeSeriesSample) bool {
+	if len(q.filterTS) > 0 && !containsInt64(q.filterTS, s.Timestamp) {
+		return false
+	}
+	return q.filterMin == nil || !math.IsNaN(s.Value) && s.Value >= *q.filterMin && s.Value <= q.filterMax
+}
+
+// aggregateRows runs the query's aggregators over its samples, oldest
+// first, in the query's order.
+func (q *tsRangeQuery) aggregateRows(all, samples []store.TimeSeriesSample, rev bool, aggs []string) []tsRow {
+	in := samples
+	if rev {
+		in = make([]store.TimeSeriesSample, len(samples))
+		for i, s := range samples {
+			in[len(samples)-1-i] = s
+		}
+	}
+	return newTSAggIter(q, aggs, all, rev).run(in)
 }
 
 // run answers the query for one series, newest first when rev.
@@ -1257,9 +1275,12 @@ func (q *tsRangeQuery) run(ctx *Context, key string, ts *store.TimeSeriesValue, 
 	defer ts.RUnlock()
 	samples := q.samples(ts, open, hasOpen)
 	if q.agg != "" {
-		samples = q.aggregateOne(ts.Samples, samples, rev, q.agg)
-	}
-	if rev {
+		rows := q.aggregateRows(ts.Samples, samples, rev, []string{q.agg})
+		samples = make([]store.TimeSeriesSample, len(rows))
+		for i, r := range rows {
+			samples[i] = store.TimeSeriesSample{Timestamp: r.Timestamp, Value: r.Values[0]}
+		}
+	} else if rev {
 		reverseSamples(samples)
 	}
 	if q.count > 0 && len(samples) > q.count {
@@ -1279,64 +1300,12 @@ func (q *tsRangeQuery) runRows(ctx *Context, key string, ts *store.TimeSeriesVal
 	}
 	ts.RLock()
 	samples := q.samples(ts, open, hasOpen)
-	results := make([]map[int64]float64, len(q.aggs))
-	var stamps []int64
-	seen := make(map[int64]bool)
-	for k, agg := range q.aggs {
-		results[k] = make(map[int64]float64)
-		for _, s := range q.aggregateOne(ts.Samples, samples, rev, agg) {
-			results[k][s.Timestamp] = s.Value
-			if !seen[s.Timestamp] {
-				seen[s.Timestamp] = true
-				stamps = append(stamps, s.Timestamp)
-			}
-		}
-	}
+	rows := q.aggregateRows(ts.Samples, samples, rev, q.aggs)
 	ts.RUnlock()
-	sort.Slice(stamps, func(i, j int) bool { return stamps[i] < stamps[j] })
-	rows := make([]tsRow, len(stamps))
-	for i, at := range stamps {
-		rows[i] = tsRow{Timestamp: at, Values: make([]float64, len(q.aggs))}
-		for k, agg := range q.aggs {
-			v, ok := results[k][at]
-			if !ok {
-				v = store.TSAggregate(agg, nil)
-				if agg == "last" && i > 0 {
-					v = rows[i-1].Values[k]
-				}
-			}
-			rows[i].Values[k] = v
-		}
-	}
-	if rev {
-		for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
-			rows[i], rows[j] = rows[j], rows[i]
-		}
-	}
 	if q.count > 0 && len(rows) > q.count {
 		rows = rows[:q.count]
 	}
 	return rows
-}
-
-// aggregateOne aggregates the samples with agg, oldest first; all is the
-// whole series, which twa takes its neighbouring samples from. A sample
-// the aggregator does not take (NaN, but for countnan and countall) is left
-// out; a bucket left with none is not reported, except with EMPTY.
-func (q *tsRangeQuery) aggregateOne(all, samples []store.TimeSeriesSample, rev bool, agg string) []store.TimeSeriesSample {
-	if agg != "twa" {
-		return q.aggregate(samples, rev, agg)
-	}
-	valid := func(in []store.TimeSeriesSample) []store.TimeSeriesSample {
-		out := make([]store.TimeSeriesSample, 0, len(in))
-		for _, s := range in {
-			if !math.IsNaN(s.Value) {
-				out = append(out, s)
-			}
-		}
-		return out
-	}
-	return q.aggregateTWA(valid(all), valid(samples), rev)
 }
 
 func containsInt64(list []int64, v int64) bool {
@@ -1356,200 +1325,6 @@ func (q *tsRangeQuery) bucketShift() int64 {
 		return q.bucket / 2
 	}
 	return 0
-}
-
-// aggregate buckets the samples. A reverse query feeds each bucket newest
-// first, as RedisTimeSeries does: sums accumulate in that order and "last"
-// is the oldest sample. A bucket's samples the aggregation does not take
-// are left out, and a bucket left without any is not reported. With EMPTY,
-// such a bucket and a gap get the aggregation's empty value, which for
-// "last" is the previous bucket's value. A bucket that ALIGN starts before
-// 0 is reported at 0.
-func (q *tsRangeQuery) aggregate(samples []store.TimeSeriesSample, rev bool, agg string) []store.TimeSeriesSample {
-	shift := q.bucketShift()
-	var out []store.TimeSeriesSample
-	emptyValue := func() float64 {
-		if agg == "last" {
-			if len(out) > 0 {
-				return out[len(out)-1].Value
-			}
-			return math.NaN()
-		}
-		return store.TSAggregate(agg, nil)
-	}
-	next := int64(math.MinInt64)
-	for i := 0; i < len(samples); {
-		start := store.TSBucketStart(samples[i].Timestamp, q.bucket, q.align)
-		j := i
-		for j < len(samples) && samples[j].Timestamp < start+q.bucket {
-			j++
-		}
-		if q.empty && next != math.MinInt64 {
-			for gap := next; gap < start; gap += q.bucket {
-				out = append(out, store.TimeSeriesSample{Timestamp: max(gap, 0) + shift, Value: emptyValue()})
-			}
-		}
-		bucket := make([]store.TimeSeriesSample, 0, j-i)
-		for _, s := range samples[i:j] {
-			if store.TSValueValid(agg, s.Value) {
-				bucket = append(bucket, s)
-			}
-		}
-		if rev {
-			reverseSamples(bucket)
-		} else if agg == "first" || agg == "last" {
-			// The LATEST sample of a compaction comes after the series'
-			// own samples even when it is older than some of them (a
-			// destination also written directly); RedisTimeSeries 8.10's
-			// first and last go by timestamp, ties in arrival order.
-			sort.SliceStable(bucket, func(a, b int) bool { return bucket[a].Timestamp < bucket[b].Timestamp })
-		}
-		switch {
-		case len(bucket) > 0:
-			out = append(out, store.TimeSeriesSample{Timestamp: max(start, 0) + shift, Value: store.TSAggregate(agg, bucket)})
-		case q.empty:
-			out = append(out, store.TimeSeriesSample{Timestamp: max(start, 0) + shift, Value: emptyValue()})
-		}
-		next = start + q.bucket
-		i = j
-	}
-	return out
-}
-
-// tsBefore returns the last of the sorted samples older than t.
-func tsBefore(all []store.TimeSeriesSample, t int64) (store.TimeSeriesSample, bool) {
-	i := sort.Search(len(all), func(i int) bool { return all[i].Timestamp >= t })
-	if i == 0 {
-		return store.TimeSeriesSample{}, false
-	}
-	return all[i-1], true
-}
-
-// tsFrom returns the first of the sorted samples at t or later.
-func tsFrom(all []store.TimeSeriesSample, t int64) (store.TimeSeriesSample, bool) {
-	i := sort.Search(len(all), func(i int) bool { return all[i].Timestamp >= t })
-	if i == len(all) {
-		return store.TimeSeriesSample{}, false
-	}
-	return all[i], true
-}
-
-// aggregateTWA is RedisTimeSeries' time-weighted average: each bucket's
-// samples are extended to the bucket edges by interpolating with the
-// neighbouring samples, which may lie outside the query range. With EMPTY,
-// a bucket with no samples gets the mean of the line between the samples
-// around it, when there are samples on both sides. Unlike RedisTimeSeries,
-// which fills buckets up to the end of an open range until it runs out of
-// memory, filling stops at the series' last sample.
-func (q *tsRangeQuery) aggregateTWA(all, samples []store.TimeSeriesSample, rev bool) []store.TimeSeriesSample {
-	shift := q.bucketShift()
-	edges := func(start int64) (int64, int64) {
-		return max(start, 0, q.from), min(start+q.bucket, q.to)
-	}
-	var out []store.TimeSeriesSample
-	limit := q.to
-	if len(all) > 0 && limit == math.MaxInt64 {
-		limit = all[len(all)-1].Timestamp
-	}
-	fill := func(first, last int64) {
-		last = min(last, store.TSBucketStart(limit, q.bucket, q.align))
-		ta, _ := edges(first)
-		before, ok := tsBefore(all, ta)
-		after, ok2 := tsFrom(all, ta)
-		if !ok || !ok2 {
-			return
-		}
-		dv, dt := after.Value-before.Value, float64(after.Timestamp-before.Timestamp)
-		for b := first; b <= last; b += q.bucket {
-			ta, tb := edges(b)
-			va := before.Value + float64(ta-before.Timestamp)*dv/dt
-			vb := before.Value + float64(tb-before.Timestamp)*dv/dt
-			out = append(out, store.TimeSeriesSample{Timestamp: max(b, 0) + shift, Value: (va + vb) / 2.0})
-		}
-	}
-	if len(samples) == 0 {
-		if q.empty {
-			fill(store.TSBucketStart(q.from, q.bucket, q.align), store.TSBucketStart(q.to, q.bucket, q.align))
-		}
-		return out
-	}
-	var prev *store.TimeSeriesSample
-	if p, ok := tsBefore(all, samples[0].Timestamp); ok {
-		prev = &p
-	}
-	next := store.TSBucketStart(q.from, q.bucket, q.align)
-	for i := 0; i < len(samples); {
-		start := store.TSBucketStart(samples[i].Timestamp, q.bucket, q.align)
-		j := i
-		for j < len(samples) && samples[j].Timestamp < start+q.bucket {
-			j++
-		}
-		if q.empty && next < start {
-			fill(next, start-q.bucket)
-		}
-		var after *store.TimeSeriesSample
-		if j < len(samples) {
-			after = &samples[j]
-		} else if n, ok := tsFrom(all, samples[j-1].Timestamp+1); ok {
-			after = &n
-		}
-		ta, tb := edges(start)
-		out = append(out, store.TimeSeriesSample{Timestamp: max(start, 0) + shift, Value: twaBucket(samples[i:j], prev, after, ta, tb, rev)})
-		prev = &samples[j-1]
-		next = start + q.bucket
-		i = j
-	}
-	if q.empty {
-		// RedisTimeSeries resumes after the last bucket's reported
-		// timestamp, so a BUCKETTIMESTAMP other than start skips buckets.
-		next = store.TSBucketStart(out[len(out)-1].Timestamp, q.bucket, q.align) + q.bucket
-		if last := store.TSBucketStart(q.to, q.bucket, q.align); next <= last {
-			fill(next, last)
-		}
-	}
-	return out
-}
-
-// twaBucket is the time-weighted average of in over [ta, tb]. Its terms are
-// summed in the order RedisTimeSeries iterates, newest first when rev, so
-// the result matches it to the last bit.
-func twaBucket(in []store.TimeSeriesSample, prev, next *store.TimeSeriesSample, ta, tb int64, rev bool) float64 {
-	terms := make([]float64, 0, len(in)+1)
-	first, last := in[0].Timestamp, in[len(in)-1].Timestamp
-	if prev != nil {
-		v1, v2, t1, t2 := prev.Value, in[0].Value, prev.Timestamp, in[0].Timestamp
-		vab := v1 + float64(ta-t1)*(v2-v1)/float64(t2-t1)
-		terms = append(terms, (vab+v2)*float64(t2-ta)/2.0)
-		first = ta
-	}
-	for i := 1; i < len(in); i++ {
-		terms = append(terms, (in[i-1].Value+in[i].Value)*float64(in[i].Timestamp-in[i-1].Timestamp)/2.0)
-	}
-	if next != nil {
-		v1, v2, t1, t2 := in[len(in)-1].Value, next.Value, in[len(in)-1].Timestamp, next.Timestamp
-		vab := v1 + float64(tb-t1)*(v2-v1)/float64(t2-t1)
-		terms = append(terms, (vab+v1)*float64(tb-t1)/2.0)
-		last = tb
-	}
-	if first == last {
-		if rev {
-			return in[0].Value
-		}
-		return in[len(in)-1].Value
-	}
-	res := 0.0
-	for i := range terms {
-		if rev {
-			res += terms[len(terms)-1-i]
-		} else {
-			res += terms[i]
-		}
-	}
-	span := last - first
-	if span < 0 {
-		span = -span
-	}
-	return res / float64(span)
 }
 
 func tsRange(ctx *Context, rev bool) error {

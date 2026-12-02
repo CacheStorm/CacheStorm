@@ -1,13 +1,21 @@
 """Differential fuzzer for the time series commands: runs the same random
-TS.* sequence against CacheStorm and Redis (8.10, whose RedisTimeSeries
+TS.* sequence against CacheStorm and Redis (8.10 or later, whose RedisTimeSeries
 takes NaN samples, the countnan/countall aggregators and comma-separated
 aggregator lists) and stops at the first reply that differs. After every
 command each series' samples and rules are compared too.
 
     CACHESTORM_PORT=6420 REDIS_PORT=6413 python3 scripts/diff-fuzz-ts.py SEED COUNT
 
-FUZZ_TS_FORWARD=1 sends no reverse query and no EMPTY: RedisTimeSeries 8.10
-rewrote how those iterate buckets, and CacheStorm keeps Redis 8.2's way.
+FUZZ_TS_FORWARD=1 sends no reverse query, no EMPTY and no twa, whose bucket
+iteration RedisTimeSeries 8.10 rewrote (and 8.12 again): CacheStorm
+follows 8.12, so use it against Redis 8.2 or 8.10.
+
+Known RedisTimeSeries 8.12 bugs, not copied: a TS.MADD whose compaction
+write fails the destination's retention replies an array with one element
+more than it announces (the error, then the timestamp), which leaves the
+connection out of step; and see redis_reverse_latest_bug. CacheStorm
+trims samples past the retention when they are written, where Redis keeps
+them in their chunk until it is dropped and TS.DEL counts them.
 
 Timestamps stay below 400 and EMPTY queries get numeric bounds: Redis fills
 an open-ended EMPTY range bucket by bucket up to the largest timestamp and
@@ -68,7 +76,7 @@ def bucket():
 
 
 # FUZZ_TS_FORWARD=1 leaves out reverse queries and EMPTY, whose bucket
-# iteration RedisTimeSeries 8.10 rewrote (CacheStorm follows 8.2 there).
+# iteration RedisTimeSeries 8.10 and 8.12 rewrote (CacheStorm follows 8.12).
 FORWARD = bool(os.environ.get("FUZZ_TS_FORWARD"))
 if FORWARD and not os.environ.get("FUZZ_TS82"):
     # 8.10 also rewrote how twa finds its neighbouring samples.
@@ -198,6 +206,14 @@ def state(conn):
     return out
 
 
+def redis_reverse_latest_bug(cmd, reply):
+    """RedisTimeSeries 8.12 answers a reverse aggregated query with LATEST
+    on a compaction whose open bucket is empty with nothing: the empty
+    chunk LATEST makes comes first and ends the aggregation (with EMPTY,
+    or forward, it does not). CacheStorm does not copy it."""
+    return cmd[0] == "TS.REVRANGE" and "AGGREGATION" in cmd and "EMPTY" not in cmd and reply == []
+
+
 def main():
     seed, count = int(sys.argv[1]), int(sys.argv[2])
     random.seed(seed)
@@ -232,7 +248,7 @@ def main():
         ra, rb = a.cmd(*cmd), b.cmd(*cmd)
         history.append(cmd)
         ea, eb = [df.drain(sc) for sc in subs] if subs else ([], [])
-        if "LATEST" in cmd and redis_garbage(rb):
+        if "LATEST" in cmd and (redis_garbage(rb) or redis_reverse_latest_bug(cmd, rb)):
             continue
         na, nb = norm(cmd, ra), norm(cmd, rb)
         what = "reply"
