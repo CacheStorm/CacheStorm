@@ -63,3 +63,13 @@ func TestFTAddAsRediSearch812(t *testing.T) {
 		}
 	}
 }
+
+// FT.GET finds no document at a key the index does not cover (Redis 8.12).
+func TestFTGetIgnoresKeysOutsideTheIndex(t *testing.T) {
+	h := newSearchHarness(t)
+	h.expect("+OK\r\n", "FT.CREATE", "i", "PREFIX", "1", "d:", "SCHEMA", "t", "TEXT")
+	h.expect(":1\r\n", "HSET", "e:1", "t", "z")
+	h.expect(":1\r\n", "HSET", "d:1", "t", "a")
+	h.expect("$-1\r\n", "FT.GET", "i", "e:1")
+	h.expect("*2\r\n$1\r\nt\r\n$1\r\na\r\n", "FT.GET", "i", "d:1")
+}

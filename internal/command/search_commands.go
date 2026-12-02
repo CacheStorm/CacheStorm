@@ -3164,7 +3164,8 @@ func cmdFTGET(ctx *Context) error {
 		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
 	entry, exists := ctx.Store.Get(ctx.ArgString(1))
-	if !exists {
+	if !exists || !idx.Covers(ctx.ArgString(1)) {
+		// A key outside the index is no document of it.
 		return ctx.WriteNullBulkString()
 	}
 	doc, ok := idx.Load(ctx.ArgString(1), entry, true)
