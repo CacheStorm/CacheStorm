@@ -373,7 +373,32 @@ def shape_err(v):
     return repr(v)
 
 
+def resp2_shape(v):
+    """A RESP3 FT.AGGREGATE reply as RESP2's [total, row, ...], each row its
+    fields as a flat list, for rowsets to compare."""
+    if not (isinstance(v, tuple) and v and v[0] == "map"):
+        return v
+    kv = dict((k[1] if isinstance(k, tuple) else k, x) for k, x in v[1])
+    if "results" not in kv or "total_results" not in kv:
+        return v
+    rows = []
+    for r in kv["results"]:
+        fields = []
+        if isinstance(r, tuple) and r[0] == "map":
+            for k, x in r[1]:
+                if (k[1] if isinstance(k, tuple) else k) == "extra_attributes" and isinstance(x, tuple):
+                    for fk, fv in x[1]:
+                        fields += [fk, fv]
+        rows.append(fields)
+    return [kv["total_results"]] + rows
+
+
 def rowsets(cmd, v):
+    if os.environ.get("FUZZ_ROWSETS") and "WITHCURSOR" not in cmd:
+        v = resp2_shape(v)
+    elif os.environ.get("FUZZ_ROWSETS") and isinstance(v, list):
+        # Each read of a cursor is [page, cursor]; RESP3's page is a map.
+        v = [[resp2_shape(c[0])] + c[1:] if isinstance(c, list) and c and isinstance(c[0], tuple) else c for c in v]
     if os.environ.get("FUZZ_ROWSETS") and cmd[0] == "FT.AGGREGATE" and "GROUPBY" in [str(x).upper() for x in cmd]:
         up = [str(x).upper() for x in cmd]
         after = up[up.index("GROUPBY"):]
