@@ -11,7 +11,8 @@ scores, sorted or not), FT.EXPLAIN or FT.AGGREGATE on both servers and
 compares the replies. The index is created before any document is written,
 so Redis indexes every write as it happens rather than in its background
 scan. Error replies are compared without the SEARCH_* prefix RediSearch
-8.10 added to its error texts (CacheStorm keeps RediSearch 8.2's).
+8.10 added to its error texts (CacheStorm gives 8.12's), so the fuzzer
+also runs against Redis 8.2.
 
 Redis keeps a deleted or rewritten document's statistics until its garbage
 collector runs, so the fuzzer runs it (_FT.DEBUG GC_FORCEINVOKE) after each
@@ -28,6 +29,12 @@ and FILTER steps after them, which FT.SEARCH runs as FT.AGGREGATE would.
 
 FUZZ_DUMP=file writes the schema and the commands run, up to the one that
 diverged, as JSON, for a reducer to replay.
+
+The garbage collector run after each write shows a Redis bug (8.10 to
+8.12 at least, not copied): once it removes a term that begins others
+(the last "run" deleted, "runner" and "runs" kept), a prefix at or above
+it ("run*", "ru*") finds nothing, though "runn*" does. A query where
+Redis alone finds nothing that way diverges for Redis' reason.
 
 FUZZ_SETS=1 compares which documents a query finds, not their scores or
 order: RediSearch 8.10 rewrote its iterators, and a word's union with its

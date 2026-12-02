@@ -1,7 +1,8 @@
 """Differential fuzzer for FT.HYBRID: builds a small random index (texts,
-a number, a tag and 2-dimensional vectors) on CacheStorm and on Redis 8.10
-(RediSearch 8.10), runs random FT.HYBRID commands, valid and not, and
-stops at the first reply that differs.
+a number, a tag and 2-dimensional vectors) on CacheStorm and on Redis
+8.10 or later (RediSearch 8.10; CacheStorm follows 8.12), runs random
+FT.HYBRID commands, valid and not, and stops at the first reply that
+differs.
 
     CACHESTORM_PORT=6422 REDIS_PORT=6413 python3 scripts/diff-fuzz-hybrid.py SEED COUNT
 

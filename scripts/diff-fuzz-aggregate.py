@@ -375,7 +375,18 @@ def shape_err(v):
 
 def rowsets(cmd, v):
     if os.environ.get("FUZZ_ROWSETS") and cmd[0] == "FT.AGGREGATE" and "GROUPBY" in [str(x).upper() for x in cmd]:
+        up = [str(x).upper() for x in cmd]
+        after = up[up.index("GROUPBY"):]
+        if any(x in after for x in ("SORTBY", "LIMIT")) and any(x in after for x in ("APPLY", "FILTER")):
+            # A page or a sorter's heap keeps rows among equal ones in the
+            # groups' per-process order (it changes when Redis restarts),
+            # and whether an expression fails depends on the rows kept.
+            return "<order-dependent>"
         if isinstance(v, tuple):
+            if "APPLY" in after or "FILTER" in after:
+                # Groups fail an expression in different ways, and which
+                # meets it first follows their per-process order.
+                return ("-", "<an error>") if v and v[0] == "-" else shape_err(v)
             return shape_err(v)
         if "WITHCURSOR" in cmd and isinstance(v, list) and any(isinstance(c, tuple) for c in v):
             # Which read meets the failing group follows their order.
