@@ -81,7 +81,7 @@ func TestSlowlogTimestampIsUnixSeconds(t *testing.T) {
 
 // TestSlowlogEntryShapeControls covers the rest of the documented reply, which
 // must stay correct so a red above is the timestamp unit and nothing else:
-// exactly 6 fields, an integer id, duration in microseconds, command+args, and
+// exactly 8 fields, an integer id, duration in microseconds, command+args, and
 // the client addr/name pair.
 func TestSlowlogEntryShapeControls(t *testing.T) {
 	slowlogUnitSetup(t)
@@ -99,9 +99,9 @@ func TestSlowlogEntryShapeControls(t *testing.T) {
 	}
 	e := v.Array[0].Array
 
-	// Redis emits exactly 6 fields.
-	if len(e) != 6 {
-		t.Fatalf("CONTROL FAIL: entry has %d fields, want 6 (id, unix-time, duration, args, client addr, client name)", len(e))
+	// Redis 8.10 emits exactly 8 fields.
+	if len(e) != 8 {
+		t.Fatalf("CONTROL FAIL: entry has %d fields, want 8 (id, unix-time, duration, args, client addr, client name, argc, cpu)", len(e))
 	}
 	if e[0].Type != resp.TypeInteger {
 		t.Fatalf("CONTROL FAIL: field 1 (id) is %v, want an integer", e[0].Type)

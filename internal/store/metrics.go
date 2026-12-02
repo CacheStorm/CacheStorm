@@ -323,6 +323,9 @@ type SlowLog struct {
 	// slowlog-entry-max-argc and slowlog-entry-max-string-len; 0 is the
 	// default.
 	maxArgc, maxString atomic.Int64
+	// offCPUOff is off-cpu-tracking turned off.
+	offCPUOff atomic.Bool
+	cpu       cpuSamples
 }
 
 type SlowLogEntry struct {
@@ -333,6 +336,12 @@ type SlowLogEntry struct {
 	Args       [][]byte
 	ClientIP   string
 	ClientName string
+	// Argc is how many arguments the command had, its name included,
+	// before the entry kept at most slowlog-entry-max-argc of them.
+	Argc int64
+	// CPU is the upper bound Redis 8.10 reports on the command's CPU time,
+	// 0 when it was not measured.
+	CPU time.Duration
 }
 
 // defaultSlowLogThreshold matches the shipped slowlog config default and the
@@ -355,21 +364,48 @@ func NewSlowLog(maxSize int) *SlowLog {
 func (sl *SlowLog) Add(duration time.Duration, cmd string, args [][]byte, clientIP string) {
 	sl.mu.Lock()
 	defer sl.mu.Unlock()
-	sl.addLocked(duration, cmd, args, clientIP, "")
+	sl.addLocked(duration, cmd, args, clientIP, "", 0)
 }
 
 // AddIfSlow records the command only when recording is enabled and its
 // duration reached the configured threshold, and reports whether it did.
 // Safe for concurrent use.
 func (sl *SlowLog) AddIfSlow(duration time.Duration, cmd string, args [][]byte, clientIP, clientName string) bool {
+	return sl.AddRunIfSlow(duration, cmd, args, clientIP, clientName, false)
+}
+
+// AddRunIfSlow is AddIfSlow for a command a client ran: duration is the
+// time it ran, without the time it was blocked waiting for data (blocked
+// says it was), as Redis times it, and its CPU time is measured unless it
+// blocked.
+func (sl *SlowLog) AddRunIfSlow(duration time.Duration, cmd string, args [][]byte, clientIP, clientName string, blocked bool) bool {
 	sl.mu.Lock()
 	defer sl.mu.Unlock()
 	if !sl.enabled || duration < sl.threshold {
 		return false
 	}
-	sl.addLocked(duration, cmd, args, clientIP, clientName)
+	var cpu time.Duration
+	if !blocked && !sl.offCPUOff.Load() {
+		cpu = sl.cpu.measure(duration)
+	}
+	sl.addLocked(duration, cmd, args, clientIP, clientName, cpu)
 	return true
 }
+
+// SetOffCPUTracking sets off-cpu-tracking: whether slow commands' CPU
+// time is measured.
+func (sl *SlowLog) SetOffCPUTracking(on bool) { sl.offCPUOff.Store(!on) }
+
+// SampleCPU takes a CPU sample a slow command's time can be measured
+// against; the server calls it periodically.
+func (sl *SlowLog) SampleCPU() { sl.cpu.sample() }
+
+// OffCPUEvents is how many logged commands spent at least 10 ms off the
+// CPU, as INFO's slow_command_off_cpu_events counts them.
+func (sl *SlowLog) OffCPUEvents() int64 { return sl.cpu.offEvents.Load() }
+
+// ResetOffCPUEvents zeroes OffCPUEvents, as CONFIG RESETSTAT does.
+func (sl *SlowLog) ResetOffCPUEvents() { sl.cpu.offEvents.Store(0) }
 
 // SetThreshold sets the minimum command duration AddIfSlow records.
 func (sl *SlowLog) SetThreshold(threshold time.Duration) {
@@ -452,9 +488,12 @@ func (sl *SlowLog) slowLogArgs(cmd string, args [][]byte) (string, [][]byte) {
 	return cmd, out
 }
 
-func (sl *SlowLog) addLocked(duration time.Duration, cmd string, args [][]byte, clientIP, clientName string) {
+func (sl *SlowLog) addLocked(duration time.Duration, cmd string, args [][]byte, clientIP, clientName string, cpu time.Duration) {
+	argc := int64(len(args) + 1)
 	cmd, args = sl.slowLogArgs(cmd, args)
 	entry := SlowLogEntry{
+		Argc:       argc,
+		CPU:        cpu,
 		ID:         sl.sequence.Add(1),
 		Timestamp:  time.Now(),
 		Duration:   duration,

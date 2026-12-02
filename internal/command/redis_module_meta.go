@@ -7,7 +7,7 @@ import (
 	"github.com/cachestorm/cachestorm/internal/resp"
 )
 
-// The commands of the modules Redis 8 bundles are described as Redis 8.2
+// The commands of the modules Redis 8 bundles are described as Redis 8.12
 // describes them (redis_module_commands.go): their names (FT.* in capitals,
 // the others in lower case), arity, flags and ACL categories such as
 // @search and @json. Only COMMAND and ACL read these; the keys a command
@@ -32,7 +32,7 @@ var (
 	moduleMetaTable map[string]*moduleCommandMeta
 )
 
-// moduleCommand returns the Redis 8.2 description of a module command, or
+// moduleCommand returns the Redis 8.12 description of a module command, or
 // nil.
 func moduleCommand(name string) *moduleCommandMeta {
 	moduleMetaOnce.Do(func() {
@@ -53,7 +53,35 @@ func moduleCommand(name string) *moduleCommandMeta {
 	return moduleMetaTable[strings.ToLower(name)]
 }
 
-// moduleCategoryOrder is the order ACL CAT lists Redis 8.2's module
+// moduleSubcommand describes a module command's subcommand
+// ("FT.CONFIG|GET") as COMMAND INFO and COMMAND DOCS give it, or is nil.
+func moduleSubcommand(base, sub string) *commandMeta {
+	m := moduleCommand(base)
+	if m == nil || len(m.info.Array) < 10 {
+		return nil
+	}
+	for _, s := range m.info.Array[9].Array {
+		if len(s.Array) == 0 {
+			continue
+		}
+		name := string(s.Array[0].Bulk)
+		if _, short, _ := strings.Cut(name, "|"); !strings.EqualFold(short, sub) {
+			continue
+		}
+		meta := &commandMeta{name: name, info: s}
+		if docs := pairsField(m.docs, "subcommands"); docs != nil {
+			for i := 0; i+1 < len(docs.Array); i += 2 {
+				if string(docs.Array[i].Bulk) == name {
+					meta.docs = docs.Array[i+1]
+				}
+			}
+		}
+		return meta
+	}
+	return nil
+}
+
+// moduleCategoryOrder is the order ACL CAT lists Redis 8.12's module
 // categories in, after the core ones.
 var moduleCategoryOrder = []string{"bloom", "cuckoo", "cms", "topk", "tdigest", "search", "timeseries", "json"}
 

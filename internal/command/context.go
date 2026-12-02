@@ -399,6 +399,9 @@ func (ctx *Context) holdsType(match func(store.Value) bool) func(string) bool {
 	}
 }
 
+// Waited is how long the command has waited for data, blocked.
+func (ctx *Context) Waited() time.Duration { return ctx.waited }
+
 func (ctx *Context) waitForKeysReady(keys []string, timeout time.Duration, ready func(string) bool) (string, bool) {
 	if ctx.InExec {
 		return "", false

@@ -372,7 +372,10 @@ GET [<count>]
     Return top <count> entries from the slowlog (default: 10, -1 mean all).
     Entries are made of:
     id, timestamp, time in microseconds, arguments array, client IP and port,
-    client name
+    client name, total argument count, upper-bound estimate of CPU time in
+    microseconds
+    (0 when not measured: blocked, shorter than 10 milliseconds, or
+    off-cpu-tracking is off)
 LEN
     Return the length of the slowlog.
 RESET

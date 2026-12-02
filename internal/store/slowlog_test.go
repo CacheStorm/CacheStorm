@@ -84,3 +84,34 @@ func TestNewSlowLogDefaults(t *testing.T) {
 		t.Fatalf("expected MaxSize 100, got %d", sl.MaxSize)
 	}
 }
+
+// Redis 8.10's CPU field: not measured (0) for a command shorter than
+// 10 ms, one that blocked, or with off-cpu-tracking off; otherwise at most
+// the command's duration.
+func TestSlowLogCPUField(t *testing.T) {
+	sl := NewSlowLog(10)
+	sl.SetThreshold(0)
+	sl.SampleCPU()
+	sl.AddRunIfSlow(time.Millisecond, "GET", [][]byte{[]byte("k")}, "", "", false)
+	sl.AddRunIfSlow(time.Hour, "BLPOP", [][]byte{[]byte("k"), []byte("0")}, "", "", true)
+	sl.SetOffCPUTracking(false)
+	sl.AddRunIfSlow(time.Hour, "GET", nil, "", "", false)
+	sl.SetOffCPUTracking(true)
+	sl.AddRunIfSlow(time.Hour, "GET", nil, "", "", false)
+	got := sl.Get(-1) // newest first
+	if len(got) != 4 {
+		t.Fatalf("%d entries", len(got))
+	}
+	e := []SlowLogEntry{got[3], got[2], got[1], got[0]}
+	if e[0].CPU != 0 || e[1].CPU != 0 || e[2].CPU != 0 {
+		t.Fatalf("CPU of short, blocked and untracked commands = %v %v %v, want 0", e[0].CPU, e[1].CPU, e[2].CPU)
+	}
+	if e[0].Argc != 2 || e[1].Argc != 3 || e[2].Argc != 1 {
+		t.Fatalf("argument counts = %d %d %d, want 2 3 1", e[0].Argc, e[1].Argc, e[2].Argc)
+	}
+	// An hour-long command began before every sample, so it is charged
+	// its whole duration.
+	if e[3].CPU != time.Hour {
+		t.Fatalf("CPU of a tracked command = %v, want its duration", e[3].CPU)
+	}
+}

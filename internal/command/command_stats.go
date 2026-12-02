@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cachestorm/cachestorm/internal/resp"
+	"github.com/cachestorm/cachestorm/internal/store"
 )
 
 // Redis' per-command statistics: INFO commandstats, errorstats and
@@ -315,6 +316,7 @@ func resetCommandStats() {
 	slowlogStats.count.Store(0)
 	slowlogStats.usecSum.Store(0)
 	slowlogStats.usecMax.Store(0)
+	store.GlobalSlowLog.ResetOffCPUEvents()
 }
 
 func sortedCommandStats() []*commandStat {

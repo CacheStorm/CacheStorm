@@ -850,6 +850,23 @@ func (s *Server) Start(_ context.Context) (retErr error) {
 	// Active expiration: remove expired keys without requiring reads.
 	s.dbs.StartExpiry()
 
+	// The CPU samples slow commands are measured against, ten a second.
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		store.GlobalSlowLog.SampleCPU()
+		for {
+			select {
+			case <-s.stopCh:
+				return
+			case <-ticker.C:
+				store.GlobalSlowLog.SampleCPU()
+			}
+		}
+	}()
+
 	s.repl.Start()
 	if rc := s.cfg.Replication; rc.IsReplica() {
 		if err := s.repl.ReplicaOf(rc.MasterHost, rc.MasterPort); err != nil {

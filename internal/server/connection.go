@@ -1144,7 +1144,11 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 		if end.IsZero() {
 			end = time.Now()
 		}
-		elapsed := end.Sub(ctx.StartTime)
+		// The time a blocking command waited for data is not its own, as
+		// Redis times commands: its slow log entry and latency sample
+		// count only the time it ran.
+		waited := ctx.Waited()
+		elapsed := end.Sub(ctx.StartTime) - waited
 		if stopMerge == nil {
 			command.RecordLatency("command", elapsed)
 		}
@@ -1153,7 +1157,7 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 		// sending endless made-up names cannot grow those tables.
 		if !errors.Is(err, command.ErrUnknownCommand) {
 			store.GlobalMetrics.RecordCommandIn(&c.metricSlot, cmd, elapsed.Nanoseconds())
-			if store.GlobalSlowLog.AddIfSlow(elapsed, cmd, ctx.Args, ctx.RemoteAddr, ctx.ClientName) {
+			if store.GlobalSlowLog.AddRunIfSlow(elapsed, cmd, ctx.Args, ctx.RemoteAddr, ctx.ClientName, waited > 0) {
 				command.RecordSlowlogEntry(cmd, ctx.Args, elapsed)
 			}
 			if c.traits(cmd).has(ntWrite) {

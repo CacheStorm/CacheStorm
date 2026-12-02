@@ -99,7 +99,8 @@ func cmdSLOWLOGGET(ctx *Context) error {
 	entries := store.GlobalSlowLog.Get(n)
 
 	results := make([]*resp.Value, len(entries))
-	for i, entry := range entries {
+	for i := range entries {
+		entry := &entries[i]
 		args := make([]*resp.Value, len(entry.Args))
 		for j, arg := range entry.Args {
 			args[j] = resp.BulkString(string(arg))

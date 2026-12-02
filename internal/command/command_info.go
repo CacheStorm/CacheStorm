@@ -152,7 +152,11 @@ func resolveCommandName(r *Router, name string) (meta *commandMeta, def *Command
 	}
 	if isSub {
 		meta = redisCommandMeta(base)
-		if meta == nil || meta.subs == nil {
+		if meta == nil {
+			meta = moduleSubcommand(base, sub)
+			return meta, def, meta != nil
+		}
+		if meta.subs == nil {
 			return nil, nil, false
 		}
 		meta = meta.subs[strings.ToLower(sub)]
@@ -609,7 +613,7 @@ func aclResolveCommand(cmd, sub string) (known, container, subKnown bool) {
 
 // aclCategoryOrder is the order of Redis' ACLCommandCategories table, which
 // ACL CAT lists.
-var aclCategoryOrder = []string{"keyspace", "read", "write", "set", "sortedset", "list", "hash", "string", "bitmap",
+var aclCategoryOrder = []string{"keyspace", "read", "write", "set", "sortedset", "list", "hash", "string", "array", "bitmap",
 	"hyperloglog", "geo", "stream", "pubsub", "admin", "fast", "slow", "blocking", "dangerous", "connection",
 	"transaction", "scripting"}
 

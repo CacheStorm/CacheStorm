@@ -83,7 +83,7 @@ var configParams = map[string]*configParam{
 	// names), kept so that CONFIG GET and CONFIG SET, and a Redis 8.12
 	// configuration file, answer as Redis does.
 	"lookahead":                                        intParam("16", 1, math.MaxInt32),
-	"off-cpu-tracking":                                 boolParam("yes"),
+	"off-cpu-tracking":                                 {kind: cfgBool, def: "yes", applyText: func(v string) { store.GlobalSlowLog.SetOffCPUTracking(v == "yes") }},
 	"io-threads-client-types":                          immutableParam("all"),
 	"repl-compression":                                 {kind: cfgInt, def: "0", lo: 0, hi: 22, immutable: true},
 	"repl-compression-max-latency":                     intParam("100", 0, math.MaxInt32),

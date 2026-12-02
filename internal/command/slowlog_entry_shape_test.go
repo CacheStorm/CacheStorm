@@ -9,12 +9,13 @@ import (
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
-// SLOWLOG GET emits SIX elements per entry, the Redis 7.4 layout CacheStorm
-// targets. Like Redis 7.4 the logged arguments (element 4) are trimmed to 32
-// words, the last replaced by "... (N more arguments)", and each argument to
-// 128 bytes plus "... (N more bytes)". Redis 8.10 later added a seventh
-// element carrying the untrimmed argument count; a 7.4 client indexes the
-// six-element array positionally, so it is not emitted.
+// SLOWLOG GET emits EIGHT elements per entry, Redis 8.10's layout. As in
+// Redis the logged arguments (element 4) are trimmed to 32 words, the last
+// replaced by "... (N more arguments)", and each argument to 128 bytes plus
+// "... (N more bytes)"; element 7 is the untrimmed argument count and
+// element 8 an upper bound on the command's CPU time in microseconds. The
+// two are appended, so a client reading the first six positionally reads
+// them as before.
 
 // slowlogGateRecorder puts the shared recorder in a known state and restores it.
 func slowlogGateRecorder(t *testing.T) {
@@ -51,19 +52,18 @@ func slowlogGateEntry(t *testing.T, nArgs int) *resp.Value {
 	return v.Array[0]
 }
 
-// TestSlowlogEntryShapeIsSixElements pins the deliberate six-element layout for
-// the Redis < 8.10 compatibility target: id, unix-time (seconds), duration
-// (microseconds), args, client addr, client name.
-func TestSlowlogEntryShapeIsSixElements(t *testing.T) {
+// TestSlowlogEntryShapeIsEightElements pins Redis 8.10's layout: id,
+// unix-time (seconds), duration (microseconds), args, client addr, client
+// name, argument count and CPU time (microseconds).
+func TestSlowlogEntryShapeIsEightElements(t *testing.T) {
 	slowlogGateRecorder(t)
 	e := slowlogGateEntry(t, 2)
 
-	if len(e.Array) != 6 {
-		t.Fatalf("SLOWLOG entry has %d elements, want 6 (Redis <8.10 layout: id, unix-time, "+
-			"duration, args, client-addr, client-name). Redis 8.10 added a 7th element "+
-			"(original argument count); it is deliberately NOT emitted because CacheStorm "+
-			"does not truncate element 4, so it would only duplicate len(element 4).",
-			len(e.Array))
+	if len(e.Array) != 8 {
+		t.Fatalf("SLOWLOG entry has %d elements, want Redis 8.10's 8", len(e.Array))
+	}
+	if e.Array[6].Int != 3 || e.Array[6].Type != resp.TypeInteger || e.Array[7].Type != resp.TypeInteger {
+		t.Fatalf("elements 7-8 = %v %v, want the argument count 3 and an integer CPU time", e.Array[6], e.Array[7])
 	}
 	if e.Array[0].Type != resp.TypeInteger || e.Array[1].Type != resp.TypeInteger ||
 		e.Array[2].Type != resp.TypeInteger {
@@ -97,7 +97,7 @@ func TestSlowlogArgsAreTrimmed(t *testing.T) {
 	if last := string(argsArr.Array[31].Bulk); last != "... (170 more arguments)" {
 		t.Fatalf("element 4 ends with %q, want the Redis marker for 170 more arguments", last)
 	}
-	if len(e.Array) != 6 {
-		t.Fatalf("entry has %d elements, want the Redis 7.4 six", len(e.Array))
+	if len(e.Array) != 8 || e.Array[6].Int != nArgs+1 {
+		t.Fatalf("entry has %d elements (argument count %v), want 8 counting all %d words", len(e.Array), e.Array[6], nArgs+1)
 	}
 }

@@ -1438,7 +1438,8 @@ func cmdSLOWLOG(ctx *Context) error {
 			entries = store.GlobalSlowLog.Get(count)
 		}
 		results := make([]*resp.Value, 0, len(entries))
-		for _, entry := range entries {
+		for i := range entries {
+			entry := &entries[i]
 			args := make([]*resp.Value, 0, len(entry.Args)+1)
 			args = append(args, resp.BulkString(entry.Command))
 			for _, a := range entry.Args {
@@ -1455,6 +1456,10 @@ func cmdSLOWLOG(ctx *Context) error {
 				resp.ArrayValue(args),
 				resp.BulkString(entry.ClientIP),
 				resp.BulkString(entry.ClientName),
+				// Redis 8.10: the command's argument count and an upper
+				// bound on its CPU time.
+				resp.IntegerValue(entry.Argc),
+				resp.IntegerValue(entry.CPU.Microseconds()),
 			}))
 		}
 		return ctx.WriteArray(results)

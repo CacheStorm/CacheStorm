@@ -1111,7 +1111,8 @@ func (h *HTTPServer) handleSlowlog(w http.ResponseWriter, r *http.Request) {
 	}
 	entries := store.GlobalSlowLog.Get(count)
 	rows := make([]map[string]interface{}, 0, len(entries))
-	for _, entry := range entries {
+	for i := range entries {
+		entry := &entries[i]
 		parts := make([]string, 1, len(entry.Args)+1)
 		parts[0] = entry.Command
 		for _, arg := range entry.Args {

@@ -202,8 +202,10 @@ func TestACLCommandRulesAndDefaultUserFollowRedis(t *testing.T) {
 	if got := run("ACL", "DELUSER", "acltest", "default"); got != "-ERR The 'default' user cannot be removed\r\n" {
 		t.Fatalf("ACL DELUSER default = %q", got)
 	}
-	// Redis 8.2's order: the core categories, then its modules'.
-	if got := run("ACL", "CAT"); !strings.HasPrefix(got, "*29\r\n$8\r\nkeyspace\r\n$4\r\nread\r\n") || !strings.HasSuffix(got, "$6\r\nsearch\r\n$10\r\ntimeseries\r\n$4\r\njson\r\n") {
+	// Redis 8.12's order: the core categories (array, new in 8.12, after
+	// string), then its modules'.
+	if got := run("ACL", "CAT"); !strings.HasPrefix(got, "*30\r\n$8\r\nkeyspace\r\n$4\r\nread\r\n") || !strings.Contains(got, "$6\r\nstring\r\n$5\r\narray\r\n$6\r\nbitmap\r\n") ||
+		!strings.HasSuffix(got, "$6\r\nsearch\r\n$10\r\ntimeseries\r\n$4\r\njson\r\n") {
 		t.Fatalf("ACL CAT = %q, want Redis' category order", got)
 	}
 }
