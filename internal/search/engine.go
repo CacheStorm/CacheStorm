@@ -113,11 +113,14 @@ func (e *scoreEngine) doc(id int64) *Document {
 	return e.view.byID[raw]
 }
 
+// maxID is the last document id RediSearch gave, which its wildcard,
+// negation and optional iterators run to, a deleted document's included.
 func (e *scoreEngine) maxID() int64 {
+	top := e.rest
 	if e.view.maxID > 0 {
-		return e.view.maxID + e.rest
+		top += e.view.maxID
 	}
-	return e.rest
+	return max(top, e.c.maxDocID)
 }
 
 func (e *scoreEngine) entries(docs []*Document, term string, tag bool) []postingEntry {
@@ -138,18 +141,15 @@ func (e *scoreEngine) entries(docs []*Document, term string, tag bool) []posting
 	return out
 }
 
-// reader opens a term's reader, nil when no document holds the term in
-// the fields of mask, as Redis_OpenReader returns none.
+// reader opens a term's reader, nil when the term's inverted index never
+// took it in the fields of mask, as Redis_OpenReader returns none: the
+// index keeps the fields of documents since deleted.
 func (e *scoreEngine) reader(term string, mask uint64, weight float64) rsIter {
 	docs := e.c.terms[term]
 	if len(docs) == 0 {
 		return nil
 	}
-	var union uint64
-	for _, d := range docs {
-		union |= d.terms[term].mask
-	}
-	if union&mask == 0 {
+	if e.c.termMasks[term]&mask == 0 {
 		return nil
 	}
 	r := newTermReader(e.entries(docs, term, false), mask, weight, e.stats.idf(len(docs)))

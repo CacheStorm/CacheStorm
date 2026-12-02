@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -191,5 +192,80 @@ func TestFTProfileFailedDocumentTakesNoID(t *testing.T) {
 	}
 	if got := h.do("FT.PROFILE", "i", "SEARCH", "QUERY", "app*", "NOCONTENT"); !strings.Contains(got, "+Query type\r\n$12\r\nPREFIX - app\r\n") {
 		t.Errorf("app*: %q", got)
+	}
+}
+
+// RediSearch numbers every write it indexes: an overwrite takes a new id,
+// a deletion or a document that fails to index takes none, an expiry or
+// a rename keeps the document's id, and max_doc_id and its wildcard,
+// negation and optional iterators run to the last id given, deleted
+// documents' included (Redis 8.12, with its garbage collector run after
+// every write).
+func TestDocumentIDsAsRediSearchGivesThem(t *testing.T) {
+	h := newSearchHarness(t)
+	h.expect("+OK\r\n", "FT.CREATE", "mx", "PREFIX", "5", "a", "b", "c", "d", "e", "SCHEMA", "t", "TEXT", "v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2")
+	state := func() string {
+		info := h.do("FT.INFO", "mx")
+		num := regexp.MustCompile(`num_docs\r\n:(\d+)`).FindStringSubmatch(info)
+		maxID := regexp.MustCompile(`max_doc_id\r\n:(\d+)`).FindStringSubmatch(info)
+		reads := regexp.MustCompile(`WILDCARD\r\n\+Time\r\n\$\d+\r\n[^\r]*\r\n\+Number of reading operations\r\n:(\d+)`).FindStringSubmatch(h.do("FT.PROFILE", "mx", "SEARCH", "QUERY", "*", "NOCONTENT", "LIMIT", "0", "0"))
+		if num == nil || maxID == nil || reads == nil {
+			t.Fatalf("no figures in %q", info)
+		}
+		return num[1] + "/" + maxID[1] + "/" + reads[1]
+	}
+	var got []string
+	for _, step := range [][]string{
+		{"HSET", "a", "t", "x"}, {"HSET", "b", "t", "y"}, nil,
+		{"HSET", "a", "t", "z"}, nil,
+		{"HSET", "a", "t", "w"}, {"HSET", "a", "t", "v"}, nil,
+		{"UNLINK", "b"}, nil,
+		{"HSET", "c", "t", "u", "v", "bad"}, nil,
+		{"HSET", "d", "t", "u"}, nil,
+		{"UNLINK", "zz"}, {"HSET", "e", "t", "q"}, nil,
+		{"HSET", "nomatch:1", "t", "x"}, nil,
+		{"EXPIRE", "a", "100"}, nil,
+		{"HDEL", "e", "t"}, nil,
+		{"RENAME", "a", "b"}, nil,
+		{"HSET", "c", "t", "ok"}, nil,
+		{"PERSIST", "b"}, {"HSET", "d", "t", "again"}, nil,
+	} {
+		if step == nil {
+			got = append(got, state())
+			continue
+		}
+		h.do(step...)
+	}
+	want := "2/2/2 2/3/3 2/5/5 1/5/5 1/5/5 2/6/6 3/7/7 3/7/7 3/7/7 2/7/7 2/7/7 2/7/7 2/8/8"
+	if g := strings.Join(got, " "); g != want {
+		t.Errorf("docs/max_doc_id/wildcard reads:\n got %s\nwant %s", g, want)
+	}
+}
+
+// RediSearch's inverted index keeps the fields of every document it took
+// a term from, deleted ones included, and opens a reader for a field by
+// them: @body:cafe still reads cafe's postings after the only document
+// with cafe in its body went, and builds no reader for a field the term
+// never was in (Redis 8.12).
+func TestTermReaderKeepsDeletedDocumentsFields(t *testing.T) {
+	h := newSearchHarness(t)
+	h.expect("+OK\r\n", "FT.CREATE", "fm", "SCHEMA", "title", "TEXT", "body", "TEXT")
+	h.do("HSET", "a", "body", "cafe")
+	h.do("HSET", "b", "title", "cafe")
+	// RediSearch indexes as keys are written; CacheStorm when a query
+	// comes, so one does here.
+	h.do("FT.SEARCH", "fm", "cafe", "NOCONTENT")
+	h.do("UNLINK", "a")
+	h.do("HSET", "c", "title", "zzz")
+	for _, c := range []struct{ query, want string }{
+		{"@body:cafe", "TEXT Term=cafe Number of reading operations=0 Estimated number of matches=1\nRP Index:0 | Scorer:0 | Sorter:0"},
+		{"@body:zzz", "EMPTY Number of reading operations=0\nRP Index:0 | Scorer:0 | Sorter:0"},
+		// The optional reads to the last id, a's included, which the index
+		// processor skips.
+		{"~(cafe @body:cafe)", "OPTIONAL Number of reading operations=3\n  INTERSECT Number of reading operations=2\n    TEXT Term=cafe Number of reading operations=1 Estimated number of matches=1\n    TEXT Term=cafe Number of reading operations=0 Estimated number of matches=1\nRP Index:2 | Scorer:2 | Sorter:2"},
+	} {
+		if got := profileOutline(t, h.do("FT.PROFILE", "fm", "SEARCH", "QUERY", c.query, "NOCONTENT", "DIALECT", "1")); got != c.want {
+			t.Errorf("%q:\n got %s\nwant %s", c.query, got, c.want)
+		}
 	}
 }

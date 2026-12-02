@@ -84,11 +84,18 @@ func (t *commandTraits) reaccountWrittenKeys(ctx *Context, failed bool) {
 	upper := strings.ToUpper(ctx.Command)
 	reindexes := !noReindexCommands[upper]
 	for _, idx := range indexes {
+		if (upper == "RENAME" || upper == "RENAMENX") && len(keys) == 2 {
+			idx.TouchRenamed(ctx.Store, keys[0], keys[1])
+			continue
+		}
 		for i, k := range keys {
-			idx.Touch(ctx.Store, k)
-			// COPY reindexes its destination only.
+			// COPY reindexes its destination only; a command RediSearch
+			// does not reindex for leaves the document its id.
 			if reindexes && (upper != "COPY" || i == 1) {
+				idx.Touch(ctx.Store, k)
 				idx.Indexed(ctx.Store, k)
+			} else {
+				idx.TouchKept(ctx.Store, k)
 			}
 		}
 	}

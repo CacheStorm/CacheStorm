@@ -54,6 +54,7 @@ func (e *scoreEngine) profileKNN(n *qnode, q []float64, limit int) *IterProfile 
 	if child == nil {
 		p.Mode = "STANDARD_KNN"
 		p.Reads = yielded(min(n.k, size))
+		p.Results = p.Reads
 		return p
 	}
 	// The search checked the parameters already.
@@ -150,6 +151,7 @@ func (e *scoreEngine) profileKNN(n *qnode, q []float64, limit int) *IterProfile 
 		p.Batches = []int64{int64(iterations), int64(maxSize), int64(maxIter)}
 	}
 	p.Reads = yielded(heap.count())
+	p.Results = p.Reads
 	p.Child = describeIter(builds[0])
 	for _, b := range builds[1:] {
 		p.Child.add(describeIter(b))

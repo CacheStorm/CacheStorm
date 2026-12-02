@@ -26,13 +26,23 @@ type docCache struct {
 	// counted their documents' failures, so it counts none.
 	overflowed bool
 	// dirty holds the keys written since the last query, each with the
-	// sequence number of its last write, the order they take ids in.
+	// sequence number of its last write, which makes its document id.
 	dirty map[string]int64
 	seq   int64
-	// lastID is the last document id given: only a document indexed
-	// takes one (a write that fails to index, or a deletion, takes none,
-	// as in RediSearch), so ids leave gaps only where documents went.
-	lastID int64
+	// skipped counts the writes that indexed nothing (a document that
+	// fails to index, a deleted key): RediSearch gives them no id, so
+	// the writes after them take ids that many lower. A write overwritten
+	// before the next query still counts as indexed, as RediSearch indexes
+	// every write.
+	skipped int64
+	// renames are the keys renamed since the last query, in order, whose
+	// documents move to their new names with their ids.
+	renames [][2]string
+	// inherited are the ids renamed documents take, during a sync.
+	inherited map[string]int64
+	// maxDocID is RediSearch's last document id, deleted documents'
+	// included, as of the last sync: its iterators run to it.
+	maxDocID int64
 	// minID is the lowest document id the last rebuild gave.
 	minID int64
 	// engine holds what the score engine reads, rebuilt after writes.
@@ -43,6 +53,11 @@ type docCache struct {
 	// length.
 	terms map[string][]*Document
 	tags  map[int]map[string][]*Document
+	// termMasks are the fields each term was indexed in since its
+	// postings began: RediSearch's inverted index keeps the fields of
+	// every document it took, deleted ones included, until the term is
+	// gone, and opens a reader for a field only by them.
+	termMasks map[string]uint64
 	// suffix holds the terms RediSearch's suffix trie does: every term a
 	// document has had in a TEXT field WITHSUFFIXTRIE, but stems.
 	suffix *suffixTrie
@@ -56,6 +71,7 @@ func (c *docCache) reset() {
 	c.bytes.Store(0)
 	c.docs = make(map[string]*Document)
 	c.terms = make(map[string][]*Document)
+	c.termMasks = make(map[string]uint64)
 	c.tags = make(map[int]map[string][]*Document)
 	c.suffix = newSuffixTrie()
 	c.stats = &Stats{
@@ -98,11 +114,15 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 		c.stats.add(d, -1)
 		c.bytes.Add(-d.size())
 	}
-	for t := range d.terms {
+	for t, tf := range d.terms {
 		if add {
 			addPosting(c.terms, t, d)
+			c.termMasks[t] |= tf.mask
 		} else {
 			dropPosting(c.terms, t, d)
+			if _, ok := c.terms[t]; !ok {
+				delete(c.termMasks, t)
+			}
 		}
 	}
 	if add {
@@ -238,6 +258,68 @@ func (idx *Index) Touch(st *store.Store, key string) {
 	c.dirtyMu.Unlock()
 }
 
+// keepID marks a dirty key written by a command RediSearch does not
+// reindex it for: its document keeps its id.
+const keepID = -1
+
+// TouchKept marks key changed in st by a command RediSearch does not
+// reindex it for (an expiry, a rename): the document is read again but
+// keeps its id, as RediSearch only updates its entry.
+func (idx *Index) TouchKept(st *store.Store, key string) {
+	if !idx.Covers(key) {
+		return
+	}
+	c := idx.lookup(st, false)
+	if c == nil {
+		return
+	}
+	c.dirtyMu.Lock()
+	if _, ok := c.dirty[key]; !ok {
+		if len(c.dirty) >= maxDirty {
+			c.built = false
+			c.overflowed = true
+			clear(c.dirty)
+		} else {
+			c.dirty[key] = keepID
+		}
+	}
+	c.dirtyMu.Unlock()
+}
+
+// TouchRenamed marks key from renamed to: RediSearch moves the document
+// to its new name, keeping its id (a write the old name had since the
+// last query becomes the new name's).
+func (idx *Index) TouchRenamed(st *store.Store, from, to string) {
+	c := idx.lookup(st, false)
+	if c == nil {
+		return
+	}
+	if !idx.Covers(to) {
+		idx.TouchKept(st, from)
+		return
+	}
+	if !idx.Covers(from) {
+		// A key the index did not hold arrives: it is indexed anew.
+		idx.Touch(st, to)
+		return
+	}
+	c.dirtyMu.Lock()
+	defer c.dirtyMu.Unlock()
+	if len(c.dirty) >= maxDirty {
+		c.built = false
+		c.overflowed = true
+		clear(c.dirty)
+		return
+	}
+	if seq := c.dirty[from]; seq > 0 {
+		c.dirty[to] = seq
+	} else {
+		c.dirty[to] = keepID
+		c.renames = append(c.renames, [2]string{from, to})
+	}
+	c.dirty[from] = keepID
+}
+
 // Open makes the index keep track of st from now on, indexing what it
 // holds: FT.CREATE calls it, so documents written later are numbered in
 // the order they are written.
@@ -293,6 +375,8 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 	c.dirtyMu.Lock()
 	built := c.built
 	dirty := c.dirty
+	renames := c.renames
+	c.renames = nil
 	// A rebuild RediSearch would run (FT.CREATE's scan, a load, FT.ALTER)
 	// counts the documents that fail.
 	count := !c.overflowed
@@ -318,7 +402,7 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 				}
 				if doc != nil {
 					all = append(all, doc)
-					if _, ok := dirty[key]; ok {
+					if dirty[key] > 0 {
 						written = append(written, doc)
 					} else {
 						rest = append(rest, doc)
@@ -331,47 +415,106 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 		for i, d := range rest {
 			d.id = int64(i - len(rest))
 		}
-		sort.Slice(written, func(i, j int) bool { return dirty[written[i].Key] < dirty[written[j].Key] })
-		c.lastID = 0
+		loaded := make(map[string]*Document, len(written))
 		for _, d := range written {
-			c.lastID++
-			d.id = c.lastID
+			loaded[d.Key] = d
+		}
+		for _, key := range c.bySeq(dirty) {
+			switch d := loaded[key]; {
+			case d != nil:
+				d.id = dirty[key] - c.skipped
+			case dirty[key] > 0:
+				c.skipped++
+			}
 		}
 		for _, d := range all {
 			c.index(idx, d, true)
 		}
 		c.minID = int64(-len(rest))
 		c.generation = gen
+		c.noteMaxDocID()
 		return
 	}
+	// A renamed document takes the id it had under its old name.
+	c.inherited = nil
+	for _, r := range renames {
+		id, ok := c.inherited[r[0]]
+		if d := c.docs[r[0]]; d != nil {
+			id, ok = d.id, true
+		}
+		if ok {
+			if c.inherited == nil {
+				c.inherited = make(map[string]int64)
+			}
+			c.inherited[r[1]] = id
+		}
+	}
+	for _, key := range c.bySeq(dirty) {
+		c.refreshLocked(idx, st, key, dirty[key])
+	}
+	c.inherited = nil
+	c.noteMaxDocID()
+}
+
+// noteMaxDocID records the last document id given: the rebuilt documents
+// and the writes since, less those that indexed nothing.
+func (c *docCache) noteMaxDocID() {
+	c.dirtyMu.Lock()
+	given := c.seq - c.skipped
+	c.dirtyMu.Unlock()
+	c.maxDocID = -c.minID + max(given, 0)
+}
+
+// bySeq orders the dirty keys by their last writes.
+func (c *docCache) bySeq(dirty map[string]int64) []string {
 	keys := make([]string, 0, len(dirty))
 	for key := range dirty {
 		keys = append(keys, key)
 	}
 	sort.Slice(keys, func(i, j int) bool { return dirty[keys[i]] < dirty[keys[j]] })
-	for _, key := range keys {
-		c.refreshLocked(idx, st, key)
-	}
+	return keys
 }
 
-// refreshLocked reads key again. The document read takes the next id: the
-// keys are read in the order of their last writes, and a key that is gone
-// or fails to index takes none, as RediSearch numbers only the documents
-// it indexes (a gap changes how its iterators meet the documents).
-func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string) *Document {
-	if old, ok := c.docs[key]; ok {
+// refreshLocked reads key again. The document read takes its id from seq,
+// the sequence number of the key's last write (the next one when seq is
+// 0), less the writes before it that indexed nothing; a key that is gone
+// or fails to index takes none and lowers the ids after it, as RediSearch
+// numbers only what it indexes. (A gap changes how its iterators meet the
+// documents.)
+func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string, seq int64) *Document {
+	old, had := c.docs[key]
+	if had {
 		c.index(idx, old, false)
 	}
 	entry, ok := st.Peek(key)
+	var doc *Document
+	if ok {
+		doc, ok = idx.Load(key, entry, false)
+	}
+	inherited, renamed := c.inherited[key]
+	switch {
+	case seq == keepID && ok && renamed:
+		doc.id = inherited
+		c.index(idx, doc, true)
+		return doc
+	case seq == keepID && had && ok:
+		// Not reindexed: the document keeps its id.
+		doc.id = old.id
+		c.index(idx, doc, true)
+		return doc
+	case seq == keepID && !ok:
+		return nil
+	case seq == keepID || seq == 0:
+		c.dirtyMu.Lock()
+		c.seq++
+		seq = c.seq
+		c.dirtyMu.Unlock()
+	}
 	if !ok {
+		c.skipped++
 		return nil
 	}
-	doc, ok := idx.Load(key, entry, false)
-	if !ok {
-		return nil
-	}
-	c.lastID++
-	doc.id = c.lastID
+	doc.id = seq - c.skipped
 	c.index(idx, doc, true)
 	return doc
 }
@@ -386,7 +529,7 @@ func (idx *Index) Fresh(st *store.Store, doc *Document) *Document {
 	c := idx.cache(st)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.refreshLocked(idx, st, doc.Key)
+	return c.refreshLocked(idx, st, doc.Key, 0)
 }
 
 func hasFieldTTLs(v store.Value) bool {
@@ -639,7 +782,9 @@ type indexUsage struct {
 
 // IndexInfo is what FT.INFO reports of an index's contents and use.
 type IndexInfo struct {
-	Docs, Terms             int
+	Docs, Terms int
+	// MaxDocID is the highest document id given, deleted ones included.
+	MaxDocID                int64
 	TextRecords, TagRecords int
 	TagValues               int
 	// NumericRecords are the values NUMERIC and GEO fields index (a
@@ -659,7 +804,7 @@ func (idx *Index) Info(st *store.Store) IndexInfo {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.syncLocked(idx, st)
-	in := IndexInfo{Docs: len(c.docs), Terms: len(c.terms), Bytes: c.bytes.Load()}
+	in := IndexInfo{Docs: len(c.docs), Terms: len(c.terms), Bytes: c.bytes.Load(), MaxDocID: c.maxDocID}
 	for _, list := range c.terms {
 		in.TextRecords += len(list)
 	}

@@ -24,6 +24,8 @@ type IterProfile struct {
 	Batches  []int64
 	Reads    int
 	Estimate int
+	// Results is, for the root, how many documents its reads gave.
+	Results int
 	// raw is the reads with the one that found the end, eof whether one
 	// did: an iterator read again from its start adds to its counts.
 	raw       int
@@ -109,16 +111,20 @@ func (idx *Index) Profile(st *store.Store, n Node, opts QueryOptions, limit int)
 	if root == nil {
 		return &IterProfile{Type: "EMPTY", Estimate: -1}
 	}
-	for found := 0; limit < 0 || found < limit; {
-		rc, _ := root.read()
+	// The index processor skips what a deleted document's id gives.
+	found := 0
+	for limit < 0 || found < limit {
+		rc, r := root.read()
 		if rc == readEOF {
 			break
 		}
-		if rc == readOK {
+		if rc == readOK && e.doc(r.docID) != nil {
 			found++
 		}
 	}
-	return describeIter(root)
+	p := describeIter(root)
+	p.Results = found
+	return p
 }
 
 func describeIter(it rsIter) *IterProfile {

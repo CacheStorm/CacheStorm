@@ -488,7 +488,7 @@ func cmdFTINFO(ctx *Context) error {
 		ss("index_definition"), resp.PairsValue(indexDefinition(idx, keyType, prefixes, num)),
 		ss("attributes"), resp.ArrayValue(attrs),
 		ss("num_docs"), resp.IntegerValue(int64(in.Docs)),
-		ss("max_doc_id"), resp.IntegerValue(int64(in.Docs)),
+		ss("max_doc_id"), resp.IntegerValue(in.MaxDocID),
 		ss("num_terms"), resp.IntegerValue(int64(in.Terms)),
 		ss("num_records"), resp.IntegerValue(int64(records)),
 		ss("inverted_sz_mb"), num32(inverted, mb),

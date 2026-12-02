@@ -115,7 +115,7 @@ func cmdFTPROFILE(ctx *Context) error {
 	} else {
 		iters = &search.IterProfile{Type: "EMPTY", Estimate: -1}
 	}
-	matched := iters.Reads
+	matched := iters.Results
 	rows := countReplyRows(results, resp3, req)
 	var rps []*resp.Value
 	rp := func(name string, n int) {
