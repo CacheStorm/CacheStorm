@@ -62,7 +62,7 @@ var searchConfigs = []searchConfig{
 	{"search-disk-use-direct-reads", cfgBool, "no", 0, 0, true, "search-disk-use-direct-reads"},
 	{"search-enable-unstable-features", cfgBool, "no", 0, 0, false, "ENABLE_UNSTABLE_FEATURES"},
 	{"search-ext-load", cfgString, "", 0, 0, true, "EXTLOAD"},
-	{"search-fork-gc-clean-threshold", cfgInt, "100", 1, configLongMaxStr, false, "FORK_GC_CLEAN_THRESHOLD"},
+	{"search-fork-gc-clean-threshold", cfgInt, "100", 0, configLongMaxStr, false, "FORK_GC_CLEAN_THRESHOLD"},
 	{"search-fork-gc-retry-interval", cfgInt, "5", 1, configLongMaxStr, false, "FORK_GC_RETRY_INTERVAL"},
 	{"search-fork-gc-run-interval", cfgInt, "30", 1, configLongMaxStr, false, "FORK_GC_RUN_INTERVAL"},
 	{"search-fork-gc-sleep-before-exit", cfgInt, "0", 0, configLongMaxStr, false, "FORKGC_SLEEP_BEFORE_EXIT"},
@@ -72,10 +72,10 @@ var searchConfigs = []searchConfig{
 	{"search-indexer-yield-every-ops", cfgInt, "1000", 1, math.MaxUint32, false, "INDEXER_YIELD_EVERY_OPS"},
 	{"search-internal-resp-schema", cfgBool, "no", 0, 0, false, ""},
 	{"search-max-aggregate-groups", cfgInt, "1000000", 1, 67108864, false, "MAX_AGGREGATE_GROUPS"},
-	{"search-max-aggregate-results", cfgInt, searchMaxResults, 0, 1 << 31, false, "MAXAGGREGATERESULTS"},
+	{"search-max-aggregate-results", cfgInt, searchMaxResults, math.MinInt64, math.MaxInt64, false, "MAXAGGREGATERESULTS"},
 	{"search-max-doctablesize", cfgInt, "1000000", 0, 0, true, "MAXDOCTABLESIZE"},
 	{"search-max-prefix-expansions", cfgInt, "200", 1, configLongMaxStr, false, "MAXPREFIXEXPANSIONS"},
-	{"search-max-search-results", cfgInt, "1000000", 0, 1 << 31, false, "MAXSEARCHRESULTS"},
+	{"search-max-search-results", cfgInt, "1000000", math.MinInt64, math.MaxInt64, false, "MAXSEARCHRESULTS"},
 	{"search-min-maintenance-workers", cfgInt, "1", 0, 16, false, ""},
 	{"search-min-operation-workers", cfgInt, "4", 0, 16, false, "MIN_OPERATION_WORKERS"},
 	{"search-min-phonetic-term-len", cfgInt, "3", 1, configLongMaxStr, false, "MIN_PHONETIC_TERM_LEN"},
@@ -91,7 +91,7 @@ var searchConfigs = []searchConfig{
 	{"search-partial-indexed-docs", cfgBool, "no", 0, 0, true, "PARTIAL_INDEXED_DOCS"},
 	{"search-raw-docid-encoding", cfgBool, "no", 0, 0, true, "RAW_DOCID_ENCODING"},
 	{"search-tiered-hnsw-buffer-limit", cfgInt, "1024", 0, 0, true, "TIERED_HNSW_BUFFER_LIMIT"},
-	{"search-timeout", cfgInt, "500", 1, configLongMaxStr, false, "TIMEOUT"},
+	{"search-timeout", cfgInt, "500", 0, configLongMaxStr, false, "TIMEOUT"},
 	{"search-union-iterator-heap", cfgInt, "20", 1, configLongMaxStr, false, "UNION_ITERATOR_HEAP"},
 	{"search-vss-max-resize", cfgInt, "0", 0, math.MaxUint32, false, "VSS_MAX_RESIZE"},
 	{"search-workers", cfgInt, "16", 0, 16, false, "WORKERS"},
@@ -123,8 +123,12 @@ func searchFTValue(sc searchConfig, v string) string {
 			return "true"
 		}
 		return "false"
-	case (sc.ft == "MAXSEARCHRESULTS" || sc.ft == "MAXAGGREGATERESULTS") && v == searchMaxResults:
-		return "unlimited"
+	case sc.ft == "MAXSEARCHRESULTS" || sc.ft == "MAXAGGREGATERESULTS":
+		// -1 is unlimited, and a larger value than the ceiling is the
+		// ceiling, which FT.CONFIG shows as unlimited.
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && (n < 0 || n >= 1<<31) {
+			return "unlimited"
+		}
 	}
 	return v
 }
@@ -141,12 +145,34 @@ func searchParam(sc searchConfig) *configParam {
 		return p
 	}
 	p.get = func() string { return searchModuleValue(sc) }
+	switch sc.ft {
+	case "MAXSEARCHRESULTS", "MAXAGGREGATERESULTS":
+		// Only -1 is taken below zero, for unlimited.
+		p.checkInt = func(v int64) string {
+			if v < -1 {
+				return fmt.Sprintf("%s: value %d is out of range", sc.name, v)
+			}
+			return ""
+		}
+	case "_MIN_TRIM_DELAY_MS":
+		p.checkInt = func(v int64) string {
+			hi, _ := search.ConfigValue("_MAX_TRIM_DELAY_MS")
+			if n, err := strconv.ParseInt(hi, 10, 64); err == nil && v >= n {
+				return fmt.Sprintf("search-_min-trim-delay-ms (%d) must be less than search-_max-trim-delay-ms (%s)", v, hi)
+			}
+			return ""
+		}
+	case "_MAX_TRIM_DELAY_MS":
+		p.checkInt = func(v int64) string {
+			lo, _ := search.ConfigValue("_MIN_TRIM_DELAY_MS")
+			if n, err := strconv.ParseInt(lo, 10, 64); err == nil && v <= n {
+				return fmt.Sprintf("search-_max-trim-delay-ms (%d) must be greater than search-_min-trim-delay-ms (%s)", v, lo)
+			}
+			return ""
+		}
+	}
 	if sc.kind == cfgSpecial {
 		p.check = func(name, value string) (string, error) {
-			unstable, _ := search.ConfigValue("ENABLE_UNSTABLE_FEATURES")
-			if unstable != "true" {
-				return "", ConfigSetError(name, "`search-default-scorer` is unavailable when `search-enable-unstable-features` is off. Enable it with `CONFIG SET search-enable-unstable-features true`")
-			}
 			for _, s := range searchScorers {
 				if s == value {
 					return value, nil
@@ -156,7 +182,7 @@ func searchParam(sc searchConfig) *configParam {
 		}
 	}
 	p.applyText = func(v string) {
-		ft := searchFTValue(sc, v)
+		ft := search.ClampConfigInt(sc.ft, searchFTValue(sc, v))
 		search.SetConfigValue(sc.ft, ft)
 		if sc.ft == "MAXPREFIXEXPANSIONS" {
 			search.SetConfigValue("MAXEXPANSIONS", ft)
@@ -195,13 +221,19 @@ var redisBloomInt = regexp.MustCompile(`^(0|-?[1-9][0-9]*)$`)
 // bloomIntParam is a RedisBloom integer setting, which takes plain decimal
 // integers only.
 func bloomIntParam(def string, lo, hi int64, set func(int64)) *configParam {
+	return bloomBoundedParam(def, func() (int64, int64) { return lo, hi }, set)
+}
+
+// bloomBoundedParam is bloomIntParam with bounds that depend on another
+// setting, as a cuckoo filter's bucket size and initial size do.
+func bloomBoundedParam(def string, bounds func() (int64, int64), set func(int64)) *configParam {
 	return &configParam{kind: cfgString, def: def, check: func(name, value string) (string, error) {
 		v, err := strconv.ParseInt(value, 10, 64)
 		if err != nil || !redisBloomInt.MatchString(value) {
 			return "", ConfigSetError(name, "Invalid value for `"+name+"`")
 		}
-		if v < lo || v > hi {
-			return "", ConfigSetError(name, fmt.Sprintf("Value for `%s` must be in the range [%d, %d]", name, lo, hi))
+		if lo, hi := bounds(); v < lo || v > hi {
+			return "", ConfigSetError(name, fmt.Sprintf("Value for %#q must be in the range [%d, %d]", name, lo, hi))
 		}
 		return value, nil
 	}, applyText: func(v string) {
@@ -293,12 +325,16 @@ func init() {
 	}
 	md := &moduleDefaults
 	configParams["bf-error-rate"] = &configParam{kind: cfgString, def: "0.01", check: func(name, value string) (string, error) {
-		v, err := strconv.ParseFloat(value, 64)
-		if err != nil || strings.TrimSpace(value) != value {
+		v, ok := search.RedisString2d(value)
+		if !ok {
 			return "", ConfigSetError(name, "Invalid value for `bf-error-rate`")
 		}
 		if v <= 0 || v >= 1 {
 			return "", ConfigSetError(name, "Value for `bf-error-rate` must be in the range (0.000000, 1.000000)")
+		}
+		if v > 0.25 {
+			// RedisBloom keeps at most 0.25, which a filter takes anyway.
+			return "0.25", nil
 		}
 		return value, nil
 	}, applyText: func(v string) {
@@ -309,13 +345,22 @@ func init() {
 	}}
 	configParams["bf-expansion-factor"] = bloomIntParam("2", 0, 32768, func(v int64) { md.bfExpansion = v })
 	configParams["bf-initial-size"] = bloomIntParam("100", 1, 1<<30, func(v int64) { md.bfInitialSize = v })
-	configParams["cf-bucket-size"] = bloomIntParam("2", 1, 255, func(v int64) { md.cfBucketSize = v })
+	// A cuckoo filter's initial size holds at least two buckets.
+	configParams["cf-bucket-size"] = bloomBoundedParam("2", func() (int64, int64) {
+		md.RLock()
+		defer md.RUnlock()
+		return 1, min(255, md.cfInitialSize/2)
+	}, func(v int64) { md.cfBucketSize = v })
 	configParams["cf-expansion-factor"] = bloomIntParam("1", 0, 32768, func(v int64) { md.cfExpansion = v })
-	configParams["cf-initial-size"] = bloomIntParam("1024", 4, 1<<30, func(v int64) { md.cfInitialSize = v })
+	configParams["cf-initial-size"] = bloomBoundedParam("1024", func() (int64, int64) {
+		md.RLock()
+		defer md.RUnlock()
+		return 2 * md.cfBucketSize, 1 << 30
+	}, func(v int64) { md.cfInitialSize = v })
 	configParams["cf-max-expansions"] = bloomIntParam("32", 1, 65536, func(v int64) { md.cfMaxExpansions = v })
 	configParams["cf-max-iterations"] = bloomIntParam("20", 1, 65535, func(v int64) { md.cfMaxIterations = v })
 
-	configParams["ts-num-threads"] = &configParam{kind: cfgInt, def: "3", immutable: true}
+	configParams["ts-num-threads"] = &configParam{kind: cfgInt, def: "3", lo: 1, hi: 16, strict: true}
 	configParams["ts-libmr-protocol"] = &configParam{kind: cfgString, def: "INTERNAL", immutable: true}
 	configParams["ts-topology-events"] = &configParam{kind: cfgBool, def: "yes", immutable: true}
 	configParams["ts-retention-policy"] = &configParam{kind: cfgInt, def: "0", lo: 0, hi: math.MaxInt64, strict: true, apply: func(v int64) {
@@ -347,8 +392,8 @@ func init() {
 		md.Unlock()
 	}}
 	configParams["ts-ignore-max-val-diff"] = &configParam{kind: cfgString, def: "0.000000", check: func(name, value string) (string, error) {
-		v, err := strconv.ParseFloat(value, 64)
-		if err != nil && !strings.HasSuffix(err.Error(), "value out of range") {
+		v, ok := search.RedisString2d(value)
+		if !ok {
 			return "", ConfigSetError(name, "Invalid value for `ts-ignore-max-val-diff`")
 		}
 		if v < 0 || math.IsInf(v, 0) || v != v {

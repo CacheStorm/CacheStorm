@@ -116,6 +116,10 @@ func ConfigSet(name string, args []string) (excess bool, err error) {
 	if opt == nil {
 		return false, errConfigInvalid
 	}
+	if opt.name == "OSS_GLOBAL_PASSWORD" {
+		// Deprecated: RediSearch takes and drops its argument.
+		return len(args) > 1, nil
+	}
 	if opt.kind == configImmutable {
 		return false, errConfigImmutable
 	}
@@ -164,6 +168,18 @@ func setConfig(name, v string) {
 }
 
 func (o *configOption) parse(arg string) (string, error) {
+	if spec, ok := configInts[o.name]; ok {
+		v, err := spec.parse(o.name, arg)
+		if err != nil {
+			return "", err
+		}
+		// Negative is unlimited, and so is the ceiling a larger value
+		// is clamped to.
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && o.kind == configUnlimited && (n < 0 || n >= 1<<31) {
+			return "unlimited", nil
+		}
+		return v, nil
+	}
 	switch o.kind {
 	case configBool:
 		switch strings.ToLower(arg) {
@@ -184,10 +200,11 @@ func (o *configOption) parse(arg string) (string, error) {
 		}
 		return "", errors.New("Invalid ON_TIMEOUT value") //nolint:staticcheck // RediSearch's reply text
 	case configScorer:
-		if v := configValue("ENABLE_UNSTABLE_FEATURES"); v == nil || *v != "true" {
-			return "", errors.New("`search-default-scorer` is unavailable when `search-enable-unstable-features` is off. Enable it with `CONFIG SET search-enable-unstable-features true`")
+		// A scorer is named exactly as it is registered.
+		if !scorerNames[arg] {
+			return "", CodedError("SEARCH_VALUE_BAD ", "Invalid default scorer value")
 		}
-		return strings.ToUpper(arg), nil
+		return arg, nil
 	case configDialect:
 		n, err := strconv.ParseUint(arg, 10, 32)
 		if err != nil || n < 1 || n > 4 {
@@ -207,7 +224,9 @@ func (o *configOption) parse(arg string) (string, error) {
 	}
 	switch o.kind {
 	case configUnlimited:
-		if n < 0 {
+		// Negative is unlimited, and so is the ceiling a larger value
+		// is clamped to.
+		if n < 0 || n >= 1<<31 {
 			return "unlimited", nil
 		}
 	case configGe0:

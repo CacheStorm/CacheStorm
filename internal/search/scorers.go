@@ -19,13 +19,13 @@ var scorerNames = map[string]bool{
 	"TFIDF": true, "TFIDF.DOCNORM": true, "DISMAX": true, "DOCSCORE": true, "HAMMING": true,
 }
 
-// ParseScorer checks a SCORER argument and returns its canonical name.
+// ParseScorer checks a SCORER argument, named exactly as RediSearch
+// registers it (BM25STD, not bm25std).
 func ParseScorer(name string) (string, error) {
-	up := strings.ToUpper(name)
-	if !scorerNames[up] {
+	if !scorerNames[name] {
 		return "", errors.New("No such scorer " + name) //nolint:staticcheck // RediSearch's reply text
 	}
-	return up, nil
+	return name, nil
 }
 
 // DefaultScorer is the scorer a query without SCORER uses.
