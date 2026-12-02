@@ -177,7 +177,7 @@ func cmdFTDROPINDEX(ctx *Context) error {
 		case !drop && strings.EqualFold(arg, "DD"):
 			delDocs = true
 		default:
-			return ctx.WriteError(errors.New("Unknown argument")) //nolint:staticcheck // RediSearch's reply text
+			return ctx.WriteError(search.CodedError("SEARCH_ARG_UNRECOGNIZED ", "Unknown argument"))
 		}
 	}
 	if delDocs {

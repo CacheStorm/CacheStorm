@@ -703,6 +703,14 @@ func (m *IndexManager) AddAlias(alias, index string, update bool) error {
 	if _, ok := m.indexes[index]; !ok {
 		return ErrUnknownIndex
 	}
+	if _, ok := m.indexes[alias]; ok {
+		// RediSearch resolves the name to the index first: adding it
+		// as an alias conflicts, and updating finds no such alias on it.
+		if update {
+			return CodedError("SEARCH_INDEX_NOT_FOUND ", "Alias does not belong to provided spec")
+		}
+		return CodedError("SEARCH_ALIAS_CONFLICT ", "Alias conflicts with an existing index name")
+	}
 	if _, ok := m.aliases[alias]; ok && !update {
 		return ErrAliasExists
 	}
