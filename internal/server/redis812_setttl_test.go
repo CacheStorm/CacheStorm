@@ -96,8 +96,9 @@ func TestSetMemberExpiration(t *testing.T) {
 	expect(c, "2", "SCARD", "lz")
 	expect(c, "OK", "DEBUG", "SET-ACTIVE-EXPIRE", "1")
 
-	// Active expiry, of some members and of a whole set.
-	soon = strconv.FormatInt(time.Now().Add(50*time.Millisecond).UnixMilli(), 10)
+	// Active expiry, of some members and of a whole set. The expiry is far
+	// enough ahead for the writes to land before it on a slow runner.
+	soon = strconv.FormatInt(time.Now().Add(500*time.Millisecond).UnixMilli(), 10)
 	expect(c, "1", "SADDEX", "ae", "PXAT", soon, "MEMBERS", "2", "p", "q")
 	expect(c, "1", "SADD", "ae", "r")
 	expect(c, "1", "SADDEX", "gone", "PXAT", soon, "MEMBERS", "1", "p")
