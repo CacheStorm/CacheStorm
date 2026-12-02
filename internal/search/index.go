@@ -448,6 +448,44 @@ func hasSchema(args []string) bool {
 	return false
 }
 
+// WithAddFields returns idx with the rule fields FT.ADD writes documents
+// with (__score, __language, __payload) set where the rule names none, as
+// RediSearch patches its rule when FT.ADD first writes one; nil when
+// nothing changes. The patch is kept in Args, so snapshots and replicas
+// recreate it; the documents indexed before keep their values until
+// written again.
+func (idx *Index) WithAddFields(score, language, payload bool) *Index {
+	score = score && !idx.HasScoreField
+	language = language && !idx.HasLanguageField
+	payload = payload && !idx.HasPayloadField
+	if !score && !language && !payload {
+		return nil
+	}
+	out := *idx
+	var rule []string
+	if language {
+		out.LanguageField, out.HasLanguageField = "__language", true
+		rule = append(rule, "LANGUAGE_FIELD", "__language")
+	}
+	if score {
+		out.ScoreField, out.HasScoreField = "__score", true
+		rule = append(rule, "SCORE_FIELD", "__score")
+	}
+	if payload {
+		out.PayloadField, out.HasPayloadField = "__payload", true
+		rule = append(rule, "PAYLOAD_FIELD", "__payload")
+	}
+	at := len(idx.Args)
+	for i, a := range idx.Args {
+		if strings.EqualFold(a, "SCHEMA") {
+			at = i
+			break
+		}
+	}
+	out.Args = append(append(append([]string(nil), idx.Args[:at]...), rule...), idx.Args[at:]...)
+	return &out
+}
+
 // Replace swaps an index for its altered definition.
 func (m *IndexManager) Replace(idx *Index) {
 	m.mu.Lock()

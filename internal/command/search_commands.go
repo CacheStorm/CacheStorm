@@ -19,7 +19,7 @@ import (
 // an index covers the HASH or JSON keys under its prefixes and queries read
 // those keys as they run. Replies were checked against Redis 8.2. FT.ADD,
 // FT.DEL and FT.GET, which RediSearch 2 dropped, remain for old AOF files:
-// FT.ADD writes the document as a hash.
+// FT.ADD writes the document as a hash, as FT.SAFEADD, its alias, does.
 
 func RegisterSearchCommands(router *Router) {
 	for name, handler := range map[string]func(*Context) error{
@@ -27,7 +27,7 @@ func RegisterSearchCommands(router *Router) {
 		"FT.SEARCH": cmdFTSEARCH, "FT.AGGREGATE": cmdFTAGGREGATE, "FT._LIST": cmdFTLIST,
 		"FT.TAGVALS": cmdFTTAGVALS, "FT.ALIASADD": cmdFTALIASADD, "FT.ALIASDEL": cmdFTALIASDEL,
 		"FT.ALIASUPDATE": cmdFTALIASUPDATE, "FT.ALIASLIST": cmdFTALIASLIST, "FT.EXPLAIN": cmdFTEXPLAIN,
-		"FT.ADD": cmdFTADD, "FT.DEL": cmdFTDEL, "FT.GET": cmdFTGET, "FT.ALTER": cmdFTALTER,
+		"FT.ADD": cmdFTADD, "FT.SAFEADD": cmdFTADD, "FT.DEL": cmdFTDEL, "FT.GET": cmdFTGET, "FT.ALTER": cmdFTALTER,
 		"FT.CURSOR": cmdFTCURSOR, "FT.SYNUPDATE": cmdFTSYNUPDATE, "FT.SYNDUMP": cmdFTSYNDUMP,
 		"FT.SYNADD": cmdFTSYNADD, "FT.DICTADD": cmdFTDICTADD, "FT.DICTDEL": cmdFTDICTDEL,
 		"FT.DICTDUMP": cmdFTDICTDUMP, "FT.SPELLCHECK": cmdFTSPELLCHECK,
@@ -2988,51 +2988,157 @@ func explainQuery(ctx *Context) (string, error) {
 	return idx.Explain(query, ctx.Store), nil
 }
 
-// cmdFTADD is RediSearch 1's FT.ADD index docId score [REPLACE [PARTIAL]]
-// [NOSAVE] [LANGUAGE l] [PAYLOAD p] FIELDS field value ...: the document is
-// written as a hash at docId.
+// cmdFTADD is RediSearch's FT.ADD (and FT.SAFEADD) index docId score
+// [REPLACE] [PARTIAL] [NOCREATE] [IF expr] [LANGUAGE l] [PAYLOAD p] FIELDS
+// field value ...: the document is written as a hash at docId, with the
+// score (unless 1), language and payload as __score, __language and
+// __payload, which the index's rule takes from then on. REPLACE writes over
+// a document (PARTIAL keeps its other fields), IF only when the expression
+// holds for it (NOADD otherwise), NOCREATE only when it exists. As
+// RediSearch 8.12's document_add.c, errors and all.
 func cmdFTADD(ctx *Context) error {
 	if ctx.ArgCount() < 3 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
-	if _, ok := searchIndexesFor(ctx).Get(ctx.ArgString(0)); !ok {
+	manager := searchIndexesFor(ctx)
+	idx, ok := manager.Get(ctx.ArgString(0))
+	if !ok {
 		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
 	}
-	score, err := strconv.ParseFloat(ctx.ArgString(2), 64)
-	if err != nil || score < 0 || score > 1 {
-		return ctx.WriteError(errors.New("ERR Score must be between 0 and 1"))
+	addArgs := func(msg string) error { return search.CodedError("SEARCH_ADD_ARGS ", msg) }
+	scoreStr := ctx.ArgString(2)
+	score, ok := search.RedisString2d(scoreStr)
+	if !ok {
+		return ctx.WriteError(addArgs("Could not parse document score"))
 	}
-	key := ctx.ArgString(1)
-	replace, partial := false, false
+	if score < 0 || score > 1 {
+		return ctx.WriteError(addArgs("Score must be between 0 and 1"))
+	}
+	var replace, partial, nocreate bool
+	var language, payload, cond *string
 	fieldsAt := -1
 	for i := 3; i < ctx.ArgCount() && fieldsAt < 0; i++ {
-		switch strings.ToUpper(ctx.ArgString(i)) {
+		word := ctx.ArgString(i)
+		switch strings.ToUpper(word) {
 		case "REPLACE":
 			replace = true
 		case "PARTIAL":
 			partial = true
-		case "LANGUAGE", "PAYLOAD":
+		case "NOCREATE":
+			nocreate = true
+		case "PAYLOAD", "LANGUAGE", "IF":
+			if i+1 >= ctx.ArgCount() {
+				return ctx.WriteError(addArgs("Parsing error for document option " + strings.ToUpper(word) + ": " + acStrerror(acNoArg)))
+			}
 			i++
+			v := ctx.ArgString(i)
+			switch strings.ToUpper(word) {
+			case "PAYLOAD":
+				payload = &v
+			case "LANGUAGE":
+				language = &v
+			default:
+				cond = &v
+			}
 		case "FIELDS":
+			if (ctx.ArgCount()-i-1)%2 != 0 {
+				return ctx.WriteError(addArgs("Fields must be specified in FIELD VALUE pairs"))
+			}
 			fieldsAt = i + 1
+		default:
+			return ctx.WriteError(addArgs("Unknown keyword `" + word + "` provided"))
 		}
 	}
-	if fieldsAt < 0 || (ctx.ArgCount()-fieldsAt)%2 != 0 {
-		return ctx.WriteError(arityError(ctx.Command))
+	if fieldsAt < 0 {
+		return ctx.WriteError(addArgs("No field list found"))
 	}
-	if ctx.Store.Exists(key) {
-		if !replace {
-			return ctx.WriteError(errors.New("Document already exists")) //nolint:staticcheck // RediSearch's reply text
+	if language != nil && !rsLanguages[strings.ToLower(*language)] {
+		return ctx.WriteError(addArgs("Unsupported language"))
+	}
+	key := ctx.ArgString(1)
+	exists := false
+	if entry, found := ctx.Store.Peek(key); found {
+		if entry.Value.Type() != store.DataTypeHash {
+			return ctx.WriteError(search.CodedError("SEARCH_REDIS_KEY_TYPE_BAD ", "Invalid Redis key"))
 		}
-		if !partial {
-			ctx.Store.Delete(key)
+		exists = true
+	}
+	switch {
+	case !exists && nocreate:
+		return ctx.WriteError(search.CodedError("SEARCH_DOC_NOT_FOUND ", "Document does not exist"))
+	case exists && !replace:
+		return ctx.WriteError(search.CodedError("SEARCH_DOCUMENT_EXISTS ", "Document already exists"))
+	}
+	if exists && cond != nil {
+		added, err := ftAddCondition(ctx, idx, key, *cond)
+		if err != nil {
+			return ctx.WriteError(err)
+		}
+		if !added {
+			return ctx.WriteSimpleString("NOADD")
 		}
 	}
-	if _, err := ctx.Store.ApplyHashPairs(key, false, ctx.Args[fieldsAt:]); err != nil {
+	if exists && !partial {
+		ctx.Store.Delete(key)
+	}
+	pairs := append([][]byte(nil), ctx.Args[fieldsAt:]...)
+	if score != 1 || partial {
+		pairs = append(pairs, []byte("__score"), []byte(scoreStr))
+	}
+	if language != nil {
+		pairs = append(pairs, []byte("__language"), []byte(*language))
+	}
+	if payload != nil {
+		pairs = append(pairs, []byte("__payload"), []byte(*payload))
+	}
+	if patched := idx.WithAddFields(score != 1 || partial, language != nil, payload != nil); patched != nil {
+		manager.Replace(patched)
+	}
+	if _, err := ctx.Store.ApplyHashPairs(key, false, pairs); err != nil {
 		return ctx.WriteError(err)
 	}
 	touchSearchKey(ctx, key)
 	return ctx.WriteOK()
+}
+
+// ftAddCondition evaluates FT.ADD's IF expression on the document at key,
+// as Document_EvalExpression does: it reads the schema's fields only, and
+// a value the document lacks makes it false.
+func ftAddCondition(ctx *Context, idx *search.Index, key, cond string) (bool, error) {
+	expr, err := search.ParseExpr(cond)
+	if err != nil {
+		return false, err
+	}
+	var names []string
+	err = expr.Lookup(func(name string) error {
+		if idx.Field(name) == nil {
+			return search.CodedError("SEARCH_PROP_NOT_FOUND ", "Property not loaded nor in pipeline: `"+name+"`")
+		}
+		names = append(names, name)
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	entry, ok := ctx.Store.Peek(key)
+	if !ok {
+		return false, nil
+	}
+	doc, ok := idx.Load(key, entry, true)
+	if !ok {
+		return false, nil
+	}
+	row := idx.NewRow(doc)
+	row.Load(names)
+	state := &search.EvalState{}
+	keep, ok := expr.Keep(row, state)
+	if !ok {
+		if err := state.Err(); err != nil && !strings.HasPrefix(err.Error(), "Could not find the value") {
+			return false, err
+		}
+		return false, nil
+	}
+	return keep, nil
 }
 
 func cmdFTDEL(ctx *Context) error {

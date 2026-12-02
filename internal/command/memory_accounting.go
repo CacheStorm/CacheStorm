@@ -82,6 +82,9 @@ func (t *commandTraits) reaccountWrittenKeys(ctx *Context, failed bool) {
 		return
 	}
 	upper := strings.ToUpper(ctx.Command)
+	if selfIndexingCommands[upper] {
+		return
+	}
 	reindexes := !noReindexCommands[upper]
 	for _, idx := range indexes {
 		if (upper == "RENAME" || upper == "RENAMENX") && len(keys) == 2 {
@@ -100,6 +103,10 @@ func (t *commandTraits) reaccountWrittenKeys(ctx *Context, failed bool) {
 		}
 	}
 }
+
+// selfIndexingCommands mark the keys they write for the search indexes
+// themselves: marking them again would number one write twice.
+var selfIndexingCommands = map[string]bool{"FT.ADD": true, "FT.SAFEADD": true, "FT.DEL": true}
 
 // noReindexCommands write keys without RediSearch reindexing them: it
 // reindexes a document on its hash and JSON events, RESTORE and COPY,

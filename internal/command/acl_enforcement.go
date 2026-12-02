@@ -232,7 +232,7 @@ func aclNamedKeys(cmd string, args [][]byte) ([]string, bool) {
 			return nil, true
 		}
 		return toStrings(args[:2]), true
-	case "FT.ADD", "FT.DEL", "FT.GET":
+	case "FT.ADD", "FT.SAFEADD", "FT.DEL", "FT.GET":
 		// FT.ADD index docId ...: the document is a key
 		if len(args) < 2 {
 			return nil, true
