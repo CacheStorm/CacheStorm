@@ -41,16 +41,17 @@ type bundledModule struct {
 	usedBy, using, options string
 }
 
-// bundledModules are named, as Redis 8.2.11 names them, by MODULE LIST, HELLO
-// and INFO modules, so that clients which look for a module before using
-// its commands (search for RedisVL and Redis OM, ReJSON for JSON documents)
-// find it.
+// bundledModules are named, as Redis 8.12.0 names them and in its order,
+// by MODULE LIST, HELLO and INFO modules, so that clients which look for a
+// module before using its commands (search for RedisVL and Redis OM,
+// ReJSON for JSON documents) find it. Their versions are the releases
+// whose behaviour the module commands follow.
 var bundledModules = []bundledModule{
-	{"search", 80213, "[]", "[ReJSON]", "[handle-io-errors]"},
+	{"bf", 81200, "[]", "[]", "[handle-io-errors]"},
+	{"search", 81201, "[]", "[ReJSON]", "[handle-io-errors]"},
+	{"timeseries", 81200, "[]", "[]", "[handle-io-errors]"},
 	{"vectorset", 1, "[]", "[]", "[handle-io-errors|handle-repl-async-load]"},
-	{"timeseries", 80214, "[]", "[]", "[handle-io-errors]"},
-	{"bf", 80216, "[]", "[]", "[handle-io-errors]"},
-	{"ReJSON", 80209, "[search]", "[]", "[handle-io-errors]"},
+	{"ReJSON", 81200, "[search]", "[]", "[handle-io-errors]"},
 }
 
 // moduleList is the reply of MODULE LIST and HELLO's modules: a map of

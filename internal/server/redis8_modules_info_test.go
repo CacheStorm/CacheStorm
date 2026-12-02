@@ -6,11 +6,12 @@ import (
 	"testing"
 )
 
-// Clients look for Redis 8's bundled modules before using their commands.
+// Clients look for Redis 8's bundled modules before using their commands;
+// they are named as Redis 8.12.0 names them.
 func TestBundledModulesReported(t *testing.T) {
 	s := startReplServerCfg(t, replTestConfig(t, nil))
 	c := dialRepl(t, s)
-	want := "[[name search ver 80213 path  args []] [name vectorset ver 1 path  args []] [name timeseries ver 80214 path  args []] [name bf ver 80216 path  args []] [name ReJSON ver 80209 path  args []]]"
+	want := "[[name bf ver 81200 path  args []] [name search ver 81201 path  args []] [name timeseries ver 81200 path  args []] [name vectorset ver 1 path  args []] [name ReJSON ver 81200 path  args []]]"
 	if got := c.str("MODULE", "LIST"); got != want {
 		t.Fatalf("MODULE LIST:\n%s\nwant\n%s", got, want)
 	}
@@ -20,9 +21,9 @@ func TestBundledModulesReported(t *testing.T) {
 	}
 	info := str(c.do("INFO", "modules"))
 	for _, line := range []string{
-		"# Modules\r\nmodule:name=search,ver=80213,api=1,filters=0,usedby=[],using=[ReJSON],options=[handle-io-errors]\r\n",
-		"module:name=ReJSON,ver=80209,api=1,filters=0,usedby=[search],using=[],options=[handle-io-errors]\r\n",
-		"# search_version\r\nsearch_version:8.2.13\r\n",
+		"# Modules\r\nmodule:name=bf,ver=81200,api=1,filters=0,usedby=[],using=[],options=[handle-io-errors]\r\nmodule:name=search,ver=81201,api=1,filters=0,usedby=[],using=[ReJSON],options=[handle-io-errors]\r\n",
+		"module:name=ReJSON,ver=81200,api=1,filters=0,usedby=[search],using=[],options=[handle-io-errors]\r\n",
+		"# search_version\r\nsearch_version:8.12.1\r\n",
 		"# search_indexes\r\nsearch_number_of_indexes:0\r\n",
 		"# search_runtime_configurations\r\nsearch_extension_load:\r\nsearch_friso_ini:\r\nsearch_default_scorer:BM25STD\r\nsearch_enableGC:ON\r\n",
 		"search_max_aggregate_results:2147483648\r\n",

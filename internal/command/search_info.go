@@ -19,8 +19,8 @@ var searchQueryStats struct {
 }
 
 // searchVersion is the RediSearch release INFO search reports, the one
-// Redis 8.2.11 bundles.
-const searchVersion = "8.2.13"
+// Redis 8.12.0 bundles, whose behaviour the search commands follow.
+const searchVersion = "8.12.1"
 
 // countSearchQueryError counts a refused query by its reply's code, as
 // RediSearch 8.12's QueryErrorsGlobalStats_UpdateError does: a syntax
