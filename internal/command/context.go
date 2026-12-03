@@ -9,6 +9,7 @@ import (
 
 	"github.com/cachestorm/cachestorm/internal/acl"
 	"github.com/cachestorm/cachestorm/internal/resp"
+	"github.com/cachestorm/cachestorm/internal/search"
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
@@ -178,6 +179,10 @@ type Context struct {
 	propagate           []ExecutedCommand
 	propagateSet        bool
 	writeEffectsHandled bool
+	// hashEvents are the hash events the command published, kept for the
+	// search indexes when there are any: RediSearch 8.12 reindexes a key
+	// by the fields its events named.
+	hashEvents []searchHashEvent
 
 	// wakeAfter, while EXEC runs its queue, collects the wakeups of blocked
 	// clients its commands trigger, delivered once the queue has run.
@@ -622,7 +627,16 @@ func mapUint(m map[string]interface{}, key string) uint {
 func (ctx *Context) notify(class int, event, key string) {
 	if ctx.Store != nil {
 		ctx.Store.Notify(class, event, key)
+		if class == store.NotifyHash && searchIndexesFor(ctx).Any() {
+			ctx.hashEvents = append(ctx.hashEvents, searchHashEvent{key, search.HashEvent{Event: event}})
+		}
 	}
+}
+
+// searchHashEvent is a hash event a command published on key.
+type searchHashEvent struct {
+	key string
+	ev  search.HashEvent
 }
 
 // notifyFields publishes a hash event naming the fields it touched, which
@@ -630,13 +644,33 @@ func (ctx *Context) notify(class int, event, key string) {
 func (ctx *Context) notifyFields(event, key string, fields []string) {
 	if ctx.Store != nil {
 		ctx.Store.NotifySubkeys(store.NotifyHash, event, key, fields)
+		if searchIndexesFor(ctx).Any() {
+			ctx.hashEvents = append(ctx.hashEvents, searchHashEvent{key, search.HashEvent{Event: event, Fields: fields, Known: true}})
+		}
 	}
+}
+
+// notifyExpire publishes hexpire for the fields given an expiry; gained
+// are those that had none, which RediSearch 8.12 reindexes a document for.
+func (ctx *Context) notifyExpire(key string, updated, gained []string) {
+	if ctx.Store != nil {
+		ctx.Store.NotifySubkeys(store.NotifyHash, "hexpire", key, updated)
+		if searchIndexesFor(ctx).Any() {
+			ctx.hashEvents = append(ctx.hashEvents, searchHashEvent{key, search.HashEvent{Event: "hexpire", Fields: updated, Gained: gained, Known: true}})
+		}
+	}
+}
+
+// wantsSubkeys reports whether the fields of a hash event are wanted: by a
+// subkey channel or by the search indexes.
+func (ctx *Context) wantsSubkeys() bool {
+	return ctx.Store != nil && (ctx.Store.NotifyingSubkeys(store.NotifyHash) || searchIndexesFor(ctx).Any())
 }
 
 // pairFields returns the fields of field/value pairs when a subkey channel
 // would receive them, and nil otherwise.
 func (ctx *Context) pairFields(pairs [][]byte) []string {
-	if ctx.Store == nil || !ctx.Store.NotifyingSubkeys(store.NotifyHash) {
+	if !ctx.wantsSubkeys() {
 		return nil
 	}
 	fields := make([]string, 0, len(pairs)/2)

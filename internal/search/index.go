@@ -537,6 +537,9 @@ type IndexManager struct {
 	dicts map[string]map[string]bool
 }
 
+// Any reports whether there is an index.
+func (m *IndexManager) Any() bool { return m.count.Load() > 0 }
+
 // All returns the indexes; it is cheap when there are none.
 func (m *IndexManager) All() []*Index {
 	if m.count.Load() == 0 {

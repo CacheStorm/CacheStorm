@@ -9,7 +9,8 @@ RediSearch splits a NUMERIC field's values into a tree of ranges as they
 gain distinct values, and a query reads one iterator per range it reaches,
 so the profile's iterators (their ranges, reads and estimates) and
 FT.INFO's records and blocks (of a second index holding the NUMERIC field
-alone) show the tree. Redis keeps a deleted
+alone) show the tree; a third index holds a TEXT and a TAG field, whose
+terms' and values' blocks FT.INFO counts too. Redis keeps a deleted
 document's values until its garbage collector runs, which the fuzzer runs
 after each write (_FT.DEBUG GC_FORCEINVOKE); CacheStorm collects at once.
 Each write is followed by a query on both servers, as CacheStorm indexes
@@ -72,6 +73,17 @@ def geo_query():
     return ["FT.PROFILE", "fz", "SEARCH", "QUERY", q, "LIMIT", "0", random.choice(["0", "3"]), "NOCONTENT"]
 
 
+WORDS = ["hello", "world", "storm", "cache", "running", "jumps"]
+
+
+def words():
+    return " ".join(random.sample(WORDS, random.randint(1, 3)))
+
+
+def tags():
+    return ",".join(random.sample(["a", "b", "c", "d"], random.randint(1, 2)))
+
+
 def bound(incl=True):
     r = random.random()
     if r < 0.1:
@@ -115,14 +127,15 @@ def profile(reply):
 
 
 def info(conn):
-    # The index without the TEXT field, whose blocks CacheStorm only
-    # estimates.
-    r = conn.cmd("FT.INFO", "fzn")
-    if not isinstance(r, list):
-        return r
-    d = dict(zip([repr(x) for x in r[0::2]], r[1::2]))
-    pick = [k for k in d if "num_records" in k or "total_inverted_index_blocks" in k or "num_docs" in k]
-    return sorted((k, d[k]) for k in pick)
+    out = []
+    for index in ("fzn", "fzt"):
+        r = conn.cmd("FT.INFO", index)
+        if not isinstance(r, list):
+            return r
+        d = dict(zip([repr(x) for x in r[0::2]], r[1::2]))
+        pick = [k for k in d if any(f in k for f in ("num_records", "total_inverted_index_blocks", "num_docs", "num_terms"))]
+        out.append(sorted((k, d[k]) for k in pick))
+    return out
 
 
 def main():
@@ -136,6 +149,7 @@ def main():
         c.cmd("FT.CONFIG", "SET", "_NUMERIC_RANGES_PARENTS", parents)
         c.cmd("FT.CREATE", "fz", "ON", "HASH", "PREFIX", "1", "d:", "SCHEMA", "n", "NUMERIC", "g", "GEO", "t", "TEXT")
         c.cmd("FT.CREATE", "fzn", "ON", "HASH", "PREFIX", "1", "d:", "SCHEMA", "n", "NUMERIC", "g", "GEO")
+        c.cmd("FT.CREATE", "fzt", "ON", "HASH", "PREFIX", "1", "d:", "SCHEMA", "w", "TEXT", "tg", "TAG")
     mode = random.choice(["seq", "few", "float", "any"])
     history = [["#mode", mode]]
     dump = os.environ.get("FUZZ_DUMP")
@@ -144,10 +158,19 @@ def main():
         if r < 0.55:
             field = ["g", point()] if GEO else ["n", value(mode)]
             cmd = ["HSET", "d:%d" % random.randrange(KEYS)] + field + ["t", random.choice(["hello", "world"])]
+            if random.random() < 0.7:
+                cmd += ["w", words()]
+            if random.random() < 0.7:
+                cmd += ["tg", tags()]
             if random.random() < 0.03:
                 mode = random.choice(["seq", "few", "float", "any"])
-        elif r < 0.65:
+        elif r < 0.6:
             cmd = ["DEL", "d:%d" % random.randrange(KEYS)]
+        elif r < 0.65:
+            # Writes some of the indexes read nothing of, which RediSearch
+            # reindexes a document for only in the indexes that read them.
+            key = "d:%d" % random.randrange(KEYS)
+            cmd = random.choice([["HINCRBY", key, "cnt", "1"], ["HDEL", key, "t"], ["HDEL", key, "w"], ["HSET", key, "t", "hello"]])
         elif r < 0.7:
             cmd = ["FT.INFO", "fz"]
         else:
@@ -157,9 +180,9 @@ def main():
             ra, rb = info(a), info(b)
         else:
             ra, rb = a.cmd(*cmd), b.cmd(*cmd)
-        if cmd[0] in ("HSET", "DEL"):
+        if cmd[0] in ("HSET", "DEL", "HDEL", "HINCRBY"):
             for c in (a, b):
-                for index in ("fz", "fzn"):
+                for index in ("fz", "fzn", "fzt"):
                     if c is b:
                         c.cmd("_FT.DEBUG", "GC_FORCEINVOKE", index)
                     c.cmd("FT.SEARCH", index, "*", "LIMIT", "0", "0")

@@ -730,6 +730,7 @@ func (r *Router) executeHandler(ctx *Context, cmd *CommandDef, capture bool) (er
 	db := ctx.DB
 	errsBefore := ctx.Writer.Errors()
 	ctx.writeEffectsHandled = false
+	ctx.hashEvents = nil
 	if ctx.Store != nil && ctx.Store.Notifying(store.NotifyKeyMiss) {
 		notifyKeyMisses(ctx)
 	}

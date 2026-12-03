@@ -185,7 +185,7 @@ func cmdHDEL(ctx *Context) error {
 
 	deleted := 0
 	var fields []string
-	collect := ctx.Store.NotifyingSubkeys(store.NotifyHash)
+	collect := ctx.wantsSubkeys()
 	now := ctx.Store.HashFieldClock()
 	for i := 1; i < ctx.ArgCount(); i++ {
 		field := ctx.ArgString(i)

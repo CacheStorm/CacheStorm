@@ -2,6 +2,7 @@ package search
 
 import (
 	"cmp"
+	"math"
 	"slices"
 	"sort"
 	"sync"
@@ -31,6 +32,10 @@ type docCache struct {
 	// sequence number of its last write, which makes its document id.
 	dirty map[string]int64
 	seq   int64
+	// condLost are the conditional writes (condID) a later write took the
+	// place of before the next query, by key and sequence number: whether
+	// they took an id turns on whether the key was indexed.
+	condLost []condWrite
 	// skipped counts the writes that indexed nothing (a document that
 	// fails to index, a deleted key): RediSearch gives them no id, so
 	// the writes after them take ids that many lower. A write overwritten
@@ -62,6 +67,10 @@ type docCache struct {
 	termMasks map[string]uint64
 	// numTrees are the NUMERIC fields' range trees, by schema position.
 	numTrees map[int]*nrTree
+	// termBlocks and tagBlocks are the terms' and the TAG fields' values'
+	// inverted index blocks, which FT.INFO counts.
+	termBlocks map[string]ivBlocks
+	tagBlocks  map[int]map[string]ivBlocks
 	// suffix holds the terms RediSearch's suffix trie does: every term a
 	// document has had in a TEXT field WITHSUFFIXTRIE, but stems.
 	suffix *suffixTrie
@@ -77,6 +86,8 @@ func (c *docCache) reset() {
 	c.terms = make(map[string][]*Document)
 	c.termMasks = make(map[string]uint64)
 	c.numTrees = make(map[int]*nrTree)
+	c.termBlocks = make(map[string]ivBlocks)
+	c.tagBlocks = make(map[int]map[string]ivBlocks)
 	c.tags = make(map[int]map[string][]*Document)
 	c.suffix = newSuffixTrie()
 	c.stats = &Stats{
@@ -256,7 +267,11 @@ func (idx *Index) Touch(st *store.Store, key string) {
 		c.built = false
 		c.overflowed = true
 		clear(c.dirty)
+		c.condLost = nil
 	} else {
+		if old := c.dirty[key]; old > 0 && old&condID != 0 {
+			c.condLost = append(c.condLost, condWrite{key, dirtySeq(old)})
+		}
 		c.seq++
 		c.dirty[key] = c.seq
 	}
@@ -266,6 +281,57 @@ func (idx *Index) Touch(st *store.Store, key string) {
 // keepID marks a dirty key written by a command RediSearch does not
 // reindex it for: its document keeps its id.
 const keepID = -1
+
+// condID marks, in a dirty key's sequence number, a hash write RediSearch
+// 8.12 reindexes the key for only when it holds no document of it yet: a
+// write that changed no field the index reads, or only fields it updates
+// in place (SCORE_FIELD, PAYLOAD_FIELD, VECTOR). An indexed document keeps
+// its id and the write takes none.
+const condID int64 = 1 << 62
+
+type condWrite struct {
+	key string
+	seq int64
+}
+
+// dirtySeq is a dirty key's sequence number without its marks.
+func dirtySeq(v int64) int64 {
+	if v > 0 {
+		return v &^ condID
+	}
+	return v
+}
+
+// TouchCond marks key written by a hash write RediSearch 8.12 reindexes
+// only a key it holds no document of for (condID).
+func (idx *Index) TouchCond(st *store.Store, key string) {
+	if !idx.Covers(key) {
+		return
+	}
+	c := idx.lookup(st, false)
+	if c == nil {
+		return
+	}
+	c.dirtyMu.Lock()
+	defer c.dirtyMu.Unlock()
+	switch old, ok := c.dirty[key]; {
+	case ok && old > 0:
+		// The key is reindexed for an earlier write, after which RediSearch
+		// holds its document.
+	case len(c.dirty) >= maxDirty:
+		c.built = false
+		c.overflowed = true
+		clear(c.dirty)
+		c.condLost = nil
+	case !c.built:
+		// A rebuild cannot tell what the index held: the write reindexes.
+		c.seq++
+		c.dirty[key] = c.seq
+	default:
+		c.seq++
+		c.dirty[key] = c.seq | condID
+	}
+}
 
 // TouchKept marks key changed in st by a command RediSearch does not
 // reindex it for (an expiry, a rename): the document is read again but
@@ -284,6 +350,7 @@ func (idx *Index) TouchKept(st *store.Store, key string) {
 			c.built = false
 			c.overflowed = true
 			clear(c.dirty)
+			c.condLost = nil
 		} else {
 			c.dirty[key] = keepID
 		}
@@ -314,10 +381,13 @@ func (idx *Index) TouchRenamed(st *store.Store, from, to string) {
 		c.built = false
 		c.overflowed = true
 		clear(c.dirty)
+		c.condLost = nil
 		return
 	}
 	if seq := c.dirty[from]; seq > 0 {
-		c.dirty[to] = seq
+		// A conditional write before the rename counts as one that
+		// reindexed.
+		c.dirty[to] = dirtySeq(seq)
 	} else {
 		c.dirty[to] = keepID
 		c.renames = append(c.renames, [2]string{from, to})
@@ -382,6 +452,8 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 	dirty := c.dirty
 	renames := c.renames
 	c.renames = nil
+	lost := c.condLost
+	c.condLost = nil
 	// A rebuild RediSearch would run (FT.CREATE's scan, a load, FT.ALTER)
 	// counts the documents that fail.
 	count := !c.overflowed
@@ -427,7 +499,7 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 		for _, key := range c.bySeq(dirty) {
 			switch d := loaded[key]; {
 			case d != nil:
-				d.id = dirty[key] - c.skipped
+				d.id = dirtySeq(dirty[key]) - c.skipped
 			case dirty[key] > 0:
 				c.skipped++
 			}
@@ -438,6 +510,7 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 		slices.SortFunc(all, func(a, b *Document) int { return cmp.Compare(a.id, b.id) })
 		for _, d := range all {
 			c.treeAdd(idx, d)
+			c.blocksAdd(idx, d)
 		}
 		c.minID = int64(-len(rest))
 		c.generation = gen
@@ -458,9 +531,23 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 			c.inherited[r[1]] = id
 		}
 	}
+	// A conditional write a later one took the place of took an id only
+	// when the key held no document then: as the later write comes after
+	// it, the documents still are as they were.
+	slices.SortFunc(lost, func(a, b condWrite) int { return cmp.Compare(a.seq, b.seq) })
+	settle := func(upTo int64) {
+		for len(lost) > 0 && lost[0].seq < upTo {
+			if _, had := c.docs[lost[0].key]; had {
+				c.skipped++
+			}
+			lost = lost[1:]
+		}
+	}
 	for _, key := range c.bySeq(dirty) {
+		settle(dirtySeq(dirty[key]))
 		c.refreshLocked(idx, st, key, dirty[key])
 	}
+	settle(math.MaxInt64)
 	c.inherited = nil
 	c.noteMaxDocID()
 }
@@ -480,7 +567,7 @@ func (c *docCache) bySeq(dirty map[string]int64) []string {
 	for key := range dirty {
 		keys = append(keys, key)
 	}
-	sort.Slice(keys, func(i, j int) bool { return dirty[keys[i]] < dirty[keys[j]] })
+	sort.Slice(keys, func(i, j int) bool { return dirtySeq(dirty[keys[i]]) < dirtySeq(dirty[keys[j]]) })
 	return keys
 }
 
@@ -492,6 +579,16 @@ func (c *docCache) bySeq(dirty map[string]int64) []string {
 // documents.)
 func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string, seq int64) *Document {
 	old, had := c.docs[key]
+	if seq > 0 && seq&condID != 0 {
+		// RediSearch left an indexed document as it was: the write took
+		// no id.
+		if had {
+			c.skipped++
+			seq = keepID
+		} else {
+			seq = dirtySeq(seq)
+		}
+	}
 	if had {
 		c.index(idx, old, false)
 	}
@@ -523,6 +620,7 @@ func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string, seq in
 		c.skipped++
 		if had {
 			c.treeGC(idx, old)
+			c.blocksGC(idx, old)
 		}
 		return nil
 	}
@@ -531,8 +629,10 @@ func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string, seq in
 	// The new values go in before the garbage collector, run after the
 	// write, takes the old ones out.
 	c.treeAdd(idx, doc)
+	c.blocksAdd(idx, doc)
 	if had {
 		c.treeGC(idx, old)
+		c.blocksGC(idx, old)
 	}
 	return doc
 }
@@ -847,8 +947,8 @@ type IndexInfo struct {
 	Docs, Terms int
 	// MaxDocID is the highest document id given, deleted ones included.
 	MaxDocID int64
-	// Blocks counts the inverted indexes' blocks: a term's and a numeric
-	// field's hold 100 entries, a tag value's 1000, as RediSearch's do.
+	// Blocks counts the inverted indexes' blocks: the terms', the tag
+	// values' and the range trees' ranges'.
 	Blocks                  int
 	TextRecords, TagRecords int
 	TagValues               int
@@ -872,13 +972,19 @@ func (idx *Index) Info(st *store.Store) IndexInfo {
 	in := IndexInfo{Docs: len(c.docs), Terms: len(c.terms), Bytes: c.bytes.Load(), MaxDocID: c.maxDocID}
 	for _, list := range c.terms {
 		in.TextRecords += len(list)
-		in.Blocks += (len(list) + 99) / 100
+	}
+	for _, b := range c.termBlocks {
+		in.Blocks += len(b)
 	}
 	for _, vals := range c.tags {
 		in.TagValues += len(vals)
 		for _, list := range vals {
 			in.TagRecords += len(list)
-			in.Blocks += (len(list) + 999) / 1000
+		}
+	}
+	for _, vals := range c.tagBlocks {
+		for _, b := range vals {
+			in.Blocks += len(b)
 		}
 	}
 	numeric := make(map[int]int)

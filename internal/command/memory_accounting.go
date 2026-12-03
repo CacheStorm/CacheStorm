@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/cachestorm/cachestorm/internal/search"
 )
 
 // errOOM is Redis' reply to a command that may grow memory while used memory
@@ -63,6 +65,8 @@ func reaccountWrittenKeys(ctx *Context) {
 // command answered with an error left its keys as they were, and an index
 // created with SKIPINITIALSCAN must not take in a key it only touched.
 func (t *commandTraits) reaccountWrittenKeys(ctx *Context, failed bool) {
+	events := ctx.hashEvents
+	ctx.hashEvents = nil
 	if ctx.Store == nil || t.readonly {
 		return
 	}
@@ -87,6 +91,10 @@ func (t *commandTraits) reaccountWrittenKeys(ctx *Context, failed bool) {
 	}
 	reindexes := !noReindexCommands[upper]
 	for _, idx := range indexes {
+		if hashEventCommands[upper] {
+			touchHashEvents(ctx, idx, events)
+			continue
+		}
 		if (upper == "RENAME" || upper == "RENAMENX") && len(keys) == 2 {
 			idx.TouchRenamed(ctx.Store, keys[0], keys[1])
 			continue
@@ -100,6 +108,39 @@ func (t *commandTraits) reaccountWrittenKeys(ctx *Context, failed bool) {
 			} else {
 				idx.TouchKept(ctx.Store, k)
 			}
+		}
+	}
+}
+
+// hashEventCommands are the hash commands whose events name the fields
+// they changed: RediSearch 8.12 reindexes a key for one only by those
+// fields, and not at all when it published none.
+var hashEventCommands = map[string]bool{
+	"HSET": true, "HMSET": true, "HSETNX": true, "HINCRBY": true, "HINCRBYFLOAT": true,
+	"HDEL": true, "HGETDEL": true, "HSETEX": true, "HGETEX": true, "HPERSIST": true,
+	"HEXPIRE": true, "HPEXPIRE": true, "HEXPIREAT": true, "HPEXPIREAT": true,
+}
+
+// touchHashEvents marks the keys of a hash command's events for idx, each
+// event as RediSearch 8.12 takes it: a full reindex, one only of a key it
+// holds no document of, or an expiry change that keeps the document.
+func touchHashEvents(ctx *Context, idx *search.Index, events []searchHashEvent) {
+	for _, e := range events {
+		if !idx.Covers(e.key) {
+			continue
+		}
+		switch idx.HashUpdateFor(ctx.Store, e.key, e.ev) {
+		case search.HashFull:
+			idx.Touch(ctx.Store, e.key)
+			idx.Indexed(ctx.Store, e.key)
+		case search.HashExpiry:
+			idx.TouchKept(ctx.Store, e.key)
+		default:
+			// A document that fails to index is not indexed, and a write
+			// of fields it does not read cannot mend it: RediSearch tries
+			// it again, and counts the failure again.
+			idx.TouchCond(ctx.Store, e.key)
+			idx.Indexed(ctx.Store, e.key)
 		}
 	}
 }

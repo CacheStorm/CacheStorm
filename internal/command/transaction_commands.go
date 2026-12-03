@@ -395,6 +395,7 @@ func execQueued(ctx *Context, qc queuedCommand) (*resp.Value, *Context) {
 	sub.propagate = nil
 	sub.propagateSet = false
 	sub.writeEffectsHandled = false
+	sub.hashEvents = nil
 
 	before := watchedKeysBefore(&sub)
 	sub.waited = 0

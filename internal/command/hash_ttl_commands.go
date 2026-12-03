@@ -293,7 +293,7 @@ func hexpireGeneric(ctx *Context, unitMS int64, absolute bool) error {
 	deletes := ctx.Store.HashFieldExpiryDeletes()
 	clock := ctx.Store.HashFieldClock()
 	results := make([]*resp.Value, len(fields))
-	var deleted, updated []string
+	var deleted, updated, gained []string
 	for i, fb := range fields {
 		f := string(fb)
 		if !hash.FieldLive(f, clock) {
@@ -322,6 +322,9 @@ func hexpireGeneric(ctx *Context, unitMS int64, absolute bool) error {
 			results[i] = resp.IntegerValue(2)
 			continue
 		}
+		if cur == 0 {
+			gained = append(gained, f)
+		}
 		hash.SetFieldExpireAt(f, at)
 		updated = append(updated, f)
 		results[i] = resp.IntegerValue(1)
@@ -331,7 +334,7 @@ func hexpireGeneric(ctx *Context, unitMS int64, absolute bool) error {
 	if len(deleted) > 0 {
 		ctx.notifyFields("hdel", key, deleted)
 	} else if len(updated) > 0 {
-		ctx.notifyFields("hexpire", key, updated)
+		ctx.notifyExpire(key, updated, gained)
 	}
 	if empty {
 		deleteIfEmpty(ctx, key, hash)
@@ -494,7 +497,7 @@ func cmdHGETEX(ctx *Context) error {
 	}
 	deletes := ctx.Store.HashFieldExpiryDeletes()
 	clock := ctx.Store.HashFieldClock()
-	var deleted, updated, persisted []string
+	var deleted, updated, persisted, gained []string
 	for i, f := range fields {
 		val, ok := hash.Get(f)
 		if !ok || !hash.FieldLive(f, clock) {
@@ -508,6 +511,9 @@ func cmdHGETEX(ctx *Context) error {
 				hash.DeleteField(f)
 				deleted = append(deleted, f)
 			} else {
+				if hash.FieldExpireAt(f) == 0 {
+					gained = append(gained, f)
+				}
 				hash.SetFieldExpireAt(f, at)
 				updated = append(updated, f)
 			}
@@ -528,7 +534,7 @@ func cmdHGETEX(ctx *Context) error {
 	case len(deleted) > 0:
 		ctx.notifyFields("hdel", key, deleted)
 	case len(updated) > 0:
-		ctx.notifyFields("hexpire", key, updated)
+		ctx.notifyExpire(key, updated, gained)
 	case len(persisted) > 0:
 		ctx.notifyFields("hpersist", key, persisted)
 	}
