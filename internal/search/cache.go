@@ -541,11 +541,7 @@ func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string, seq in
 func (c *docCache) treeAdd(idx *Index, d *Document) {
 	parents := int(configInt("_NUMERIC_RANGES_PARENTS", 0))
 	for i := range idx.Fields {
-		f := &idx.Fields[i]
-		if f.Type != FieldNumeric || f.NoIndex {
-			continue
-		}
-		nums := d.field(i).nums
+		nums := treeValues(&idx.Fields[i], d.field(i).nums)
 		if len(nums) == 0 {
 			continue
 		}
@@ -564,11 +560,25 @@ func (c *docCache) treeAdd(idx *Index, d *Document) {
 func (c *docCache) treeGC(idx *Index, d *Document) {
 	for i, t := range c.numTrees {
 		if i < len(idx.Fields) {
-			if nums := d.field(i).nums; len(nums) > 0 {
+			if nums := treeValues(&idx.Fields[i], d.field(i).nums); len(nums) > 0 {
 				t.gc(d.id, nums)
 			}
 		}
 	}
+}
+
+// treeValues are what a field files in its range tree: a NUMERIC field's
+// numbers, a GEO field's points as geohashes.
+func treeValues(f *Field, nums []float64) []float64 {
+	switch {
+	case f.NoIndex:
+		return nil
+	case f.Type == FieldNumeric:
+		return nums
+	case f.Type == FieldGeo:
+		return geoValues(nums)
+	}
+	return nil
 }
 
 // Fresh returns doc as its key holds it now: doc itself when the key is
@@ -875,24 +885,12 @@ func (idx *Index) Info(st *store.Store) IndexInfo {
 	in.Vectors = make(map[int]int)
 	for _, d := range c.docs {
 		for i, f := range idx.Fields {
-			n := 0
-			switch f.Type {
-			case FieldVector:
-				if len(d.field(i).vec) > 0 {
-					in.Vectors[i]++
-				}
-			case FieldGeo:
-				n = len(d.field(i).nums) / 2
-			}
-			if n > 0 {
-				in.NumericRecords += n
-				numeric[i] += n
+			if f.Type == FieldVector && len(d.field(i).vec) > 0 {
+				in.Vectors[i]++
 			}
 		}
 	}
-	for _, n := range numeric {
-		in.Blocks += (n + 99) / 100
-	}
+	// The NUMERIC and GEO fields' range trees.
 	for i, t := range c.numTrees {
 		records, blocks := t.stats()
 		if records > 0 {

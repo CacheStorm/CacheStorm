@@ -347,6 +347,8 @@ func (e *scoreEngine) build(n *qnode, mask uint64) rsIter {
 		return e.tag(n)
 	case qNumeric:
 		return e.numeric(n)
+	case qGeo:
+		return e.geo(n)
 	}
 	return e.list(n)
 }
@@ -387,6 +389,44 @@ func (e *scoreEngine) numeric(n *qnode) rsIter {
 		its = append(its, e.wrap(rd))
 	}
 	return e.newUnion(its, true, 1, "NUMERIC")
+}
+
+// geo reads a GEO filter as RediSearch 8.12 does: for each geohash box the
+// circle covers (calc_ranges), a GEO reader per range of the field's tree
+// the box's hashes reach, all in one union that stops at its first match.
+// A reader returns the range's documents a point of which is within the
+// radius, whether or not the point is in the box.
+func (e *scoreEngine) geo(n *qnode) rsIter {
+	f := e.idx.Field(n.field)
+	if f == nil || f.Type != FieldGeo || !rsValidCoords(n.lon, n.lat) || !(n.radius > 0) {
+		return nil
+	}
+	t := e.c.numTrees[f.pos]
+	if t == nil {
+		return nil
+	}
+	var its []rsIter
+	for _, box := range rsGeoRangesFor(n.lon, n.lat, n.radius*geoMeters[n.unit]) {
+		if box[0] == box[1] {
+			continue
+		}
+		for _, r := range t.find(float64(box[0]), float64(box[1])) {
+			entries := make([]postingEntry, 0, r.docs)
+			for i, en := range r.entries {
+				if i == 0 || r.entries[i-1].doc != en.doc {
+					entries = append(entries, postingEntry{id: e.rawDocID(en.doc), freq: 1})
+				}
+				if n.geoHolds(en.val) {
+					entries[len(entries)-1].mask = 1
+				}
+			}
+			rd := newTermReader(entries, 1, 1, 0)
+			rd.cur.typ = resNumeric
+			rd.profType, rd.profTerm = "GEO", geoRangeTerm(r.min, r.max)
+			its = append(its, e.wrap(rd))
+		}
+	}
+	return e.newUnion(its, true, 1, "GEO")
 }
 
 func (e *scoreEngine) tag(n *qnode) rsIter {

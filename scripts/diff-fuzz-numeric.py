@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differential fuzzer for NUMERIC fields' range trees: random values written
+"""Differential fuzzer for NUMERIC (and GEO) fields' range trees: random values written
 to and deleted from a hash index, then FT.PROFILE of random numeric ranges,
 against Redis 8.12 (RediSearch 8.12.1).
 
@@ -31,6 +31,9 @@ df = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(df)
 
 KEYS = int(os.environ.get("FUZZ_KEYS", "120"))
+# FUZZ_GEO=1 writes and queries a GEO field instead, whose points the tree
+# holds as geohashes.
+GEO = bool(os.environ.get("FUZZ_GEO"))
 
 
 def value(mode):
@@ -48,6 +51,25 @@ def value(mode):
 
 
 value.counter = 0
+
+
+def point():
+    # Points around a few centers, some at the edges of the WGS84 box.
+    if random.random() < 0.03:
+        return "%s,%s" % (random.choice(["180", "-180", "0"]), random.choice(["85.05", "-85.05", "0"]))
+    lon, lat = random.choice([(2.35, 48.85), (-74.0, 40.7), (139.7, 35.7), (179.9, 0.1)])
+    spread = random.choice([0.01, 0.5, 5])
+    return "%.6f,%.6f" % (max(-180, min(180, lon + random.uniform(-spread, spread))), max(-85, min(85, lat + random.uniform(-spread, spread))))
+
+
+def geo_query():
+    lon, lat = point().split(",")
+    unit = random.choice(["m", "km", "mi", "ft"])
+    radius = {"m": random.randint(1, 50000), "km": random.randint(1, 800), "mi": random.randint(1, 400), "ft": random.randint(10, 100000)}[unit]
+    q = "@g:[%s %s %d %s]" % (lon, lat, radius, unit)
+    if random.random() < 0.2:
+        q += " " + random.choice(["hello", "world", "-hello"])
+    return ["FT.PROFILE", "fz", "SEARCH", "QUERY", q, "LIMIT", "0", random.choice(["0", "3"]), "NOCONTENT"]
 
 
 def bound(incl=True):
@@ -93,8 +115,8 @@ def profile(reply):
 
 
 def info(conn):
-    # The index with the NUMERIC field alone: a TEXT field's blocks are
-    # counted as CacheStorm estimates them.
+    # The index without the TEXT field, whose blocks CacheStorm only
+    # estimates.
     r = conn.cmd("FT.INFO", "fzn")
     if not isinstance(r, list):
         return r
@@ -112,15 +134,16 @@ def main():
     for c in (a, b):
         c.cmd("FLUSHALL")
         c.cmd("FT.CONFIG", "SET", "_NUMERIC_RANGES_PARENTS", parents)
-        c.cmd("FT.CREATE", "fz", "ON", "HASH", "PREFIX", "1", "d:", "SCHEMA", "n", "NUMERIC", "t", "TEXT")
-        c.cmd("FT.CREATE", "fzn", "ON", "HASH", "PREFIX", "1", "d:", "SCHEMA", "n", "NUMERIC")
+        c.cmd("FT.CREATE", "fz", "ON", "HASH", "PREFIX", "1", "d:", "SCHEMA", "n", "NUMERIC", "g", "GEO", "t", "TEXT")
+        c.cmd("FT.CREATE", "fzn", "ON", "HASH", "PREFIX", "1", "d:", "SCHEMA", "n", "NUMERIC", "g", "GEO")
     mode = random.choice(["seq", "few", "float", "any"])
     history = [["#mode", mode]]
     dump = os.environ.get("FUZZ_DUMP")
     for i in range(count):
         r = random.random()
         if r < 0.55:
-            cmd = ["HSET", "d:%d" % random.randrange(KEYS), "n", value(mode), "t", random.choice(["hello", "world"])]
+            field = ["g", point()] if GEO else ["n", value(mode)]
+            cmd = ["HSET", "d:%d" % random.randrange(KEYS)] + field + ["t", random.choice(["hello", "world"])]
             if random.random() < 0.03:
                 mode = random.choice(["seq", "few", "float", "any"])
         elif r < 0.65:
@@ -128,7 +151,7 @@ def main():
         elif r < 0.7:
             cmd = ["FT.INFO", "fz"]
         else:
-            cmd = query()
+            cmd = geo_query() if GEO else query()
         history.append(cmd)
         if cmd[0] == "FT.INFO":
             ra, rb = info(a), info(b)

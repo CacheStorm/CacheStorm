@@ -971,10 +971,8 @@ func (idx *Index) checkOrder(mask uint64) error {
 //nolint:staticcheck // RediSearch's reply texts
 var errGeoUnit = CodedError("SEARCH_SYNTAX ", "Invalid GeoFilter unit")
 
-var geoUnits = map[string]float64{"m": 0.001, "km": 1, "mi": 1.609344, "ft": 0.0003048}
-
 func geoNode(field string, lon, lat, radius float64, unit string) (Node, error) {
-	if _, ok := geoUnits[strings.ToLower(unit)]; !ok {
+	if _, ok := geoMeters[strings.ToLower(unit)]; !ok {
 		return nil, errGeoUnit
 	}
 	n := newNode(qGeo)
@@ -1104,10 +1102,8 @@ func (idx *Index) Match(n Node, doc *Document, opts QueryOptions, stats *Stats) 
 		if f == nil || f.Type != FieldGeo {
 			return false, 0
 		}
-		km := n.radius * geoUnits[n.unit]
-		coords := doc.field(f.pos).nums
-		for i := 0; i+1 < len(coords); i += 2 {
-			if haversineKm(n.lon, n.lat, coords[i], coords[i+1]) <= km {
+		for _, v := range geoValues(doc.field(f.pos).nums) {
+			if n.geoHolds(v) {
 				return true, 0
 			}
 		}
@@ -1116,12 +1112,27 @@ func (idx *Index) Match(n Node, doc *Document, opts QueryOptions, stats *Stats) 
 	return false, 0
 }
 
-func haversineKm(lon1, lat1, lon2, lat2 float64) float64 {
-	const r = 6372.797560856
-	rad := math.Pi / 180
-	dLat, dLon := (lat2-lat1)*rad, (lon2-lon1)*rad
-	a := math.Sin(dLat/2)*math.Sin(dLat/2) + math.Cos(lat1*rad)*math.Cos(lat2*rad)*math.Sin(dLon/2)*math.Sin(dLon/2)
-	return 2 * r * math.Asin(math.Sqrt(a))
+// geoValues are the geohashes a GEO field's points are filed under.
+func geoValues(coords []float64) []float64 {
+	var out []float64
+	for i := 0; i+1 < len(coords); i += 2 {
+		if v, ok := rsEncodeGeo(coords[i], coords[i+1]); ok {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// geoHolds reports whether a filed geohash is within a GEO filter's
+// radius, as RediSearch decides: from the middle of the hash's box, by the
+// haversine distance, in meters (a center past the WGS84 latitudes holds
+// nothing).
+func (n *qnode) geoHolds(v float64) bool {
+	if !rsValidCoords(n.lon, n.lat) {
+		return false
+	}
+	lon, lat := rsDecodeGeo(v)
+	return rsHaversine(n.lon, n.lat, lon, lat) <= n.radius*geoMeters[n.unit]
 }
 
 // Stats are the corpus figures BM25 scoring needs: the number of documents
