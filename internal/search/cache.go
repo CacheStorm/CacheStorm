@@ -1,6 +1,8 @@
 package search
 
 import (
+	"cmp"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -58,6 +60,8 @@ type docCache struct {
 	// every document it took, deleted ones included, until the term is
 	// gone, and opens a reader for a field only by them.
 	termMasks map[string]uint64
+	// numTrees are the NUMERIC fields' range trees, by schema position.
+	numTrees map[int]*nrTree
 	// suffix holds the terms RediSearch's suffix trie does: every term a
 	// document has had in a TEXT field WITHSUFFIXTRIE, but stems.
 	suffix *suffixTrie
@@ -72,6 +76,7 @@ func (c *docCache) reset() {
 	c.docs = make(map[string]*Document)
 	c.terms = make(map[string][]*Document)
 	c.termMasks = make(map[string]uint64)
+	c.numTrees = make(map[int]*nrTree)
 	c.tags = make(map[int]map[string][]*Document)
 	c.suffix = newSuffixTrie()
 	c.stats = &Stats{
@@ -430,6 +435,10 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 		for _, d := range all {
 			c.index(idx, d, true)
 		}
+		slices.SortFunc(all, func(a, b *Document) int { return cmp.Compare(a.id, b.id) })
+		for _, d := range all {
+			c.treeAdd(idx, d)
+		}
 		c.minID = int64(-len(rest))
 		c.generation = gen
 		c.noteMaxDocID()
@@ -512,11 +521,54 @@ func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string, seq in
 	}
 	if !ok {
 		c.skipped++
+		if had {
+			c.treeGC(idx, old)
+		}
 		return nil
 	}
 	doc.id = seq - c.skipped
 	c.index(idx, doc, true)
+	// The new values go in before the garbage collector, run after the
+	// write, takes the old ones out.
+	c.treeAdd(idx, doc)
+	if had {
+		c.treeGC(idx, old)
+	}
 	return doc
+}
+
+// treeAdd files d's values in its NUMERIC fields' range trees.
+func (c *docCache) treeAdd(idx *Index, d *Document) {
+	parents := int(configInt("_NUMERIC_RANGES_PARENTS", 0))
+	for i := range idx.Fields {
+		f := &idx.Fields[i]
+		if f.Type != FieldNumeric || f.NoIndex {
+			continue
+		}
+		nums := d.field(i).nums
+		if len(nums) == 0 {
+			continue
+		}
+		t := c.numTrees[i]
+		if t == nil {
+			t = newNRTree()
+			c.numTrees[i] = t
+		}
+		for _, v := range nums {
+			t.add(d.id, v, len(nums) > 1, parents)
+		}
+	}
+}
+
+// treeGC takes a deleted document's values out of the range trees.
+func (c *docCache) treeGC(idx *Index, d *Document) {
+	for i, t := range c.numTrees {
+		if i < len(idx.Fields) {
+			if nums := d.field(i).nums; len(nums) > 0 {
+				t.gc(d.id, nums)
+			}
+		}
+	}
 }
 
 // Fresh returns doc as its key holds it now: doc itself when the key is
@@ -829,8 +881,6 @@ func (idx *Index) Info(st *store.Store) IndexInfo {
 				if len(d.field(i).vec) > 0 {
 					in.Vectors[i]++
 				}
-			case FieldNumeric:
-				n = len(d.field(i).nums)
 			case FieldGeo:
 				n = len(d.field(i).nums) / 2
 			}
@@ -840,10 +890,18 @@ func (idx *Index) Info(st *store.Store) IndexInfo {
 			}
 		}
 	}
-	in.NumericFields = len(numeric)
 	for _, n := range numeric {
 		in.Blocks += (n + 99) / 100
 	}
+	for i, t := range c.numTrees {
+		records, blocks := t.stats()
+		if records > 0 {
+			in.NumericRecords += records
+			numeric[i] += records
+		}
+		in.Blocks += blocks
+	}
+	in.NumericFields = len(numeric)
 	if idx.usage != nil {
 		in.Uses, in.AdminOps, in.Dialects = idx.usage.uses.Load(), idx.usage.admin.Load(), idx.usage.dialects.Load()
 	}

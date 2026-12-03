@@ -99,10 +99,15 @@ func newScoreEngine(idx *Index, c *docCache, stats *Stats) *scoreEngine {
 // docID numbers documents from 1 as Redis does: those a rebuild read
 // (ids -n to -1) first, then the ones written since (ids 1, 2, ...).
 func (e *scoreEngine) docID(d *Document) int64 {
-	if d.id < 0 {
-		return d.id + e.rest + 1
+	return e.rawDocID(d.id)
+}
+
+// rawDocID is the id of the document the cache numbers raw.
+func (e *scoreEngine) rawDocID(raw int64) int64 {
+	if raw < 0 {
+		return raw + e.rest + 1
 	}
-	return d.id + e.rest
+	return raw + e.rest
 }
 
 func (e *scoreEngine) doc(id int64) *Document {
@@ -346,35 +351,42 @@ func (e *scoreEngine) build(n *qnode, mask uint64) rsIter {
 	return e.list(n)
 }
 
-// numeric reads a NUMERIC filter as RediSearch reads a range tree of one
-// leaf: every document with the field, skipping those out of range, so
-// its estimate is the field's document count.
+// numeric reads a NUMERIC filter as RediSearch 8.12 does: a reader for
+// each range of the field's range tree the filter reaches, in a union
+// that stops at its first match. A reader returns each document once,
+// when one of its values passes the filter; its estimate is the range's
+// document count.
 func (e *scoreEngine) numeric(n *qnode) rsIter {
 	f := e.idx.Field(n.field)
 	if f == nil || f.Type != FieldNumeric {
 		return nil
 	}
-	docs := e.view.nums[f.pos]
-	entries := make([]postingEntry, len(docs))
-	lo, hi := math.Inf(1), math.Inf(-1)
-	for i, d := range docs {
-		// A numeric result counts once, as RediSearch's does.
-		entries[i].id, entries[i].freq = e.docID(d), 1
-		for _, v := range d.field(f.pos).nums {
-			lo, hi = min(lo, v), max(hi, v)
-			if (v > n.lo || v == n.lo && n.loIncl) && (v < n.hi || v == n.hi && n.hiIncl) {
-				entries[i].mask = 1
-			}
-		}
-	}
-	// The range's leaf is read when its values overlap the filter's.
-	if len(docs) == 0 || hi < n.lo || lo > n.hi {
+	t := e.c.numTrees[f.pos]
+	if t == nil {
 		return nil
 	}
-	r := newTermReader(entries, 1, 1, 0)
-	r.cur.typ = resNumeric
-	r.profType, r.profTerm = "NUMERIC", numericRangeTerm(lo, hi)
-	return e.wrap(r)
+	pass := func(v float64) bool {
+		return (v > n.lo || v == n.lo && n.loIncl) && (v < n.hi || v == n.hi && n.hiIncl)
+	}
+	ranges := t.find(n.lo, n.hi)
+	its := make([]rsIter, 0, len(ranges))
+	for _, r := range ranges {
+		entries := make([]postingEntry, 0, r.docs)
+		for i, en := range r.entries {
+			if i == 0 || r.entries[i-1].doc != en.doc {
+				entries = append(entries, postingEntry{id: e.rawDocID(en.doc), freq: 1})
+			}
+			k := len(entries) - 1
+			if pass(en.val) {
+				entries[k].mask = 1
+			}
+		}
+		rd := newTermReader(entries, 1, 1, 0)
+		rd.cur.typ = resNumeric
+		rd.profType, rd.profTerm = "NUMERIC", numericRangeTerm(r.min, r.max)
+		its = append(its, e.wrap(rd))
+	}
+	return e.newUnion(its, true, 1, "NUMERIC")
 }
 
 func (e *scoreEngine) tag(n *qnode) rsIter {
