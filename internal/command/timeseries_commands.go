@@ -1275,7 +1275,7 @@ func (q *tsRangeQuery) run(ctx *Context, key string, ts *store.TimeSeriesValue, 
 	defer ts.RUnlock()
 	samples := q.samples(ts, open, hasOpen)
 	if q.agg != "" {
-		rows := q.aggregateRows(ts.Samples, samples, rev, []string{q.agg})
+		rows := q.aggregateRows(ts.ValidSamples(), samples, rev, []string{q.agg})
 		samples = make([]store.TimeSeriesSample, len(rows))
 		for i, r := range rows {
 			samples[i] = store.TimeSeriesSample{Timestamp: r.Timestamp, Value: r.Values[0]}
@@ -1300,7 +1300,7 @@ func (q *tsRangeQuery) runRows(ctx *Context, key string, ts *store.TimeSeriesVal
 	}
 	ts.RLock()
 	samples := q.samples(ts, open, hasOpen)
-	rows := q.aggregateRows(ts.Samples, samples, rev, q.aggs)
+	rows := q.aggregateRows(ts.ValidSamples(), samples, rev, q.aggs)
 	ts.RUnlock()
 	if q.count > 0 && len(rows) > q.count {
 		rows = rows[:q.count]
@@ -1383,6 +1383,52 @@ func matchingSeries(ctx *Context, filters []tsFilter) ([]string, map[string]*sto
 	})
 	sort.Strings(keys)
 	return keys, series, err
+}
+
+// tsIndexMemUsage is RedisTimeSeries 8.12's IndexMemUsage: what a series'
+// labels take in the label index. The series' own dictionary of the index
+// entries it is under ("__index_label=value" and "__key_index_label" for
+// each label) counts whole; each entry's dictionary of the series under it
+// counts divided among them.
+func tsIndexMemUsage(ctx *Context, key string, labels [][2]string) int64 {
+	if len(labels) == 0 {
+		return 0
+	}
+	own := make([]string, 0, 2*len(labels))
+	under := make(map[string][]string, 2*len(labels))
+	for _, l := range labels {
+		kv, k := "__index_"+l[0]+"="+l[1], "__key_index_"+l[0]
+		own = append(own, kv, k)
+		under[kv], under[k] = nil, nil
+	}
+	ctx.Store.ForEachLive(func(name string, entry *store.Entry) error { //nolint:errcheck // the callback never fails
+		ts, ok := entry.Value.(*store.TimeSeriesValue)
+		if !ok {
+			return nil
+		}
+		ts.RLock()
+		for k, v := range ts.Labels {
+			for _, entry := range []string{"__index_" + k + "=" + v, "__key_index_" + k} {
+				if names, ok := under[entry]; ok {
+					under[entry] = append(names, name)
+				}
+			}
+		}
+		ts.RUnlock()
+		return nil
+	})
+	sort.Strings(own)
+	size := store.RedisDictSize(own, false)
+	for _, names := range under {
+		if len(names) == 0 {
+			// The series is under its own entries; this only guards the
+			// division should the scan not have met it.
+			names = []string{key}
+		}
+		sort.Strings(names)
+		size += store.RedisDictSize(names, false) / int64(len(names))
+	}
+	return size
 }
 
 // labelsReply is the labels part of TS.MGET and TS.MRANGE.
@@ -1742,8 +1788,15 @@ func cmdTSINFO(ctx *Context) error {
 	}
 	tsDropDeadRefs(ctx, key, ts)
 	ts.RLock()
+	labels := ts.LabelList()
+	ts.RUnlock()
+	indexMem := tsIndexMemUsage(ctx, key, labels)
+	ts.RLock()
 	defer ts.RUnlock()
 	info := ts.Info()
+	// RedisTimeSeries 8.12 counts the key's name and its share of the
+	// label index too.
+	info.Memory += store.RedisLoadedStringSize(len(key), store.RedisStringPlain) + indexMem
 	chunkType := "compressed"
 	if ts.Uncompressed {
 		chunkType = "uncompressed"

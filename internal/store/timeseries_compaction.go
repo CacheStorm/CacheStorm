@@ -333,22 +333,24 @@ func (v *TimeSeriesValue) RuleRange(agg string, start, end uint64) (TSAggContext
 	var c TSAggContext
 	c.Init()
 	twa := agg == "twa"
+	// Only the samples the retention period covers count.
+	lo := v.firstValid()
 	if twa {
 		c.TwaBucket(start, end+1)
 		if start > 0 {
-			if i := v.searchU(start); i > 0 {
+			if i := v.searchU(start); i > lo {
 				p := v.Samples[i-1]
 				c.TwaPrev(p.Value, uint64(p.Timestamp))
 			}
 		}
 	}
 	empty := true
-	for i := v.searchU(start); i < len(v.Samples) && uint64(v.Samples[i].Timestamp) <= end; i++ {
+	for i := max(v.searchU(start), lo); i < len(v.Samples) && uint64(v.Samples[i].Timestamp) <= end; i++ {
 		c.Add(agg, v.Samples[i].Value, uint64(v.Samples[i].Timestamp))
 		empty = false
 	}
 	if twa {
-		if i := v.searchU(end + 1); i < len(v.Samples) {
+		if i := max(v.searchU(end+1), lo); i < len(v.Samples) {
 			c.TwaNext(v.Samples[i].Value, uint64(v.Samples[i].Timestamp))
 		}
 	}

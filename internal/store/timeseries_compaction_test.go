@@ -73,8 +73,10 @@ func TestTSGorillaRoundTrip(t *testing.T) {
 	}
 }
 
-// TestTSMemoryUsageMatchesRedis checks TS.INFO's memoryUsage against
-// figures Redis 8.2 reported.
+// TestTSMemoryUsageMatchesRedis checks the series' part of TS.INFO's
+// memoryUsage against figures Redis 8.12 reported for a series named "k",
+// less the 24 bytes the name takes there (and, with labels, the 576 bytes
+// of the label index).
 func TestTSMemoryUsageMatchesRedis(t *testing.T) {
 	series := func(chunk int64, uncompressed bool, n int, first, step int64) *TimeSeriesValue {
 		v := NewTimeSeriesValue(0)
@@ -88,12 +90,12 @@ func TestTSMemoryUsageMatchesRedis(t *testing.T) {
 		v    *TimeSeriesValue
 		want int64
 	}{
-		{series(4096, false, 1000, 1000, 10), 4856},
-		{series(48, true, 10, 1, 1), 1976},
-		{series(64, true, 10, 1, 1), 1700},
-		{series(128, true, 10, 1, 1), 1488},
-		{series(4104, false, 0, 0, 0), 5880},
-		{series(48, true, 40, 1000000, 1000), 8876},
+		{series(4096, false, 1000, 1000, 10), 5480 - 24},
+		{series(48, true, 10, 1, 1), 688 - 24},
+		{series(64, true, 10, 1, 1), 632 - 24},
+		{series(128, true, 10, 1, 1), 640 - 24},
+		{series(4104, false, 0, 0, 0), 5480 - 24},
+		{series(48, true, 40, 1000000, 1000), 1984 - 24},
 	} {
 		if got := c.v.SizeOf(); got != c.want {
 			t.Errorf("%d samples in chunks of %d: memoryUsage %d, Redis %d", len(c.v.Samples), c.v.ChunkSize, got, c.want)
@@ -102,8 +104,8 @@ func TestTSMemoryUsageMatchesRedis(t *testing.T) {
 	v := series(4096, false, 25, 100, 3)
 	v.SetLabels([]string{"x", "y"}, []string{"1", "2"})
 	v.Rules = []TSRule{{Dest: "d", Aggregation: "avg", Bucket: 10}}
-	if got := v.SizeOf(); got != 5072 {
-		t.Errorf("labels and a rule: %d, Redis 5072", got)
+	if got, want := v.SizeOf(), int64(6288-24-576); got != want {
+		t.Errorf("labels and a rule: %d, Redis %d", got, want)
 	}
 }
 

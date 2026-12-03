@@ -253,32 +253,22 @@ func (v *TimeSeriesValue) Upsert(ts int64, value float64, policy string) (int64,
 			return last.Timestamp, nil
 		}
 	}
-	appending := !had || ts > last.Timestamp
-	if appending {
-		v.last, v.lastSet = TimeSeriesSample{Timestamp: ts, Value: value}, true
+	if had && ts <= last.Timestamp {
+		stored, err := v.upsertChunked(ts, value, policy)
+		if err != nil {
+			return 0, err
+		}
+		if ts == last.Timestamp && v.lastSet {
+			v.last.Value = stored
+		}
+		return ts, nil
 	}
+	v.last, v.lastSet = TimeSeriesSample{Timestamp: ts, Value: value}, true
 	i := v.search(ts)
 	if i < len(v.Samples) && v.Samples[i].Timestamp == ts {
-		if appending {
-			v.Samples[i].Value = value
-			v.layout.valid = false
-			return ts, nil
-		}
-		defer func() {
-			if ts == last.Timestamp {
-				v.last.Value = v.Samples[i].Value
-			}
-		}()
-		s := &v.Samples[i]
+		// A compaction's destination written past its newest sample.
+		v.Samples[i].Value = value
 		v.layout.valid = false
-		merged, ok := tsDuplicate(policy, s.Value, value)
-		if !ok {
-			if math.IsNaN(s.Value) || math.IsNaN(value) {
-				return 0, ErrTSDuplicateNaN
-			}
-			return 0, ErrTSDuplicateBlock
-		}
-		s.Value = merged
 		return ts, nil
 	}
 	v.Samples = append(v.Samples, TimeSeriesSample{})
@@ -286,11 +276,54 @@ func (v *TimeSeriesValue) Upsert(ts int64, value float64, policy string) (int64,
 	v.Samples[i] = TimeSeriesSample{Timestamp: ts, Value: value}
 	if i == len(v.Samples)-1 {
 		v.appended()
+		if had {
+			v.trimLocked(last.Timestamp)
+		}
 	} else {
 		v.layout.valid = false
 	}
-	v.trimLocked()
 	return ts, nil
+}
+
+// upsertChunked is SeriesUpsertSample: it writes the sample at ts under
+// policy into the chunk upsertTarget picks, and returns the value kept at
+// ts. A refused duplicate leaves the samples as they were, but not a
+// split the upsert made first. The caller holds the lock.
+func (v *TimeSeriesValue) upsertChunked(ts int64, value float64, policy string) (float64, error) {
+	v.layoutLocked()
+	l := &v.layout
+	c := v.upsertTarget(ts)
+	start, n := l.start(c), int(l.counts[c])
+	var first int64
+	if n > 0 {
+		first = v.Samples[start].Timestamp
+	}
+	i := v.search(ts)
+	if i < len(v.Samples) && v.Samples[i].Timestamp == ts {
+		merged, ok := tsDuplicate(policy, v.Samples[i].Value, value)
+		if !ok {
+			if math.IsNaN(v.Samples[i].Value) || math.IsNaN(value) {
+				return 0, ErrTSDuplicateNaN
+			}
+			return 0, ErrTSDuplicateBlock
+		}
+		v.Samples[i].Value = merged
+		if i >= start && i < start+n {
+			v.chunkUpserted(c, false, first, n > 0)
+		} else {
+			l.valid = false
+		}
+		return merged, nil
+	}
+	v.Samples = append(v.Samples, TimeSeriesSample{})
+	copy(v.Samples[i+1:], v.Samples[i:])
+	v.Samples[i] = TimeSeriesSample{Timestamp: ts, Value: value}
+	if i >= start && i <= start+n {
+		v.chunkUpserted(c, true, first, n > 0)
+	} else {
+		l.valid = false
+	}
+	return value, nil
 }
 
 // tsDuplicate is handleDuplicateSample: the value a sample at an occupied
@@ -337,44 +370,32 @@ func (v *TimeSeriesValue) UpsertSample(ts int64, value float64) {
 		v.Upsert(ts, value, "LAST") //nolint:errcheck // LAST never fails
 		return
 	}
-	if v.Retention > 0 && ts < last.Timestamp-v.Retention.Milliseconds() {
-		// Older than the destination keeps: RedisTimeSeries never shows
-		// nor counts it.
-		return
-	}
-	v.layout.valid = false
-	i := v.search(ts)
-	if i < len(v.Samples) && v.Samples[i].Timestamp == ts {
-		value, _ = tsDuplicate("LAST", v.Samples[i].Value, value)
-		v.Samples[i].Value = value
-	} else {
-		v.Samples = append(v.Samples, TimeSeriesSample{})
-		copy(v.Samples[i+1:], v.Samples[i:])
-		v.Samples[i] = TimeSeriesSample{Timestamp: ts, Value: value}
-	}
+	stored, _ := v.upsertChunked(ts, value, "LAST") //nolint:errcheck // LAST never fails
 	if !v.lastSet {
 		v.last, v.lastSet = last, true
 	}
 	if ts == last.Timestamp {
-		v.last.Value = value
+		v.last.Value = stored
 	}
 }
 
 // DeleteSampleBefore is RedisTimeSeries' delete_sample_before: it deletes
-// the last sample of the last chunk whose first timestamp is below ts and
-// returns that sample's timestamp. (RedisTimeSeries keys a new series'
-// first chunk by 0 until its first timestamp changes; that only matters
-// when a compaction's destination was written to directly past its
-// source's newest sample.) The caller holds the lock.
+// the last sample of the chunk with the greatest key below ts and returns
+// that sample's timestamp. A chunk is keyed by its first timestamp, but a
+// new series' first chunk by 0 until its first timestamp changes. The
+// caller holds the lock.
 func (v *TimeSeriesValue) DeleteSampleBefore(ts int64) (int64, bool) {
-	counts, _ := v.ChunkLayout()
-	end, idx := -1, 0
-	for _, n := range counts {
-		if n <= 0 || idx >= len(v.Samples) {
-			break
-		}
-		if v.Samples[idx].Timestamp < ts {
+	v.layoutLocked()
+	l := &v.layout
+	end, idx, found := -1, 0, false
+	var best uint64
+	for c, n := range l.counts {
+		if k := l.keys[c]; k < uint64(ts) && (!found || k > best) {
+			best, found = k, true
 			end = idx + int(n) - 1
+			if n <= 0 {
+				end = -1
+			}
 		}
 		idx += int(n)
 	}
@@ -386,33 +407,84 @@ func (v *TimeSeriesValue) DeleteSampleBefore(ts int64) (int64, bool) {
 	return at, true
 }
 
-// trimLocked drops the samples the retention period no longer covers.
-func (v *TimeSeriesValue) trimLocked() {
-	last, ok := v.Last()
-	if !ok || v.Retention <= 0 {
+// retentionFloor is the oldest timestamp the retention period covers,
+// counted back from the newest sample; ok is false when it covers the
+// whole series.
+func (v *TimeSeriesValue) retentionFloor() (int64, bool) {
+	last, had := v.Last()
+	r := v.Retention.Milliseconds()
+	if !had || r <= 0 || last.Timestamp <= r {
+		return 0, false
+	}
+	return last.Timestamp - r, true
+}
+
+// firstValid is the index of the oldest sample the retention period
+// covers. RedisTimeSeries keeps older samples in their chunk until the
+// chunk goes as a whole, but no query, compaction nor TS.INFO sees them;
+// TS.DEL and a save do.
+func (v *TimeSeriesValue) firstValid() int {
+	if floor, ok := v.retentionFloor(); ok {
+		return v.search(floor)
+	}
+	return 0
+}
+
+// ValidSamples are the samples the retention period covers, oldest first.
+// The caller holds the lock.
+func (v *TimeSeriesValue) ValidSamples() []TimeSeriesSample {
+	return v.Samples[v.firstValid():]
+}
+
+// trimLocked is SeriesTrim, which RedisTimeSeries runs only as an appended
+// sample opens a new chunk: the chunks before it whose newest sample is
+// older than the retention period from prevLast, the newest sample before
+// the append, go as a whole.
+func (v *TimeSeriesValue) trimLocked(prevLast int64) {
+	r := v.Retention.Milliseconds()
+	if r <= 0 || prevLast <= r || len(v.Samples) < 2 || v.Samples[0].Timestamp >= prevLast-r {
 		return
 	}
-	if cut := v.search(last.Timestamp - v.Retention.Milliseconds()); cut > 0 {
-		v.layout.valid = false
-		v.loadedChunks = true
-		v.Samples = append(v.Samples[:0], v.Samples[cut:]...)
+	counts := v.layoutLocked()
+	if len(counts) < 2 || counts[len(counts)-1] != 1 {
+		return
 	}
+	floor := prevLast - r
+	drop, n := 0, 0
+	for _, c := range counts[:len(counts)-1] {
+		if c > 0 && v.Samples[n+int(c)-1].Timestamp >= floor {
+			break
+		}
+		drop++
+		n += int(c)
+	}
+	if drop == 0 {
+		return
+	}
+	l := &v.layout
+	l.counts, l.sizes, l.keys = l.counts[drop:], l.sizes[drop:], l.keys[drop:]
+	l.n -= n
+	l.dict = -1
+	l.keyFirst = true
+	v.loadedChunks = true
+	v.Samples = append(v.Samples[:0], v.Samples[n:]...)
 }
 
-// SetRetention changes the retention period and trims to it.
+// SetRetention changes the retention period. As TS.ALTER, it drops no
+// sample: the chunks past it go when a new chunk is made.
 func (v *TimeSeriesValue) SetRetention(retention time.Duration) {
 	v.Retention = retention
-	v.trimLocked()
 }
 
-// Range returns the samples with from <= timestamp <= to.
+// Range returns the samples with from <= timestamp <= to that the
+// retention period covers.
 func (v *TimeSeriesValue) Range(from, to int64) []TimeSeriesSample {
 	if from > to {
 		return nil
 	}
-	i, j := v.search(from), len(v.Samples)
+	i, j := max(v.search(from), v.firstValid()), len(v.Samples)
 	if to < math.MaxInt64 {
-		j = v.search(to + 1)
+		j = max(v.search(to+1), i)
 	}
 	return append([]TimeSeriesSample(nil), v.Samples[i:j]...)
 }
@@ -427,13 +499,70 @@ func (v *TimeSeriesValue) DeleteRange(from, to int64) int {
 		j = v.search(to + 1)
 	}
 	if j > i {
-		v.layout.valid = false
+		v.deleteChunked(from, to)
 	}
-	v.Samples = append(v.Samples[:i], v.Samples[j:]...)
 	if v.lastSet && from <= v.last.Timestamp && v.last.Timestamp <= to {
 		v.lastSet = false
 	}
 	return j - i
+}
+
+// deleteChunked is SeriesDelRange on the series' chunks: a chunk the
+// range covers goes as a whole, unless it holds every sample left; one it
+// covers in part keeps its size and loses the samples in the range, and is
+// keyed by its new first timestamp when that changes. The walk stops at
+// the first chunk past the range, or an empty one.
+func (v *TimeSeriesValue) deleteChunked(from, to int64) {
+	v.layoutLocked()
+	l := &v.layout
+	total, deleted := len(v.Samples), 0
+	counts, sizes, keys := l.counts[:0:0], l.sizes[:0:0], l.keys[:0:0]
+	read, w, stop := 0, 0, false
+	for c, cnt := range l.counts {
+		n := int(cnt)
+		chunk := v.Samples[read : read+n]
+		read += n
+		if !stop && (n == 0 || chunk[0].Timestamp > to) {
+			stop = true
+		}
+		key := l.keys[c]
+		switch {
+		case stop || chunk[n-1].Timestamp < from:
+			w += copy(v.Samples[w:], chunk)
+		case chunk[0].Timestamp >= from && chunk[n-1].Timestamp <= to && n+deleted != total:
+			deleted += n
+			continue
+		default:
+			first, kept := chunk[0].Timestamp, 0
+			for _, s := range chunk {
+				if s.Timestamp < from || s.Timestamp > to {
+					v.Samples[w+kept] = s
+					kept++
+				}
+			}
+			deleted += n - kept
+			if kept == 0 {
+				key = 0
+			} else if v.Samples[w].Timestamp != first {
+				key = uint64(v.Samples[w].Timestamp)
+			}
+			w += kept
+			n = kept
+		}
+		counts, sizes, keys = append(counts, int64(n)), append(sizes, l.sizes[c]), append(keys, key)
+	}
+	v.Samples = v.Samples[:w]
+	l.counts, l.sizes, l.keys, l.n, l.dict, l.tail = counts, sizes, keys, w, -1, nil
+	if len(keys) > 0 && keys[0] != 0 {
+		v.loadedChunks, l.keyFirst = true, true
+	}
+	if !l.uncompressed && len(counts) > 0 {
+		last := counts[len(counts)-1]
+		l.tail = NewTSGorillaChunk(uint64(sizes[len(sizes)-1]), false)
+		for _, s := range v.Samples[w-int(last):] {
+			l.tail.Append(uint64(s.Timestamp), s.Value)
+		}
+	}
 }
 
 // TSInfo is what TS.INFO reports besides the labels and rules.
@@ -442,9 +571,12 @@ type TSInfo struct {
 }
 
 func (v *TimeSeriesValue) Info() TSInfo {
-	info := TSInfo{Samples: v.TotalSamples(), Memory: v.memoryUsageLocked(), ChunkCount: v.chunkCountLocked(), ChunkSize: v.chunkSizeLocked()}
+	skipped := v.firstValid()
+	info := TSInfo{Samples: v.TotalSamples() - int64(skipped), Memory: v.memoryUsageLocked(), ChunkCount: v.chunkCountLocked(), ChunkSize: v.chunkSizeLocked()}
 	if last, ok := v.Last(); ok {
-		info.First, info.Last = v.Samples[0].Timestamp, last.Timestamp
+		// With every sample past the retention period, RedisTimeSeries
+		// names the newest one it read.
+		info.First, info.Last = v.Samples[min(skipped, len(v.Samples)-1)].Timestamp, last.Timestamp
 	}
 	return info
 }

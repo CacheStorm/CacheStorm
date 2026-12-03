@@ -1,9 +1,11 @@
 package store
 
 import (
+	"encoding/binary"
 	"errors"
 	"math"
 	"math/bits"
+	"slices"
 )
 
 // TSGorillaChunk is a RedisTimeSeries compressed chunk: samples as
@@ -54,6 +56,10 @@ func tsBinInRange(x int64, n uint) bool {
 // the chunk as it was.
 func (c *TSGorillaChunk) Append(ts uint64, value float64) bool {
 	vbits := math.Float64bits(value)
+	if math.IsNaN(value) {
+		// RedisTimeSeries 8.12 writes every NaN as the one quiet NaN.
+		vbits = tsCanonicalNaN
+	}
 	if c.Count == 0 {
 		c.BaseValue, c.PrevValue = vbits, vbits
 		c.BaseTimestamp, c.PrevTimestamp = ts, ts
@@ -61,19 +67,22 @@ func (c *TSGorillaChunk) Append(ts uint64, value float64) bool {
 		c.Count++
 		return true
 	}
-	idx := c.Idx
+	idx, prevTS, prevDelta := c.Idx, c.PrevTimestamp, c.PrevDelta
 	if !c.appendInteger(ts) || !c.appendFloat(vbits) {
 		if c.Data != nil {
 			for b := idx; b < c.Idx && b < c.Size*8; b++ {
 				c.Data[b>>6] &^= 1 << (b & 63)
 			}
 		}
-		c.Idx = idx
+		c.Idx, c.PrevTimestamp, c.PrevDelta = idx, prevTS, prevDelta
 		return false
 	}
 	c.Count++
 	return true
 }
+
+// tsCanonicalNaN is the NaN RedisTimeSeries 8.12 compresses.
+const tsCanonicalNaN = 0x7ff8000000000000
 
 var tsIntSteps = [...]uint{5, 8, 11, 15, 32}
 
@@ -243,20 +252,22 @@ type tsLayout struct {
 	tail         *TSGorillaChunk
 	// keys are the chunks' keys in the series' chunk dictionary: each
 	// chunk's first timestamp, but 0 for a series' first chunk, made
-	// before it had a sample, unless the series was loaded; nodes is the
-	// number of nodes the dictionary's radix tree has, -1 until counted.
+	// before it had a sample, unless the series was loaded; dict is what
+	// the dictionary allocates, -1 until counted.
 	keys     []uint64
 	keyFirst bool
-	nodes    int
+	dict     int64
 }
 
 func (v *TimeSeriesValue) layoutLocked() []int64 {
 	l := &v.layout
-	if l.valid && l.n == len(v.Samples) && l.chunkSize == v.chunkSizeLocked() && l.uncompressed == v.Uncompressed {
+	if l.valid && l.n == len(v.Samples) && l.uncompressed == v.Uncompressed {
+		// A new chunk size is for the chunks made from now on.
+		l.chunkSize = v.chunkSizeLocked()
 		return l.counts
 	}
 	*l = tsLayout{valid: true, chunkSize: v.chunkSizeLocked(), uncompressed: v.Uncompressed, counts: []int64{0},
-		sizes: []int64{v.chunkSizeLocked()}, keys: []uint64{0}, keyFirst: v.loadedChunks, nodes: -1}
+		sizes: []int64{v.chunkSizeLocked()}, keys: []uint64{0}, keyFirst: v.loadedChunks, dict: -1}
 	for _, s := range v.Samples {
 		l.extend(s)
 	}
@@ -267,12 +278,12 @@ func (v *TimeSeriesValue) layoutLocked() []int64 {
 func (l *tsLayout) extend(s TimeSeriesSample) {
 	last := len(l.counts) - 1
 	if last == 0 && l.counts[0] == 0 && l.keyFirst {
-		l.keys[0], l.nodes = uint64(s.Timestamp), -1
+		l.keys[0], l.dict = uint64(s.Timestamp), -1
 	}
 	if l.uncompressed {
 		if l.counts[last] >= max(l.sizes[last]/tsSampleBytes, 1) {
 			l.counts, l.sizes = append(l.counts, 0), append(l.sizes, l.chunkSize)
-			l.keys, l.nodes = append(l.keys, uint64(s.Timestamp)), -1
+			l.keys, l.dict = append(l.keys, uint64(s.Timestamp)), -1
 			last++
 		}
 		l.counts[last]++
@@ -285,7 +296,7 @@ func (l *tsLayout) extend(s TimeSeriesSample) {
 		l.tail = NewTSGorillaChunk(uint64(l.chunkSize), false)
 		l.tail.Append(uint64(s.Timestamp), s.Value)
 		l.counts, l.sizes = append(l.counts, 0), append(l.sizes, l.chunkSize)
-		l.keys, l.nodes = append(l.keys, uint64(s.Timestamp)), -1
+		l.keys, l.dict = append(l.keys, uint64(s.Timestamp)), -1
 		last++
 	}
 	l.counts[last]++
@@ -294,12 +305,151 @@ func (l *tsLayout) extend(s TimeSeriesSample) {
 // appended extends a valid layout by the sample just appended last.
 func (v *TimeSeriesValue) appended() {
 	l := &v.layout
-	if !l.valid || l.n != len(v.Samples)-1 || l.chunkSize != v.chunkSizeLocked() || l.uncompressed != v.Uncompressed {
+	if !l.valid || l.n != len(v.Samples)-1 || l.uncompressed != v.Uncompressed {
 		l.valid = false
 		return
 	}
+	l.chunkSize = v.chunkSizeLocked()
 	l.extend(v.Samples[len(v.Samples)-1])
 	l.n++
+}
+
+const (
+	// tsResizeStep is how much a compressed chunk grows by when a sample
+	// written into it does not fit.
+	tsResizeStep = 32
+	// tsSplitFactor is how far past the chunk size a chunk grows before
+	// an upsert splits it.
+	tsSplitFactor = 1.2
+)
+
+// tsEncode lays samples out in a compressed chunk of size bytes as
+// ensureAddSample does, growing it when one does not fit.
+func tsEncode(size int64, samples []TimeSeriesSample) *TSGorillaChunk {
+	c := NewTSGorillaChunk(uint64(size), false)
+	for _, s := range samples {
+		for !c.Append(uint64(s.Timestamp), s.Value) {
+			c.Size += tsResizeStep
+		}
+	}
+	return c
+}
+
+// trim is trimChunk: the chunk keeps one spare byte past what it uses,
+// rounded up to a word (a whole word more when already round).
+func (c *TSGorillaChunk) trim() {
+	if c.Size*8 < c.Idx {
+		return
+	}
+	if excess := (c.Size*8 - c.Idx) / 8; excess > 1 {
+		n := c.Size - excess + 1
+		c.Size = n + 8 - n%8
+	}
+}
+
+// start is the index of chunk c's first sample.
+func (l *tsLayout) start(c int) int {
+	n := 0
+	for _, cnt := range l.counts[:c] {
+		n += int(cnt)
+	}
+	return n
+}
+
+// upsertTarget is the chunk SeriesUpsertSample writes ts into: the last
+// one, or when ts is before its first sample the one with the greatest key
+// not above ts (else the first); a chunk grown past 1.2 times the chunk
+// size is split first, and ts goes to the half it falls in. The layout is
+// valid and the caller holds the lock.
+func (v *TimeSeriesValue) upsertTarget(ts int64) int {
+	l := &v.layout
+	c := len(l.counts) - 1
+	var lastFirst uint64
+	if l.counts[c] > 0 {
+		lastFirst = uint64(v.Samples[l.start(c)].Timestamp)
+	}
+	if uint64(ts) < lastFirst && len(l.counts) > 1 {
+		best, lowest := -1, 0
+		for i, k := range l.keys {
+			if k <= uint64(ts) && (best < 0 || k > l.keys[best]) {
+				best = i
+			}
+			if k < l.keys[lowest] {
+				lowest = i
+			}
+		}
+		if best < 0 {
+			best = lowest
+		}
+		c = best
+	}
+	if float64(l.sizes[c]) > float64(v.chunkSizeLocked())*tsSplitFactor {
+		v.splitChunk(c)
+		if l.counts[c+1] > 0 && uint64(ts) >= uint64(v.Samples[l.start(c+1)].Timestamp) {
+			c++
+		}
+	}
+	return c
+}
+
+// splitChunk is SplitChunk: chunk c keeps its first half (the larger) and a
+// new chunk after it takes the rest, each compressed one written afresh at
+// the chunk's size and trimmed, each uncompressed one sized to its samples.
+func (v *TimeSeriesValue) splitChunk(c int) {
+	l := &v.layout
+	n, start := int(l.counts[c]), l.start(c)
+	keep := n - n/2
+	var size1, size2 int64
+	var tail *TSGorillaChunk
+	if l.uncompressed {
+		size1, size2 = int64(keep)*tsSampleBytes, int64(n/2)*tsSampleBytes
+	} else {
+		a := tsEncode(l.sizes[c], v.Samples[start:start+keep])
+		a.trim()
+		tail = tsEncode(l.sizes[c], v.Samples[start+keep:start+n])
+		tail.trim()
+		size1, size2 = int64(a.Size), int64(tail.Size)
+	}
+	var key uint64
+	if n/2 > 0 {
+		key = uint64(v.Samples[start+keep].Timestamp)
+	}
+	l.counts = slices.Insert(l.counts, c+1, int64(n/2))
+	l.sizes = slices.Insert(l.sizes, c+1, size2)
+	l.keys = slices.Insert(l.keys, c+1, key)
+	l.counts[c], l.sizes[c], l.dict = int64(keep), size1, -1
+	if c+2 == len(l.counts) && !l.uncompressed {
+		l.tail = tail
+	}
+}
+
+// chunkUpserted records that a sample was written into chunk c, inserted
+// or over one at its timestamp: a compressed chunk is written afresh,
+// growing as it must, an uncompressed one full grows by a sample, and the
+// chunk is keyed by its first timestamp when that changed from first.
+func (v *TimeSeriesValue) chunkUpserted(c int, inserted bool, first int64, hadFirst bool) {
+	l := &v.layout
+	if inserted {
+		l.counts[c]++
+		l.n++
+		if l.uncompressed && l.counts[c]-1 == l.sizes[c]/tsSampleBytes {
+			l.sizes[c] += tsSampleBytes
+		}
+	}
+	start, n := l.start(c), int(l.counts[c])
+	if !l.uncompressed {
+		enc := tsEncode(l.sizes[c], v.Samples[start:start+n])
+		l.sizes[c] = int64(enc.Size)
+		if c == len(l.counts)-1 {
+			l.tail = enc
+		}
+	}
+	if now := v.Samples[start].Timestamp; !hadFirst || now != first {
+		l.keys[c], l.dict = uint64(now), -1
+		if c == 0 {
+			v.loadedChunks, l.keyFirst = true, true
+		}
+	}
 }
 
 // ChunkLayout returns how many samples each of the series' chunks holds
@@ -317,7 +467,7 @@ func (v *TimeSeriesValue) ChunkLayout() (counts, sizes []int64) {
 // The counts must add up to the series' samples.
 func (v *TimeSeriesValue) SetLoadedChunks(counts, sizes []int64, tail *TSGorillaChunk) {
 	l := tsLayout{valid: true, n: len(v.Samples), chunkSize: v.chunkSizeLocked(), uncompressed: v.Uncompressed,
-		counts: counts, sizes: sizes, keyFirst: true, nodes: -1}
+		counts: counts, sizes: sizes, keyFirst: true, dict: -1}
 	if tail != nil {
 		t := *tail
 		t.Data = nil
@@ -338,31 +488,63 @@ func (v *TimeSeriesValue) SetLoadedChunks(counts, sizes []int64, tail *TSGorilla
 	v.layout = l
 }
 
-// raxNodes counts the nodes of a Redis radix tree holding the 8-byte
-// big-endian keys, sorted, from byte depth on: a node per run of bytes the
-// keys share, per branch, and per key.
-func raxNodes(keys []uint64, depth int) int {
-	if depth == 8 {
-		return 1
+// RedisDictSize is RedisModule_MallocSizeDict in Redis 8.12: what a
+// module dictionary holding the sorted keys allocates, the dictionary and
+// its radix tree with every node at jemalloc's size; valued keys carry a
+// value pointer, the others none (a NULL value).
+func RedisDictSize(keys []string, valued bool) int64 {
+	return jemallocSize(16) + jemallocSize(40) + raxAlloc(keys, 0, valued)
+}
+
+// raxNodeSize is a radix tree node's allocation: a header, size bytes
+// padded to a pointer, a child pointer (compressed) or one per byte, and a
+// value pointer.
+func raxNodeSize(size int, compressed, value bool) int64 {
+	n := 4 + size + (8-(size+4)%8)&7
+	if compressed {
+		n += 8
+	} else {
+		n += 8 * size
 	}
-	at := func(k uint64, d int) byte { return byte(k >> (56 - 8*d)) }
+	if value {
+		n += 8
+	}
+	return jemallocSize(int64(n))
+}
+
+// raxAlloc is what the nodes of a radix tree holding the sorted keys
+// allocate from byte depth on: a node per key end, run of bytes all the
+// keys below share (cut where one ends), and branch.
+func raxAlloc(keys []string, depth int, valued bool) int64 {
+	isKey := len(keys) > 0 && len(keys[0]) == depth
+	rest := keys
+	if isKey {
+		rest = keys[1:]
+	}
+	value := isKey && valued
+	if len(rest) == 0 {
+		return raxNodeSize(0, false, value)
+	}
+	first, last := rest[0], rest[len(rest)-1]
 	d := depth
-	for d < 8 && at(keys[0], d) == at(keys[len(keys)-1], d) {
+	for d < len(first) && first[d] == last[d] {
 		d++
 	}
 	if d > depth {
-		return 1 + raxNodes(keys, d)
+		return raxNodeSize(d-depth, true, value) + raxAlloc(rest, d, valued)
 	}
-	n := 1
-	for i := 0; i < len(keys); {
+	var size int64
+	branches := 0
+	for i := 0; i < len(rest); {
 		j := i + 1
-		for j < len(keys) && at(keys[j], depth) == at(keys[i], depth) {
+		for j < len(rest) && rest[j][depth] == rest[i][depth] {
 			j++
 		}
-		n += raxNodes(keys[i:j], depth+1)
+		size += raxAlloc(rest[i:j], depth+1, valued)
+		branches++
 		i = j
 	}
-	return n
+	return raxNodeSize(branches, false, value) + size
 }
 
 // jemallocSize is the size class jemalloc, as Redis builds it, serves a
@@ -433,28 +615,39 @@ func (v *TimeSeriesValue) SetLoadedLabelSizes(size int64) {
 }
 
 // tsContextSizes are the sizes of the aggregations' contexts.
-var tsContextSizes = map[string]int64{"sum": 8, "count": 8, "last": 8, "first": 16, "min": 16, "max": 16, "range": 16,
-	"avg": 24, "std.p": 24, "std.s": 24, "var.p": 24, "var.s": 24, "twa": 72}
+var tsContextSizes = map[string]int64{"sum": 24, "count": 24, "last": 24, "first": 24, "min": 16, "max": 16, "range": 16,
+	"avg": 24, "std.p": 24, "std.s": 24, "var.p": 24, "var.s": 24, "twa": 72, "countnan": 24, "countall": 24}
 
-// memoryUsageLocked is TS.INFO's memoryUsage as RedisTimeSeries' SeriesMemUsage
-// counts it under jemalloc: the series, its rules and their contexts, its
-// labels, its chunks, and its chunk dictionary, which Redis counts as 244
-// bytes per radix tree node.
+// memoryUsageLocked is TS.INFO's memoryUsage as RedisTimeSeries 8.12's
+// SeriesMemUsage counts it under jemalloc, but for the key's name and its
+// share of the label index, which depend on the key: the series, its
+// rules and their contexts, its labels, its chunks (a compressed chunk's
+// data has 64 bytes to read ahead), and its chunk dictionary.
 func (v *TimeSeriesValue) memoryUsageLocked() int64 {
 	v.layoutLocked()
 	l := &v.layout
-	if l.nodes < 0 {
-		l.nodes = raxNodes(l.keys, 0)
+	if l.dict < 0 {
+		keys := make([]string, len(l.keys))
+		for i, k := range l.keys {
+			keys[i] = string(binary.BigEndian.AppendUint64(nil, k))
+		}
+		slices.Sort(keys)
+		keys = slices.Compact(keys)
+		l.dict = RedisDictSize(keys, true)
 	}
-	size := 192 + 244*int64(l.nodes)
-	header := int64(80)
+	size := jemallocSize(144) + l.dict
+	header, readahead := int64(80), int64(64)
 	if v.Uncompressed {
-		header = 32
+		header, readahead = 32, 0
 	}
 	for _, n := range l.sizes {
-		size += header + jemallocSize(n)
+		size += header + jemallocSize(n+readahead)
 	}
-	if n := len(v.Labels); n > 0 {
+	if n := len(v.Labels); n == 0 && v.labelMemSet {
+		// A loaded series without labels has a zero-length array of them,
+		// which jemalloc serves 8 bytes for.
+		size += 8
+	} else if n > 0 {
 		size += jemallocSize(int64(16 * n))
 		if v.labelMemSet {
 			size += v.labelMem
@@ -465,7 +658,7 @@ func (v *TimeSeriesValue) memoryUsageLocked() int64 {
 		}
 	}
 	for i := range v.Rules {
-		size += 64 + jemallocSize(tsContextSizes[v.Rules[i].Aggregation])
+		size += jemallocSize(72) + jemallocSize(tsContextSizes[v.Rules[i].Aggregation])
 	}
 	return size
 }

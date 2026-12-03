@@ -13,9 +13,13 @@ follows 8.12, so use it against Redis 8.2 or 8.10.
 Known RedisTimeSeries 8.12 bugs, not copied: a TS.MADD whose compaction
 write fails the destination's retention replies an array with one element
 more than it announces (the error, then the timestamp), which leaves the
-connection out of step; and see redis_reverse_latest_bug. CacheStorm
-trims samples past the retention when they are written, where Redis keeps
-them in their chunk until it is dropped and TS.DEL counts them.
+connection out of step; a TS.ADD into a source whose compaction's newest
+bucket TS.DEL emptied can reply twice (seed 22); and see
+redis_reverse_latest_bug. Redis reads uninitialized memory for the first
+timestamp of an uncompressed chunk TS.DEL empties (seed 11).
+
+FUZZ_TS_MEM=1 compares TS.INFO's firstTimestamp, chunkCount and
+memoryUsage too, which follow how the samples sit in chunks.
 
 Timestamps stay below 400 and EMPTY queries get numeric bounds: Redis fills
 an open-ended EMPTY range bucket by bucket up to the largest timestamp and
@@ -78,6 +82,7 @@ def bucket():
 # FUZZ_TS_FORWARD=1 leaves out reverse queries and EMPTY, whose bucket
 # iteration RedisTimeSeries 8.10 and 8.12 rewrote (CacheStorm follows 8.12).
 FORWARD = bool(os.environ.get("FUZZ_TS_FORWARD"))
+MEM = bool(os.environ.get("FUZZ_TS_MEM"))
 if FORWARD and not os.environ.get("FUZZ_TS82"):
     # 8.10 also rewrote how twa finds its neighbouring samples.
     AGGS = [a for a in AGGS if a != "twa"]
@@ -132,10 +137,10 @@ GENS = [
     lambda: ["TS.ADD", k(), ts(), val()] + random.choice([[], [], ["ON_DUPLICATE", random.choice(POLICIES)]]),
     lambda: ["TS.ADD", k(), ts(), val()],
     lambda: ["TS.MADD", k(), ts(), val(), k(), ts(), val()],
-    # RETENTION is left out with FUZZ_TS_FORWARD: Redis trims whole
-    # chunks, so TS.DEL still finds and counts samples past the retention
-    # that CacheStorm has already dropped.
-    lambda: ["TS.CREATE", k()] + random.choice([[], ["DUPLICATE_POLICY", random.choice(POLICIES)], ["IGNORE", "5", "1"]] + ([] if FORWARD else [["RETENTION", "100"]])) + ["LABELS", "g", random.choice(["a", "b"])],
+    # RETENTION is left out with FUZZ_TS_FORWARD (Redis 8.2 and 8.10
+    # runs); small chunks make Redis drop chunks past it.
+    lambda: ["TS.CREATE", k()] + random.choice([[], ["DUPLICATE_POLICY", random.choice(POLICIES)], ["IGNORE", "5", "1"]] + ([] if FORWARD else [["RETENTION", "100"]]))
+    + random.choice([[], [], ["CHUNK_SIZE", "48"], ["CHUNK_SIZE", "64", "ENCODING", "UNCOMPRESSED"]]) + ["LABELS", "g", random.choice(["a", "b"])],
     # Redis 8.2 creates the series before it reads an invalid increment.
     lambda: [random.choice(["TS.INCRBY", "TS.DECRBY"]), k(), random.choice(["1", "2.5"] if os.environ.get("FUZZ_TS82") else ["1", "2.5", "nan", "x"]), "TIMESTAMP", ts()],
     lambda: ["TS.DEL", k(), str(random.randint(0, 300)), str(random.randint(0, 400))],
@@ -202,7 +207,10 @@ def state(conn):
             if ordered != samples:
                 raise RedisUnsorted(key)
             samples = ordered
-        out.append((samples, info.get(("+", "totalSamples")), info.get(("+", "rules")), info.get(("+", "sourceKey"))))
+        row = (samples, info.get(("+", "totalSamples")), info.get(("+", "rules")), info.get(("+", "sourceKey")))
+        if MEM:
+            row += tuple(info.get(("+", f)) for f in ("firstTimestamp", "chunkCount", "memoryUsage"))
+        out.append(row)
     return out
 
 

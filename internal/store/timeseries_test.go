@@ -1,6 +1,7 @@
 package store
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -43,8 +44,12 @@ func TestTimeSeriesUpsertPoliciesRetentionAndIgnore(t *testing.T) {
 		t.Fatalf("a sample older than the retention = %v", err)
 	}
 	r.Upsert(6500, 1, "") //nolint:errcheck
-	if len(r.Samples) != 1 || r.Samples[0].Timestamp != 6500 {
-		t.Fatalf("retention trim left %v", r.Samples)
+	// The sample past the retention stays in its chunk, out of sight.
+	if got := r.Range(0, math.MaxInt64); len(got) != 1 || got[0].Timestamp != 6500 {
+		t.Fatalf("retention left %v in range", got)
+	}
+	if info := r.Info(); info.Samples != 1 || info.First != 6500 || len(r.Samples) != 2 {
+		t.Fatalf("retention: info %+v, kept %v", info, r.Samples)
 	}
 
 	ig := NewTimeSeriesValue(0)
