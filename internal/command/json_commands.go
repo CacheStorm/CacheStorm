@@ -942,12 +942,14 @@ func cmdJSONDEL(ctx *Context) error {
 	jsonWrite(ctx, key, jv, func() bool {
 		matches := store.TopLevel(path.EvalPaths(jv.Root))
 		// Array elements go by identity, so removing one does not shift
-		// the positions of the others; object keys go in match order.
+		// the positions of the others; object keys go in RedisJSON's
+		// mutation order (keys ascending), which decides the key order a
+		// removal leaves behind.
 		doomed := make(map[*store.JNode]bool)
-		withParent := matches[:0]
-		for _, m := range matches {
-			if m.Parent != nil {
-				withParent = append(withParent, m)
+		withParent := make([]store.JSONMatch, 0, len(matches))
+		for _, i := range store.MutationOrder(matches) {
+			if matches[i].Parent != nil {
+				withParent = append(withParent, matches[i])
 			}
 		}
 		matches = withParent
@@ -1875,10 +1877,16 @@ func cmdJSONCLEAR(ctx *Context) error {
 	cleared := 0
 	var opErr error
 	jsonWrite(ctx, key, jv, func() bool {
-		for _, m := range path.EvalPaths(jv.Root) {
-			if !jsonClearable(m.Node) {
-				continue
+		// RedisJSON picks the values to clear before clearing any, so a
+		// path a union names twice counts twice.
+		matches := path.EvalPaths(jv.Root)
+		clear := matches[:0]
+		for _, m := range matches {
+			if jsonClearable(m.Node) {
+				clear = append(clear, m)
 			}
+		}
+		for _, m := range clear {
 			cur, ok := m.Follow(jv.Root)
 			if !ok {
 				opErr = errJSONPathMissing

@@ -2,13 +2,13 @@ package command
 
 import "testing"
 
-// The replies are Redis 8.2's.
+// The replies are Redis 8.12's.
 
 // From dialect 4 on (or with WITHOUTCOUNT, not with WITHCOUNT) RediSearch
 // optimizes FT.SEARCH: a query that needs neither scores nor a sort
-// returns in the index's order once a result passes the offset, its total
-// the documents read so far; any other's total is cut to the page
-// (QOptimizer_UpdateTotalResults).
+// returns in the index's order once its page is full, and the total is cut
+// to the page (QOptimizer_UpdateTotalResults). RediSearch 8.2 replied the
+// total before it read past the first result, so it said 1 for those.
 func TestSearchDialect4Optimizer(t *testing.T) {
 	h := newSearchHarness(t)
 	h.expect("+OK\r\n", "FT.CREATE", "h4", "PREFIX", "1", "h4:", "SCHEMA", "t", "TEXT", "n", "NUMERIC", "SORTABLE", "g", "TAG")
@@ -24,8 +24,8 @@ func TestSearchDialect4Optimizer(t *testing.T) {
 	h.expect(":3\r\n", "HSET", "h4:10", "t", "world", "n", "3", "g", "b")
 	h.expect(":3\r\n", "HSET", "h4:11", "t", "hello world", "n", "0", "g", "a")
 	h.expect(":3\r\n", "HSET", "h4:12", "t", "world", "n", "7", "g", "a")
-	h.expect("*11\r\n:1\r\n$4\r\nh4:1\r\n$4\r\nh4:2\r\n$4\r\nh4:3\r\n$4\r\nh4:4\r\n$4\r\nh4:5\r\n$4\r\nh4:6\r\n$4\r\nh4:7\r\n$4\r\nh4:8\r\n$4\r\nh4:9\r\n$5\r\nh4:10\r\n", "FT.SEARCH", "h4", "*", "NOCONTENT", "DIALECT", "4")
-	h.expect("*4\r\n:1\r\n$4\r\nh4:3\r\n$4\r\nh4:4\r\n$4\r\nh4:5\r\n", "FT.SEARCH", "h4", "*", "NOCONTENT", "LIMIT", "2", "3", "DIALECT", "4")
+	h.expect("*11\r\n:10\r\n$4\r\nh4:1\r\n$4\r\nh4:2\r\n$4\r\nh4:3\r\n$4\r\nh4:4\r\n$4\r\nh4:5\r\n$4\r\nh4:6\r\n$4\r\nh4:7\r\n$4\r\nh4:8\r\n$4\r\nh4:9\r\n$5\r\nh4:10\r\n", "FT.SEARCH", "h4", "*", "NOCONTENT", "DIALECT", "4")
+	h.expect("*4\r\n:3\r\n$4\r\nh4:3\r\n$4\r\nh4:4\r\n$4\r\nh4:5\r\n", "FT.SEARCH", "h4", "*", "NOCONTENT", "LIMIT", "2", "3", "DIALECT", "4")
 	h.expect("*1\r\n:0\r\n", "FT.SEARCH", "h4", "*", "NOCONTENT", "LIMIT", "20", "3", "DIALECT", "4")
 	h.expect("*3\r\n:2\r\n$4\r\nh4:8\r\n$5\r\nh4:11\r\n", "FT.SEARCH", "h4", "*", "NOCONTENT", "SORTBY", "n", "LIMIT", "1", "2", "DIALECT", "4")
 	h.expect("*1\r\n:0\r\n", "FT.SEARCH", "h4", "*", "LIMIT", "0", "0", "DIALECT", "4")
@@ -36,14 +36,14 @@ func TestSearchDialect4Optimizer(t *testing.T) {
 	h.expect("*3\r\n:2\r\n$5\r\nh4:11\r\n$4\r\nh4:4\r\n", "FT.SEARCH", "h4", "hello", "NOCONTENT", "SORTBY", "n", "LIMIT", "1", "2", "DIALECT", "4")
 	h.expect("*1\r\n:0\r\n", "FT.SEARCH", "h4", "hello", "LIMIT", "0", "0", "DIALECT", "4")
 	h.expect("*7\r\n:6\r\n$4\r\nh4:1\r\n$4\r\nh4:4\r\n$4\r\nh4:5\r\n$4\r\nh4:9\r\n$4\r\nh4:6\r\n$5\r\nh4:11\r\n", "FT.SEARCH", "h4", "hello", "NOCONTENT", "WITHCOUNT", "DIALECT", "4")
-	h.expect("*8\r\n:1\r\n$4\r\nh4:2\r\n$4\r\nh4:4\r\n$4\r\nh4:6\r\n$4\r\nh4:7\r\n$4\r\nh4:8\r\n$5\r\nh4:10\r\n$5\r\nh4:11\r\n", "FT.SEARCH", "h4", "@n:[0 3]", "NOCONTENT", "DIALECT", "4")
-	h.expect("*4\r\n:1\r\n$4\r\nh4:6\r\n$4\r\nh4:7\r\n$4\r\nh4:8\r\n", "FT.SEARCH", "h4", "@n:[0 3]", "NOCONTENT", "LIMIT", "2", "3", "DIALECT", "4")
+	h.expect("*8\r\n:7\r\n$4\r\nh4:2\r\n$4\r\nh4:4\r\n$4\r\nh4:6\r\n$4\r\nh4:7\r\n$4\r\nh4:8\r\n$5\r\nh4:10\r\n$5\r\nh4:11\r\n", "FT.SEARCH", "h4", "@n:[0 3]", "NOCONTENT", "DIALECT", "4")
+	h.expect("*4\r\n:3\r\n$4\r\nh4:6\r\n$4\r\nh4:7\r\n$4\r\nh4:8\r\n", "FT.SEARCH", "h4", "@n:[0 3]", "NOCONTENT", "LIMIT", "2", "3", "DIALECT", "4")
 	h.expect("*1\r\n:0\r\n", "FT.SEARCH", "h4", "@n:[0 3]", "NOCONTENT", "LIMIT", "20", "3", "DIALECT", "4")
 	h.expect("*3\r\n:2\r\n$4\r\nh4:8\r\n$5\r\nh4:11\r\n", "FT.SEARCH", "h4", "@n:[0 3]", "NOCONTENT", "SORTBY", "n", "LIMIT", "1", "2", "DIALECT", "4")
 	h.expect("*1\r\n:0\r\n", "FT.SEARCH", "h4", "@n:[0 3]", "LIMIT", "0", "0", "DIALECT", "4")
 	h.expect("*8\r\n:7\r\n$4\r\nh4:2\r\n$4\r\nh4:4\r\n$4\r\nh4:6\r\n$4\r\nh4:7\r\n$4\r\nh4:8\r\n$5\r\nh4:10\r\n$5\r\nh4:11\r\n", "FT.SEARCH", "h4", "@n:[0 3]", "NOCONTENT", "WITHCOUNT", "DIALECT", "4")
-	h.expect("*7\r\n:1\r\n$4\r\nh4:1\r\n$4\r\nh4:7\r\n$4\r\nh4:8\r\n$4\r\nh4:9\r\n$5\r\nh4:11\r\n$5\r\nh4:12\r\n", "FT.SEARCH", "h4", "@g:{a}", "NOCONTENT", "DIALECT", "4")
-	h.expect("*4\r\n:1\r\n$4\r\nh4:8\r\n$4\r\nh4:9\r\n$5\r\nh4:11\r\n", "FT.SEARCH", "h4", "@g:{a}", "NOCONTENT", "LIMIT", "2", "3", "DIALECT", "4")
+	h.expect("*7\r\n:6\r\n$4\r\nh4:1\r\n$4\r\nh4:7\r\n$4\r\nh4:8\r\n$4\r\nh4:9\r\n$5\r\nh4:11\r\n$5\r\nh4:12\r\n", "FT.SEARCH", "h4", "@g:{a}", "NOCONTENT", "DIALECT", "4")
+	h.expect("*4\r\n:3\r\n$4\r\nh4:8\r\n$4\r\nh4:9\r\n$5\r\nh4:11\r\n", "FT.SEARCH", "h4", "@g:{a}", "NOCONTENT", "LIMIT", "2", "3", "DIALECT", "4")
 	h.expect("*1\r\n:0\r\n", "FT.SEARCH", "h4", "@g:{a}", "NOCONTENT", "LIMIT", "20", "3", "DIALECT", "4")
 	h.expect("*3\r\n:2\r\n$5\r\nh4:11\r\n$4\r\nh4:7\r\n", "FT.SEARCH", "h4", "@g:{a}", "NOCONTENT", "SORTBY", "n", "LIMIT", "1", "2", "DIALECT", "4")
 	h.expect("*1\r\n:0\r\n", "FT.SEARCH", "h4", "@g:{a}", "LIMIT", "0", "0", "DIALECT", "4")
@@ -72,5 +72,5 @@ func TestSearchDialect4Optimizer(t *testing.T) {
 	h.expect("*1\r\n:0\r\n", "FT.SEARCH", "h4", "@g:{z}", "NOCONTENT", "SORTBY", "n", "LIMIT", "1", "2", "DIALECT", "4")
 	h.expect("*1\r\n:0\r\n", "FT.SEARCH", "h4", "@g:{z}", "LIMIT", "0", "0", "DIALECT", "4")
 	h.expect("*1\r\n:0\r\n", "FT.SEARCH", "h4", "@g:{z}", "NOCONTENT", "WITHCOUNT", "DIALECT", "4")
-	h.expect("*7\r\n:1\r\n$4\r\nh4:1\r\n$4\r\nh4:7\r\n$4\r\nh4:8\r\n$4\r\nh4:9\r\n$5\r\nh4:11\r\n$5\r\nh4:12\r\n", "FT.SEARCH", "h4", "@g:{a}", "NOCONTENT", "WITHOUTCOUNT")
+	h.expect("*7\r\n:6\r\n$4\r\nh4:1\r\n$4\r\nh4:7\r\n$4\r\nh4:8\r\n$4\r\nh4:9\r\n$5\r\nh4:11\r\n$5\r\nh4:12\r\n", "FT.SEARCH", "h4", "@g:{a}", "NOCONTENT", "WITHOUTCOUNT")
 }

@@ -107,6 +107,19 @@ func (r *Row) Number(name string) (float64, bool) {
 	return 0, false
 }
 
+// PlainNumber returns a row value that is a number, not a JSON value's
+// pair (which FORMAT EXPAND replies as its matches).
+func (r *Row) PlainNumber(name string) (float64, bool) {
+	if r.duo[name] {
+		return 0, false
+	}
+	if _, ok := r.Value(name); !ok {
+		return 0, false
+	}
+	f, ok := r.numv[name]
+	return f, ok
+}
+
 // IsList reports whether a row value is a list.
 func (r *Row) IsList(name string) bool { return r.lists[name] }
 
@@ -114,6 +127,9 @@ func (r *Row) IsList(name string) bool { return r.lists[name] }
 type ListItem struct {
 	Value string
 	Null  bool
+	// Num marks a number, F.
+	Num bool
+	F   float64
 	// List marks an item that is a list itself, of Items.
 	List  bool
 	Items []ListItem
@@ -129,7 +145,7 @@ func listItems(cells []cell) []ListItem {
 			out = append(out, ListItem{List: true, Items: listItems(c.arr)})
 			continue
 		}
-		out = append(out, ListItem{Value: c.v, Null: c.null})
+		out = append(out, ListItem{Value: c.v, Null: c.null, Num: c.num && !c.duo && !c.sduo, F: c.f})
 	}
 	return out
 }
@@ -562,6 +578,14 @@ func FieldValue(idx *Index, doc *Document, name string) (string, bool) {
 func FieldValueMulti(idx *Index, doc *Document, name string) (string, bool) {
 	ms, ok := jsonMatches(idx, doc, name)
 	if !ok {
+		if doc.JSON != nil {
+			// A SORTABLE field's single value, from its sorting vector,
+			// which a null leaves empty.
+			if v, ok := JSONSortOf(idx, doc, name, true); ok && v.Kind != JSONSortNull {
+				return v.Out, true
+			}
+			return "", false
+		}
 		return FieldValue(idx, doc, name)
 	}
 	if _, ok := firstJSONValue(ms); !ok {
@@ -592,11 +616,12 @@ func jsonMatches(idx *Index, doc *Document, name string) ([]*store.JNode, bool) 
 	}
 	var p *store.JSONPath
 	if f := idx.fieldByName(name); f != nil {
-		if f.Sortable && f.path.Static() {
-			// The sorting vector holds a single value as it is, an array
-			// as RediSearch's pair of its first value and its matches.
+		if f.Sortable {
+			// The sorting vector holds a path's single value as it is, an
+			// array or several values as RediSearch's pair of the first
+			// value and the matches (JSON_LoadDocumentField).
 			ms := f.path.Eval(doc.JSON)
-			if len(ms) != 1 || ms[0].Node.Kind != store.JArray {
+			if len(ms) == 1 && ms[0].Node.Kind != store.JArray {
 				return nil, false
 			}
 		}
@@ -710,7 +735,7 @@ func JSONSortOf(idx *Index, doc *Document, name string, multi bool) (JSONSortVal
 	}
 	single := len(ms) == 1 && ms[0].Kind != store.JArray
 	switch {
-	case f != nil && f.Sortable && f.path.Static() && single:
+	case f != nil && f.Sortable && single:
 		// A null leaves the sorting vector empty: no sort key.
 		if ms[0].Kind == store.JNull {
 			return JSONSortValue{}, false

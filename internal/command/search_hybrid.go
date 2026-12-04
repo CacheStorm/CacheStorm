@@ -1760,7 +1760,7 @@ func (run *hybridRun) hybridValue(r *search.Row, name string, resp3 bool) *resp.
 	case r.IsNull(name):
 		return resp.NullBulkString()
 	case r.IsList(name):
-		return listReply(r.ListItems(name))
+		return listReply(r.ListItems(name), false)
 	}
 	v, _ := r.Value(name)
 	if run.h.expand {

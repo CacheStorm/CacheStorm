@@ -38,6 +38,9 @@ SCALARS = ["1", "-2", "0", "3.7", "1e300", "2.5e-3", "120.00000000465661", "9007
            "18446744073709551615", '"x"', '""', '"a\\"b"', '"\\u00e9"', "true", "false", "null"]
 PATHS = ["$", "$.a", "$.b", "$..a", "$.a[0]", "$.a[*]", "$[*]", "$..*", "$.c.d", "$.a[-1]", "$.a[1:3]",
          ".", ".a", "a", ".c.d", "a[0]", "$.missing", "$['a','b']", "$..[0]", "$.a[?(@>1)]",
+         # Unions out of order and naming a key twice: RedisJSON deletes
+         # keys in its mutation order, which decides the order left.
+         "$['d','a','b']", "$['c','a','c']",
          # RedisJSON 8.10's JSONPath: spacing, negation, word operators,
          # and computed expressions, which only reads answer.
          "$.a[ 0 ]", "$[?@ > 1]", "$..[?(!@.a)]", '$[?@ in [1,"x"]]', "$.a.length()", "a + 1"]
@@ -287,10 +290,6 @@ def main():
             return 2
         history.append(cmd)
         ea, eb = events()
-        # Redis 8.12's JSON.CLEAR counts a value a union names twice
-        # ($['b','b']) twice; CacheStorm counts it once.
-        if cmd[0] == "JSON.CLEAR" and "['b','b']" in " ".join(cmd) and ra != rb:
-            continue
         # RedisJSON keeps an array untyped once it held a non-number, even
         # after that element is gone (until it empties, or a restart
         # rebuilds it): integer arithmetic there overflows at the i64 limit

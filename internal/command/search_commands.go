@@ -1315,6 +1315,8 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 				if v, null, ok := req.pipe.value(doc.Key, r[1]); ok {
 					if null {
 						expanded[r[1]] = resp.NullBulkString()
+					} else if f, ok := req.pipe.rows[doc.Key].PlainNumber(r[1]); ok && req.expand {
+						expanded[r[1]] = expandNumber(f)
 					} else {
 						values[r[1]] = v
 					}
@@ -1329,6 +1331,26 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 				if ms, ok := search.JSONMatches(idx, doc, r[0]); ok {
 					if len(ms) > 0 {
 						expanded[r[1]] = expandJSONMatches(ms)
+					}
+					continue
+				}
+				if doc.JSON != nil {
+					// A SORTABLE field's single value, from its sorting
+					// vector: a number replies as one.
+					if v, ok := search.JSONSortOf(idx, doc, r[0], true); ok && v.Kind == search.JSONSortNum {
+						expanded[r[1]] = expandNumber(v.Num)
+						continue
+					}
+				}
+			}
+			if !req.multi && doc.JSON != nil && r[0] == req.sortBy && r[1] == r[0] {
+				// Before dialect 3 the SORTBY field, returned under its own
+				// name, keeps the value the sorter read: a SORTABLE field's
+				// sorting vector value (an array's first value, nothing for
+				// a null).
+				if f := idx.Field(r[0]); f != nil && f.Name == r[0] && f.Sortable {
+					if v, ok := search.JSONSortOf(idx, doc, r[0], false); ok && v.Kind != search.JSONSortNull {
+						values[r[1]] = v.Out
 					}
 					continue
 				}
@@ -1363,6 +1385,8 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 					if v, ok := r.Value(name); ok {
 						if r.IsNull(name) {
 							out = append(out, resp.BulkString(name), resp.NullBulkString())
+						} else if f, ok := r.PlainNumber(name); ok && req.expand {
+							out = append(out, resp.BulkString(name), expandNumber(f))
 						} else {
 							out = append(out, resp.BulkString(name), resp.BulkString(v))
 						}
@@ -2306,7 +2330,7 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 		if a.withScores && !resp3 {
 			results = append(results, resp.DoubleValue(fpconvDtoa(r.Score())))
 		}
-		row := aggregateRowReply(r, resp3, a.order)
+		row := aggregateRowReply(r, resp3, a.expand, a.order)
 		if a.withScores && resp3 {
 			row.Array = append([]*resp.Value{resp.SimpleString("score"), resp.DoubleValue(fpconvDtoa(r.Score()))}, row.Array...)
 		}
@@ -2345,14 +2369,16 @@ func (a *aggregation) dropStale(st *store.Store, n int) {
 }
 
 // listReply is a list value's reply, its items lists in turn.
-func listReply(items []search.ListItem) *resp.Value {
+func listReply(items []search.ListItem, expand bool) *resp.Value {
 	list := make([]*resp.Value, 0, len(items))
 	for _, item := range items {
 		switch {
 		case item.List:
-			list = append(list, listReply(item.Items))
+			list = append(list, listReply(item.Items, expand))
 		case item.Null:
 			list = append(list, resp.NullBulkString())
+		case item.Num && expand:
+			list = append(list, expandNumber(item.F))
 		default:
 			list = append(list, resp.BulkString(item.Value))
 		}
@@ -2362,7 +2388,7 @@ func listReply(items []search.ListItem) *resp.Value {
 
 // aggregateRowReply sends a row's fields in the order of the pipeline's
 // lookup keys, then the fields LOAD * read.
-func aggregateRowReply(r *search.Row, resp3 bool, order []string) *resp.Value {
+func aggregateRowReply(r *search.Row, resp3, expand bool, order []string) *resp.Value {
 	fields := make([]*resp.Value, 0, 2*len(r.Names))
 	names := make([]string, 0, len(r.Names))
 	listed := make(map[string]bool, len(order))
@@ -2386,8 +2412,12 @@ func aggregateRowReply(r *search.Row, resp3 bool, order []string) *resp.Value {
 		case r.IsNull(name):
 			fields = append(fields, resp.BulkString(name), resp.NullBulkString())
 		case r.IsList(name):
-			fields = append(fields, resp.BulkString(name), listReply(r.ListItems(name)))
+			fields = append(fields, resp.BulkString(name), listReply(r.ListItems(name), expand))
 		default:
+			if f, ok := r.PlainNumber(name); ok && expand {
+				fields = append(fields, resp.BulkString(name), expandNumber(f))
+				continue
+			}
 			fields = append(fields, resp.BulkString(name), resp.BulkString(v))
 		}
 	}

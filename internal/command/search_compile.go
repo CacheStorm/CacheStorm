@@ -798,6 +798,15 @@ func expandJSONMatches(ms []*store.JNode) *resp.Value {
 	return resp.ArrayValue(out)
 }
 
+// expandNumber is a number as RediSearch's expanded reply sends it
+// (replyRSValue): an integer when it is whole and fits one, else a double.
+func expandNumber(f float64) *resp.Value {
+	if f >= -0x1p63 && f < 0x1p63 && f == math.Trunc(f) {
+		return resp.IntegerValue(int64(f))
+	}
+	return resp.DoubleValue(fpconvDtoa(f))
+}
+
 // expandJSON is a JSON value as RediSearch's expanded reply sends it:
 // objects as maps, arrays as arrays, booleans and whole numbers as
 // integers, other numbers as doubles.
@@ -845,21 +854,16 @@ func expandFormat(v *resp.Value, expand bool) *resp.Value {
 }
 
 // optimizedTotal is the total an optimized FT.SEARCH (RediSearch's query
-// optimizer) replies, and whether its results keep the index's order: a
-// query that needs neither scores nor a sort returns as soon as a result
-// passes the offset, having counted only the documents read so far; any
-// other counts all and is then cut, as QOptimizer_UpdateTotalResults
-// does, to the page.
+// optimizer) replies, and whether its results keep the index's order (a
+// query that needs neither scores nor a sort stops reading once its page
+// is full). RediSearch 8.12 buffers the page before it replies, so the
+// total counts the documents read up to the end of the page, which
+// QOptimizer_UpdateTotalResults then cuts to the page: the page's length.
 func optimizedTotal(req *searchRequest, query search.Node, matched int) (total int, indexOrder bool) {
 	limit, offset := req.limit, req.offset
 	if !req.limitSet {
 		limit = 10
 	}
 	indexOrder = req.sortBy == "" && !search.QueryNeedsScore(query) && !search.NearestFirst(query)
-	read := matched
-	if indexOrder && matched > offset && limit > 0 {
-		read = offset + 1
-	}
-	total = max(read-offset, 0)
-	return min(total, limit), indexOrder
+	return min(max(matched-offset, 0), limit), indexOrder
 }
