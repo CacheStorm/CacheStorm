@@ -45,6 +45,11 @@ type xval struct {
 func xnum(f float64) xval   { return xval{t: xNum, n: f} }
 func xstr(s string) xval    { return xval{t: xStr, s: s} }
 func (v xval) isNull() bool { return v.t == xNull }
+
+// pair reports whether v is a JSON value's pair (RediSearch's trio, of
+// RSValueType 7): its first value, which reads as v does, and the
+// serialized matches, duo.
+func (v xval) pair() bool { return v.duo != "" }
 func (v xval) isString() bool {
 	return v.t == xStr || v.t == xOwn
 }
@@ -68,6 +73,10 @@ func parseCNumber(s string) (float64, bool) {
 }
 
 func (v xval) boolTest() bool {
+	if v.pair() {
+		// RSValue_BoolTest holds a trio false.
+		return false
+	}
 	switch v.t {
 	case xArr:
 		return len(v.arr) != 0
@@ -86,6 +95,8 @@ func numString(f float64) string { return FormatNumber(f) }
 func (v xval) toString() xval {
 	switch v.t {
 	case xStr, xOwn:
+		// A trio's string is its first value's.
+		v.duo = ""
 		return v
 	case xNum:
 		return xstr(numString(v.n))
@@ -876,10 +887,20 @@ func cellValue(c cell) xval {
 			out[i] = cellValue(item)
 		}
 		return xval{t: xArr, arr: out}
+	}
+	// A copy is a reference, whose pair replies its serialized matches,
+	// even before dialect 3.
+	text := c.v
+	if m := c.middle(); m != "" {
+		text = m
+	}
+	switch {
 	case c.num && c.duo:
-		return xval{t: xNum, n: c.f, duo: c.v}
+		return xval{t: xNum, n: c.f, duo: text}
 	case c.sduo:
-		return xval{t: xOwn, s: c.ds, duo: c.v}
+		return xval{t: xOwn, s: c.ds, duo: text}
+	case c.dnull:
+		return xval{t: xNull, duo: text}
 	case c.num:
 		return xnum(c.f)
 	case c.lit:
@@ -1056,16 +1077,24 @@ const (
 // the string as Rust's f64 parse does, lists compare by their first items,
 // and a JSON pair is its first value except against a string.
 func rsCompare(a, b xval) (int, cmpOutcome) {
+	pairA, pairB := a.duo != "", b.duo != ""
+	strA, strB := a.isString() && !pairA, b.isString() && !pairB
 	switch {
-	case a.isNull() && b.isNull():
+	case strA && pairB:
+		return strings.Compare(a.s, ""), cmpAgainstString
+	case pairA && strB:
+		return strings.Compare("", b.s), cmpAgainstString
+	case a.isNull() && b.isNull() && pairA == pairB:
 		return 0, cmpOK
+	case a.isNull() && !pairA:
+		return -1, cmpOK
+	case b.isNull() && !pairB:
+		return 1, cmpOK
 	case a.isNull():
 		return -1, cmpOK
 	case b.isNull():
 		return 1, cmpOK
 	}
-	pairA, pairB := a.duo != "", b.duo != ""
-	strA, strB := a.isString() && !pairA, b.isString() && !pairB
 	switch {
 	case strA && pairB:
 		return strings.Compare(a.s, ""), cmpAgainstString
@@ -1194,6 +1223,10 @@ func (r *Row) setValue(name string, v xval) {
 		}
 		r.SetFloat(name, v.n)
 	case xNull, xUndef:
+		if v.duo != "" {
+			r.setDuoNull(name, v.duo)
+			return
+		}
 		// A null an expression yields is a property's, which RediSearch
 		// passes on as a reference.
 		r.Set(name, "")
@@ -1338,14 +1371,18 @@ func mapBytes(v xval, f func(byte) byte) (xval, int) {
 // validate is VALIDATE_ARG_TYPE and VALIDATE_ARG_ISSTRING.
 func validate(ev *exprEval, fname string, a []xval, idx int, wantNumber bool) bool {
 	v := a[idx]
-	if wantNumber && v.t == xNum || !wantNumber && v.isString() {
+	t := v.t
+	if v.pair() {
+		// A JSON value's pair is a trio, neither a number nor a string.
+		t = 7
+	} else if wantNumber && v.t == xNum || !wantNumber && v.isString() {
 		return true
 	}
 	check := "VALIDATE_ARG__STRING(v, 0)"
 	if wantNumber {
 		check = "VALIDATE_ARG__TYPE(v, RSValueType_Number)"
 	}
-	ev.st.setCoded("SEARCH_PARSE_ARGS ", fmt.Sprintf("Invalid type (%d) for argument %d in function '%s'. %s was false.", v.t, idx, fname, check))
+	ev.st.setCoded("SEARCH_PARSE_ARGS ", fmt.Sprintf("Invalid type (%d) for argument %d in function '%s'. %s was false.", t, idx, fname, check))
 	return false
 }
 
@@ -1597,6 +1634,9 @@ func fnGeodistance(ev *exprEval, a []xval) (xval, int) {
 	var p [2]store.GeoPoint
 	parseField := func(v xval, out *store.GeoPoint) bool {
 		switch {
+		case v.pair():
+			// A trio is no geo string and no number.
+			return false
 		case v.isString():
 			lon, lat, ok := parseGeoString(v.s, ev.st)
 			*out = store.GeoPoint{Lon: lon, Lat: lat}

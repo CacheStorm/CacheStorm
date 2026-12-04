@@ -41,6 +41,9 @@ type Row struct {
 	duoText map[string]string
 	// duoNull marks a dialect 3 JSON value whose first value is null.
 	duoNull map[string]bool
+	// middle holds the serialized matches of a pair the row replies as
+	// its first value (before dialect 3), which a list replies.
+	middle map[string]string
 	// expand keeps the JSON values LOAD read, for FORMAT EXPAND.
 	expand   bool
 	expanded map[string][]*store.JNode
@@ -145,7 +148,11 @@ func listItems(cells []cell) []ListItem {
 			out = append(out, ListItem{List: true, Items: listItems(c.arr)})
 			continue
 		}
-		out = append(out, ListItem{Value: c.v, Null: c.null, Num: c.num && !c.duo && !c.sduo, F: c.f})
+		v, mid := c.v, c.middle()
+		if mid != "" {
+			v = mid
+		}
+		out = append(out, ListItem{Value: v, Null: c.null && mid == "", Num: c.num && !c.duo && !c.sduo, F: c.f})
 	}
 	return out
 }
@@ -250,6 +257,16 @@ func (r *Row) setSortValue(name string, v JSONSortValue) {
 	if v.Kind == JSONSortDuo {
 		inner = *v.Inner
 	}
+	defer func() {
+		if v.Kind == JSONSortDuo && v.Out != v.Mid {
+			// Before dialect 3 the row replies the first value, an
+			// array the serialized matches.
+			if r.middle == nil {
+				r.middle = make(map[string]string)
+			}
+			r.middle[name] = v.Mid
+		}
+	}()
 	switch {
 	case inner.Kind == JSONSortNum && v.Kind == JSONSortDuo:
 		r.setDuo(name, v.Out, inner.Num)
@@ -330,6 +347,55 @@ func (r *Row) setDuo(name, text string, f float64) {
 	r.numv[name], r.duo[name] = f, true
 }
 
+// setExpanded keeps the JSON matches FORMAT EXPAND replies for name.
+func (r *Row) setExpanded(name string, ms []*store.JNode) {
+	if r.expanded == nil {
+		r.expanded = make(map[string][]*store.JNode)
+	}
+	r.expanded[name] = ms
+}
+
+// setCell sets a value as a reducer returns what it holds: a JSON value
+// keeps its pair, its serialized form and its matches.
+func (r *Row) setCell(name string, c cell) {
+	switch {
+	case c.isArr:
+		r.setList(name, c.arr)
+	case c.num && c.duo:
+		r.setDuo(name, c.v, c.f)
+	case c.sduo:
+		r.setDuoText(name, c.v, c.ds)
+	case c.dnull:
+		r.setDuoNull(name, c.v)
+		if c.middle() != "" {
+			// Before dialect 3 the reply sends the first value.
+			r.markNull(name)
+		}
+	case c.num:
+		r.SetFloat(name, c.f)
+	default:
+		r.Set(name, c.v)
+		if c.jtext {
+			if r.jsonText == nil {
+				r.jsonText = make(map[string]bool)
+			}
+			r.jsonText[name] = true
+		}
+		if c.lit {
+			r.markLiteral(name)
+		}
+	}
+	if ms, ok := c.matches(); ok {
+		r.setExpanded(name, ms)
+	}
+	if m := c.middle(); m != "" {
+		if r.middle == nil {
+			r.middle = make(map[string]string)
+		}
+		r.middle[name] = m
+	}
+}
+
 // setDuoText sets a value that replies as text and otherwise reads as
 // its first value, a string.
 func (r *Row) setDuoText(name, text, first string) {
@@ -353,6 +419,7 @@ func (r *Row) Set(name, value string) {
 	delete(r.jsonText, name)
 	delete(r.duoText, name)
 	delete(r.duoNull, name)
+	delete(r.middle, name)
 	delete(r.masked, name)
 	delete(r.duo, name)
 	delete(r.expanded, name)
@@ -660,6 +727,9 @@ type JSONSortValue struct {
 	Str   string
 	Inner *JSONSortValue
 	Out   string
+	// Mid is a pair's serialized matches, which a reply sends for a pair
+	// inside an array.
+	Mid string
 }
 
 func jsonScalarValue(n *store.JNode) JSONSortValue {
@@ -718,10 +788,11 @@ func JSONSortOf(idx *Index, doc *Document, name string, multi bool) (JSONSortVal
 			return JSONSortValue{}, false
 		}
 		inner := jsonScalarValue(first)
+		mid := out
 		if !multi {
 			out = inner.Out
 		}
-		return JSONSortValue{Kind: JSONSortDuo, Inner: &inner, Out: out}, true
+		return JSONSortValue{Kind: JSONSortDuo, Inner: &inner, Out: out, Mid: mid}, true
 	}
 	serialized := func() string {
 		b := []byte{'['}
@@ -908,6 +979,9 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 		duo  []bool
 		ds   []*string
 		dn   []bool
+		exp  [][]*store.JNode
+		// left marks a pair replied as its first value (before dialect 3).
+		left []bool
 		rows []*Row
 	}
 	// Groups come in the order RediSearch's hash table holds their hashes;
@@ -934,13 +1008,15 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 				if len(groups) >= maxGroups {
 					return groupLimitError(maxGroups)
 				}
-				g = &group{key: make([]string, len(props)), null: make([]bool, len(props)), ref: make([]bool, len(props)), num: make([]bool, len(props)), f: make([]float64, len(props)), duo: make([]bool, len(props)), ds: make([]*string, len(props)), dn: make([]bool, len(props))}
+				g = &group{key: make([]string, len(props)), null: make([]bool, len(props)), ref: make([]bool, len(props)), num: make([]bool, len(props)), f: make([]float64, len(props)), duo: make([]bool, len(props)), ds: make([]*string, len(props)), dn: make([]bool, len(props)), exp: make([][]*store.JNode, len(props)), left: make([]bool, len(props))}
 				for j, c := range cells {
 					g.key[j], g.null[j], g.ref[j], g.num[j], g.f[j], g.duo[j] = c.v, c.null || !c.present, c.ref, c.num, c.f, c.duo
 					if c.sduo {
 						g.ds[j] = &c.ds
 					}
 					g.dn[j] = c.dnull
+					g.exp[j], _ = c.matches()
+					g.left[j] = c.middle() != ""
 				}
 				groups[string(key)] = g
 				if exact {
@@ -1004,10 +1080,18 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 				row.setDuoText(name, g.key[i], *g.ds[i])
 			} else if g.dn[i] {
 				row.setDuoNull(name, g.key[i])
+				if g.left[i] {
+					// Before dialect 3 the reply sends the first value.
+					row.markNull(name)
+				}
 			} else if g.num[i] {
 				row.SetFloat(name, g.f[i])
 			} else {
 				row.Set(name, g.key[i])
+			}
+			if g.exp[i] != nil {
+				// FORMAT EXPAND replies a JSON value's matches.
+				row.setExpanded(name, g.exp[i])
 			}
 			switch {
 			case g.ref[i]:
@@ -1023,6 +1107,8 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 			}
 			name := red.Name()
 			switch {
+			case v.keep != nil:
+				row.setCell(name, *v.keep)
 			case v.isArr:
 				row.setList(name, v.arr)
 			case v.num:

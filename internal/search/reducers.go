@@ -1,11 +1,14 @@
 package search
 
 import (
+	"bytes"
 	"errors"
 	"math"
 	"math/rand/v2"
 	"strconv"
 	"strings"
+
+	"github.com/cachestorm/cachestorm/internal/store"
 )
 
 // reduced is a reducer's result and how RediSearch holds it.
@@ -16,6 +19,9 @@ type reduced struct {
 	null  bool
 	isArr bool
 	arr   []cell
+	// keep is a value the reducer returns as it holds it (FIRST_VALUE's),
+	// a JSON value's pair and matches included.
+	keep *cell
 }
 
 func numReduced(f float64) reduced { return reduced{v: FormatNumber(f), f: f, num: true} }
@@ -42,10 +48,76 @@ type cell struct {
 	dnull bool
 	// jtext marks a serialized JSON array or object.
 	jtext bool
+	// js holds what a JSON value replies besides v, if anything.
+	js *cellJSON
+}
+
+// cellJSON is what a JSON value's cell replies besides its text: its
+// matches, which FORMAT EXPAND replies, and (before dialect 3) the
+// serialized matches of a pair the text holds the first value of, which
+// a list replies.
+type cellJSON struct {
+	exp []*store.JNode
+	mid string
+}
+
+// matches returns the JSON matches FORMAT EXPAND replies for c.
+func (c *cell) matches() ([]*store.JNode, bool) {
+	if c.js == nil || c.js.exp == nil {
+		return nil, false
+	}
+	return c.js.exp, true
+}
+
+// middle returns the serialized matches of a pair c replies (before
+// dialect 3) as its first value, or "".
+func (c *cell) middle() string {
+	if c.js == nil {
+		return ""
+	}
+	return c.js.mid
 }
 
 func (r *Row) cell(field string) cell {
 	name := strings.TrimPrefix(field, "@")
+	if c, ok := r.multiCell(name); ok {
+		return c
+	}
+	c := r.plainCell(name)
+	if ms, ok := r.expanded[name]; ok && c.present && !c.null {
+		c.js = &cellJSON{exp: ms}
+	}
+	if m, ok := r.middle[name]; ok && c.present {
+		if c.js == nil {
+			c.js = &cellJSON{}
+		}
+		c.js.mid = m
+	}
+	return c
+}
+
+// multiCell is the value dialect 3 reads of a JSON document's field or
+// path the row has not loaded: the pair (and with FORMAT EXPAND the
+// matches) LOAD would give it, as RediSearch loads it for the step.
+func (r *Row) multiCell(name string) (cell, bool) {
+	if !r.multi || r.doc == nil || r.doc.JSON == nil || r.masked[name] {
+		return cell{}, false
+	}
+	if _, ok := r.Value(name); ok {
+		return cell{}, false
+	}
+	if _, ok := jsonMatches(r.idx, r.doc, name); !ok {
+		return cell{}, false
+	}
+	tmp := &Row{doc: r.doc, idx: r.idx, multi: true, expand: r.expand}
+	tmp.LoadAs(name, name)
+	if _, ok := tmp.Value(name); !ok {
+		return cell{}, false
+	}
+	return tmp.cell(name), true
+}
+
+func (r *Row) plainCell(name string) cell {
 	v, ok := r.Get(name)
 	if !ok {
 		return cell{}
@@ -290,7 +362,7 @@ func firstValue(red Reducer, rows []*Row) reduced {
 			case !best.present || best.null:
 				best, pick = c, r
 			default:
-				rc := compareCells(c, best)
+				rc := compareFirst(r, pick, c, best)
 				if !desc && rc < 0 || desc && rc > 0 {
 					best, pick = c, r
 				}
@@ -301,7 +373,35 @@ func firstValue(red Reducer, rows []*Row) reduced {
 	if !c.present || c.null {
 		return reduced{null: true}
 	}
-	return reduced{v: c.v, f: c.f, num: c.num, isArr: c.isArr, arr: c.arr}
+	return reduced{v: c.v, f: c.f, num: c.num, isArr: c.isArr, arr: c.arr, keep: &c}
+}
+
+// compareFirst is the Rust compare FIRST_VALUE's BY runs (without a query
+// error): a JSON value's pair compares by its first value.
+func compareFirst(ra, rb *Row, a, b cell) int {
+	if va, vb, ok := jsonCells(ra, rb, a, b); ok {
+		if rc, err := CompareJSONSort(va, vb); err == nil {
+			return rc
+		}
+		return compareCells(a.first(), b.first())
+	}
+	return compareCells(a, b)
+}
+
+// pair reports whether c is a dialect 3 JSON value's pair.
+func (c cell) pair() bool { return c.sduo || c.dnull || c.num && c.duo }
+
+// first is a JSON value's pair as its first value.
+func (c cell) first() cell {
+	switch {
+	case c.sduo:
+		return cell{v: c.ds, present: true}
+	case c.dnull:
+		return cell{present: true, null: true}
+	case c.duo:
+		return cell{v: FormatNumber(c.f), f: c.f, num: true, present: true}
+	}
+	return c
 }
 
 // compareCells is RSValue_Cmp without an error: a string against a number
@@ -561,6 +661,28 @@ func (d *rsDict) add(c cell) {
 }
 
 func cellsEqual(a, b cell) bool {
+	if pa, pb := a.pair(), b.pair(); pa || pb {
+		// RediSearch 8.12 hashes a JSON value's pair as its first value
+		// and compares two pairs by their first values, a pair against
+		// a number by its first value read as one, and against a string
+		// as the empty string.
+		if !bytes.Equal(a.rsKey(nil), b.rsKey(nil)) {
+			return false
+		}
+		p := a
+		if pb {
+			p = b
+		}
+		switch {
+		case pa && pb:
+			return true
+		case p.dnull:
+			return false
+		case p.sduo:
+			return p.ds == ""
+		}
+		return true
+	}
 	if a.isArr || b.isArr {
 		return a.isArr && b.isArr && a.hash(0) == b.hash(0)
 	}
