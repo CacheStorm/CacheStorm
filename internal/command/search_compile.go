@@ -39,6 +39,10 @@ type compiledArgs struct {
 	// steps are the spans that are steps: GROUPBY, APPLY, FILTER and LOAD
 	// after the query's options.
 	steps map[int]bool
+	// required are the names the last _REQUIRED_FIELDS gave: each reply
+	// row sends their values before its fields, as RediSearch's shards
+	// send them to a coordinator.
+	required []string
 }
 
 // rsLanguages are the languages RSLanguage_Find knows.
@@ -226,8 +230,13 @@ func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
 			}
 			paramsSet = true
 		case c.advanceIfC("_REQUIRED_FIELDS"):
-			if _, rc := c.varArgs(); rc != acOK {
+			names, rc := c.varArgs()
+			if rc != acOK {
 				return true, badArgs("_REQUIRED_FIELDS", rc)
+			}
+			out.required = make([]string, len(names))
+			for j, name := range names {
+				out.required[j] = cString(name)
 			}
 		case c.advanceIfC("DIALECT"):
 			if c.remaining() < 1 {

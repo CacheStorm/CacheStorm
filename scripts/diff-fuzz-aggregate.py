@@ -16,7 +16,7 @@ and TOLIST orders follow a hash keyed per process), a cursor's rows across
 all its reads. FUZZ_DUMP=file writes the commands run, up
 to the one that diverged, as JSON. FUZZ_ERRORS=0 leaves out pipelines that
 refer to fields that are not loaded. FUZZ_RESP3=1 speaks RESP3.
-FUZZ_NOUPDATE=1 writes each document once and deletes none, and then
+FUZZ_REQUIRED=1 adds _REQUIRED_FIELDS. FUZZ_NOUPDATE=1 writes each document once and deletes none, and then
 adds ADDSCORES to some pipelines (scores compared exactly). A
 WITHCURSOR aggregation is read to its end with FT.CURSOR READ.
 """
@@ -281,6 +281,12 @@ def query():
         opts.append("ADDSCORES")
         g.fields.append("__score")
     args = ["FT.AGGREGATE", "ag", q] + opts + g.pipeline()
+    if os.environ.get("FUZZ_REQUIRED") and random.random() < 0.3:
+        # The values RediSearch's shards send a coordinator before each
+        # row's fields.
+        pool = sorted(set(ALL + g.fields + ["nosuch", "__key"]))
+        names = random.sample(pool, random.randint(0, 3))
+        args += ["_REQUIRED_FIELDS", str(len(names))] + names
     if random.random() < 0.12:
         args += ["WITHCURSOR", "COUNT", random.choice(["1", "2", "5"])]
     args += ["DIALECT", random.choice(["1", "2"])]
@@ -393,7 +399,25 @@ def resp2_shape(v):
     return [kv["total_results"]] + rows
 
 
+def with_required(v):
+    """A RESP2 page with the _REQUIRED_FIELDS values before each row
+    joined to its end, so a row and its values compare as one."""
+    if not (isinstance(v, list) and v and isinstance(v[0], int)):
+        return v
+    out, held = [v[0]], []
+    for x in v[1:]:
+        if isinstance(x, list):
+            out.append(x + ["<required>"] + held if held else x)
+            held = []
+        else:
+            held.append(x)
+    return out + held
+
+
 def rowsets(cmd, v):
+    if "_REQUIRED_FIELDS" in cmd and isinstance(v, list):
+        v = with_required(v) if "WITHCURSOR" not in cmd else \
+            [[with_required(c[0])] + c[1:] if isinstance(c, list) and c and isinstance(c[0], list) else c for c in v]
     if os.environ.get("FUZZ_ROWSETS") and "WITHCURSOR" not in cmd:
         v = resp2_shape(v)
     elif os.environ.get("FUZZ_ROWSETS") and isinstance(v, list):
@@ -402,6 +426,11 @@ def rowsets(cmd, v):
     if os.environ.get("FUZZ_ROWSETS") and cmd[0] == "FT.AGGREGATE" and "GROUPBY" in [str(x).upper() for x in cmd]:
         up = [str(x).upper() for x in cmd]
         after = up[up.index("GROUPBY"):]
+        between = up[up.index("GROUPBY"):len(up) - 1 - up[::-1].index("GROUPBY")]
+        if "LIMIT" in between and not isinstance(v, tuple):
+            # A page between two GROUPBYs keeps groups in their per-process
+            # order, so the later groups are any.
+            return "<order-dependent>"
         if any(x in after for x in ("SORTBY", "LIMIT")) and any(x in after for x in ("APPLY", "FILTER")):
             # A page or a sorter's heap keeps rows among equal ones in the
             # groups' per-process order (it changes when Redis restarts),
@@ -414,19 +443,27 @@ def rowsets(cmd, v):
                 return ("-", "<an error>") if v and v[0] == "-" else shape_err(v)
             return shape_err(v)
         if "WITHCURSOR" in cmd and isinstance(v, list) and any(isinstance(c, tuple) for c in v):
-            # Which read meets the failing group follows their order.
+            # Which read meets the failing group follows their order, and
+            # so does the error when groups fail in different ways.
+            if "APPLY" in after or "FILTER" in after:
+                return [("-", "<an error>") for c in v if isinstance(c, tuple)]
             return [shape_err(c) for c in v if isinstance(c, tuple)]
     if not os.environ.get("FUZZ_ROWSETS") or cmd[0] != "FT.AGGREGATE" or not isinstance(v, list) or not v:
         return v
     upper = [str(x).upper() for x in cmd]
     after_group = upper[upper.index("GROUPBY") + 1:] if "GROUPBY" in upper else []
+    # A read stops the pipeline at its last row: which groups a FILTER
+    # after the GROUPBY dropped by then (off its total) follows their
+    # order too, unless a SORTBY took them all first.
+    last_group = upper[len(upper) - 1 - upper[::-1].index("GROUPBY"):] if "GROUPBY" in upper else []
+    any_total = "WITHCURSOR" in cmd and "FILTER" in last_group and "SORTBY" not in last_group
 
     def shape():
         if "WITHCURSOR" in cmd and any(isinstance(c, tuple) for c in v):
             # Which read meets the failing group is any as well.
             return [[shape_err(c) for c in v if isinstance(c, tuple)]]
         if "WITHCURSOR" in cmd:
-            return [[(c[0][0], len(c[0]) - 1, c[1]) if isinstance(c, list) and len(c) == 2 and isinstance(c[0], list) and c[0]
+            return [[(None if any_total else c[0][0], len(c[0]) - 1, c[1]) if isinstance(c, list) and len(c) == 2 and isinstance(c[0], list) and c[0]
                      else shape_err(c) for c in v]]
         return [v[0], len(v) - 1] if isinstance(v[0], int) else shape_err(v)
 
@@ -446,12 +483,21 @@ def rowsets(cmd, v):
         for chunk in v:
             page = chunk[0] if isinstance(chunk, list) and len(chunk) == 2 else None
             if isinstance(page, list) and page and isinstance(page[0], int):
-                reads.append((page[0], len(page) - 1, chunk[1]))
+                reads.append((None if any_total else page[0], len(page) - 1, chunk[1]))
                 rows += [repr(canon_row(r)) for r in page[1:]]
             else:
                 reads.append(repr(chunk))
         return [reads, sorted(rows)]
     return [v[0], sorted(repr(canon_row(r)) for r in v[1:])]
+
+
+def nan_order(cmd, va, vb):
+    """A reducer over the rows of an earlier GROUPBY meets them in their
+    per-process order: with a NaN among them, MAX, MIN, QUANTILE and
+    TOLIST keep what that order makes of it."""
+    up = [str(x).upper() for x in cmd]
+    return os.environ.get("FUZZ_ROWSETS") and up.count("GROUPBY") > 1 and \
+        (b"nan" in repr(va).encode() or b"nan" in repr(vb).encode())
 
 
 def main():
@@ -483,8 +529,11 @@ def main():
             cmd = ["DEL", "a:%d" % random.randint(1, 30)]
         else:
             cmd = query()
-        ra, rb = rowsets(cmd, run(a, cmd)), rowsets(cmd, run(b, cmd))
+        va, vb = run(a, cmd), run(b, cmd)
+        ra, rb = rowsets(cmd, va), rowsets(cmd, vb)
         history.append(cmd)
+        if ra != rb and nan_order(cmd, va, vb):
+            ra = rb
         if ra != rb:
             print("seed", seed, "step", i, "DIVERGE:", cmd)
             print("  cachestorm:", ra)

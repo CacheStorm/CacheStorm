@@ -608,6 +608,10 @@ type searchRequest struct {
 	// stepKeys the keys they made.
 	pipe     *searchPipe
 	stepKeys *pipelineKeys
+	// sortKeyField is the schema field of the sorter's key, when the
+	// steps' sorter found one (sortKeySet).
+	sortKeyField *search.Field
+	sortKeySet   bool
 }
 
 func parseSearchRequest(ctx *Context) (*searchRequest, error) {
@@ -1086,20 +1090,30 @@ func cmdFTSEARCH(ctx *Context) error {
 				add("payload", resp.NullBulkString())
 			}
 		}
+		var hl *search.DocHighlighter
+		if !req.noContent && req.hl.active() {
+			hl = idx.Highlighter(ctx.Store, query, cached)
+		}
+		// The highlighter wrote the row's values before they reply.
+		text := replyText(idx, h.doc, req, h.yields, hl)
 		if req.withSortKeys {
-			yields := h.yields
-			if v, ok := req.pipe.sortValue(key); ok {
-				// The value the sorter compared, which a later step may
-				// have written over.
-				yields = append(yields[:len(yields):len(yields)], [2]string{req.sortBy, v})
+			add("sortkey", replyKeyValue(searchReplyKey(idx, req, h.doc, h.yields, req.sortBy, true, text)))
+		}
+		if required := req.compiled.required; len(required) > requiredFrom(req.withSortKeys) {
+			var pairs []*resp.Value
+			for _, name := range required[requiredFrom(req.withSortKeys):] {
+				v := replyKeyValue(searchReplyKey(idx, req, h.doc, h.yields, name, false, text))
+				if resp3 {
+					pairs = append(pairs, resp.BulkString(name), v)
+				} else {
+					fields = append(fields, v)
+				}
 			}
-			add("sortkey", sortKeyReply(idx, h.doc, req.sortBy, yields))
+			if resp3 {
+				add("required_fields", resp.PairsValue(pairs))
+			}
 		}
 		if !req.noContent {
-			var hl *search.DocHighlighter
-			if req.hl.active() {
-				hl = idx.Highlighter(ctx.Store, query, cached)
-			}
 			doc := documentReply(idx, h.doc, req, order, h.yields, hl)
 			if resp3 {
 				doc = resp.PairsValue(doc.Array)
@@ -1192,20 +1206,6 @@ func yieldValue(yields [][2]string, name string) (string, bool) {
 	return "", false
 }
 
-func sortKeyReply(idx *search.Index, doc *search.Document, field string, yields [][2]string) *resp.Value {
-	v, ok := yieldValue(yields, field)
-	if !ok {
-		v, ok = search.FieldValue(idx, doc, field)
-	}
-	if field == "" || !ok {
-		return resp.NullBulkString()
-	}
-	if f, err := strconv.ParseFloat(v, 64); err == nil {
-		return resp.BulkString("#" + strconv.FormatFloat(f, 'g', 17, 64))
-	}
-	return resp.BulkString("$" + strings.ToLower(v))
-}
-
 // searchSortName is the name SORTBY's field takes in a search's reply.
 func searchSortName(idx *search.Index, req *searchRequest) string {
 	if req.sortBy == "" {
@@ -1264,38 +1264,7 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 			o.add(name)
 		}
 	}
-	// value is a field's value as the reply sends it: highlighted or
-	// summarized when asked. A query's yields are numbers to RediSearch.
-	value := func(name, v string) string {
-		if hl == nil {
-			return v
-		}
-		if _, ok := yieldValue(yields, name); ok {
-			return v
-		}
-		// A value a step wrote is summarized when it was loaded, or is
-		// text an APPLY made.
-		if req.pipe != nil && req.pipe.owned[name] && !req.pipe.summarized(doc.Key, name) {
-			return v
-		}
-		// A NUMERIC field RETURN names is loaded as a number, unless a
-		// LOAD * loaded it as text first.
-		if req.returnSet && (req.pipe == nil || !req.pipe.loadAll) {
-			for _, r := range req.returns {
-				if r[1] == name {
-					if f := idx.Field(r[0]); f != nil && f.Type == search.FieldNumeric {
-						return v
-					}
-				}
-			}
-		}
-		if spec, ok := req.hl.specFor(name); ok {
-			if out, changed := hl.Summarize(name, v, spec); changed {
-				return out
-			}
-		}
-		return v
-	}
+	value := replyText(idx, doc, req, yields, hl)
 	var out []*resp.Value
 	// From dialect 3 on a JSON document's values are every match of their
 	// path, and FORMAT EXPAND sends them as RESP3 values.
@@ -1413,6 +1382,12 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		default:
 			out = append(out, resp.BulkString("$"), resp.BulkBytes(store.AppendJSON(nil, doc.JSON)))
 		}
+		if fields := requiredJSONFields(idx, req, yields); len(fields) > 0 {
+			// They reply as RETURN would send them.
+			sub := *req
+			sub.returns, sub.returnSet, sub.pipe, sub.sortBy = fields, true, nil, ""
+			out = append(out, documentReply(idx, doc, &sub, nil, nil, nil).Array...)
+		}
 	default:
 		values := make(map[string]string, len(doc.Fields))
 		for _, y := range yields {
@@ -1422,11 +1397,14 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 			o.add(kv[0])
 			values[kv[0]] = kv[1]
 		}
-		// The keys the steps wrote keep their values; a field they only
-		// read loads again from the document.
+		// The keys an APPLY wrote keep their values; a field the steps only
+		// read or LOAD loaded loads again from the document.
 		nulls := make(map[string]bool)
 		if req.pipe != nil {
 			for _, name := range req.pipe.order {
+				if _, inDoc := doc.HashField(name); inDoc && req.pipe.loaded[name] {
+					continue
+				}
 				if v, null, ok := req.pipe.value(doc.Key, name); ok {
 					values[name], nulls[name] = v, null
 				} else if req.pipe.owned[name] {
@@ -1446,6 +1424,48 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		}
 	}
 	return resp.ArrayValue(out)
+}
+
+// replyText is a field's text as a search's reply sends it: highlighted
+// or summarized when asked. A query's yields are numbers to RediSearch.
+func replyText(idx *search.Index, doc *search.Document, req *searchRequest, yields [][2]string, hl *search.DocHighlighter) func(name, v string) string {
+	return func(name, v string) string {
+		if hl == nil {
+			return v
+		}
+		if _, ok := yieldValue(yields, name); ok {
+			return v
+		}
+		if req.pipe != nil {
+			if prop, ok := req.pipe.copyOf[name]; ok {
+				// A reference to the property's value, which the
+				// highlighter changed.
+				name = prop
+			}
+		}
+		// A value a step wrote is summarized when it was loaded, or is
+		// text an APPLY made.
+		if req.pipe != nil && req.pipe.owned[name] && !req.pipe.summarized(doc.Key, name) {
+			return v
+		}
+		// A NUMERIC field RETURN names is loaded as a number, unless a
+		// LOAD * loaded it as text first.
+		if req.returnSet && (req.pipe == nil || !req.pipe.loadAll) {
+			for _, r := range req.returns {
+				if r[1] == name {
+					if f := idx.Field(r[0]); f != nil && f.Type == search.FieldNumeric {
+						return v
+					}
+				}
+			}
+		}
+		if spec, ok := req.hl.specFor(name); ok {
+			if out, changed := hl.Summarize(name, v, spec); changed {
+				return out
+			}
+		}
+		return v
+	}
 }
 
 func cmdFTAGGREGATE(ctx *Context) error {
@@ -1629,6 +1649,11 @@ func cmdFTAGGREGATE(ctx *Context) error {
 		// rows a FILTER after a streamed page dropped.
 		consumed := make(map[int]int)
 		pageDropped := make(map[*search.Row]bool)
+		// dropsAt are, by row that passed its steps, the rows the FILTERs
+		// had dropped by then; arrangeDrops those dropped before the last
+		// GROUPBY (none, as the groups count) or SORTBY.
+		dropsAt := make(map[*search.Row]int)
+		arrangeDrops := 0
 		// pager is the last page an arrange step cut with steps after it:
 		// the rows that reached it, and its offset and limit.
 		var pager struct {
@@ -1686,7 +1711,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 						as = fields[j+2]
 						j += 2
 					}
-					if !pipeline.loadKey(as) {
+					if !pipeline.loadKey(name, as) {
 						continue
 					}
 					loads = loads || loadReadsDocument(idx, name)
@@ -1741,7 +1766,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 					return nil, err
 				}
 				grouped, arranged, groups = true, false, len(rows)
-				drops = 0
+				drops, arrangeDrops = 0, 0
 				if trace != nil {
 					trace.groups = append(trace.groups, len(rows))
 				}
@@ -1785,7 +1810,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 					if rows, sortErr = search.SortRowsTopErr(rows, arr.keys, keep); sortErr != nil {
 						return nil, sortErr
 					}
-					sorted = true
+					sorted, arrangeDrops = true, drops
 				}
 				switch {
 				case arr.limited && arr.limit == 0 && !arr.last:
@@ -1887,7 +1912,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 						if j+1 < n && ctx.ArgString(j+1) == "*" {
 							consumed[j] = j + 1
 							pipeline.prepareLoadAll(ctx, j)
-							ops = append(ops, &streamOp{kind: opLoadAll})
+							ops = append(ops, &streamOp{kind: opLoadAll, buffers: true})
 							loads = true
 							j += 2
 							continue
@@ -1906,9 +1931,10 @@ func cmdFTAGGREGATE(ctx *Context) error {
 								as = fields[k+2]
 								k += 2
 							}
-							if pipeline.loadKey(as) {
+							if pipeline.loadKey(name, as) {
 								op.loads = append(op.loads, [2]string{name, as})
-								loads = loads || loadReadsDocument(idx, name)
+								op.buffers = op.buffers || loadReadsDocument(idx, name)
+								loads = loads || op.buffers
 							}
 						}
 						ops = append(ops, op)
@@ -1952,65 +1978,83 @@ func cmdFTAGGREGATE(ctx *Context) error {
 				if syntax {
 					continue
 				}
-				page, pagePos := (*streamOp)(nil), 0
-				for _, op := range ops {
-					if op.kind == opPage {
-						page = op
-					}
-				}
-				kept := rows[:0]
 				// A row a FILTER drops leaves its document id in the result
 				// RediSearch passes on, which a grouped row after it keeps.
 				var carry search.DocIDCarry
-			stream:
-				for ri, r := range rows {
-					// Rows a LIMIT the reply applies at its end drops, rows
-					// after a full page, and every row after a page of none,
-					// never reach the steps.
-					if countOnly || limit > 0 && (ri < offset || ri >= offset+limit) || page != nil && pagePos >= page.offset+page.limit {
-						kept = append(kept, r)
-						continue
-					}
-					carry.Take(r)
-					settle()
-					lastRow, lastHits = r, state.Hits()
-					lastClears, _ = state.Clears()
-					if _, ok := failed[r]; ok {
-						for _, op := range ops {
-							if op.filter && op.trace.failAt < 0 {
-								op.trace.failAt = op.in
-							}
+				// removed are the rows a FILTER dropped before a page:
+				// those it dropped after one the page cut counted.
+				removed := make(map[*search.Row]bool)
+				afterPage := make(map[*search.Row]bool)
+				ri := 0
+				// Rows a LIMIT the reply applies at its end drops, and
+				// every row after a page of none, never reach the steps.
+				src := func() (*search.Row, rpCode) {
+					for ri < len(rows) {
+						r := rows[ri]
+						ri++
+						if countOnly || limit > 0 && (ri-1 < offset || ri-1 >= offset+limit) {
+							continue
 						}
-						kept = append(kept, r)
-						continue
-					}
-					afterPage := false
-					for _, op := range ops {
-						switch op.kind {
-						case opPage:
-							pagePos++
-							if pagePos <= op.offset {
-								kept = append(kept, r)
-								continue stream
+						carry.Take(r)
+						if _, ok := failed[r]; ok {
+							for _, op := range ops {
+								if op.filter && op.trace.failAt < 0 {
+									op.trace.failAt = op.in
+								}
 							}
-							afterPage = true
-						case opLoad:
+							continue
+						}
+						return r, rpOK
+					}
+					return nil, rpEOF
+				}
+				begin := func(r *search.Row) {
+					if lastRow != r {
+						settle()
+						lastRow, lastHits = r, state.Hits()
+						lastClears, _ = state.Clears()
+					}
+				}
+				p := &rowPuller{src: src, fail: func(r, from *search.Row) {
+					failed[r] = failed[from]
+					if grouped || sorted {
+						failedAfter[r] = true
+					}
+				}}
+				for _, op := range ops {
+					switch op.kind {
+					case opPage:
+						p.steps = append(p.steps, pullStep{kind: rpPage, offset: op.offset, limit: op.limit, run: func(r *search.Row) rpCode {
+							afterPage[r] = true
+							return rpOK
+						}})
+					case opLoad, opLoadAll:
+						step := pullStep{run: func(r *search.Row) rpCode {
+							if op.kind == opLoadAll {
+								pipeline.loadRow(r)
+								return rpOK
+							}
 							for _, l := range op.loads {
 								r.LoadAs(l[0], l[1])
 							}
-						case opLoadAll:
-							pipeline.loadRow(r)
-						case opEval:
+							return rpOK
+						}}
+						if op.buffers && searchWorkers() > 0 {
+							step.kind = rpBuffer
+						}
+						p.steps = append(p.steps, step)
+					case opEval:
+						p.steps = append(p.steps, pullStep{run: func(r *search.Row) rpCode {
+							begin(r)
 							pos := op.in
 							op.in++
 							if !op.filter {
 								if !op.expr.Apply(r, op.name, state) {
 									evalFailed(r)
-									kept = append(kept, r)
-									continue stream
+									return rpErr
 								}
 								statusAt[r] = state.Err()
-								continue
+								return rpOK
 							}
 							keep, ok := op.expr.Keep(r, state)
 							if !ok {
@@ -2018,26 +2062,39 @@ func cmdFTAGGREGATE(ctx *Context) error {
 								if op.trace.failAt < 0 {
 									op.trace.failAt = pos
 								}
-								kept = append(kept, r)
-								continue stream
+								return rpErr
 							}
 							statusAt[r] = state.Err()
 							if !keep {
 								drops++
 								dropped[r] = true
 								carry.Drop(r)
-								// The page counted the row: it goes once the
-								// page is cut.
-								if afterPage {
+								// The page counted the row: it goes once
+								// the page is cut.
+								if afterPage[r] {
 									pageDropped[r] = true
-									kept = append(kept, r)
+								} else {
+									removed[r] = true
 								}
-								continue stream
+								return rpGone
 							}
 							op.trace.passed = append(op.trace.passed, pos)
-						}
+							return rpOK
+						}})
 					}
-					kept = append(kept, r)
+				}
+				// A GROUPBY or SORTBY after the run reads every row; else
+				// the reply reads as many as a cursor read sends.
+				chunk := math.MaxInt
+				if cursor.on && j >= n {
+					chunk = cursor.count
+				}
+				p.drain(chunk, false, func(r *search.Row) { dropsAt[r] = drops })
+				kept := rows[:0]
+				for _, r := range rows {
+					if !removed[r] {
+						kept = append(kept, r)
+					}
 				}
 				settle()
 				rows = kept
@@ -2068,7 +2125,21 @@ func cmdFTAGGREGATE(ctx *Context) error {
 		for i, h := range found {
 			hits[i] = h.Doc
 		}
+		if len(comp.required) > 0 && len(rows) > 0 {
+			// RediSearch looks the names up as it sends the first row: a
+			// SORTABLE field it finds in the schema joins the row.
+			for _, name := range comp.required {
+				if !pipeline.known[name] && !pipeline.loadedSet[name] {
+					pipeline.read(rows, name, false)
+				}
+			}
+		}
 		agg := &aggregation{idx: idx, hits: hits, order: pipeline.replyOrder(), rows: rows, read: read, docs: docs, failed: failed, failedAfter: failedAfter, dropped: dropped, statusAt: statusAt, rowErr: rowErr, finalStatus: state.Err(), found: len(found), next: offset, end: len(rows), limitEnd: -1, withScores: comp.withScores, expand: comp.expand}
+		agg.dropsAt, agg.arrangeDrops = dropsAt, arrangeDrops
+		if len(comp.required) > 0 {
+			agg.required = comp.required
+			agg.requiredKey = aggregateRequiredKey(idx, pipeline, docs)
+		}
 		if limit >= 0 {
 			agg.end, agg.limitEnd = min(len(rows), offset+limit), offset+limit
 		}
@@ -2092,9 +2163,13 @@ func cmdFTAGGREGATE(ctx *Context) error {
 					after[r] = true
 				}
 			}
-			agg.fixedTotal = bufferedTotal812(len(found), pager.offset, pager.limit, pager.rows, read, after)
+			agg.fixedTotal = newLoaderReads(len(found), pager.offset, pager.limit, pager.rows, read, after).next(math.MaxInt)
+			agg.loader = newLoaderReads(len(found), pager.offset, pager.limit, pager.rows, read, after)
 		} else {
 			agg.fixedTotal = aggregateTotal812(len(found), groups, drops, readCap, grouped, sorted, buffered, offset, limit, rows, read, pageDropped)
+			if buffered && !grouped && !sorted && readCap < 0 {
+				agg.loader = newLoaderReads(len(found), offset, limit, rows, read, pageDropped)
+			}
 		}
 		return agg, nil
 	}
@@ -2183,6 +2258,17 @@ type aggregation struct {
 	fixedTotal int
 	// expand marks FORMAT EXPAND's reply.
 	expand bool
+	// required are the names _REQUIRED_FIELDS gave, whose values each
+	// row sends before its fields; requiredKey reads one.
+	required    []string
+	requiredKey func(r *search.Row, name string) search.ReplyKey
+	// dropsAt are, by row, the rows the FILTERs had dropped when it
+	// passed them, and arrangeDrops those before the last GROUPBY or
+	// SORTBY: a cursor's first read stops the pipeline at its last row.
+	dropsAt      map[*search.Row]int
+	arrangeDrops int
+	// loader follows the safe loader's reads when a LOAD buffers rows.
+	loader *loaderReads
 }
 
 // chunk replies with up to n rows and reports whether rows remain.
@@ -2317,12 +2403,21 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 		total = a.total
 		if cursor {
 			// RediSearch 8.12's total is less the rows a FILTER after the
-			// GROUPBY or SORTBY dropped.
+			// GROUPBY or SORTBY dropped: those before the read's last row
+			// when the read is full, as the pipeline stops there.
 			total = a.fixedTotal
+			if to > from && to-from == n {
+				if d, ok := a.dropsAt[a.rows[to-1]]; ok {
+					total = a.total - max(d, a.arrangeDrops)
+				}
+			}
 		}
 	}
 	if first && n == math.MaxInt {
 		total = a.fixedTotal
+	}
+	if cursor && a.loader != nil {
+		total = a.loader.next(n)
 	}
 	a.next = to
 	results := make([]*resp.Value, 0, to-from)
@@ -2330,7 +2425,19 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 		if a.withScores && !resp3 {
 			results = append(results, resp.DoubleValue(fpconvDtoa(r.Score())))
 		}
+		var required []*resp.Value
+		for _, name := range a.required {
+			v := replyKeyValue(a.requiredKey(r, name))
+			if resp3 {
+				required = append(required, resp.BulkString(name), v)
+			} else {
+				results = append(results, v)
+			}
+		}
 		row := aggregateRowReply(r, resp3, a.expand, a.order)
+		if resp3 && len(a.required) > 0 {
+			row.Array = append([]*resp.Value{resp.SimpleString("required_fields"), resp.PairsValue(required)}, row.Array...)
+		}
 		if a.withScores && resp3 {
 			row.Array = append([]*resp.Value{resp.SimpleString("score"), resp.DoubleValue(fpconvDtoa(r.Score()))}, row.Array...)
 		}
@@ -3252,7 +3359,7 @@ func aggregateTotal812(found, groups, drops, readCap int, grouped, sorted, buffe
 	case buffered:
 		// LIMIT 0 0 only counts: the query reads every document.
 		if limit > 0 {
-			return bufferedTotal812(found, offset, limit, rows, read, pageDropped)
+			return newLoaderReads(found, offset, limit, rows, read, pageDropped).next(math.MaxInt)
 		}
 	case readCap >= 0:
 		n = readCap
@@ -3282,60 +3389,79 @@ type rowStatus struct {
 	afterArrange bool
 }
 
-// bufferedTotal812 is the total when Redis 8.12's safe loader reads the
-// index ahead of its FILTERs. While the pager skips the offset, the loader
-// reads in batches as big as what is left of offset+limit, one less for
-// each row skipped; once the offset is skipped, its next batch is the rest
-// of the index. The pager stops it at the page's last row, and the total
-// is what it read less the rows the FILTERs dropped before that.
-func bufferedTotal812(found, offset, limit int, rows []*search.Row, read map[*search.Row]int, pageDropped map[*search.Row]bool) int {
-	// kept are the rows that reached the pager; a FILTER after it dropped
-	// those in paged, which the pager still counted.
-	kept := make(map[int]bool, len(rows))
-	paged := make(map[int]bool, len(pageDropped))
+// loaderReads follow Redis 8.12's safe loader, which reads the index
+// ahead of its FILTERs in batches as big as the reply's result limit
+// leaves: what is left of offset+limit (no more than a cursor read's
+// count past the offset), one less for each row the pager skips, while
+// it skips the offset; after that what the read still sends (the rest of
+// the index without a cursor). The pager stops it at the page's last row
+// and a cursor read at its count; a read's total is the documents it read
+// less the rows the FILTERs dropped before it stopped.
+type loaderReads struct {
+	// kept are the positions of the rows that reached the pager; a
+	// FILTER after it dropped those in paged, which the pager counted.
+	kept, paged   map[int]bool
+	found         int
+	offset, limit int // limit < 0: no page
+	at, end       int
+	budget        int
+	started       bool
+}
+
+func newLoaderReads(found, offset, limit int, rows []*search.Row, read map[*search.Row]int, pageDropped map[*search.Row]bool) *loaderReads {
+	s := &loaderReads{kept: make(map[int]bool, len(rows)), paged: make(map[int]bool, len(pageDropped)), found: found, offset: offset, limit: limit}
 	for _, r := range rows {
 		if at, ok := read[r]; ok {
-			kept[at] = true
+			s.kept[at] = true
 			if pageDropped[r] {
-				paged[at] = true
+				s.paged[at] = true
 			}
 		}
 	}
-	budget, skipping := offset+limit, offset > 0
-	at, end, drops, emitted := 0, 0, 0, 0
-	for {
-		if at == end {
-			if end == found {
+	return s
+}
+
+// next runs a read of up to n rows and returns its total.
+func (s *loaderReads) next(n int) int {
+	start, emitted, drops := s.end, 0, 0
+	if !s.started {
+		s.started = true
+		if s.offset > 0 {
+			s.budget = s.offset + min(n, s.found)
+			if s.limit >= 0 {
+				s.budget = s.offset + min(s.limit, n)
+			}
+		}
+	}
+	for emitted < n && (s.offset > 0 || s.limit != 0) {
+		if s.at == s.end {
+			batch := min(n-emitted, s.found-s.end)
+			if s.offset > 0 {
+				batch = min(s.budget, s.found-s.end)
+			}
+			if batch <= 0 {
 				break
 			}
-			if skipping {
-				end = min(found, end+budget)
-			} else {
-				end = found
-			}
+			s.end += batch
 		}
-		at++
+		s.at++
 		switch {
-		case !kept[at]:
+		case !s.kept[s.at]:
 			drops++
-		case skipping:
-			budget--
-			if offset--; offset == 0 {
-				skipping = false
-				if limit == 0 {
-					return end - drops
-				}
-			}
+		case s.offset > 0:
+			s.offset--
+			s.budget--
+		case s.paged[s.at]:
+			drops++
+			s.limit--
 		default:
-			if paged[at] {
-				drops++
-			}
-			if emitted++; emitted == limit {
-				return end - drops
+			emitted++
+			if s.limit > 0 {
+				s.limit--
 			}
 		}
 	}
-	return end - drops
+	return s.end - start - drops
 }
 
 // searchWorkers is search-workers (WORKERS), 16 by default as in Redis 8.12.

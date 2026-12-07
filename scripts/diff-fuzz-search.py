@@ -23,7 +23,7 @@ FUZZ_DIALECT=1 or 2 keeps to one dialect; FUZZ_NOUPDATE=1 writes each
 document once and deletes none.
 
 FUZZ_OPTS=1 adds FT.SEARCH's other options (RETURN, INKEYS, INFIELDS, SLOP,
-INORDER, HIGHLIGHT, SUMMARIZE, WITHSORTKEYS, LIMIT offsets) and replies with
+INORDER, HIGHLIGHT, SUMMARIZE, WITHSORTKEYS, _REQUIRED_FIELDS, LIMIT offsets) and replies with
 the documents' fields. FUZZ_STEPS=1 (best with FUZZ_OPTS) adds APPLY, LOAD
 and FILTER steps after them, which FT.SEARCH runs as FT.AGGREGATE would.
 
@@ -194,6 +194,13 @@ def expr(d, depth=0):
     return " ".join(parts)
 
 
+def required_fields():
+    # The values RediSearch's shards send a coordinator before each row's
+    # fields: a SORTABLE field's from its sorting vector.
+    names = random.sample(["n", "s", "title", "body", "tag", "ctag", "x", "y", "lt", "__score", "$"], random.randint(0, 4))
+    return ["_REQUIRED_FIELDS", str(len(names))] + names
+
+
 def query():
     want = os.environ.get("FUZZ_DIALECT")
     d = int(want) if want else random.choice([1, 2])
@@ -227,8 +234,12 @@ def query():
         args += ["SORTBY", random.choice(["n", "s"]), random.choice(["ASC", "DESC"])]
         if os.environ.get("FUZZ_OPTS") and random.random() < 0.3:
             args.append("WITHSORTKEYS")
+    elif os.environ.get("FUZZ_OPTS") and random.random() < 0.05:
+        args.append("WITHSORTKEYS")
+    if os.environ.get("FUZZ_OPTS") and random.random() < 0.2:
+        args += required_fields()
     if os.environ.get("FUZZ_STEPS") and random.random() < 0.7:
-        args += search_steps()
+        args += search_steps("HIGHLIGHT" in args or "SUMMARIZE" in args)
     elif random.random() < 0.2:
         args += ["VERBATIM"]
     args += ["DIALECT", str(d)]
@@ -263,14 +274,19 @@ def mutate_args(args):
     return head + rest
 
 
-def search_steps():
+def search_steps(highlight=False):
     """FUZZ_STEPS: APPLY, LOAD and FILTER steps after FT.SEARCH's options,
-    which only SORTBY, LIMIT and the other common arguments may follow."""
+    which only SORTBY, LIMIT and the other common arguments may follow.
+
+    RediSearch (8.12 at least, not copied) highlights a value an APPLY
+    wrote over a TEXT field at the offsets of the field's own terms, which
+    marks bytes of the new text at random: with HIGHLIGHT or SUMMARIZE no
+    APPLY writes over one."""
     out, names = [], ["n", "s"]
     for _ in range(random.randint(1, 3)):
         r = random.random()
         if r < 0.5:
-            name = random.choice(["x", "y", "n", "body"])
+            name = random.choice(["x", "y", "n"] + ([] if highlight else ["body"]))
             src = random.choice(names + ["title", "nosuch"])
             e = random.choice(["@%s * 2", "upper(@%s)", "@%s + 1", "exists(@%s)", "strlen(@%s)", "@%s",
                                "@%s+1", "sqrt(@%s)", "lower(@%s) == 'a'"]) % src

@@ -30,6 +30,11 @@ type pipelineKeys struct {
 	// loadedKeys are the names a LOAD loaded: a later LOAD of the same name
 	// leaves it, as one of a name a step wrote.
 	loadedKeys map[string]bool
+	// schema are the keys a read or a load made from a field of the
+	// schema, by name: a SORTABLE field's reads its sorting vector, a
+	// NUMERIC field's is a number to a coordinator, whatever a step
+	// writes to it later.
+	schema map[string]*search.Field
 }
 
 // streamOp is a step of a streamed run: an APPLY or FILTER, a LOAD, or the
@@ -43,6 +48,9 @@ type streamOp struct {
 	in            int
 	loads         [][2]string
 	offset, limit int
+	// buffers marks a LOAD that reads documents: with search-workers on,
+	// RediSearch's safe loader reads rows ahead before it loads them.
+	buffers bool
 }
 
 const (
@@ -56,10 +64,14 @@ func newPipelineKeys(idx *search.Index) *pipelineKeys {
 	return &pipelineKeys{idx: idx, root: true, known: make(map[string]bool), written: make(map[string]bool)}
 }
 
-// loadKey adds a key a LOAD names and reports whether the LOAD reads it:
-// not when a step wrote the name or a LOAD already read it (RediSearch
-// keeps the first value).
-func (p *pipelineKeys) loadKey(name string) bool {
+// loadKey adds the key name a LOAD of the field src makes and reports
+// whether the LOAD reads it: not when a step wrote the name or a LOAD
+// already read it (RediSearch keeps the first value). The key takes the
+// schema field src names.
+func (p *pipelineKeys) loadKey(src, name string) bool {
+	if !p.known[name] {
+		p.fromSchema(name, p.schemaField(src))
+	}
 	p.add(name)
 	if p.written[name] || p.loadedKeys[name] {
 		return false
@@ -75,6 +87,8 @@ func (p *pipelineKeys) loadKey(name string) bool {
 func (p *pipelineKeys) write(name string) {
 	p.add(name)
 	p.written[name] = true
+	// RediSearch makes the key anew, without its schema field.
+	delete(p.schema, name)
 }
 
 // prepareLoadAll readies a LOAD * at args[i]: the query's keys are made
@@ -97,8 +111,20 @@ func (p *pipelineKeys) loadRow(r *search.Row) {
 		if !p.known[name] && !p.loadedSet[name] {
 			p.loadedSet[name] = true
 			p.loaded = append(p.loaded, name)
+			p.fromSchema(name, p.schemaField(name))
 		}
 	}
+}
+
+// fromSchema notes a key made from a schema field (nil for none).
+func (p *pipelineKeys) fromSchema(name string, f *search.Field) {
+	if f == nil {
+		return
+	}
+	if p.schema == nil {
+		p.schema = make(map[string]*search.Field)
+	}
+	p.schema[name] = f
 }
 
 // replyOrder is the order a row's fields are sent in.
@@ -181,6 +207,7 @@ func (p *pipelineKeys) read(rows []*search.Row, name string, load bool) bool {
 			}
 		}
 	}
+	p.fromSchema(name, f)
 	p.add(name)
 	return true
 }
@@ -228,7 +255,7 @@ func (p *pipelineKeys) group(rows []*search.Row, props []string, reducers []sear
 		}
 	}
 	p.root, p.all = false, false
-	p.known, p.order, p.loaded, p.loadedSet, p.loadedKeys = known, order, nil, nil, nil
+	p.known, p.order, p.loaded, p.loadedSet, p.loadedKeys, p.schema = known, order, nil, nil, nil, nil
 	p.written = make(map[string]bool, len(known))
 	for name := range known {
 		p.written[name] = true

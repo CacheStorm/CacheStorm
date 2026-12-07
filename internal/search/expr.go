@@ -245,6 +245,15 @@ func (e *Expr) Copies() bool {
 	return e.root != nil && (e.root.kind == nProp || e.root.kind == nLit)
 }
 
+// CopiedProperty is the property the expression copies, when it is one
+// alone: RediSearch's APPLY writes a reference to its value.
+func (e *Expr) CopiedProperty() (string, bool) {
+	if e.root != nil && e.root.kind == nProp {
+		return e.root.name, true
+	}
+	return "", false
+}
+
 // Properties returns the properties the expression reads, in the order
 // RediSearch resolves them.
 func (e *Expr) Properties() []string {

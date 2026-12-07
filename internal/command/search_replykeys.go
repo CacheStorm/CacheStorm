@@ -1,0 +1,168 @@
+package command
+
+import (
+	"strconv"
+
+	"github.com/cachestorm/cachestorm/internal/resp"
+	"github.com/cachestorm/cachestorm/internal/search"
+	"github.com/cachestorm/cachestorm/internal/store"
+)
+
+// RediSearch's shards send a coordinator, before a row's fields, the
+// value of its sort key (WITHSORTKEYS) and of each field _REQUIRED_FIELDS
+// names: getReplyKey reads a SORTABLE field's key from the sorting vector
+// and any other from the row, and reeval_key sends a number as "#" and
+// %.17g, a string as "$" and the string, anything else as nil. A value
+// _REQUIRED_FIELDS names of a key RediSearch knows as NUMERIC is read as
+// a number.
+
+// replyKeyValue is a reply key's reply.
+func replyKeyValue(k search.ReplyKey) *resp.Value {
+	if s, ok := k.Format(); ok {
+		return resp.BulkString(s)
+	}
+	return resp.NullBulkString()
+}
+
+// searchReplyKey is the value a search's reply row sends for a key: the
+// sort key when sortKey, a _REQUIRED_FIELDS name otherwise. text is what
+// HIGHLIGHT or SUMMARIZE made of the row's text.
+func searchReplyKey(idx *search.Index, req *searchRequest, doc *search.Document, yields [][2]string, name string, sortKey bool, text func(name, v string) string) search.ReplyKey {
+	k, sv := rowReplyKey(idx, req, doc, yields, name, sortKey)
+	if k.Kind == search.KeyStr && text != nil && !sv {
+		k.Str = text(name, k.Str)
+	}
+	return k
+}
+
+func rowReplyKey(idx *search.Index, req *searchRequest, doc *search.Document, yields [][2]string, name string, sortKey bool) (search.ReplyKey, bool) {
+	if name == "" {
+		return search.ReplyKey{}, false
+	}
+	// A query's yields, such as a vector's distance, are numbers.
+	if v, ok := yieldValue(yields, name); ok {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return search.ReplyKey{Kind: search.KeyNum, Num: f}, false
+		}
+		return search.ReplyKey{Kind: search.KeyStr, Str: v}, false
+	}
+	p := req.pipe
+	applied := p != nil && p.owned[name] && !p.loaded[name]
+	// The key's field: one the steps made it from, or (a key the reply
+	// makes) the schema's.
+	f := idx.NamedField(name)
+	if keys := req.stepKeys; keys != nil && (keys.known[name] || keys.loadedSet[name]) {
+		f = keys.schema[name]
+	}
+	if sortKey && req.sortKeySet {
+		f = req.sortKeyField
+	}
+	if f != nil && f.Sortable && search.HasSortingVector(idx, doc) {
+		return search.SortingValue(idx, doc, f), true
+	}
+	numeric := func(k search.ReplyKey) search.ReplyKey {
+		if !sortKey && f != nil && f.Type == search.FieldNumeric {
+			return k.Coerce()
+		}
+		return k
+	}
+	if name == "$" && doc.JSON != nil && !req.returnSet && !req.noContent {
+		// The document the reply loads, as its value.
+		return search.ReplyKey{Kind: search.KeyStr, Str: string(store.AppendJSON(nil, doc.JSON))}, false
+	}
+	// The reply loads every field of a hash, over the values a LOAD wrote
+	// under their names, but not over those an APPLY wrote.
+	loadsAll := !req.returnSet && !req.noContent && doc.JSON == nil
+	if p != nil && p.owned[name] {
+		if !applied && loadsAll {
+			if v, ok := doc.HashField(name); ok {
+				return numeric(search.ReplyKey{Kind: search.KeyStr, Str: v}), false
+			}
+		}
+		if r := p.rows[doc.Key]; r != nil {
+			return numeric(r.ReplyKey(name)), false
+		}
+		return search.ReplyKey{}, false
+	}
+	if keys := req.stepKeys; p != nil && keys != nil && keys.loadedSet[name] {
+		// A field a LOAD * of the steps loaded.
+		if r := p.rows[doc.Key]; r != nil {
+			if !loadsAll {
+				return numeric(r.ReplyKey(name)), false
+			}
+		}
+	}
+	if req.returnSet {
+		for _, rt := range req.returns {
+			if rt[1] == name {
+				return search.LoadedKey(idx, doc, rt[0], req.multi), false
+			}
+		}
+	} else if loadsAll {
+		if v, ok := doc.HashField(name); ok {
+			return numeric(search.ReplyKey{Kind: search.KeyStr, Str: v}), false
+		}
+	}
+	if name == req.sortBy {
+		// The sorter loaded the field.
+		if p != nil {
+			if r := p.rows[doc.Key]; r != nil {
+				return r.ReplyKey(name), false
+			}
+		}
+		return search.LoadedKey(idx, doc, name, req.multi), false
+	}
+	return search.ReplyKey{}, false
+}
+
+// requiredFrom is the first _REQUIRED_FIELDS name a row sends: the first
+// is the sort key, which WITHSORTKEYS sent already.
+func requiredFrom(withSortKeys bool) int {
+	if withSortKeys {
+		return 1
+	}
+	return 0
+}
+
+// aggregateRequiredKey reads a _REQUIRED_FIELDS value of an aggregation's
+// row: before a GROUPBY the key of a SORTABLE field reads the sorting
+// vector, and that of a NUMERIC field reads as a number.
+func aggregateRequiredKey(idx *search.Index, p *pipelineKeys, docs map[*search.Row]*search.Document) func(*search.Row, string) search.ReplyKey {
+	return func(r *search.Row, name string) search.ReplyKey {
+		if !p.known[name] && !p.loadedSet[name] {
+			// No key of the name: the row may still read the document.
+			return search.ReplyKey{}
+		}
+		f := p.schema[name]
+		if f != nil && f.Sortable {
+			// A document without a sorting vector reads the row.
+			if doc := docs[r]; doc != nil && search.HasSortingVector(idx, doc) {
+				return search.SortingValue(idx, doc, f)
+			}
+		}
+		k := r.ReplyKey(name)
+		if f != nil && f.Type == search.FieldNumeric {
+			k = k.Coerce()
+		}
+		return k
+	}
+}
+
+// requiredJSONFields are the SORTABLE fields _REQUIRED_FIELDS names that
+// a JSON document's reply, which loads only "$", sends after it:
+// RediSearch made their keys looking the names up.
+func requiredJSONFields(idx *search.Index, req *searchRequest, yields [][2]string) [][2]string {
+	var out [][2]string
+	seen := map[string]bool{"$": true, req.sortBy: true}
+	for _, name := range req.compiled.required {
+		if seen[name] || idx.SortableField(name) == nil {
+			continue
+		}
+		if _, ok := yieldValue(yields, name); ok {
+			continue
+		}
+		seen[name] = true
+		out = append(out, [2]string{name, name})
+	}
+	return out
+}
