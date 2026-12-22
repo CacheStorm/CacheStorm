@@ -638,7 +638,7 @@ func (td *tdigestSketch) byRankLocked(rank float64, reverse bool) float64 {
 	return td.quantileLocked(rank / size)
 }
 
-// tdLog is a correctly rounded natural logarithm, as glibc's log is; Go's
+// tdLog is a correctly rounded natural logarithm; Go's
 // math.Log is off by one unit in the last place for about 1% of inputs,
 // which would shift t-digest centroid boundaries.
 func tdLog(x float64) float64 { return cmath.Log(x) }

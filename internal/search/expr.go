@@ -1006,7 +1006,7 @@ func cFmod(a, b float64) float64 {
 	return math.Mod(a, b)
 }
 
-// cPow is glibc's pow, NaNs and their signs included.
+// cPow keeps the NaN signs Redis replies show.
 func cPow(a, b float64) float64 { return cmath.Pow(a, b) }
 
 func (ev *exprEval) pred(n *xnode) (xval, int) {
@@ -1627,7 +1627,7 @@ func cLog(x float64) float64 {
 	return cmath.Log(x)
 }
 
-// cLog2 is glibc's log2, NaNs included.
+// cLog2 keeps the NaN signs Redis replies show.
 func cLog2(x float64) float64 { return cmath.Log2(x) }
 
 func cSqrt(x float64) float64 {

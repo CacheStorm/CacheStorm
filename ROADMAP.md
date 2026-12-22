@@ -14,7 +14,7 @@ Aşağıdaki M0–M5 kilometre taşları tamamlandı; bu bölümden sonrası Eki
 
 Sürümler bundan sonra yama sürümleri olarak (0.5.x) çıkacak. Sıradaki işler:
 
-1. Lisans kararı: `internal/sparsearray` Redis'in RSALv2/SSPLv1/AGPLv3 lisanslı kodunun portu, depo ise MIT.
+1. Lisans temizliği (karar 23 Aralık 2026: port edilmiş kod kendi tasarımımızla yeniden yazılacak, rakip kaynağından kod alınmayacak). Bitti: `internal/sparsearray`, `internal/cmath`. Sırada: `internal/vectorset` ve `vectorset_commands.go`, geo araması, arama (sorgu ayrıştırıcı tabloları, hata kodu tablosu, sayısal ağaç, geohash, yineleyiciler, puanlayıcılar, vurgulama, öneri trie'ı, ifadeler, reducer'lar, ses kodu, FT.CREATE/FT.HYBRID ayrıştırma), JSONPath, zaman serisi toplama, RedisBloom yapıları, `lua_struct.go`, `lstrlib.go`'daki Redis ekleri. Kökeni kontrol edilecek: `internal/fpconv`, t-digest. İzin veren lisanslılar `THIRD_PARTY_NOTICES.md` ile kalır. Bitene kadar yeni sürüm etiketlenmemeli.
 2. Anahtar başına bellek farkı: 16 baytlık değerli 1M string'de ~1,6 kat, küçük koleksiyonlarda 1,4–2,1 kat Redis.
 3. Tek anahtara yoğun pipeline yazmaları (29 Kasım ölçümünde Redis 7.4'ün 0,71–0,93 katı).
 4. Python ve TypeScript SDK'larının PyPI/npm'e yayımlanması.

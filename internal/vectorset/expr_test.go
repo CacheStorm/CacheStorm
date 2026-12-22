@@ -444,9 +444,9 @@ func TestJSONNestingLimit(t *testing.T) {
 	}
 }
 
-// Verified against glibc's pow (which Redis uses) bit for bit; math.Pow
+// Values Redis replies with; math.Pow
 // returns a different last bit for these inputs.
-func TestPowMatchesGlibc(t *testing.T) {
+func TestPowMatchesReplies(t *testing.T) {
 	cases := []struct{ x, y, want float64 }{
 		{0.9159448117309811, -26, 9.803880713353726},
 		{0.8364614512743888, 25.394426331407537, 0.010728991726386613},

@@ -12,7 +12,7 @@ import (
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
-// Redis 8.8's array type (t_array.c): a sparse array of strings indexed
+// Redis 8.8's array type: a sparse array of strings indexed
 // from 0 to 2^64-2.
 
 func RegisterArrayCommands(router *Router) {
@@ -200,9 +200,6 @@ func cmdARSET(ctx *Context) error {
 	}
 	ar := a.Array()
 	before := ar.Count()
-	if n > 1 {
-		ar.MayPromoteToDenseForRangeSet(start, last)
-	}
 	for i := uint64(0); i < n; i++ {
 		ar.Set(start+i, ctx.ArgString(2+int(i)))
 	}
@@ -731,9 +728,6 @@ func cmdARINSERT(ctx *Context) error {
 		a.Unlock()
 		return ctx.WriteError(errArrayInsertOverlow)
 	}
-	if n > 1 {
-		ar.MayPromoteToDenseForRangeSet(start, last)
-	}
 	for i := uint64(0); i < n; i++ {
 		ar.Set(start+i, ctx.ArgString(1+int(i)))
 	}
@@ -743,62 +737,37 @@ func cmdARINSERT(ctx *Context) error {
 	return writeUint(ctx, last)
 }
 
-func ringNextCursor(ar *sparsearray.Array) uint64 {
-	if ar.InsertIdx == sparsearray.InsertIdxNone {
-		return 0
+// resizeRing returns ar laid out for a ring of size slots. An array that can
+// take the next item where it is stays as it is; otherwise the newest items
+// without a gap between them, as many as fit, move to a new array, oldest at 0.
+func resizeRing(ar *sparsearray.Array, size uint64) *sparsearray.Array {
+	span := ar.Len()
+	atEnd := ar.InsertIdx == sparsearray.InsertIdxNone || ar.InsertIdx+1 >= span
+	if span == 0 || size == span || size > span && atEnd {
+		return ar
 	}
-	return ar.InsertIdx + 1
-}
-
-// ringNeedsRework is arRingNeedsRework.
-func ringNeedsRework(ar *sparsearray.Array, size uint64) (oldSpan, keepSpan uint64, rework bool) {
-	oldSpan = ar.Len()
-	switch {
-	case oldSpan == 0, size == oldSpan, size > oldSpan && ar.InsertIdx == sparsearray.InsertIdxNone:
-		return oldSpan, 0, false
-	case size < oldSpan:
-		return oldSpan, size, true
-	case ringNextCursor(ar) < oldSpan:
-		return oldSpan, oldSpan, true
-	}
-	return oldSpan, 0, false
-}
-
-// ringRework is arRingRework: the latest contiguous items, at most
-// keepSpan, replayed oldest first from index 0 into a new array.
-func ringRework(ar *sparsearray.Array, oldSpan, keepSpan uint64) *sparsearray.Array {
-	out := store.NewArrayValue().Array()
-	anchor := oldSpan - 1
+	newest := span - 1
 	if ar.InsertIdx != sparsearray.InsertIdxNone {
-		anchor = ar.InsertIdx % oldSpan
+		newest = ar.InsertIdx % span
 	}
-	retained := uint64(0)
-	src := anchor
-	for retained < keepSpan {
-		if _, ok := ar.Get(src); !ok {
+	var kept []string
+	for age := uint64(0); age < min(size, span); age++ {
+		idx := newest - age
+		if age > newest {
+			idx += span
+		}
+		v, ok := ar.Get(idx)
+		if !ok {
 			break
 		}
-		retained++
-		if src == 0 {
-			src = oldSpan - 1
-		} else {
-			src--
-		}
+		kept = append(kept, v)
 	}
-	src++
-	if src == oldSpan {
-		src = 0
+	out := store.NewArrayValue().Array()
+	for i, v := range kept {
+		out.Set(uint64(len(kept)-1-i), v)
 	}
-	for dst := uint64(0); dst < retained; dst++ {
-		v, _ := ar.Get(src)
-		out.Set(dst, v)
-		src++
-		if src == oldSpan {
-			src = 0
-		}
-	}
-	if retained != 0 {
-		out.InsertIdx = retained - 1
+	if len(kept) > 0 {
+		out.InsertIdx = uint64(len(kept) - 1)
 	}
 	return out
 }
@@ -820,15 +789,13 @@ func cmdARRING(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	if oldSpan, keepSpan, rework := ringNeedsRework(a.Array(), ringSize); rework {
-		a.Replace(ringRework(a.Array(), oldSpan, keepSpan))
-	}
-	ar := a.Array()
+	ar := resizeRing(a.Array(), ringSize)
+	a.Replace(ar)
 	cursor := uint64(0)
 	for i := 2; i < ctx.ArgCount(); i++ {
-		cursor = ringNextCursor(ar)
-		if cursor >= ringSize {
-			cursor %= ringSize
+		cursor = 0
+		if ar.InsertIdx != sparsearray.InsertIdxNone {
+			cursor = (ar.InsertIdx + 1) % ringSize
 		}
 		ar.Set(cursor, ctx.ArgString(i))
 		ar.InsertIdx = cursor
@@ -963,20 +930,21 @@ func cmdARINFO(ctx *Context) error {
 		return ctx.WriteError(errNoSuchKey)
 	}
 	ar := a.Array()
-	info := ar.Info(full)
-	insert := ar.InsertIdx
+	_, denseAbove, _ := store.ArrayConfig()
+	info := ar.Info(uint64(denseAbove))
+	count, length, insert := ar.Count(), ar.Len(), ar.InsertIdx
 	a.RUnlock()
 	next := uint64(0)
 	if insert != sparsearray.InsertIdxNone && insert != math.MaxUint64-1 {
 		next = insert + 1
 	}
 	out := []*resp.Value{
-		resp.BulkString("count"), uintReply(info.Count),
-		resp.BulkString("len"), uintReply(info.Len),
+		resp.BulkString("count"), uintReply(count),
+		resp.BulkString("len"), uintReply(length),
 		resp.BulkString("next-insert-index"), uintReply(next),
-		resp.BulkString("slices"), uintReply(info.NumSlices),
+		resp.BulkString("slices"), uintReply(info.Slices),
 		resp.BulkString("directory-size"), uintReply(info.DirectorySize),
-		resp.BulkString("super-dir-entries"), uintReply(info.SuperDirEntries),
+		resp.BulkString("super-dir-entries"), resp.IntegerValue(0),
 		resp.BulkString("slice-size"), resp.IntegerValue(int64(info.SliceSize)),
 	}
 	if full {
@@ -986,12 +954,13 @@ func cmdARINFO(ctx *Context) error {
 			}
 			return resp.DoubleValue(fpconvDtoa(float64(a) / float64(b)))
 		}
+		denseSlots := info.DenseSlices * uint64(info.SliceSize)
 		out = append(out,
 			resp.BulkString("dense-slices"), uintReply(info.DenseSlices),
 			resp.BulkString("sparse-slices"), uintReply(info.SparseSlices),
-			resp.BulkString("avg-dense-size"), ratio(info.DenseTotalWinsize, info.DenseSlices),
-			resp.BulkString("avg-dense-fill"), ratio(info.DenseTotalCount, info.DenseTotalWinsize),
-			resp.BulkString("avg-sparse-size"), ratio(info.SparseTotalCap, info.SparseSlices),
+			resp.BulkString("avg-dense-size"), ratio(denseSlots, info.DenseSlices),
+			resp.BulkString("avg-dense-fill"), ratio(info.DenseElements, denseSlots),
+			resp.BulkString("avg-sparse-size"), ratio(info.SparseSlots, info.SparseSlices),
 		)
 	}
 	return ctx.WriteValue(resp.PairsValue(out))

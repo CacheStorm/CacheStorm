@@ -9,7 +9,7 @@ import (
 	"github.com/cachestorm/cachestorm/internal/fpconv"
 )
 
-// ArrayKind is how Redis 8.8's sparse array holds a value (arEncode): an
+// ArrayKind is how Redis 8.8's array tags a value in RDB files and AROP: an
 // immediate integer, an immediate double, an inline string of up to 7
 // bytes, or a heap string. Every kind gives back the bytes it was given;
 // the kind decides how AROP reads a number and how RDB files store it.
@@ -40,7 +40,7 @@ func ClassifyArrayValue(s string) (kind ArrayKind, i int64, f float64) {
 	return ArrayString, 0, 0
 }
 
-// arrayInt is Redis' string2ll.
+// arrayInt reads an integer written the one canonical way.
 func arrayInt(s string) (int64, bool) {
 	n := len(s)
 	if n == 0 || n > 20 {
@@ -68,7 +68,7 @@ func arrayInt(s string) (int64, bool) {
 	return v, err == nil
 }
 
-// arrayFloat is arTryEncodeFloat: s must be a plain decimal with one dot
+// arrayFloat reads a double: s must be a plain decimal with one dot
 // that reads back exactly from the double with its two lowest bits
 // cleared, written as Redis writes array doubles.
 func arrayFloat(s string) (float64, bool) {
@@ -93,10 +93,10 @@ func arrayFloat(s string) (float64, bool) {
 	return 0, false
 }
 
-// d2string is Redis' d2string.
+// d2string writes a double as Redis replies do.
 func d2string(d float64) string { return fpconv.D2string(d) }
 
-// FormatArrayFloat is arFormatFloat: how an array's double reads back,
+// FormatArrayFloat is how an array's double reads back,
 // "1.0" rather than "1".
 func FormatArrayFloat(d float64) string {
 	s := d2string(d)

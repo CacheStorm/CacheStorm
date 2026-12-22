@@ -21,17 +21,10 @@ func (v *ArrayValue) markDeadLocked()   { v.dead = true }
 // caller holds its lock.
 func (v *ArrayValue) IsDead() bool { return v.dead }
 
-func arrayLimits() (kmax, kmin uint32) {
-	_, mx, mn := ArrayConfig()
-	return uint32(mx), uint32(mn)
-}
-
-// NewArrayValue returns an empty array with the current array-* configs.
+// NewArrayValue returns an empty array with the current array-slice-size.
 func NewArrayValue() *ArrayValue {
-	size, kmax, kmin := ArrayConfig()
-	return &ArrayValue{ar: sparsearray.New(sparsearray.Config{
-		SliceSize: uint32(size), KMax: uint32(kmax), KMin: uint32(kmin), Limits: arrayLimits,
-	})}
+	size, _, _ := ArrayConfig()
+	return &ArrayValue{ar: sparsearray.New(uint32(size))}
 }
 
 func (v *ArrayValue) Lock()    { v.mu.Lock() }

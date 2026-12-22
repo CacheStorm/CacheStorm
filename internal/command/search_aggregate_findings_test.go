@@ -73,8 +73,8 @@ func TestAggregateLoadAll(t *testing.T) {
 // A null or a list an APPLY copies from a property is a reference in
 // RediSearch: COUNT_DISTINCT counts the null, STDDEV and QUANTILE take the
 // list for one value that is not a number. Numbers compare by < and >, so
-// a NaN equals any number (in ==, TOLIST, and QUANTILE's sort, glibc's
-// merge sort); MIN and MAX are C's macros. exp and pow are glibc's, NaN
+// a NaN equals any number (in ==, TOLIST, and QUANTILE's sort, a stable
+// merge sort); MIN and MAX are C's macros. exp and pow give C's NaN
 // signs included. FIRST_VALUE compares lists by their first items.
 func TestAggregateReducerValues(t *testing.T) {
 	h := newSearchHarness(t)

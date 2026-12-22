@@ -356,32 +356,20 @@ func normalizeScores(scorer string, hits []Hit) {
 				x.explain("Final Normalized BM25 : tanh(stretch factor 1/%d * Final BM25 %.2f)", int(factor), hits[i].Score)
 				hits[i].Explain = x
 			}
-			hits[i].Score = cTanh(hits[i].Score / factor)
+			hits[i].Score = tanhScore(hits[i].Score / factor)
 		}
 	}
 }
 
-// cTanh is glibc's tanh, which rounds differently from math.Tanh in the
-// last bit.
-func cTanh(x float64) float64 {
-	ax := math.Abs(x)
-	var z float64
+// tanhScore is tanh(x) from e^2x-1, by the identity that loses less on each
+// side of 1. It is a unit or two off in the last place, as Redis' scores are.
+func tanhScore(x float64) float64 {
 	switch {
-	case math.IsNaN(x):
-		return x
-	case ax >= 22:
-		z = 1
-	case ax < 0x1p-55:
-		return x
-	case ax >= 1:
-		t := math.Expm1(2 * ax)
-		z = 1 - 2/(t+2)
-	default:
-		t := math.Expm1(-2 * ax)
-		z = -t / (t + 2)
+	case x < 0:
+		return -tanhScore(-x)
+	case x < 1:
+		t := math.Expm1(-2 * x)
+		return -t / (t + 2)
 	}
-	if x < 0 {
-		return -z
-	}
-	return z
+	return 1 - 2/(math.Expm1(2*x)+2)
 }
