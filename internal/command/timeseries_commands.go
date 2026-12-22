@@ -1251,19 +1251,6 @@ func (q *tsRangeQuery) keeps(s store.TimeSeriesSample) bool {
 	return q.filterMin == nil || !math.IsNaN(s.Value) && s.Value >= *q.filterMin && s.Value <= q.filterMax
 }
 
-// aggregateRows runs the query's aggregators over its samples, oldest
-// first, in the query's order.
-func (q *tsRangeQuery) aggregateRows(all, samples []store.TimeSeriesSample, rev bool, aggs []string) []tsRow {
-	in := samples
-	if rev {
-		in = make([]store.TimeSeriesSample, len(samples))
-		for i, s := range samples {
-			in[len(samples)-1-i] = s
-		}
-	}
-	return newTSAggIter(q, aggs, all, rev).run(in)
-}
-
 // run answers the query for one series, newest first when rev.
 func (q *tsRangeQuery) run(ctx *Context, key string, ts *store.TimeSeriesValue, rev bool) []store.TimeSeriesSample {
 	var open store.TimeSeriesSample
@@ -1275,7 +1262,7 @@ func (q *tsRangeQuery) run(ctx *Context, key string, ts *store.TimeSeriesValue, 
 	defer ts.RUnlock()
 	samples := q.samples(ts, open, hasOpen)
 	if q.agg != "" {
-		rows := q.aggregateRows(ts.ValidSamples(), samples, rev, []string{q.agg})
+		rows := newTSBuckets(q, []string{q.agg}, ts.ValidSamples(), samples, rev).rows()
 		samples = make([]store.TimeSeriesSample, len(rows))
 		for i, r := range rows {
 			samples[i] = store.TimeSeriesSample{Timestamp: r.Timestamp, Value: r.Values[0]}
@@ -1300,7 +1287,7 @@ func (q *tsRangeQuery) runRows(ctx *Context, key string, ts *store.TimeSeriesVal
 	}
 	ts.RLock()
 	samples := q.samples(ts, open, hasOpen)
-	rows := q.aggregateRows(ts.ValidSamples(), samples, rev, q.aggs)
+	rows := newTSBuckets(q, q.aggs, ts.ValidSamples(), samples, rev).rows()
 	ts.RUnlock()
 	if q.count > 0 && len(rows) > q.count {
 		rows = rows[:q.count]

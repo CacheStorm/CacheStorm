@@ -18,6 +18,11 @@ bucket TS.DEL emptied can reply twice (seed 22); and see
 redis_reverse_latest_bug. Redis reads uninitialized memory for the first
 timestamp of an uncompressed chunk TS.DEL empties (seed 11).
 
+Aggregations differ from Redis on purpose where its replies depend on the
+direction or on the bucket read before (twa and last next to NaN samples,
+which FUZZ_TS_NONAN=1 leaves out), and where it leaves the empty buckets out
+because ALIGN is past the range's start.
+
 FUZZ_TS_MEM=1 compares TS.INFO's firstTimestamp, chunkCount and
 memoryUsage too, which follow how the samples sit in chunks.
 
@@ -48,6 +53,9 @@ VALUES = ["1", "2", "-3", "0", "1.5", "nan", "NaN", "-nan", "+nan", "10", "100",
 # countall, aggregator lists), to compare with Redis 8.2.
 if os.environ.get("FUZZ_TS82"):
     AGGS = AGGS[:-2]
+    VALUES = [v for v in VALUES if "nan" not in v.lower()]
+
+if os.environ.get("FUZZ_TS_NONAN"):
     VALUES = [v for v in VALUES if "nan" not in v.lower()]
 
 clock = [0]
