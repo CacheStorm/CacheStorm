@@ -40,6 +40,9 @@ func cmdGEORADIUSBYMEMBER(ctx *Context) error { return geoRadius(ctx, true) }
 // geoRadius is GEORADIUS key lon lat radius unit [option ...], or
 // GEORADIUSBYMEMBER with a member in place of lon and lat.
 func geoRadius(ctx *Context, byMember bool) error {
+	// Only STORE writes, and publishGeoResult records what it does.
+	ctx.writeEffectsHandled = true
+	ctx.PropagateAs()
 	shape := 3
 	if byMember {
 		shape = 2
