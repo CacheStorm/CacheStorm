@@ -1,6 +1,7 @@
 package command
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/cachestorm/cachestorm/internal/store"
@@ -60,6 +61,41 @@ func TestVectorSetRedisReplies(t *testing.T) {
 	} {
 		if got := runCmd(t, s, r, tc.args[0], tc.args[1:]...); got != tc.want {
 			t.Errorf("%v\n got %q\nwant %q", tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestVectorSetRandomMembersAndRange(t *testing.T) {
+	s := store.NewStore()
+	r := NewRouter()
+	RegisterVectorSetCommands(r)
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		runCmd(t, s, r, "VADD", "v", "VALUES", "2", "1", "2", name)
+	}
+	for range 50 {
+		all := map[string]bool{}
+		for _, name := range strings.Fields(runCmd(t, s, r, "VRANDMEMBER", "v", "9"))[1:] {
+			all[name] = true
+		}
+		if len(all) != 6 {
+			t.Fatalf("VRANDMEMBER v 9 gave %v", all)
+		}
+	}
+	if got := runCmd(t, s, r, "VRANDMEMBER", "v", "-20"); !strings.HasPrefix(got, "*20\r\n") {
+		t.Fatalf("VRANDMEMBER v -20 = %q", got)
+	}
+	for _, tc := range []struct{ want, args string }{
+		{bulks("a", "b", "c", "d", "e"), "- +"},
+		{bulks("b", "c"), "[b (d"},
+		{bulks("c", "d", "e"), "(b + -1"},
+		{bulks("a", "b"), "- + 2"},
+		{"*0\r\n", "- + 0"},
+		{errReply("ERR invalid start range format"), "b +"},
+		{errReply("ERR invalid end range format"), "- b"},
+		{errReply("ERR '-' can only be used as first argument, '+' only as second"), "+ +"},
+	} {
+		if got := runCmd(t, s, r, "VRANGE", append([]string{"v"}, strings.Fields(tc.args)...)...); got != tc.want {
+			t.Errorf("VRANGE v %s = %q, want %q", tc.args, got, tc.want)
 		}
 	}
 }

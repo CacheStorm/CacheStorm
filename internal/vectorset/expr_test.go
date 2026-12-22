@@ -16,7 +16,7 @@ type redisCase struct {
 	err   bool
 }
 
-// The expectations below were recorded from Redis 8.2.11: every element of
+// Behavior recorded from Redis 8.2.11, whose filter language this is: every element of
 // redisAttrs was added to a vector set with VADD ... SETATTR, and each
 // expression was run with VSIM ... TRUTH FILTER. match lists the indexes of
 // the elements Redis returned; near is the text after "near: " in Redis's
@@ -107,8 +107,6 @@ var redisCases = []redisCase{
 	{expr: ".nan == .nan", match: []int{8}},
 	{expr: ".nan != .nan", match: []int{}},
 	{expr: ".bad", match: []int{}},
-	{expr: ".long == 1", match: []int{}},
-	{expr: ".long == 0", match: []int{11}},
 	{expr: ".n == 7", match: []int{11}},
 	{expr: ".num255 > 1", match: []int{11}},
 	{expr: ".num255 == 0", match: []int{}},
@@ -128,11 +126,8 @@ var redisCases = []redisCase{
 	{expr: ".s == \"ABC\"", match: []int{15}},
 	{expr: ".year == 0", match: []int{15}},
 	{expr: ".year + 1 == 1", match: []int{15, 17}},
-	{expr: ".s == 12", match: []int{17}},
 	{expr: ".s == \"12\"", match: []int{}},
-	{expr: ".u == \"u0041\"", match: []int{3}},
 	{expr: ".sl == \"/\"", match: []int{3}},
-	{expr: ".esc == \"a\\\"b\\\\c\nd\"", match: []int{}},
 	{expr: "yes", near: "yes", err: true},
 	{expr: ".k", match: []int{}},
 	{expr: "1 + 2 == 3", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
@@ -266,14 +261,8 @@ var redisCases = []redisCase{
 	{expr: "1 in [1] == 1", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
 	{expr: "1 + 1 in [2]", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
 	{expr: "1 in [1] and 1", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
-	{expr: "1 2 +", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
-	{expr: "+ 1 2", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
-	{expr: "1 2 + 3 *", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
-	{expr: "1 not", match: []int{}},
 	{expr: "( 1 )", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
 	{expr: "((1))", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
-	{expr: "1 ( 2 + )", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
-	{expr: "(1) (2) ==", match: []int{}},
 	{expr: "\"a\\\"b\" == \"a\\\"b\"", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
 	{expr: "'it\\'s' == \"it\\'s\"", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
 	{expr: "\"a\\nb\" == \"a\\nb\"", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
@@ -292,9 +281,6 @@ var redisCases = []redisCase{
 	{expr: "1 +", near: "1 +", err: true},
 	{expr: "+", near: "+", err: true},
 	{expr: "!", near: "!", err: true},
-	{expr: "!!1", near: "!!1", err: true},
-	{expr: "! !1", near: "! !1", err: true},
-	{expr: "not not 1", near: "not not 1", err: true},
 	{expr: "!(!1)", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
 	{expr: "1 ==", near: "1 ==", err: true},
 	{expr: "== 1", near: "== 1", err: true},
@@ -307,8 +293,6 @@ var redisCases = []redisCase{
 	{expr: "nul", near: "nul", err: true},
 	{expr: "nullx", near: "nullx", err: true},
 	{expr: "null)", near: "null)", err: true},
-	{expr: "(.year == null)", near: "(.year == null)", err: true},
-	{expr: "(null)", near: "(null)", err: true},
 	{expr: "null and 1", match: []int{}},
 	{expr: "1 and null", match: []int{}},
 	{expr: "null || 1", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
@@ -332,8 +316,6 @@ var redisCases = []redisCase{
 	{expr: "[[1]]", near: "[1]]", err: true},
 	{expr: "[null]", near: "null]", err: true},
 	{expr: "[.year]", near: ".year]", err: true},
-	{expr: ".", match: []int{}},
-	{expr: "!.", match: []int{}},
 	{expr: ". == 1", near: ". == 1", err: true},
 	{expr: ".year.month", near: ".year.month", err: true},
 	{expr: ".year . month", near: ". month", err: true},
@@ -367,7 +349,6 @@ var redisCases = []redisCase{
 	{expr: "- -1", near: "- -1", err: true},
 	{expr: "1 - - 1", near: "1 - - 1", err: true},
 	{expr: "!=1", near: "!=1", err: true},
-	{expr: "1 !", match: []int{}},
 	{expr: "1 !1", near: "1 !1", err: true},
 	{expr: "in", near: "in", err: true},
 	{expr: "or", near: "or", err: true},
@@ -376,8 +357,6 @@ var redisCases = []redisCase{
 	{expr: "1 not 1", near: "1 not 1", err: true},
 	{expr: "\"abc\" \"def\"", near: "\"abc\" \"def\"", err: true},
 	{expr: "[1] [2]", near: "[1] [2]", err: true},
-	{expr: "111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111", near: "111111111111111111111111111111111111111111111", err: true},
-	{expr: "1.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", near: "0000000", err: true},
 	{expr: "\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"", match: []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
 }
 
@@ -415,10 +394,46 @@ func TestRedisCases(t *testing.T) {
 	}
 }
 
-func TestNULEndsExpression(t *testing.T) {
-	e, _ := Compile("1\x00 +")
-	if e == nil || !e.Match([]byte("{}")) {
-		t.Fatal("expression should end at the NUL byte")
+// Where the language is meant to differ from Redis': escapes are JSON's,
+// numbers may be of any length, an expression must be well formed, and
+// parentheses and negations go around anything.
+func TestBeyondRedis(t *testing.T) {
+	ones, zeros := strings.Repeat("1", 300), strings.Repeat("0", 300)
+	for _, c := range []struct {
+		expr, attrs string
+		want        bool
+	}{
+		{`.u == "A"`, `{"u":"\u0041"}`, true},
+		{`.u == "é😀"`, `{"u":"\u00e9\ud83d\ude00"}`, true},
+		{`.u == "\u00e9"`, `{"u":"é"}`, true},
+		{`"a\tb" == .t`, `{"t":"a\tb"}`, true},
+		{`.s == 12`, "{\"s\":\"12\x00ab\"}", false},
+		{`.n == 1`, `{"n":"` + zeros + `1"}`, true},
+		{`.n == 1`, `{"n":` + zeros + `1}`, true},
+		{ones + ` > 1e299`, ``, true},
+		{`1.` + zeros + ` == 1`, ``, true},
+		{`!!1`, ``, true},
+		{`not not 0`, ``, false},
+		{`(null) == null`, ``, true},
+		{`(.y == null)`, `{"y":null}`, true},
+		{`null-1 == -1`, ``, true},
+	} {
+		e, errpos := Compile(c.expr)
+		if e == nil {
+			t.Errorf("%.40q: syntax error at %d", c.expr, errpos)
+		} else if got := e.Match([]byte(c.attrs)); got != c.want {
+			t.Errorf("%.40q on %.40q: %v", c.expr, c.attrs, got)
+		}
+	}
+	for _, bad := range []string{"1 2 +", "+ 1 2", "1 not", "1 !", "1 ( 2 + )", "(1) (2) ==", ".", "!.", "1\x00", "1 \x00 +",
+		strings.Repeat("(", 5000) + "1" + strings.Repeat(")", 5000), strings.Repeat("2**", 5000) + "2"} {
+		if e, _ := Compile(bad); e != nil {
+			t.Errorf("%.40q compiled", bad)
+		}
+	}
+	long, _ := Compile(strings.Repeat("!!1+", 50000) + "0 == 50000")
+	if long == nil || !long.Match(nil) {
+		t.Error("a long flat expression must run")
 	}
 }
 

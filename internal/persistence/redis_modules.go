@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
-	"math/rand/v2"
 
 	"github.com/cachestorm/cachestorm/internal/store"
 	"github.com/cachestorm/cachestorm/internal/vectorset"
@@ -290,7 +289,7 @@ func (d *dumpDecoder) tDigest() store.Value {
 	return v
 }
 
-// appendVectorSet writes a vector set as Redis's VectorSetRdbSave does.
+// appendVectorSet writes a vector set in Redis 8's encoding.
 func appendVectorSet(w *moduleWriter, v *store.VectorSetValue) {
 	v.RLock()
 	defer v.RUnlock()
@@ -314,13 +313,13 @@ func appendVectorSet(w *moduleWriter, v *store.VectorSetValue) {
 		}
 		w.buffer(matrix)
 	}
-	for n := ix.Head(); n != nil; n = n.Next() {
+	for _, n := range ix.Nodes() {
 		e := n.Value.(*store.VectorElem)
 		w.buffer([]byte(e.Name))
 		if v.NumAttribs != 0 {
 			w.buffer(e.Attr)
 		}
-		vec, params := ix.SerializeNode(n)
+		vec, params := ix.Serialize(n)
 		w.buffer(vec)
 		w.uint(uint64(len(params)))
 		for _, p := range params {
@@ -329,8 +328,7 @@ func appendVectorSet(w *moduleWriter, v *store.VectorSetValue) {
 	}
 }
 
-// vectorSet reads a vector set as Redis's VectorSetRdbLoad does, refusing
-// what it refuses.
+// vectorSet reads a vector set in Redis 8's encoding.
 func (d *dumpDecoder) vectorSet() store.Value {
 	dim, count, config := d.moduleUint(), d.moduleUint(), d.moduleUint()
 	quant := vectorset.Quant(config & 0xff)
@@ -372,7 +370,7 @@ func (d *dumpDecoder) vectorSet() store.Value {
 		}
 		vec := d.moduleBuffer()
 		nparams := d.moduleUint()
-		if d.err != nil || uint64(len(vec)) != uint64(v.Index.QuantBytes()) || nparams > uint64(len(d.data)-d.pos) {
+		if d.err != nil || uint64(len(vec)) != uint64(v.Index.VectorBytes()) || nparams > uint64(len(d.data)-d.pos) {
 			d.err = ErrDumpFormat
 			return nil
 		}
@@ -388,7 +386,7 @@ func (d *dumpDecoder) vectorSet() store.Value {
 			return nil
 		}
 		e := &store.VectorElem{Name: string(name), Attr: attr}
-		n, err := v.Index.InsertSerialized(append([]byte(nil), vec...), params, e)
+		n, err := v.Index.Load(vec, params, e)
 		if err != nil {
 			d.err = ErrDumpFormat
 			return nil
@@ -401,7 +399,7 @@ func (d *dumpDecoder) vectorSet() store.Value {
 	if d.err != nil {
 		return nil
 	}
-	if err := v.Index.Deserialize(rand.Uint64(), rand.Uint64()); err != nil {
+	if err := v.Index.FinishLoad(); err != nil {
 		d.err = ErrDumpFormat
 		return nil
 	}

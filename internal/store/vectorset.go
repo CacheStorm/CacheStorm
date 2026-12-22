@@ -3,7 +3,7 @@ package store
 import (
 	"errors"
 	"math"
-	"math/rand/v2"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 
@@ -76,78 +76,58 @@ func (v *VectorSetValue) SizeOf() int64 {
 	return size
 }
 
-// Clone copies the set through its serialized form, keeping the graph.
+// Clone copies the set, keeping the graph.
 func (v *VectorSetValue) Clone() Value {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	c := &VectorSetValue{
-		Index:      vectorset.New(v.Index.Dim(), v.Index.Quant(), v.Index.M()),
 		Elems:      make(map[string]*vectorset.Node, len(v.Elems)),
 		Proj:       append([]float32(nil), v.Proj...),
 		ProjInput:  v.ProjInput,
 		NumAttribs: v.NumAttribs,
 		UID:        vectorSetUIDs.Add(1) - 1,
 	}
-	for n := v.Index.Head(); n != nil; n = n.Next() {
-		vec, params := v.Index.SerializeNode(n)
-		e := n.Value.(*VectorElem)
-		cn, err := c.Index.InsertSerialized(vec, params, &VectorElem{Name: e.Name, Attr: e.Attr})
-		if err != nil {
-			panic("vectorset: cloning a valid graph failed: " + err.Error())
-		}
-		c.Elems[e.Name] = cn
-	}
-	if err := c.Index.Deserialize(rand.Uint64(), rand.Uint64()); err != nil {
-		panic("vectorset: cloning a valid graph failed: " + err.Error())
+	c.Index = v.Index.Clone(func(n *vectorset.Node) any {
+		e := *n.Value.(*VectorElem)
+		return &e
+	})
+	for _, n := range c.Index.Nodes() {
+		c.Elems[n.Value.(*VectorElem).Name] = n
 	}
 	return c
 }
 
-// Project applies the set's projection matrix to an input vector, as
-// Redis's applyProjection does.
+// Project applies the set's projection matrix to an input vector.
 func (v *VectorSetValue) Project(in []float32) []float32 {
 	out := make([]float32, v.Index.Dim())
-	in32 := int(v.ProjInput)
 	for i := range out {
-		row := v.Proj[i*in32 : (i+1)*in32]
-		var sum float32
-		for j, w := range row {
-			sum += float32(w * in[j])
+		row := v.Proj[i*len(in):][:len(in)]
+		for j, x := range in {
+			out[i] += float32(row[j] * x)
 		}
-		out[i] = sum
 	}
 	return out
 }
 
-// ProjectionMatrix is Redis's createProjectionMatrix: a Hadamard-like
-// pattern of +-1 scaled by 1/sqrt(input), deterministic so replicas agree.
+// ProjectionMatrix returns the matrix REDUCE projects vectors of input
+// components to output ones with, row by row: the top left corner of the
+// Walsh-Hadamard matrix, whose sign at (i, j) is the parity of i&j, scaled to
+// keep lengths. It needs no seed, so every server computes the same one, the
+// one Redis uses.
 func ProjectionMatrix(input, output uint32) []float32 {
-	m := make([]float32, int(input)*int(output))
-	scale := float32(1.0 / math.Sqrt(float64(input)))
-	for i := uint32(0); i < output; i++ {
-		for j := uint32(0); j < input; j++ {
-			value := float32(1)
-			if popcount32(i&j)%2 == 1 {
-				value = -1
-			}
-			m[i*input+j] = value * scale
+	m := make([]float32, 0, int(input)*int(output))
+	scale := float32(1 / math.Sqrt(float64(input)))
+	signs := [2]float32{scale, -scale}
+	for i := range output {
+		for j := range input {
+			m = append(m, signs[bits.OnesCount32(i&j)&1])
 		}
 	}
 	return m
 }
 
-func popcount32(n uint32) int {
-	c := 0
-	for n != 0 {
-		c += int(n & 1)
-		n >>= 1
-	}
-	return c
-}
-
 // Insert adds the element with vector vec (already projected), or, if it
-// exists, reinserts it with the new vector, as Redis's vectorSetInsert
-// does. attr nil leaves an existing element's attributes as they are; an
+// exists, reinserts it with the new vector. attr nil leaves an existing element's attributes as they are; an
 // empty attr removes them. It reports whether the element is new.
 func (v *VectorSetValue) Insert(name string, vec []float32, attr []byte, ef int) bool {
 	if n, ok := v.Elems[name]; ok {

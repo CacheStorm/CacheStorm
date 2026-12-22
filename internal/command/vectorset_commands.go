@@ -14,8 +14,8 @@ import (
 	"github.com/cachestorm/cachestorm/internal/vectorset"
 )
 
-// Redis 8's vector sets (the vectorset module of Redis 8.2), ported from
-// modules/vector-sets/vset.c: replies, errors and defaults follow it.
+// RegisterVectorSetCommands adds the commands of Redis 8's vector sets, with
+// its replies, errors and defaults.
 func RegisterVectorSetCommands(router *Router) {
 	for name, h := range map[string]func(*Context) error{
 		"VADD": cmdVADD, "VREM": cmdVREM, "VSIM": cmdVSIM, "VDIM": cmdVDIM,
@@ -51,74 +51,54 @@ func vsetDouble(f float64) *resp.Value {
 	return resp.DoubleValue(formatZScore(f))
 }
 
-// parseVsetDouble parses as Redis's RedisModule_StringToDouble does.
+// parseVsetDouble reads a number, which may not follow white space.
 func parseVsetDouble(b []byte) (float64, bool) {
-	if len(b) == 0 || b[0] == ' ' || b[0] == '\t' || b[0] == '\n' || b[0] == '\r' || b[0] == '\v' || b[0] == '\f' {
+	if len(b) == 0 || strings.IndexByte(" \t\n\r\v\f", b[0]) >= 0 {
 		return 0, false
 	}
 	return parseZScore(string(b))
 }
 
-// parseVsetVector parses [REDUCE dim] FP32 blob | VALUES n v1 ... vn from
-// argument start (an index into ctx.Args, which excludes the command name),
-// as vset.c's parseVector does. It returns the vector, the REDUCE
-// dimension (0 without one) and the arguments consumed; ok is false for
-// any error.
-func parseVsetVector(ctx *Context, start int, allowReduce bool) (vec []float32, reduce uint32, consumed int, ok bool) {
-	argc := ctx.ArgCount()
-	if allowReduce && argc > start+2 && strings.EqualFold(ctx.ArgString(start), "REDUCE") {
-		r, valid := parseRedisInt(ctx.Arg(start + 1))
-		if !valid || r <= 0 {
-			return nil, 0, 0, false
-		}
-		reduce = uint32(r)
-		if r > math.MaxUint32 {
-			reduce = math.MaxUint32
-		}
-		start += 2
-		consumed += 2
+// parseVsetVector reads FP32 blob or VALUES n v1 ... vn from args and returns
+// the vector and the number of arguments it took.
+func parseVsetVector(args [][]byte) (vec []float32, used int, ok bool) {
+	if len(args) < 2 {
+		return nil, 0, false
 	}
-	if start >= argc {
-		return nil, 0, 0, false
-	}
-	switch format := ctx.ArgString(start); {
-	case strings.EqualFold(format, "FP32"):
-		if argc < start+2 {
-			return nil, 0, 0, false
+	switch strings.ToUpper(string(args[0])) {
+	case "FP32":
+		blob := args[1]
+		if len(blob) == 0 || len(blob)%4 != 0 || len(blob)/4 > store.MaxVectorDim {
+			return nil, 0, false
 		}
-		blob := ctx.Arg(start + 1)
-		if len(blob)%4 != 0 || len(blob) < 4 || len(blob)/4 > store.MaxVectorDim {
-			return nil, 0, 0, false
+		for ; len(blob) > 0; blob = blob[4:] {
+			vec = append(vec, math.Float32frombits(binary.LittleEndian.Uint32(blob)))
 		}
-		vec = make([]float32, len(blob)/4)
-		for i := range vec {
-			vec[i] = math.Float32frombits(binary.LittleEndian.Uint32(blob[i*4:]))
+		return vec, 2, true
+	case "VALUES":
+		n, valid := parseRedisInt(args[1])
+		if !valid || n < 1 || n > store.MaxVectorDim || n > int64(len(args)-2) {
+			return nil, 0, false
 		}
-		consumed += 2
-	case strings.EqualFold(format, "VALUES"):
-		if argc < start+2 {
-			return nil, 0, 0, false
-		}
-		n, valid := parseRedisInt(ctx.Arg(start + 1))
-		if !valid || n < 1 || n > store.MaxVectorDim || int64(argc) < int64(start)+2+n {
-			return nil, 0, 0, false
-		}
-		vec = make([]float32, n)
-		for i := range vec {
-			f, valid := parseVsetDouble(ctx.Arg(start + 2 + i))
+		for _, arg := range args[2 : 2+n] {
+			f, valid := parseVsetDouble(arg)
 			if !valid {
-				return nil, 0, 0, false
+				return nil, 0, false
 			}
-			vec[i] = float32(f)
+			vec = append(vec, float32(f))
 		}
-		consumed += int(n) + 2
-	default:
-		return nil, 0, 0, false
+		return vec, 2 + int(n), true
 	}
-	if reduce > uint32(len(vec)) {
-		return nil, 0, 0, false
+	return nil, 0, false
+}
+
+// parseVsetReduce reads the REDUCE dim that may stand before VADD's vector.
+func parseVsetReduce(args [][]byte) (dim int64, used int, ok bool) {
+	if len(args) < 3 || !strings.EqualFold(string(args[0]), "REDUCE") {
+		return 0, 0, true
 	}
-	return vec, reduce, consumed, true
+	dim, ok = parseRedisInt(args[1])
+	return dim, 2, ok && dim > 0
 }
 
 // VADD key [REDUCE dim] FP32|VALUES vector element [CAS] [NOQUANT|Q8|BIN]
@@ -128,10 +108,16 @@ func cmdVADD(ctx *Context) error {
 		return ctx.WriteError(arityError("vadd"))
 	}
 	key := ctx.ArgString(0)
-	vec, reduce, consumed, ok := parseVsetVector(ctx, 1, true)
+	wide, consumed, ok := parseVsetReduce(ctx.Args[1:])
 	if !ok {
 		return ctx.WriteError(errVsetVector)
 	}
+	vec, used, ok := parseVsetVector(ctx.Args[1+consumed:])
+	if !ok || wide > int64(len(vec)) {
+		return ctx.WriteError(errVsetVector)
+	}
+	reduce := uint32(wide)
+	consumed += used
 	if ctx.ArgCount()-1-consumed < 1 {
 		return ctx.WriteError(arityError("vadd"))
 	}
@@ -238,40 +224,23 @@ func cmdVSIM(ctx *Context) error {
 	defer v.RUnlock()
 	ix := v.Index
 	var vec []float32
-	vectorArgs := 0
-	vtype := ctx.ArgString(1)
-	if strings.EqualFold(vtype, "ELE") {
+	vectorArgs := 2
+	if strings.EqualFold(ctx.ArgString(1), "ELE") {
 		n, ok := v.Elems[ctx.ArgString(2)]
 		if !ok {
 			return ctx.WriteError(errors.New("ERR element not found in set"))
 		}
-		vec = ix.NodeVector(n)
-		vectorArgs = 2
+		vec = ix.Vector(n)
 	} else {
-		// The arguments consumed are counted again below from the format,
-		// as Redis does.
-		parsed, _, _, ok := parseVsetVector(ctx, 1, false)
-		if !ok {
+		var ok bool
+		if vec, vectorArgs, ok = parseVsetVector(ctx.Args[1:]); !ok {
 			return ctx.WriteError(errVsetVector)
 		}
-		vec = parsed
 		if v.Proj != nil && uint32(len(vec)) != ix.Dim() {
 			if uint32(len(vec)) != v.ProjInput {
 				return ctx.WriteError(fmt.Errorf("ERR Input dimension mismatch for projection - got %d but projection expects %d", len(vec), v.ProjInput))
 			}
 			vec = v.Project(vec)
-		}
-		switch {
-		case strings.EqualFold(vtype, "FP32"):
-			vectorArgs = 2
-		case strings.EqualFold(vtype, "VALUES"):
-			n, ok := parseRedisInt(ctx.Arg(2))
-			if !ok {
-				return ctx.WriteError(errors.New("ERR invalid vector dimension"))
-			}
-			vectorArgs = 2 + int(n)
-		default:
-			return ctx.WriteError(errors.New("ERR vector type must be ELE, FP32 or VALUES"))
 		}
 	}
 	if uint32(len(vec)) != ix.Dim() {
@@ -328,15 +297,10 @@ func cmdVSIM(ctx *Context) error {
 			src := ctx.ArgString(j + 1)
 			e, errpos := vectorset.Compile(src)
 			if e == nil {
-				if errpos >= len(src) || errpos < 0 {
+				if errpos >= len(src) {
 					errpos = 0
 				}
-				near := src[errpos:]
-				if i := strings.IndexByte(near, 0); i >= 0 {
-					near = near[:i]
-				}
-				near = strings.TrimRight(near, "\r\n")
-				near = strings.NewReplacer("\r", " ", "\n", " ").Replace(near)
+				near := strings.NewReplacer("\r", " ", "\n", " ").Replace(strings.TrimRight(src[errpos:], "\r\n"))
 				return ctx.WriteError(errors.New("ERR syntax error in FILTER expression near: " + near))
 			}
 			filter = e
@@ -345,18 +309,14 @@ func cmdVSIM(ctx *Context) error {
 			return ctx.WriteError(errors.New("ERR syntax error in VSIM command"))
 		}
 	}
+	size := int64(ix.Len())
 	if filterEF == 0 {
-		filterEF = count * 100
+		filterEF = min(count, size) * 100
 	}
 	if ef == 0 {
 		ef = vsetDefaultSearchEF
 	}
-	if count > ef {
-		ef = count
-	}
-	if uint64(ef) > ix.Len() {
-		ef = int64(ix.Len())
-	}
+	ef = min(max(ef, count), size)
 	var match func(any) bool
 	if filter != nil {
 		match = func(value any) bool {
@@ -366,13 +326,10 @@ func cmdVSIM(ctx *Context) error {
 	}
 	var nodes []*vectorset.Node
 	var dists []float32
-	switch {
-	case truth:
-		nodes, dists = ix.GroundTruth(vec, int(ef), match)
-	case match == nil:
-		nodes, dists = ix.Search(vec, int(ef), nil, 0)
-	default:
-		nodes, dists = ix.Search(vec, int(ef), match, int(uint32(filterEF)))
+	if truth {
+		nodes, dists = ix.Exact(vec, int(ef), match)
+	} else {
+		nodes, dists = ix.Search(vec, int(ef), match, int(min(filterEF, math.MaxInt32)))
 	}
 	resp3 := ctx.Writer.IsRESP3()
 	var out []*resp.Value
@@ -486,13 +443,13 @@ func cmdVEMB(ctx *Context) error {
 		return ctx.WriteNull()
 	}
 	if raw {
-		out := []*resp.Value{resp.SimpleString(vsetQuantName(v.Index.Quant())), resp.BulkBytes(n.Raw()), vsetDouble(float64(n.L2()))}
+		out := []*resp.Value{resp.SimpleString(vsetQuantName(v.Index.Quant())), resp.BulkBytes(v.Index.Raw(n)), vsetDouble(float64(n.L2()))}
 		if v.Index.Quant() == vectorset.QuantQ8 {
 			out = append(out, vsetDouble(float64(n.QRange())))
 		}
 		return ctx.WriteArray(out)
 	}
-	vec := v.Index.NodeVector(n)
+	vec := v.Index.Vector(n)
 	out := make([]*resp.Value, len(vec))
 	for i, f := range vec {
 		out[i] = vsetDouble(float64(f))
@@ -576,7 +533,7 @@ func cmdVLINKS(ctx *Context) error {
 	}
 	levels := make([]*resp.Value, 0, n.Level()+1)
 	for l := int(n.Level()); l >= 0; l-- {
-		links := n.Links(uint32(l))
+		links := v.Index.Links(n, uint32(l))
 		items := make([]*resp.Value, 0, len(links)*2)
 		for _, link := range links {
 			items = append(items, resp.BulkString(link.Value.(*store.VectorElem).Name))
@@ -641,58 +598,45 @@ func cmdVRANDMEMBER(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	if v == nil || v.Len() == 0 {
+	var nodes []*vectorset.Node
+	if v != nil {
+		v.RLock()
+		defer v.RUnlock()
+		nodes = v.Index.Nodes()
+	}
+	if len(nodes) == 0 {
 		if withCount {
 			return ctx.WriteArray([]*resp.Value{})
 		}
 		return ctx.WriteNull()
 	}
-	v.RLock()
-	defer v.RUnlock()
-	ix := v.Index
-	r := rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))
-	name := func(n *vectorset.Node) *resp.Value { return resp.BulkString(n.Value.(*store.VectorElem).Name) }
+	name := func(i int) *resp.Value { return resp.BulkString(nodes[i].Value.(*store.VectorElem).Name) }
 	if !withCount {
-		return ctx.WriteValue(name(ix.RandomNode(r)))
+		return ctx.WriteValue(name(rand.IntN(len(nodes))))
 	}
-	size := int64(ix.Len())
-	dups := count < 0
-	abs := count
-	if dups {
-		abs = -count
-		if abs < 0 {
-			abs = math.MaxInt64
+	if count < 0 {
+		if count < -1<<24 {
+			return ctx.WriteError(errors.New("ERR value is out of range"))
 		}
-	} else if abs > size {
-		abs = size
+		out := make([]*resp.Value, -count)
+		for i := range out {
+			out[i] = name(rand.IntN(len(nodes)))
+		}
+		return ctx.WriteArray(out)
 	}
-	if dups && abs > 1<<24 {
-		return ctx.WriteError(errors.New("ERR value is out of range"))
+	// The first of a shuffle, keeping only the positions it moved.
+	out := make([]*resp.Value, min(count, int64(len(nodes))))
+	moved := map[int]int{}
+	at := func(i int) int {
+		if j, ok := moved[i]; ok {
+			return j
+		}
+		return i
 	}
-	out := make([]*resp.Value, 0, abs)
-	switch {
-	case dups:
-		for i := int64(0); i < abs; i++ {
-			out = append(out, name(ix.RandomNode(r)))
-		}
-	case float64(abs) <= float64(size)*0.2:
-		seen := make(map[*vectorset.Node]bool, abs)
-		for int64(len(out)) < abs {
-			n := ix.RandomNode(r)
-			if !seen[n] {
-				seen[n] = true
-				out = append(out, name(n))
-			}
-		}
-	default:
-		n := ix.RandomNode(r)
-		for int64(len(out)) < abs {
-			if n == nil {
-				n = ix.Head()
-			}
-			out = append(out, name(n))
-			n = n.Next()
-		}
+	for i := range out {
+		j := i + rand.IntN(len(nodes)-i)
+		out[i] = name(at(j))
+		moved[j] = at(i)
 	}
 	return ctx.WriteArray(out)
 }
@@ -714,67 +658,56 @@ func cmdVISMEMBER(ctx *Context) error {
 	return vsetBool(ctx, ok)
 }
 
-// vsetRangeOp is one end of a VRANGE range: "-", "+", "[ele" or "(ele".
-type vsetRangeOp struct {
-	min, max, incl bool
-	ele            string
-}
-
-func parseVsetRangeOp(s string) (vsetRangeOp, bool) {
+// vsetBound reads one end of a VRANGE: open, for "-" and "+", or a name to
+// start or stop at, or just next to.
+func vsetBound(s string) (name string, inclusive, open, ok bool) {
 	switch {
-	case s == "-":
-		return vsetRangeOp{min: true}, true
-	case s == "+":
-		return vsetRangeOp{max: true}, true
+	case s == "-" || s == "+":
+		return "", false, true, true
 	case len(s) > 1 && (s[0] == '[' || s[0] == '('):
-		return vsetRangeOp{incl: s[0] == '[', ele: s[1:]}, true
+		return s[1:], s[0] == '[', false, true
 	}
-	return vsetRangeOp{}, false
+	return "", false, false, false
 }
 
-// cmdVRANGE is Redis 8.4's VRANGE key start end [count]: the elements in
-// the lexicographic (byte) range, at most count of them (all when count is
-// negative).
+// cmdVRANGE is VRANGE key start end [count]: the elements in a range of byte
+// order, at most count of them unless it is negative.
 func cmdVRANGE(ctx *Context) error {
 	if n := ctx.ArgCount(); n < 3 || n > 4 {
 		return ctx.WriteError(moduleArityError(ctx))
 	}
 	count := int64(-1)
 	if ctx.ArgCount() == 4 {
-		c, err := redisAtoi64(ctx.ArgString(3))
-		if err != nil {
+		var err error
+		if count, err = redisAtoi64(ctx.ArgString(3)); err != nil {
 			return ctx.WriteError(errors.New("ERR invalid COUNT value"))
 		}
-		count = c
 	}
-	start, ok := parseVsetRangeOp(ctx.ArgString(1))
+	from, fromIncl, first, ok := vsetBound(ctx.ArgString(1))
 	if !ok {
 		return ctx.WriteError(errors.New("ERR invalid start range format"))
 	}
-	end, ok := parseVsetRangeOp(ctx.ArgString(2))
+	to, toIncl, last, ok := vsetBound(ctx.ArgString(2))
 	if !ok {
 		return ctx.WriteError(errors.New("ERR invalid end range format"))
 	}
-	if start.max || end.min {
+	if ctx.ArgString(1) == "+" || ctx.ArgString(2) == "-" {
 		return ctx.WriteError(errors.New("ERR '-' can only be used as first argument, '+' only as second"))
 	}
 	v, err := getVectorSet(ctx, ctx.ArgString(0))
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	if v == nil || count == 0 {
-		return ctx.WriteArray([]*resp.Value{})
-	}
-	v.RLock()
-	names := make([]string, 0, len(v.Elems))
-	for name := range v.Elems {
-		afterStart := start.min || name > start.ele || (start.incl && name == start.ele)
-		beforeEnd := end.max || name < end.ele || (end.incl && name == end.ele)
-		if afterStart && beforeEnd {
-			names = append(names, name)
+	var names []string
+	if v != nil && count != 0 {
+		v.RLock()
+		for name := range v.Elems {
+			if (first || name > from || fromIncl && name == from) && (last || name < to || toIncl && name == to) {
+				names = append(names, name)
+			}
 		}
+		v.RUnlock()
 	}
-	v.RUnlock()
 	sort.Strings(names)
 	if count > 0 && int64(len(names)) > count {
 		names = names[:count]

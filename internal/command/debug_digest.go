@@ -223,11 +223,10 @@ func moduleWithoutDigest(t store.DataType) bool {
 	return false
 }
 
-// vectorSetDigest is Redis' VectorSetDigest (modules/vector-sets/vset.c)
-// over the module digest API: the node count and dimension, then each
-// node's quantized vector, element and attributes as one sequence, the
-// sequences XORed so their order does not matter. It returns the module
-// digest's accumulator, which xorObjectDigest hashes into the key's.
+// vectorSetDigest is what a vector set adds to its key's digest, the same as
+// in Redis: the digest of its size and dimension, and one of each element's
+// stored vector, name and attributes, XORed so that their order does not
+// matter.
 func vectorSetDigest(v *store.VectorSetValue) []byte {
 	var x, o digest
 	end := func() {
@@ -239,8 +238,8 @@ func vectorSetDigest(v *store.VectorSetValue) []byte {
 	o.mixString(strconv.FormatUint(v.Index.Len(), 10))
 	o.mixString(strconv.FormatUint(uint64(v.Index.Dim()), 10))
 	end()
-	for n := v.Index.Head(); n != nil; n = n.Next() {
-		o.mix(n.Raw())
+	for _, n := range v.Index.Nodes() {
+		o.mix(v.Index.Raw(n))
 		if e, ok := n.Value.(*store.VectorElem); ok {
 			o.mixString(e.Name)
 			if e.Attr != nil {

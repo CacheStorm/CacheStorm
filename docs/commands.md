@@ -627,7 +627,7 @@ Writing clauses (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`), `OPTIONAL MATCH`
 
 ## Vector Set Commands
 
-Redis 8's vector sets (the `vectorset` module of Redis 8.2), ported from its source: a key of type `vectorset` holding elements, each with a vector and optional JSON attributes, indexed by an HNSW graph for similarity search.
+Redis 8's vector sets, with their commands, replies and saved format, on CacheStorm's own index: a key of type `vectorset` holding elements, each with a vector and optional JSON attributes, indexed by an HNSW graph for similarity search.
 
 ```
 VADD key [REDUCE dim] FP32 blob|VALUES n v1 ... vn element [CAS] [NOQUANT|Q8|BIN] [EF build-ef] [SETATTR json] [M links]
@@ -645,7 +645,11 @@ VISMEMBER key element
 VRANGE key start end [count]
 ```
 
-Vectors are normalized and stored as Redis stores them: 8-bit quantized by default (`Q8`), or as floats (`NOQUANT`) or signs (`BIN`), so `VEMB`, `VEMB RAW` and every similarity score are bit for bit Redis's (checked against 8.2 and 8.12). `TRUTH` searches exhaustively; without it the HNSW graph is searched exactly as Redis searches it. A graph built here differs from one Redis builds only in the levels its nodes draw at random, so an approximate search can return elements Redis would not, and elements with equal scores may come in another order; a set loaded from Redis keeps Redis's graph and answers every search as Redis does. `FILTER` takes Redis's expression language (`.year > 1950 and .genre in ["a", "b"]`, arithmetic, `**`, string and tuple membership) over the element's JSON attributes, with Redis's coercions and errors. `REDUCE` projects vectors with Redis's deterministic matrix.
+Vectors are normalized and stored as Redis stores them: 8-bit quantized by default (`Q8`), or as floats (`NOQUANT`) or signs (`BIN`), so `VEMB`, `VEMB RAW` and `DEBUG DIGEST-VALUE` are Redis's (checked against 8.2 and 8.12). Similarity scores are Redis's within 6e-8, the last bit of a 32-bit float, by which 8.2 and 8.12 also differ from each other. `TRUTH` searches exhaustively. Without it the search goes through an HNSW graph built and searched by CacheStorm's own code, so `VLINKS` and the elements an approximate search misses are not Redis's, and elements with equal scores may come in another order. Every element of the graph stays reachable whatever is added and removed, and `FILTER-EF` bounds the elements whose neighbors a filtered search explores.
+
+`FILTER` takes Redis's expression language (`.year > 1950 and .genre in ["a", "b"]`, arithmetic, `**`, string and tuple membership) over the element's JSON attributes, with Redis's coercions. It takes a little more than Redis: `null` in parentheses, `!!x`, numbers of any length, and `\uXXXX` escapes in attributes, which match the character they name. It refuses expressions with the operator after its operands (`1 2 +`), which Redis lets through.
+
+`REDUCE` projects vectors with Redis's deterministic matrix.
 
 Vector sets are saved in snapshots and DUMP payloads in Redis 8's `vectorset` encoding, graph included, so they move to and from Redis 8 by RDB file, full sync, DUMP/RESTORE and MIGRATE; the AOF rewrite stores them with RESTORE. `VADD`, `VREM` and `VSETATTR` are replicated; unlike Redis, a `VADD` that updates an existing element is replicated too. As in Redis, `COPY` refuses a vector set (`ERR not supported for this module key`) and removing the last element deletes the key. Searches run concurrently with each other and wait for writes to the same set.
 

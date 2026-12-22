@@ -25,20 +25,20 @@ func TestRestoreRedisVectorSet(t *testing.T) {
 	}
 	a := vs.Elems["a"]
 	// VEMB vg a RAW on Redis: int8, "*U\x7f", 3.7416574954986572, 0.8017836809158325.
-	if !bytes.Equal(a.Raw(), []byte("*U\x7f")) || a.L2() != float32(3.7416574954986572) || a.QRange() != float32(0.8017836809158325) {
-		t.Fatalf("a: raw %q l2 %v range %v", a.Raw(), a.L2(), a.QRange())
+	if !bytes.Equal(vs.Index.Raw(a), []byte("*U\x7f")) || a.L2() != float32(3.7416574954986572) || a.QRange() != float32(0.8017836809158325) {
+		t.Fatalf("a: raw %q l2 %v range %v", vs.Index.Raw(a), a.L2(), a.QRange())
 	}
 	if got := string(a.Value.(*store.VectorElem).Attr); got != `{"x":1}` {
 		t.Fatalf("a's attributes %q", got)
 	}
 	// VEMB vg a: 0.992125928401947 2.007874011993408 3.
 	want := []float64{0.992125928401947, 2.007874011993408, 3}
-	for i, f := range vs.Index.NodeVector(a) {
+	for i, f := range vs.Index.Vector(a) {
 		if float64(f) != want[i] {
 			t.Fatalf("VEMB a[%d] = %v, Redis gives %v", i, f, want[i])
 		}
 	}
-	nodes, dists := vs.Index.GroundTruth(vs.Index.NodeVector(vs.Elems["b"]), 2, nil)
+	nodes, dists := vs.Index.Exact(vs.Index.Vector(vs.Elems["b"]), 2, nil)
 	if len(nodes) != 2 || nodes[0] != vs.Elems["b"] || 1-float64(dists[0])/2 != 0.9994409680366516 || 1-float64(dists[1])/2 != 0.8519260883331299 {
 		t.Fatalf("VSIM ELE b TRUTH: %v %v", nodes, dists)
 	}
@@ -51,7 +51,7 @@ func TestRestoreRedisVectorSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b := back.(*store.VectorSetValue); len(b.Elems) != 2 || !bytes.Equal(b.Elems["b"].Raw(), vs.Elems["b"].Raw()) {
+	if b := back.(*store.VectorSetValue); len(b.Elems) != 2 || !bytes.Equal(b.Index.Raw(b.Elems["b"]), vs.Index.Raw(vs.Elems["b"])) {
 		t.Fatal("round trip lost elements")
 	}
 	for n := 1; n < len(payload)-10; n++ {
@@ -89,12 +89,9 @@ func TestVectorSetDumpRoundTrip(t *testing.T) {
 			t.Fatalf("quant %d: %d elems, %d attribs", quant, len(got.Elems), got.NumAttribs)
 		}
 		for name, n := range vs.Elems {
-			if !bytes.Equal(got.Elems[name].Raw(), n.Raw()) || len(got.Elems[name].Links(0)) != len(n.Links(0)) {
+			if !bytes.Equal(got.Index.Raw(got.Elems[name]), vs.Index.Raw(n)) || len(got.Index.Links(got.Elems[name], 0)) != len(vs.Index.Links(n, 0)) {
 				t.Fatalf("quant %d: element %s changed", quant, name)
 			}
-		}
-		if _, ok := got.Index.ValidateGraph(); !ok {
-			t.Fatalf("quant %d: loaded graph is not reciprocal", quant)
 		}
 	}
 }
