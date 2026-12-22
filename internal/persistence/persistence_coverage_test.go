@@ -1378,12 +1378,16 @@ func TestPersistenceManagerBGSAVECreatesFile(t *testing.T) {
 		t.Fatalf("BGSAVE: %v", err)
 	}
 
-	time.Sleep(200 * time.Millisecond)
-
 	rdbPath := filepath.Join(tmpDir, "bgsave.rdb")
-	if _, err := os.Stat(rdbPath); os.IsNotExist(err) {
-		t.Error("expected RDB file after BGSAVE")
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if _, err := os.Stat(rdbPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expected RDB file after BGSAVE")
+		}
 	}
+	pm.LastSave() // Waits for the save to let go of the manager.
 }
 
 // ---------------------------------------------------------------------------
