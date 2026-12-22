@@ -516,6 +516,12 @@ func (v *SortedSetValue) RangeByRank(lo, hi int, reverse bool) []SortedEntry {
 	return out
 }
 
+// EachFromScore calls fn for the members with a score of at least from, in
+// order, until it returns false.
+func (v *SortedSetValue) EachFromScore(from float64, fn func(SortedEntry) bool) {
+	v.walk(v.countBefore(func(score float64, _ string) bool { return score < from }), false, fn)
+}
+
 // ScoreRanks returns the 0-based ranks first..last of the members whose
 // scores are in the range; first > last when none is.
 func (v *SortedSetValue) ScoreRanks(min float64, minEx bool, max float64, maxEx bool) (first, last int) {

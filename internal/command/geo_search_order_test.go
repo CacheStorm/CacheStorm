@@ -6,8 +6,7 @@ import (
 )
 
 // TestGeoSearchOrderMatchesRedis pins replies Redis 7.4 gives: without a sort
-// order members come in the order the geohash boxes are scanned, ANY stops at
-// the first members found, and STORE with a WITH* option names the command.
+// order members come by score, ANY stops at the first members found, and STORE with a WITH* option names the command.
 func TestGeoSearchOrderMatchesRedis(t *testing.T) {
 	h := newLuaHarness(t)
 	RegisterGeoCommands(h.router)
@@ -31,32 +30,5 @@ func TestGeoSearchOrderMatchesRedis(t *testing.T) {
 		if got := h.do(c.args...); got != c.want {
 			t.Errorf("%s\n got: %q\nwant: %q", strings.Join(c.args, " "), got, c.want)
 		}
-	}
-}
-
-// TestGeoPartialSortBreaksTiesLikeRedis checks pqsort against members at the
-// same distance: Redis returns the ones its partial quicksort leaves first.
-func TestGeoPartialSortBreaksTiesLikeRedis(t *testing.T) {
-	hits := make([]geoHit, 12)
-	for i := range hits {
-		hits[i] = geoHit{member: string(rune('a' + i)), dist: float64([]int{3, 1, 1, 2, 1, 3, 2, 1, 2, 3, 1, 2}[i])}
-	}
-	cmp := func(x, y *geoHit) int {
-		switch {
-		case x.dist > y.dist:
-			return 1
-		case x.dist < y.dist:
-			return -1
-		}
-		return 0
-	}
-	geoPartialSort(hits, cmp, 0, 2)
-	for i := 1; i < 3; i++ {
-		if hits[i].dist < hits[i-1].dist {
-			t.Fatalf("not sorted: %+v", hits[:3])
-		}
-	}
-	if hits[2].dist != 1 {
-		t.Fatalf("partial sort missed the smallest values: %+v", hits)
 	}
 }

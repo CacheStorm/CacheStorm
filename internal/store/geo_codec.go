@@ -4,10 +4,20 @@ import (
 	"math"
 )
 
-const GeoLatitudeLimit = 85.05112878
+const (
+	GeoLatitudeLimit = 85.05112878
+	// GeoEarthRadius is the radius, in meters, distances are computed with.
+	GeoEarthRadius = 6372797.560856
+)
 
 func GeoScore(lon, lat float64) float64 {
 	return float64(geoInterleave(uint32((lat+GeoLatitudeLimit)/(2*GeoLatitudeLimit)*(1<<26)), uint32((lon+180)/360*(1<<26))))
+}
+
+// GeoCellScore returns the first score of a cell x columns east and y rows
+// north of the southwestern corner.
+func GeoCellScore(x, y uint32) float64 {
+	return float64(geoInterleave(y, x))
 }
 
 func geoInterleave(lat, lon uint32) uint64 {
@@ -67,19 +77,20 @@ func GeoDistanceMetersExact(a, b GeoPoint) float64 {
 	return geoDistance(a, b, geoSin, geoCos, geoAsin)
 }
 
-// geoDistance is Redis' geohashGetDistance.
+// geoDistance is the haversine formula. The order of its operations decides
+// the last bits, and this one gives the distances Redis stores.
 func geoDistance(a, b GeoPoint, sin, cos, asin func(float64) float64) float64 {
-	const radius = 6372797.560856
 	const radians = math.Pi / 180
-	v := sin((b.Lon*radians - a.Lon*radians) / 2)
-	if v == 0 {
-		return radius * math.Abs(b.Lat*radians-a.Lat*radians)
+	latA, latB := a.Lat*radians, b.Lat*radians
+	east := sin((b.Lon*radians - a.Lon*radians) / 2)
+	if east == 0 {
+		return GeoEarthRadius * math.Abs(latB-latA)
 	}
-	u := sin((b.Lat*radians - a.Lat*radians) / 2)
+	north := sin((latB - latA) / 2)
 	// The conversions keep the compiler from fusing these into FMAs, which
-	// Redis' build does not use.
-	x := float64(u*u) + float64(float64(float64(cos(a.Lat*radians)*cos(b.Lat*radians))*v)*v)
-	return 2 * radius * asin(math.Sqrt(min(1, max(0, x))))
+	// round differently.
+	h := float64(north*north) + float64(float64(float64(cos(latA)*cos(latB))*east)*east)
+	return 2 * GeoEarthRadius * asin(math.Sqrt(min(1, max(0, h))))
 }
 
 func (v *GeoValue) SortedSet() (*SortedSetValue, bool) {
