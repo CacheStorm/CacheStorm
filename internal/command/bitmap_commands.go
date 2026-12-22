@@ -127,19 +127,13 @@ func cmdGETBIT(ctx *Context) error {
 		return ctx.WriteInteger(0)
 	}
 	bm.mu.RLock()
-	defer bm.mu.RUnlock()
-
 	byteIndex := int(offset / 8)
 	bitIndex := uint(7 - offset%8)
-
-	if byteIndex >= len(bm.Data) {
-		return ctx.WriteInteger(0)
-	}
-
 	bit := 0
-	if bm.Data[byteIndex]&(1<<bitIndex) != 0 {
+	if byteIndex < len(bm.Data) && bm.Data[byteIndex]&(1<<bitIndex) != 0 {
 		bit = 1
 	}
+	bm.mu.RUnlock()
 
 	return ctx.WriteInteger(int64(bit))
 }

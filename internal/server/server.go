@@ -62,7 +62,7 @@ var writeCommands = map[string]bool{
 	"ZPOPMIN": true, "ZPOPMAX": true, "ZMPOP": true, "ZMOVE": true, "ZMOVEMEMBER": true, "BZMOVE": true,
 	"ZDIFFSTORE": true, "ZINTERSTORE": true, "ZUNIONSTORE": true,
 	"ZREMRANGEBYSCORE": true, "ZREMRANGEBYRANK": true, "ZREMRANGEBYLEX": true,
-	"BZPOPMIN": true, "BZPOPMAX": true,
+	"BZPOPMIN": true, "BZPOPMAX": true, "BZMPOP": true,
 	"VADD": true, "VREM": true, "VSETATTR": true,
 	"XADD": true, "XDEL": true, "XDELEX": true, "XACKDEL": true, "XTRIM": true,
 	"XACK": true, "XCLAIM": true, "XAUTOCLAIM": true, "XGROUP": true, "XSETID": true, "XREADGROUP": true, "XNACK": true, "XCFGSET": true, "XIDMPRECORD": true,
@@ -75,6 +75,11 @@ var writeCommands = map[string]bool{
 	// Scripting mutates through redis.call inside the handler, so the script is
 	// the only replayable record of the effect.
 	"EVAL": true, "EVALSHA": true, "FCALL": true,
+	// They are recorded as the MSET, SET, DEL, RENAME and RESTORE commands
+	// they amount to.
+	"BATCH.SET": true, "BATCH.MSET": true, "BATCH.DEL": true, "BATCH.MDEL": true, "BATCH.EXEC": true,
+	"PIPELINE.EXEC": true, "WARM.INVALIDATE": true,
+	"KEY.COPY": true, "KEY.MOVE": true, "KEY.RENAME": true, "KEY.RENAMENX": true,
 	// CacheStorm's queues and stacks (lists in the keyspace), locks and sessions
 	// (hashes that expire with them) rate limiters and
 	// circuit breakers (hashes).

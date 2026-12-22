@@ -1670,29 +1670,33 @@ The checkers reply 1 when the value is valid and 0 otherwise.
 Key lifecycle operations that go beyond the core Redis surface.
 
 ```
-KEY.COPY source destination [REPLACE]
-KEY.RENAME key newkey
-KEY.RENAMENX key newkey
-KEY.MOVE key db
-KEY.IDLETIME key
-KEY.FREQ key
+KEY.COPY source destination [REPLACE] # copies the value without its expiry or tags; 1 if copied
+KEY.RENAME key newkey                 # RENAME
+KEY.RENAMENX key newkey               # RENAMENX
+KEY.MOVE key namespace                # renames key to namespace:key, replacing it; 1 if moved
+KEY.IDLETIME key                      # seconds since the last access, nil for an absent key
+KEY.FREQ key                          # access counter, nil for an absent key
 ```
 
 ---
 
 ## Batch Commands
 
-Submit and inspect grouped operations.
+Several operations in one command.
 
 ```
-BATCH.GET id
-BATCH.EXEC id
-BATCH.MGET name [key ...]
-BATCH.MSET key value [key value ...]
-BATCH.MDEL name [key ...]
-BATCH.SET key value [key value ...]
-BATCH.DEL name [key ...]
+BATCH.GET key [key ...]              # the values, nil for an absent key
+BATCH.MGET key [key ...]             # the same
+BATCH.SET key value [key value ...]  # sets every pair, or none when one is refused
+BATCH.MSET key value [key value ...] # the same
+BATCH.DEL key [key ...]              # how many were deleted
+BATCH.MDEL key [key ...]             # the same
+BATCH.EXEC command [command ...]     # an array with each command's reply
 ```
+
+A command of `BATCH.EXEC` is `GET key`, `SET key value`, `DEL key` or `EXISTS key`, one after another: `BATCH.EXEC SET a 1 GET a DEL b`. Nothing runs when one of them is malformed.
+
+The `BATCH.*`, `KEY.*`, `PIPELINE.EXEC` and `WARM.INVALIDATE` writes are recorded in the AOF and sent to replicas as the `MSET`, `SET`, `DEL`, `RENAME` or `RESTORE` they amount to.
 
 ---
 
@@ -2522,7 +2526,7 @@ PERMIT.LIST user                     # user:resource:action of each permission
 `PIPELINE.*` command family (1 commands).
 
 ```
-PIPELINE.EXEC
+PIPELINE.EXEC command [command ...]  # BATCH.EXEC under another name
 ```
 
 ---
@@ -3059,7 +3063,7 @@ VIEW.LIST                            # view names
 `WARM.*` command family (1 commands).
 
 ```
-WARM.INVALIDATE
+WARM.INVALIDATE key [key ...]        # deletes the keys; how many were deleted
 ```
 
 ---

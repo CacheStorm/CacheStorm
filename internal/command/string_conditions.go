@@ -123,7 +123,7 @@ func cmdMSETEX(ctx *Context) error {
 	if ctx.ArgCount() < 3 {
 		return ctx.WriteError(arityError("msetex"))
 	}
-	numkeys, err := strconv.ParseInt(ctx.ArgString(0), 10, 64)
+	numkeys, err := redisAtoi64(ctx.ArgString(0))
 	if err != nil || numkeys < 1 || numkeys > 1<<31-1 {
 		return ctx.WriteError(errors.New("ERR invalid numkeys value"))
 	}

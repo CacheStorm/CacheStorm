@@ -127,7 +127,7 @@ func cmdSENTINEL(ctx *Context) error {
 		return handleSentinelCKQuorum(ctx)
 	case "INFO":
 		return handleSentinelInfo(ctx)
-	case "ISMASTERDOWN":
+	case "ISMASTERDOWN", "IS-MASTER-DOWN":
 		return handleSentinelIsMasterDown(ctx)
 	default:
 		return ctx.WriteError(fmt.Errorf("ERR unknown subcommand '%s'", subCmd))

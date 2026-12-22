@@ -119,6 +119,32 @@ func TestSentinelIsMasterDownReportsTheNamedMaster(t *testing.T) {
 	}
 }
 
+func TestSentinelIsMasterDownSpelling(t *testing.T) {
+	previous := globalSentinel
+	globalSentinel = nil
+	defer func() { globalSentinel = previous }()
+
+	s := store.NewStore()
+	router := NewRouter()
+	RegisterSentinelCommands(router)
+	want := "*2\r\n:0\r\n$-1\r\n"
+	for _, spelling := range []string{"ISMASTERDOWN", "IS-MASTER-DOWN", "is-master-down", "Is-Master-Down"} {
+		if got := runCmd(t, s, router, "SENTINEL", spelling, "nosuchmaster", "1"); got != want {
+			t.Errorf("SENTINEL %s nosuchmaster 1 = %q, want %q", spelling, strings.TrimSpace(got), strings.TrimSpace(want))
+		}
+	}
+
+	legacyArity := runCmd(t, s, router, "SENTINEL", "ISMASTERDOWN", "nosuchmaster")
+	canonicalArity := runCmd(t, s, router, "SENTINEL", "IS-MASTER-DOWN", "nosuchmaster")
+	if canonicalArity != legacyArity || !strings.HasPrefix(canonicalArity, "-") {
+		t.Errorf("canonical arity reply = %q, legacy = %q", strings.TrimSpace(canonicalArity), strings.TrimSpace(legacyArity))
+	}
+
+	if got := runCmd(t, s, router, "SENTINEL", "NOPE", "nosuchmaster", "1"); !strings.Contains(got, "unknown subcommand 'NOPE'") {
+		t.Errorf("unrelated subcommand reply = %q, want unknown subcommand", strings.TrimSpace(got))
+	}
+}
+
 func masterFlags(t *testing.T) string {
 	t.Helper()
 	var sb strings.Builder

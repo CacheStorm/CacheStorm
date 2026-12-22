@@ -87,11 +87,13 @@ var aclAllArgsCommands = map[string]bool{
 	"DEL": true, "EXISTS": true, "MGET": true, "PFMERGE": true, "PFCOUNT": true,
 	"SDIFFSTORE": true, "SINTERSTORE": true, "SUNIONSTORE": true, "UNLINK": true,
 	"WATCH": true, "BLPOP": true, "BRPOP": true,
+	"BATCH.GET": true, "BATCH.MGET": true, "BATCH.DEL": true, "BATCH.MDEL": true,
+	"WARM.INVALIDATE": true,
 }
 
 // aclMSETCommands alternate key/value, so only the even indices are keys.
 var aclMSETCommands = map[string]bool{
-	"MSET": true, "MSETNX": true,
+	"MSET": true, "MSETNX": true, "BATCH.SET": true, "BATCH.MSET": true,
 }
 
 func toStrings(args [][]byte) []string {
@@ -294,8 +296,18 @@ func aclNamedKeys(cmd string, args [][]byte) ([]string, bool) {
 			return toStrings(args[:len(args)-1]), true
 		}
 		return toStrings(args), true
+	case "BATCH.EXEC", "PIPELINE.EXEC":
+		return batchOpKeys(args), true
+	case "KEY.MOVE":
+		// KEY.MOVE key namespace writes namespace:key.
+		if len(args) < 2 {
+			return toStrings(args), true
+		}
+		return []string{string(args[0]), string(args[1]) + ":" + string(args[0])}, true
 	case "RENAME", "RENAMENX", "SMOVE", "LMOVE", "RPOPLPUSH", "BLMOVE", "BRPOPLPUSH",
-		"COPY":
+		"COPY", "KEY.RENAME", "KEY.RENAMENX", "KEY.COPY",
+		"ARRAY.MERGE", "ARRAY.INTERSECT", "ARRAY.DIFF", "OBJECT.MERGE", "TENSOR.ADD",
+		"VECTOR_CLOCK.MERGE", "VECTOR_CLOCK.COMPARE":
 		// source destination [member ...] — BOTH sides must be permitted.
 		// Omitting the destination lets a user move a key out of the
 		// key-pattern they are confined to.
