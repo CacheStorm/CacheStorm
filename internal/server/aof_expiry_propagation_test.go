@@ -268,11 +268,14 @@ func TestReplicaAOFPartialRestartCanPersistExpiredPhysicalValue(t *testing.T) {
 	rc := dialRepl(t, replica)
 	waitLinkUp(t, rc)
 	waitSynced(t, replica, master)
-	mc.do("SET", "pending", "original", "PX", "200")
+	mc.do("SET", "pending", "original", "PX", "2000")
+	expired := time.Now().Add(2050 * time.Millisecond)
 	waitSynced(t, replica, master)
 	stopReplServer(replica)
-	mc.do("PERSIST", "pending")
-	time.Sleep(220 * time.Millisecond)
+	if reply := mc.do("PERSIST", "pending"); reply.Int != 1 {
+		t.Fatalf("the key expired before PERSIST: %#v", reply)
+	}
+	time.Sleep(time.Until(expired))
 	restarted, err := newOwnedTestServer(t, cfg)
 	if err != nil {
 		t.Fatal(err)
