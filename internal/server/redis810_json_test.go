@@ -172,22 +172,22 @@ func TestJSONNumberParsing(t *testing.T) {
 // RedisJSON 8.10's JSONPath (Redis 8.2 refused or misread most of these):
 // the unquoted key charset, spacing between tokens, negation, word
 // operators, literals, functions, methods, ~ and computed expressions
-// that only JSON.GET, JSON.MGET and JSON.RESP answer, and pest's error
-// texts, positions counted in the path as rewritten from legacy syntax.
+// that only JSON.GET, JSON.MGET and JSON.RESP answer, and our error texts,
+// positions counted in the path as rewritten from legacy syntax.
 func TestJSONPath810(t *testing.T) {
 	c := dialRepl(t, startReplServer(t, nil))
 	expect := jsonExpect(t, c)
 	const projection = "ERR:ERR computed/projection expressions are only supported by JSON.GET/JSON.MGET/JSON.RESP"
 	expect("OK", "JSON.SET", "d", "$", `{"a":[1,2,3],"b":{"y":1,"x":"s"},"c":"str","aé":1,"in":5,"f":[1.5,2.25],"n":null}`)
 
-	expect("ERR:Error occurred at position 3, Error at position 3: expected one of the following: EOI, add, sub, mul, div, rem, postfix_method, get_keys_op, '..'", "JSON.GET", "d", "$.aé")
-	expect("ERR:Error occurred at position 2, Error at position 2: expected one of the following: '<string>[,<string>,...]', '<number>', ['start:end:steps'], '*'", "JSON.GET", "d", "$[bad")
+	expect("ERR:Error occurred at position 3: expected the end of the path, an arithmetic operator, a method, a path segment or '~'", "JSON.GET", "d", "$.aé")
+	expect("ERR:Error occurred at position 2: expected a key, an index, a slice, '*' or a filter", "JSON.GET", "d", "$[bad")
 	expect("ERR:ERR Path does not exist", "JSON.GET", "d", "$a")
-	expect("ERR:Error occurred at position 2, Error at position 2: expected one of the following: <string>, function_name, '*'", "JSON.GET", "d", "")
-	expect("ERR:Error occurred at position 6, Error at position 6: expected one of the following: pos_number", "JSON.GET", "d", "$.a[::-1]")
-	expect("ERR:Error occurred at position 12, Error at position 12: expected one of the following: EOI, add, sub, mul, div, rem, postfix_method", "JSON.GET", "d", "$.a.first() == 1")
-	expect("ERR:Error occurred at position 4, Error at position 4: expected one of the following: EOI, add, sub, mul, div, rem", "JSON.GET", "d", "$.a~b")
-	expect("ERR:Error occurred at position 9, Error at position 9: expected one of the following: arith_factor", "JSON.GET", "d", "$[?@.a > ]")
+	expect("ERR:Error occurred at position 2: expected a method, a key or '*'", "JSON.GET", "d", "")
+	expect("ERR:Error occurred at position 6: expected a positive step", "JSON.GET", "d", "$.a[::-1]")
+	expect("ERR:Error occurred at position 12: expected the end of the path, an arithmetic operator or a method", "JSON.GET", "d", "$.a.first() == 1")
+	expect("ERR:Error occurred at position 4: expected the end of the path or an arithmetic operator", "JSON.GET", "d", "$.a~b")
+	expect("ERR:Error occurred at position 9: expected an operand", "JSON.GET", "d", "$[?@.a > ]")
 
 	expect("[[1,2,3]]", "JSON.GET", "d", "$. a")
 	expect("[1,3]", "JSON.GET", "d", "$.a[ 0 , 2 ]")

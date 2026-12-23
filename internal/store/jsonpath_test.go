@@ -29,30 +29,30 @@ func jsonPathGet(t *testing.T, root *JNode, text string) string {
 	return string(AppendJSON(nil, arr))
 }
 
-// The replies are Redis 8.10.3's (RedisJSON 8.10), or 8.12.0's where its
-// grammar changed an error, to JSON.GET k <path>: its
-// pest grammar (charset, spacing, word operators, literals, negation,
-// functions, methods, ~ and computed expressions) and its error texts.
-func TestJSONPathMatchesRedisJSON810(t *testing.T) {
+// The values are Redis 8.10.3's and 8.12.0's replies to JSON.GET k <path>:
+// key characters, spacing, word operators, literals, negation, functions,
+// methods, ~ and computed expressions. They refuse the same paths; the error
+// texts are ours.
+func TestJSONPathMatchesRedis(t *testing.T) {
 	root, err := ParseJSON(`{"a":[1,2,3],"b":{"y":1,"x":"s"},"c":"str","aé":1,"in":5,"f":[1.5,2.25],"n":null,"k\"q":1,"k'q":2," a":3}`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ path, want string }{
-		{"$.aé", "-Error occurred at position 3, Error at position 3: expected one of the following: EOI, add, sub, mul, div, rem, postfix_method, get_keys_op, '..'"},
-		{"$[bad", "-Error occurred at position 2, Error at position 2: expected one of the following: '<string>[,<string>,...]', '<number>', ['start:end:steps'], '*'"},
+		{"$.aé", "-Error occurred at position 3: expected the end of the path, an arithmetic operator, a method, a path segment or '~'"},
+		{"$[bad", "-Error occurred at position 2: expected a key, an index, a slice, '*' or a filter"},
 		{"$a", "-ERR Path does not exist"},
 		{"a", "[1,2,3]"},
 		{".a", "[1,2,3]"},
-		{"", "-Error occurred at position 2, Error at position 2: expected one of the following: <string>, function_name, '*'"},
+		{"", "-Error occurred at position 2: expected a method, a key or '*'"},
 		{".", "{\"a\":[1,2,3],\"b\":{\"y\":1,\"x\":\"s\"},\"c\":\"str\",\"aé\":1,\"in\":5,\"f\":[1.5,2.25],\"n\":null,\"k\\\"q\":1,\"k'q\":2,\" a\":3}"},
 		{"$", "[{\"a\":[1,2,3],\"b\":{\"y\":1,\"x\":\"s\"},\"c\":\"str\",\"aé\":1,\"in\":5,\"f\":[1.5,2.25],\"n\":null,\"k\\\"q\":1,\"k'q\":2,\" a\":3}]"},
 		{" $.a", "-ERR Path does not exist"},
 		{"$.a", "[[1,2,3]]"},
 		{"$. a", "[[1,2,3]]"},
 		{"$ .a", "-ERR Path does not exist"},
-		{"$.a[::-1]", "-Error occurred at position 6, Error at position 6: expected one of the following: pos_number"},
-		{"$.a[::0]", "-Error occurred at position 6, Error at position 6: expected one of the following: pos_number"},
+		{"$.a[::-1]", "-Error occurred at position 6: expected a positive step"},
+		{"$.a[::0]", "-Error occurred at position 6: expected a positive step"},
 		{"$.a[1:]", "[2,3]"},
 		{"$.a[:2]", "[1,2]"},
 		{"$.a[::2]", "[1,3]"},
@@ -64,21 +64,21 @@ func TestJSONPathMatchesRedisJSON810(t *testing.T) {
 		{"$.a[0,0,-1]", "[1,1,3]"},
 		{"$.a[99999999999999999999]", "[]"},
 		{"$.a[-99999999999999999999]", "[1]"},
-		{"$..", "-Error occurred at position 3, Error at position 3: expected one of the following: <string>, '*'"},
-		{"$...a", "-Error occurred at position 3, Error at position 3: expected one of the following: <string>, '*'"},
-		{"$.", "-Error occurred at position 2, Error at position 2: expected one of the following: <string>, function_name, '*'"},
-		{"$[", "-Error occurred at position 2, Error at position 2: expected one of the following: '<string>[,<string>,...]', '<number>', ['start:end:steps'], '*'"},
-		{"$[0", "-Error occurred at position 2, Error at position 2: expected one of the following: ['start:end:steps']"},
-		{"$['a'", "-Error occurred at position 2, Error at position 2: expected one of the following: '<number>', ['start:end:steps']"},
-		{"$['a',]", "-Error occurred at position 2, Error at position 2: expected one of the following: '<number>', ['start:end:steps']"},
-		{"$[' a']", "[[1,2,3]]"},
+		{"$..", "-Error occurred at position 3: expected a key or '*'"},
+		{"$...a", "-Error occurred at position 3: expected a key or '*'"},
+		{"$.", "-Error occurred at position 2: expected a method, a key or '*'"},
+		{"$[", "-Error occurred at position 2: expected a key, an index, a slice, '*' or a filter"},
+		{"$[0", "-Error occurred at position 2: expected a key, an index, a slice, '*' or a filter"},
+		{"$['a'", "-Error occurred at position 2: expected a key, an index, a slice, '*' or a filter"},
+		{"$['a',]", "-Error occurred at position 2: expected a key, an index, a slice, '*' or a filter"},
+		// Redis drops the space and answers with the key "a".
+		{"$[' a']", "[3]"},
 		{"$['a ']", "[]"},
 		{"$[\"k'q\"]", "[2]"},
 		{"$['k\\'q']", "[2]"},
 		{"$[\"k\\\"q\"]", "[1]"},
-		{"$[?", "-Error occurred at position 3, Error at position 3: expected one of the following: '[?(filter_expression)]'"},
-		// RedisJSON 8.12's grammar (8.10 said position 8, "arith_factor").
-		{"$[?(@.a>", "-Error occurred at position 7, Error at position 7: expected one of the following: add, sub, mul, div, rem, postfix_method, get_keys_op, '..'"},
+		{"$[?", "-Error occurred at position 3: expected a filter or an operand"},
+		{"$[?(@.a>", "-Error occurred at position 8: expected an operand"},
 		{"$.in", "[5]"},
 		{"$in", "-ERR Path does not exist"},
 		{"in", "5"},
@@ -86,8 +86,8 @@ func TestJSONPathMatchesRedisJSON810(t *testing.T) {
 		{"$.b~", "[\"y\",\"x\"]"},
 		{"$.b.keys()", "[\"y\",\"x\"]"},
 		{"$.b ~", "[\"y\",\"x\"]"},
-		{"$.b~~", "-Error occurred at position 4, Error at position 4: expected one of the following: EOI, add, sub, mul, div, rem"},
-		{"$.b~.length()", "-Error occurred at position 4, Error at position 4: expected one of the following: EOI, add, sub, mul, div, rem"},
+		{"$.b~~", "-Error occurred at position 4: expected the end of the path or an arithmetic operator"},
+		{"$.b~.length()", "-Error occurred at position 4: expected the end of the path or an arithmetic operator"},
 		{"$..*", "[[1,2,3],{\"y\":1,\"x\":\"s\"},\"str\",1,5,[1.5,2.25],null,1,2,3,1,2,3,1,\"s\",1.5,2.25]"},
 		{"$..b", "[{\"y\":1,\"x\":\"s\"}]"},
 		{"$..[0]", "[1,1.5]"},
@@ -117,9 +117,9 @@ func TestJSONPathMatchesRedisJSON810(t *testing.T) {
 		{"$[?length(@) == 3]", "[[1,2,3],\"str\"]"},
 		{"$[?@.length() == 2]", "[{\"y\":1,\"x\":\"s\"},[1.5,2.25]]"},
 		{"$[?count(@.*) > 1]", "[[1,2,3],{\"y\":1,\"x\":\"s\"},[1.5,2.25]]"},
-		{"$[?@ + 1 > 5]", "-Error occurred at position 7, Error at position 7: expected one of the following: ge, gt, le, lt, eq, ne, re, in_op, nin_op, subsetof_op, anyof_op, noneof_op, size_op, empty_op, add, sub, mul, div, rem, postfix_method, get_keys_op, and, or, '..'"},
+		{"$[?@ + 1 > 5]", "-Error occurred at position 7: expected an arithmetic operator, a comparison, '&&' or '||', a method, a path segment or '~'"},
 		{"$[?-@ < -4]", "[5]"},
-		{"$[?@ % 2 == 1]", "-Error occurred at position 7, Error at position 7: expected one of the following: ge, gt, le, lt, eq, ne, re, in_op, nin_op, subsetof_op, anyof_op, noneof_op, size_op, empty_op, add, sub, mul, div, rem, postfix_method, get_keys_op, and, or, '..'"},
+		{"$[?@ % 2 == 1]", "-Error occurred at position 7: expected an arithmetic operator, a comparison, '&&' or '||', a method, a path segment or '~'"},
 		{"$.a.length()", "[3]"},
 		{"length($.a)", "[3]"},
 		{"length($.c)", "[3]"},
@@ -165,28 +165,28 @@ func TestJSONPathMatchesRedisJSON810(t *testing.T) {
 		{"1 + 2", "[]"},
 		{"in + 1", "[6]"},
 		{"[1,2].first()", "[]"},
-		{"$.a.first() == 1", "-Error occurred at position 12, Error at position 12: expected one of the following: EOI, add, sub, mul, div, rem, postfix_method"},
-		{"$.a~b", "-Error occurred at position 4, Error at position 4: expected one of the following: EOI, add, sub, mul, div, rem"},
-		{"$[?@.a > ]", "-Error occurred at position 9, Error at position 9: expected one of the following: arith_factor"},
-		{"$[?(@ == [1,)]", "-Error occurred at position 12, Error at position 12: expected one of the following: decimal, boolean_true, boolean_false, null, array_literal, object_literal"},
-		{"$[?(@ == tru)]", "-Error occurred at position 9, Error at position 9: expected one of the following: arith_factor"},
-		{"$[?(@ =)]", "-Error occurred at position 6, Error at position 6: expected one of the following: ge, gt, le, lt, eq, ne, re, in_op, nin_op, subsetof_op, anyof_op, noneof_op, size_op, empty_op, add, sub, mul, div, rem, postfix_method, get_keys_op, and, or, root"},
-		{"$[?()]", "-Error occurred at position 4, Error at position 4: expected one of the following: arith_factor, '[?(filter_expression)]'"},
-		{"$[?(length(@ > 1)]", "-Error occurred at position 13, Error at position 13: expected one of the following: root"},
-		{"$.a.length(", "-Error occurred at position 11, Error at position 11: expected one of the following: arith_factor"},
-		{"length(", "-Error occurred at position 7, Error at position 7: expected one of the following: decimal, from_current, from_root, boolean_true, boolean_false, null, array_literal, object_literal, function_name"},
+		{"$.a.first() == 1", "-Error occurred at position 12: expected the end of the path, an arithmetic operator or a method"},
+		{"$.a~b", "-Error occurred at position 4: expected the end of the path or an arithmetic operator"},
+		{"$[?@.a > ]", "-Error occurred at position 9: expected an operand"},
+		{"$[?(@ == [1,)]", "-Error occurred at position 12: expected a literal"},
+		{"$[?(@ == tru)]", "-Error occurred at position 9: expected an operand"},
+		{"$[?(@ =)]", "-Error occurred at position 6: expected an arithmetic operator, a comparison, '&&' or '||', a method, a path segment or '~'"},
+		{"$[?()]", "-Error occurred at position 4: expected an operand"},
+		{"$[?(length(@ > 1)]", "-Error occurred at position 13: expected a path segment"},
+		{"$.a.length(", "-Error occurred at position 11: expected an operand"},
+		{"length(", "-Error occurred at position 7: expected a literal, a path or a function"},
 		{"foo($.a)", "[]"},
-		{"($.a", "-Error occurred at position 4, Error at position 4: expected one of the following: add, sub, mul, div, rem, postfix_method, get_keys_op, '..'"},
-		{"($.a))", "-Error occurred at position 5, Error at position 5: expected one of the following: EOI, add, sub, mul, div, rem"},
-		{"$.a +", "-Error occurred at position 5, Error at position 5: expected one of the following: arith_factor"},
+		{"($.a", "-Error occurred at position 4: expected an arithmetic operator, a method, a path segment or '~'"},
+		{"($.a))", "-Error occurred at position 5: expected the end of the path or an arithmetic operator"},
+		{"$.a +", "-Error occurred at position 5: expected an operand"},
 		{"-", "-ERR Path does not exist"},
-		{"$[1:2:3:4]", "-Error occurred at position 1, Error at position 1: expected one of the following: EOI, add, sub, mul, div, rem, postfix_method, get_keys_op, root"},
+		{"$[1:2:3:4]", "-Error occurred at position 2: expected a key, an index, a slice, '*' or a filter"},
 		{"$[-0]", "[]"},
-		{"$[01]", "-Error occurred at position 2, Error at position 2: expected one of the following: ['start:end:steps']"},
-		{"$[1.5]", "-Error occurred at position 2, Error at position 2: expected one of the following: ['start:end:steps']"},
-		{"$[?@ == 01]", "-Error occurred at position 9, Error at position 9: expected one of the following: add, sub, mul, div, rem, postfix_method, get_keys_op, and, or"},
-		{"$[?@ == 1.]", "-Error occurred at position 10, Error at position 10: expected one of the following: function_name"},
-		{"$[?@ == 1e5]", "-Error occurred at position 9, Error at position 9: expected one of the following: add, sub, mul, div, rem, postfix_method, get_keys_op, and, or"},
+		{"$[01]", "-Error occurred at position 2: expected a key, an index, a slice, '*' or a filter"},
+		{"$[1.5]", "-Error occurred at position 2: expected a key, an index, a slice, '*' or a filter"},
+		{"$[?@ == 01]", "-Error occurred at position 9: expected an arithmetic operator, '&&' or '||', a method or '~'"},
+		{"$[?@ == 1.]", "-Error occurred at position 10: expected a method"},
+		{"$[?@ == 1e5]", "-Error occurred at position 9: expected an arithmetic operator, '&&' or '||', a method or '~'"},
 	} {
 		if got := jsonPathGet(t, root, c.path); got != c.want {
 			t.Errorf("%q = %q, want %q", c.path, got, c.want)
@@ -194,9 +194,9 @@ func TestJSONPathMatchesRedisJSON810(t *testing.T) {
 	}
 }
 
-// RedisJSON matches =~, match() and search() with Rust's regex crate, whose
-// \d, \w and \s are Unicode classes (Redis 8.10.3's replies).
-func TestJSONPathRegexMatchesRedisJSON810(t *testing.T) {
+// In =~, match() and search(), \d, \w and \s are Unicode classes (Redis
+// 8.10.3's replies).
+func TestJSONPathRegexMatchesRedis(t *testing.T) {
 	root, err := ParseJSON(`{"s":["abc","ABC","a1","٣","x.y","a b","a b","a b","_","é","x-y","É","a\u000bb"]}`)
 	if err != nil {
 		t.Fatal(err)

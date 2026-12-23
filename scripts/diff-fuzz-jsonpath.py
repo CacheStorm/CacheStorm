@@ -12,6 +12,9 @@ touched. JSON.GET with several paths answers with an object whose key
 order is a hash map's in RedisJSON, so those replies compare as parsed
 JSON.
 
+A path that does not parse has to be refused by both; the text and the
+position of the error are each server's own.
+
 Not generated, as CacheStorm does not copy RedisJSON 8.10 there: == and
 != between two document values (RedisJSON compares a value from a typed
 numeric array, which it copies out, unequal to the same number stored
@@ -21,6 +24,7 @@ import importlib.util
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -242,6 +246,12 @@ def gen_path():
         p = mutate(p)
     return p
 
+def spaced(p):
+    """Whether a quoted string of the path starts with a space: RedisJSON
+    drops it there, so that such a key cannot be named."""
+    return re.search(r"""['"] """, p) is not None
+
+
 def canon(cmd, r):
     """Multi-path JSON.GET text compares parsed; RESP3 maps (hash ordered
     in RedisJSON) compare sorted."""
@@ -250,6 +260,8 @@ def canon(cmd, r):
             return ("json", json.loads(r))
         except ValueError:
             return r
+    if isinstance(r, tuple) and r and r[0] == "-" and b"Error occurred at position" in (r[1] if isinstance(r[1], bytes) else str(r[1]).encode()):
+        return ("path error",)
     if isinstance(r, list):
         return [canon(cmd, x) for x in r]
     if isinstance(r, tuple) and r and r[0] == "map":
@@ -311,12 +323,14 @@ def main():
         else:
             proto = 1
             cmd = ["JSON.GET", "j1", pth] + ([gen_path()] if random.random() < 0.3 else []) + ["FORMAT", random.choice(["EXPAND", "EXPAND1"])]
+        if any(spaced(a) for a in cmd[2:]):
+            continue
         ra = cs[proto].cmd(*cmd)
         try:
             rb = rd[proto].cmd(*cmd)
         except (RuntimeError, OSError):
             print("seed", seed, "step", i, "REDIS DIED:", json.dumps(cmd), "doc", d)
-            subprocess.run(["docker", "start", "csbench-redis810"], check=False)
+            subprocess.run(["docker", "start", os.environ.get("REDIS_CONTAINER", "csbench-redis810")], check=False)
             time.sleep(2)
             return 2
         if canon(cmd, ra) != canon(cmd, rb):
