@@ -59,16 +59,20 @@ func TestValueIndexFindsWhatAScanFinds(t *testing.T) {
 					slices.Sort(want)
 					var span valueSpan
 					x.find(q, &span)
-					got := []int64{}
+					var docs []*Document
 					for _, piece := range span.pieces {
 						for _, v := range piece {
-							got = append(got, v.doc.id)
+							docs = append(docs, v.doc)
 						}
 					}
-					if len(got) != span.count || span.near < span.count {
-						t.Fatalf("%d found, counted %d of %d", len(got), span.count, span.near)
+					if len(docs) != span.count || span.near < span.count {
+						t.Fatalf("%d found, counted %d of %d", len(docs), span.count, span.near)
 					}
-					if got = ascending(got); !slices.Equal(got, want) {
+					got := []int64{}
+					for _, d := range inOrder(docs) {
+						got = append(got, d.id)
+					}
+					if !slices.Equal(got, want) {
 						t.Fatalf("%+v: %d documents, want %d", q, len(got), len(want))
 					}
 				}
@@ -106,19 +110,27 @@ func TestValueIndexFindsWhatAScanFinds(t *testing.T) {
 	}
 }
 
-func TestAscending(t *testing.T) {
+func TestInOrder(t *testing.T) {
 	r := rand.New(rand.NewSource(3))
 	for range 2000 {
-		ids := make([]int64, r.Intn(300))
 		width := []int64{10, 1000, 1 << 40}[r.Intn(3)]
-		for i := range ids {
-			ids[i] = r.Int63n(width) - width/2
+		byID := map[int64]*Document{}
+		docs := make([]*Document, r.Intn(300))
+		for i := range docs {
+			id := r.Int63n(width) - width/2
+			if byID[id] == nil {
+				byID[id] = &Document{id: id}
+			}
+			docs[i] = byID[id]
 		}
-		want := slices.Clone(ids)
-		slices.Sort(want)
-		want = slices.Compact(want)
-		if got := ascending(ids); !slices.Equal(got, want) {
-			t.Fatalf("%v, want %v", got, want)
+		got := inOrder(docs)
+		if len(got) != len(byID) {
+			t.Fatalf("%d documents, want %d", len(got), len(byID))
+		}
+		for i, d := range got {
+			if byID[d.id] != d || i > 0 && got[i-1].id >= d.id {
+				t.Fatalf("document %d at %d", d.id, i)
+			}
 		}
 	}
 }

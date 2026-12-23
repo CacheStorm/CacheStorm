@@ -1,9 +1,6 @@
 package search
 
-import (
-	"math"
-	"slices"
-)
+import "math"
 
 // withinSlop reports whether one position can be taken from each of the
 // lists, which are sorted, so that they lie close enough together: with
@@ -83,9 +80,8 @@ func anyOrderWithin(lists [][]int, limit int) bool {
 // withinRange reports whether the terms an intersection found in a document
 // lie within slop of each other, in order with inOrder. Children without
 // positions, such as a number's or a tag's, do not count.
-func (e *scoreEngine) withinRange(r *rsResult, slop int, inOrder bool) bool {
-	d := e.doc(r.docID)
-	if d == nil || len(r.children) <= 1 {
+func (e *scoreEngine) withinRange(r *match, d *Document, slop int, inOrder bool) bool {
+	if len(r.children) <= 1 {
 		return true
 	}
 	var lists [][]int
@@ -95,28 +91,4 @@ func (e *scoreEngine) withinRange(r *rsResult, slop int, inOrder bool) bool {
 		}
 	}
 	return withinSlop(lists, slop, inOrder)
-}
-
-// hasSlopPhrase reports whether a query has an intersection SLOP or INORDER
-// applies to.
-func hasSlopPhrase(n *qnode) bool {
-	if n == nil {
-		return false
-	}
-	return n.typ == qPhrase && !n.exact && (n.hasSlop || n.inOrder) || slices.ContainsFunc(n.children, hasSlopPhrase)
-}
-
-// matchedDocs are the documents a query's iterators return.
-func (e *scoreEngine) matchedDocs(root *qnode) map[*Document]bool {
-	docs := make(map[*Document]bool)
-	it := e.build(root, allFields)
-	if it == nil {
-		return docs
-	}
-	for status, r := it.read(); status == readOK; status, r = it.read() {
-		if d := e.doc(r.docID); d != nil {
-			docs[d] = true
-		}
-	}
-	return docs
 }

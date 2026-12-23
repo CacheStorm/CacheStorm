@@ -52,40 +52,30 @@ func (p *IterProfile) add(o *IterProfile) {
 	}
 }
 
-// profIter counts the reads of an iterator as RediSearch's profile
-// iterator does: every Read and SkipTo, less the one that found the end.
-type profIter struct {
-	rsIter
+// counted counts the seeks of a walker, for FT.PROFILE, which leaves out the
+// one that found the end.
+type counted struct {
+	walker
 	count int
 	eof   bool
 }
 
-func (p *profIter) read() (int, *rsResult) {
-	p.count++
-	rc, r := p.rsIter.read()
-	if rc == readEOF {
-		p.eof = true
-	}
-	return rc, r
+func (c *counted) seek(id int64) *Document {
+	c.count++
+	d := c.walker.seek(id)
+	c.eof = c.eof || d == nil
+	return d
 }
 
-func (p *profIter) skipTo(id int64) (int, *rsResult) {
-	p.count++
-	rc, r := p.rsIter.skipTo(id)
-	if rc == readEOF {
-		p.eof = true
+// bare returns the walker w counts, or w itself.
+func bare(w walker) walker {
+	if c, ok := w.(*counted); ok {
+		return c.walker
 	}
-	return rc, r
+	return w
 }
 
-func unwrap(it rsIter) rsIter {
-	if p, ok := it.(*profIter); ok {
-		return p.rsIter
-	}
-	return it
-}
-
-// Profile runs a query's iterators, to their end when limit is negative or
+// Profile walks a query's documents, to their end when limit is negative or
 // until limit results, as FT.PROFILE does, and describes them.
 func (idx *Index) Profile(st *store.Store, n Node, opts QueryOptions, limit int) *IterProfile {
 	qs := make(map[*qnode][]float64)
@@ -111,63 +101,55 @@ func (idx *Index) Profile(st *store.Store, n Node, opts QueryOptions, limit int)
 	if root == nil {
 		return &IterProfile{Type: "EMPTY", Estimate: -1}
 	}
-	// The index processor skips what a deleted document's id gives.
 	found := 0
-	for limit < 0 || found < limit {
-		rc, r := root.read()
-		if rc == readEOF {
+	for id := int64(firstID); limit < 0 || found < limit; found++ {
+		d := root.seek(id)
+		if d == nil {
 			break
 		}
-		if rc == readOK && e.doc(r.docID) != nil {
-			found++
-		}
+		id = d.id + 1
 	}
-	p := describeIter(root)
+	p := describe(root)
 	p.Results = found
 	return p
 }
 
-func describeIter(it rsIter) *IterProfile {
-	if it == nil {
+func describe(w walker) *IterProfile {
+	if w == nil {
 		return &IterProfile{Null: true}
 	}
 	p := &IterProfile{Estimate: -1}
-	if w, ok := it.(*profIter); ok {
-		p.raw, p.eof, p.Reads = w.count, w.eof, w.count
-		if w.eof {
+	if c, ok := w.(*counted); ok {
+		p.raw, p.eof, p.Reads = c.count, c.eof, c.count
+		if c.eof {
 			p.Reads--
 		}
 	}
-	switch x := unwrap(it).(type) {
-	case *termReader:
-		p.Type, p.Term, p.HasTerm, p.Estimate = x.profType, x.profTerm, true, x.estimate()
-	case *unionIter:
-		p.Type, p.QueryType, p.Container = "UNION", x.queryType, true
-		for _, c := range x.orig {
-			p.Children = append(p.Children, describeIter(c))
+	group := func(kind string, members []walker) {
+		p.Type, p.Container = kind, true
+		for _, m := range members {
+			p.Children = append(p.Children, describe(m))
 		}
-	case *intersectIter:
-		p.Type, p.Container = "INTERSECT", true
-		for _, c := range x.its {
-			p.Children = append(p.Children, describeIter(c))
-		}
-	case *notIter:
-		p.Type, p.Child = "NOT", describeIter(x.child)
-	case *optionalIter:
-		p.Type, p.Child = "OPTIONAL", describeIter(x.child)
-	case *wildcardIter:
-		p.Type = "WILDCARD"
-	case *listIter:
-		switch x.profType {
-		case "ID-LIST-SORTED":
-			p.Type = x.profType
+	}
+	switch x := bare(w).(type) {
+	case *anyOf:
+		group("UNION", x.members)
+		p.QueryType = x.name
+	case *allOf:
+		group("INTERSECT", x.members)
+	case *noneOf:
+		p.Type, p.Child = "NOT", describe(x.member)
+	case *maybe:
+		p.Type, p.Child = "OPTIONAL", describe(x.member)
+	case *listed:
+		p.Type = x.label
+		switch x.label {
+		case "WILDCARD", "ID-LIST-SORTED":
 		case vectorMetricType, "METRIC SORTED BY SCORE - VECTOR DISTANCE":
-			p.Type, p.Mode = x.profType, "RANGE_QUERY"
+			p.Mode = "RANGE_QUERY"
 		default:
-			p.Type, p.Term, p.HasTerm, p.Estimate = x.profType, x.profTerm, true, x.estimate()
+			p.Term, p.HasTerm, p.Estimate = x.name, true, x.size()
 		}
-	default:
-		p.Type = "EMPTY"
 	}
 	return p
 }

@@ -1,6 +1,7 @@
 package search
 
 import (
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,18 +27,18 @@ func (e *scoreEngine) profileKNN(n *qnode, q []float64, limit int) *IterProfile 
 	if len(n.children) > 0 {
 		filter = n.children[0]
 	}
-	var child rsIter
+	var child walker
 	if filter != nil {
 		child = e.build(filter, allFields)
 		switch {
-		case child == nil || isEmptyIter(child):
+		case child == nil:
 			return empty
-		case isWildcardIter(child):
+		case isEverything(child):
 			child = nil
 		}
 	}
 	var vecs []Hit
-	for _, d := range e.view.byID {
+	for _, d := range e.c.all {
 		if v := d.field(f.pos).vec; v != nil {
 			vecs = append(vecs, Hit{Doc: d, Distance: f.Vector.distance(v, q)})
 		}
@@ -63,33 +64,26 @@ func (e *scoreEngine) profileKNN(n *qnode, q []float64, limit int) *IterProfile 
 		return empty
 	}
 	k := n.k
-	builds := []rsIter{child}
-	rebuild := func() rsIter {
+	builds := []walker{child}
+	rebuild := func() walker {
 		it := e.build(filter, allFields)
 		builds = append(builds, it)
 		return it
 	}
-	docOf := make(map[int64]Hit, size)
+	distance := make(map[*Document]Hit, size)
 	for _, h := range vecs {
-		docOf[e.docID(h.Doc)] = h
+		distance[h.Doc] = h
 	}
-	adhoc := func(it rsIter) *topKHeap {
+	adhoc := func(w walker) *topKHeap {
 		heap := newTopKHeap(k)
-		for {
-			rc, r := it.read()
-			if rc == readEOF {
-				break
-			}
-			if rc != readOK {
-				continue
-			}
-			if h, ok := docOf[r.docID]; ok && h.Distance == h.Distance {
+		for d := w.seek(firstID); d != nil; d = w.seek(d.id + 1) {
+			if h, ok := distance[d]; ok && !math.IsNaN(h.Distance) {
 				heap.push(h)
 			}
 		}
 		return heap
 	}
-	childEst := min(child.estimate(), size)
+	childEst := min(child.size(), size)
 	var heap *topKHeap
 	switch {
 	case params.Policy == vecPolicyAdhoc || params.Policy == 0 && preferAdhoc(f.Vector, size, childEst, k):
@@ -129,7 +123,7 @@ func (e *scoreEngine) profileKNN(n *qnode, q []float64, limit int) *IterProfile 
 			if it == nil {
 				it = rebuild()
 			}
-			e.intersectBatch(it, batch, heap)
+			collectBatch(it, batch, heap)
 			it = nil
 			left := remaining
 			count := heap.count()
@@ -152,51 +146,35 @@ func (e *scoreEngine) profileKNN(n *qnode, q []float64, limit int) *IterProfile 
 	}
 	p.Reads = yielded(heap.count())
 	p.Results = p.Reads
-	p.Child = describeIter(builds[0])
+	p.Child = describe(builds[0])
 	for _, b := range builds[1:] {
-		p.Child.add(describeIter(b))
+		p.Child.add(describe(b))
 	}
 	return p
 }
 
-// intersectBatch is intersect_batch_with_child: the batch and the filter
-// walk forward together, each skipping to the other's document, and a
-// document both have goes to the heap.
-func (e *scoreEngine) intersectBatch(it rsIter, batch []Hit, heap *topKHeap) {
+// collectBatch pushes the hits of a batch, in the order of their ids, whose
+// documents w finds.
+func collectBatch(w walker, batch []Hit, heap *topKHeap) {
 	if len(batch) == 0 {
 		return
 	}
-	next := func(rc int, r *rsResult) (int64, bool) {
-		for rc != readEOF {
-			if rc != readOK && rc != readNotFound {
-				rc, r = it.read()
-				continue
-			}
-			return r.docID, true
-		}
-		return 0, false
-	}
-	at := 0
-	childDoc, ok := next(it.read())
-	for ok {
-		batchDoc := e.docID(batch[at].Doc)
-		switch {
-		case batchDoc == childDoc:
-			heap.push(batch[at])
-			if at++; at == len(batch) {
+	d := w.seek(firstID)
+	for d != nil {
+		for batch[0].Doc.id < d.id {
+			if batch = batch[1:]; len(batch) == 0 {
 				return
 			}
-			childDoc, ok = next(it.read())
-		case batchDoc < childDoc:
-			for at < len(batch) && e.docID(batch[at].Doc) < childDoc {
-				at++
-			}
-			if at == len(batch) {
-				return
-			}
-		default:
-			childDoc, ok = next(it.skipTo(batchDoc))
 		}
+		if batch[0].Doc != d {
+			d = w.seek(batch[0].Doc.id)
+			continue
+		}
+		heap.push(batch[0])
+		if batch = batch[1:]; len(batch) == 0 {
+			return
+		}
+		d = w.seek(d.id + 1)
 	}
 }
 

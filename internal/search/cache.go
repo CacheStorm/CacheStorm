@@ -48,18 +48,18 @@ type docCache struct {
 	// inherited are the ids renamed documents take, during a sync.
 	inherited map[string]int64
 	// maxDocID is RediSearch's last document id, deleted documents'
-	// included, as of the last sync: its iterators run to it.
+	// included, as of the last sync.
 	maxDocID int64
 	// minID is the lowest document id the last rebuild gave.
 	minID int64
-	// engine holds what the score engine reads, rebuilt after writes.
-	engine *engineView
-	stats  *Stats
+	stats *Stats
 	// The postings: documents by index term, and by tag value of each TAG
 	// field (by schema position). A document frequency is a posting's
 	// length.
-	terms map[string][]*Document
-	tags  map[int]map[string][]*Document
+	terms map[string]postings
+	tags  map[int]map[string]postings
+	// all are the documents by id.
+	all postings
 	// termMasks are the fields each term was indexed in since its
 	// postings began: RediSearch's inverted index keeps the fields of
 	// every document it took, deleted ones included, until the term is
@@ -78,55 +78,41 @@ type docCache struct {
 	bytes atomic.Int64
 }
 
-type docSet map[*Document]struct{}
-
 func (c *docCache) reset() {
 	c.bytes.Store(0)
 	c.docs = make(map[string]*Document)
-	c.terms = make(map[string][]*Document)
+	c.terms = make(map[string]postings)
+	c.all = nil
 	c.termMasks = make(map[string]uint64)
 	c.values = make(map[int]*valueIndex)
 	c.termBlocks = make(map[string]ivBlocks)
 	c.tagBlocks = make(map[int]map[string]ivBlocks)
-	c.tags = make(map[int]map[string][]*Document)
+	c.tags = make(map[int]map[string]postings)
 	c.suffix = newSuffixIndex()
-	c.stats = &Stats{
-		termDocs: func(term string) int { return len(c.terms[term]) },
-		tagDocs:  func(pos int, tag string) int { return len(c.tags[pos][tag]) },
-	}
+	c.stats = &Stats{}
 }
 
-func addPosting(m map[string][]*Document, k string, d *Document) {
-	m[k] = append(m[k], d)
-}
+func addPosting(m map[string]postings, k string, d *Document) { m[k] = m[k].add(d) }
 
-func dropPosting(m map[string][]*Document, k string, d *Document) {
-	list := m[k]
-	for i, x := range list {
-		if x == d {
-			list[i] = list[len(list)-1]
-			list[len(list)-1] = nil
-			list = list[:len(list)-1]
-			break
-		}
-	}
-	if len(list) == 0 {
-		delete(m, k)
+func dropPosting(m map[string]postings, k string, d *Document) {
+	if left := m[k].remove(d); len(left) > 0 {
+		m[k] = left
 	} else {
-		m[k] = list
+		delete(m, k)
 	}
 }
 
 // index adds (add) or removes a document and its postings.
 func (c *docCache) index(idx *Index, d *Document, add bool) {
-	c.engine = nil
 	if add {
 		c.docs[d.Key] = d
+		c.all = c.all.add(d)
 		c.stats.add(d, 1)
 		c.bytes.Add(d.size())
 		countIndexingOps(idx, d)
 	} else {
 		delete(c.docs, d.Key)
+		c.all = c.all.remove(d)
 		c.stats.add(d, -1)
 		c.bytes.Add(-d.size())
 	}
@@ -164,7 +150,7 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 		}
 		m := c.tags[i]
 		if m == nil {
-			m = make(map[string][]*Document)
+			m = make(map[string]postings)
 			c.tags[i] = m
 		}
 		seen := make(map[string]bool)
@@ -516,11 +502,9 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 				c.skipped++
 			}
 		}
-		for _, d := range all {
-			c.index(idx, d, true)
-		}
 		slices.SortFunc(all, func(a, b *Document) int { return cmp.Compare(a.id, b.id) })
 		for _, d := range all {
+			c.index(idx, d, true)
 			c.blocksAdd(idx, d)
 		}
 		c.minID = int64(-len(rest))
@@ -690,9 +674,9 @@ type Hit struct {
 	Explain *ScoreExplain
 }
 
-// Search runs a query over the index's documents in st: the postings give
-// the candidates, which are then matched and scored. A KNN query keeps the
-// k documents nearest its vector among those its filter matches.
+// Search runs a query over the index's documents in st and scores those it
+// matches, in the order of their ids. A KNN query keeps the k documents
+// nearest its vector among those its filter matches.
 func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, error) {
 	if err := idx.prepareShapes(n); err != nil {
 		return nil, err
@@ -719,64 +703,22 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 	if err := c.fillTerms(idx, root); err != nil {
 		return nil, err
 	}
-	c.stats.vectors = qs
-	c.stats.noTagScore = opts.NoTagScore
-	defer func() { c.stats.noTagScore = false }()
-	defer func() { c.stats.vectors = nil }()
-	if hasSlopPhrase(root) {
-		c.stats.slopDocs = newScoreEngine(idx, c, c.stats).matchedDocs(root)
-		defer func() { c.stats.slopDocs = nil }()
-	}
 	var hits []Hit
-	match := func(d *Document) {
-		if root == nil {
-			hits = append(hits, Hit{Doc: d})
-			return
-		}
-		if c.stats.slopDocs != nil {
-			// The iterators decide: a SLOP inside a NOT turns what
-			// matches around.
-			if c.stats.slopDocs[d] {
-				_, score := idx.Match(root, d, opts, c.stats)
-				hits = append(hits, Hit{Doc: d, Score: score, Yields: idx.rangeYields(root, d, qs, nil)})
-			}
-			return
-		}
-		if ok, score := idx.Match(root, d, opts, c.stats); ok {
-			h := Hit{Doc: d, Score: score}
-			h.Yields = idx.rangeYields(root, d, qs, nil)
-			hits = append(hits, h)
-		}
-	}
-	if cand, all := c.candidates(idx, root); all || root == nil {
-		for _, d := range c.docs {
-			match(d)
+	if root == nil {
+		hits = make([]Hit, len(c.all))
+		for i, d := range c.all {
+			hits[i].Doc = d
 		}
 	} else {
-		for d := range cand {
-			match(d)
-		}
-	}
-	if opts.MatchedTerms && len(hits) > 0 {
-		terms := newScoreEngine(idx, c, c.stats).matchedTerms(root)
-		for i := range hits {
-			hits[i].Terms = terms[hits[i].Doc]
-		}
-	}
-	scorer := scorerOf(opts)
-	if (needsEngine(root) || !scoredByMatch(scorer) || opts.ExplainScore) && len(hits) > 0 {
-		engine := newScoreEngine(idx, c, c.stats)
-		if opts.Extra != nil && opts.Extra.Payload != nil {
-			engine.payload, engine.hasPayload = *opts.Extra.Payload, true
-		}
-		scores := engine.scores(root, scorer, opts.ExplainScore)
-		for i := range hits {
-			if s, ok := scores[hits[i].Doc]; ok {
-				hits[i].Score, hits[i].Explain = s.score, s.explain
+		c.stats.vectors, c.stats.noTagScore = qs, opts.NoTagScore
+		hits = newScoreEngine(idx, c, c.stats).hits(root, opts)
+		c.stats.vectors, c.stats.noTagScore = nil, false
+		if len(qs) > 0 {
+			for i := range hits {
+				hits[i].Yields = idx.rangeYields(root, hits[i].Doc, qs, nil)
 			}
 		}
 	}
-	normalizeScores(scorer, hits)
 	if knn != nil {
 		if knn.byScore {
 			for i := range hits {
@@ -788,110 +730,33 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 	return hits, nil
 }
 
+// hits are the documents a query matches, scored.
+func (e *scoreEngine) hits(root *qnode, opts QueryOptions) []Hit {
+	w := e.build(root, allFields)
+	if w == nil {
+		return nil
+	}
+	if opts.Extra != nil && opts.Extra.Payload != nil {
+		e.payload, e.hasPayload = *opts.Extra.Payload, true
+	}
+	scorer := scorerOf(opts)
+	var hits []Hit
+	for d := w.seek(firstID); d != nil; d = w.seek(d.id + 1) {
+		found := w.match()
+		s := e.score(scorer, found, d, opts.ExplainScore)
+		h := Hit{Doc: d, Score: s.score, Explain: s.explain}
+		if opts.MatchedTerms {
+			h.Terms = found.terms(nil)
+		}
+		hits = append(hits, h)
+	}
+	normalizeScores(scorer, hits)
+	return hits
+}
+
 // NearestFirst reports whether a query's results come nearest first: a
 // KNN query without a filter.
 func NearestFirst(n Node) bool { return n != nil && n.typ == qVector && n.knn && n.byScore }
-
-// candidates returns a superset of the documents n can match; all is true
-// when the postings cannot narrow it.
-func (c *docCache) candidates(idx *Index, n Node) (docSet, bool) {
-	union := func(out docSet, list []*Document) {
-		for _, d := range list {
-			out[d] = struct{}{}
-		}
-	}
-	if n == nil {
-		return docSet{}, false
-	}
-	switch n.typ {
-	case qToken:
-		out := make(docSet)
-		union(out, c.terms[n.str])
-		return out, false
-	case qPrefix, qFuzzy, qWildcardQuery:
-		out := make(docSet)
-		for _, t := range n.terms {
-			union(out, c.terms[t])
-		}
-		return out, false
-	case qTag:
-		f := idx.Field(n.field)
-		if f == nil {
-			return docSet{}, false
-		}
-		out := make(docSet)
-		for _, ch := range n.children {
-			want, affix := tagChild(f, ch)
-			if affix == nil {
-				union(out, c.tags[f.pos][want])
-				continue
-			}
-			for t, list := range c.tags[f.pos] {
-				if affixMatch(affix, want, t) {
-					union(out, list)
-				}
-			}
-		}
-		return out, false
-	case qNumeric, qGeo:
-		return c.rangeCandidates(idx, n)
-	case qPhrase:
-		// Each result is matched against the whole query, so the child that
-		// reaches the fewest documents is enough.
-		var best *qnode
-		least := math.MaxInt
-		for _, child := range n.children {
-			if most, bounded := c.reachBound(idx, child); bounded && most < least {
-				best, least = child, most
-			}
-		}
-		if best == nil {
-			return nil, true
-		}
-		return c.candidates(idx, best)
-	case qIDs:
-		out := make(docSet)
-		for k := range n.keys {
-			if d := c.docs[k]; d != nil {
-				out[d] = struct{}{}
-			}
-		}
-		return out, false
-	case qUnion:
-		out := make(docSet)
-		for _, child := range n.children {
-			set, all := c.candidates(idx, child)
-			if all {
-				return nil, true
-			}
-			for d := range set {
-				out[d] = struct{}{}
-			}
-		}
-		return out, false
-	}
-	return nil, true
-}
-
-// rangeCandidates are the documents a NUMERIC or GEO filter reaches, unless
-// they may be more than half the index.
-func (c *docCache) rangeCandidates(idx *Index, n *qnode) (docSet, bool) {
-	f := idx.Field(n.field)
-	if f == nil || f.NoIndex {
-		return nil, true
-	}
-	span := c.reach(f, n)
-	if span.count > len(c.docs)/2 {
-		return nil, true
-	}
-	out := make(docSet, span.count)
-	for _, piece := range span.pieces {
-		for _, v := range piece {
-			out[v.doc] = struct{}{}
-		}
-	}
-	return out, false
-}
 
 // reach finds what a NUMERIC or GEO filter's numbers are in f's index. A
 // circle's are those of the boxes that cover it, so some may be outside it.
@@ -907,68 +772,6 @@ func (c *docCache) reach(f *Field, n *qnode) valueSpan {
 		}
 	}
 	return span
-}
-
-// reachBound is at least the number of candidates n has; bounded is false
-// when they are all the documents.
-func (c *docCache) reachBound(idx *Index, n *qnode) (most int, bounded bool) {
-	if n == nil {
-		return 0, true
-	}
-	switch n.typ {
-	case qToken:
-		return len(c.terms[n.str]), true
-	case qPrefix, qFuzzy, qWildcardQuery:
-		for _, t := range n.terms {
-			most += len(c.terms[t])
-		}
-		return most, true
-	case qTag:
-		f := idx.Field(n.field)
-		if f == nil {
-			return 0, true
-		}
-		for _, ch := range n.children {
-			want, affix := tagChild(f, ch)
-			if affix == nil {
-				most += len(c.tags[f.pos][want])
-				continue
-			}
-			for t, list := range c.tags[f.pos] {
-				if affixMatch(affix, want, t) {
-					most += len(list)
-				}
-			}
-		}
-		return most, true
-	case qNumeric, qGeo:
-		f := idx.Field(n.field)
-		if f == nil || f.NoIndex {
-			return 0, false
-		}
-		most = c.reach(f, n).count
-		return most, most <= len(c.docs)/2
-	case qIDs:
-		return len(n.keys), true
-	case qPhrase:
-		most = math.MaxInt
-		for _, child := range n.children {
-			if m, ok := c.reachBound(idx, child); ok {
-				most, bounded = min(most, m), true
-			}
-		}
-		return most, bounded
-	case qUnion:
-		for _, child := range n.children {
-			m, ok := c.reachBound(idx, child)
-			if !ok {
-				return 0, false
-			}
-			most += m
-		}
-		return most, true
-	}
-	return 0, false
 }
 
 // Content returns the key's document as it is now, with its content for a

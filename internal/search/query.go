@@ -1004,117 +1004,6 @@ func And(nodes ...Node) Node {
 	return newNode(qPhrase).add(nodes...)
 }
 
-// Match reports whether doc satisfies n and the score it earns there:
-// RediSearch's BM25STD, a sum over the index terms the document matched.
-func (idx *Index) Match(n Node, doc *Document, opts QueryOptions, stats *Stats) (bool, float64) {
-	if n == nil {
-		return false, 0
-	}
-	switch n.typ {
-	case qWildcard:
-		return true, stats.bm25(n.weight, 1, 1, doc)
-	case qPhrase:
-		// RediSearch 8.10's intersection does not check the field mask: an
-		// intersection limited to no field (@title:(@body:(...))) keeps what
-		// its NOT, number and tag clauses match.
-		total := 0.0
-		for _, c := range n.children {
-			ok, s := idx.Match(c, doc, opts, stats)
-			if !ok {
-				return false, 0
-			}
-			total += s
-		}
-		if n.exact && !idx.exactPhrase(n, doc) {
-			return false, 0
-		}
-		if !n.exact && (n.hasSlop || n.inOrder) && stats.slopDocs == nil && !idx.phraseWithin(n, doc) {
-			return false, 0
-		}
-		return true, total * n.weight
-	case qIDs:
-		// A virtual result: it scores nothing.
-		return n.keys[doc.Key], 0
-	case qUnion:
-		matched, total := false, 0.0
-		for _, c := range n.children {
-			if ok, s := idx.Match(c, doc, opts, stats); ok {
-				matched, total = true, total+s
-			}
-		}
-		return matched, total * n.weight
-	case qToken:
-		tf, ok := doc.terms[n.str]
-		if !ok || tf.mask&n.mask == 0 {
-			return false, 0
-		}
-		return true, stats.termScore(n.weight, n.str, tf.freq, doc)
-	case qVector:
-		f := idx.Field(n.field)
-		if f == nil || f.Vector == nil || stats.vectors == nil {
-			return false, 0
-		}
-		vec := doc.field(f.pos).vec
-		return vec != nil && f.Vector.distance(vec, stats.vectors[n]) <= n.radius, 0
-	case qGeoShape:
-		f := idx.Field(n.field)
-		if f == nil || f.Type != FieldGeoShape || n.shape == nil {
-			return false, 0
-		}
-		s := doc.field(f.pos).shape
-		return s != nil && geoshapeMatch(n.dist, s, n.shape), 0
-	case qMissing:
-		f := idx.Field(n.field)
-		if f == nil {
-			return false, 0
-		}
-		df := doc.field(f.pos)
-		return len(df.strs) == 0 && len(df.nums) == 0 && df.vec == nil && len(df.raw) == 0, 0
-	case qPrefix, qFuzzy, qWildcardQuery:
-		// A union that stops at its first term the document holds.
-		for _, t := range n.terms {
-			if tf, ok := doc.terms[t]; ok && tf.mask&n.mask != 0 {
-				return true, stats.termScore(n.weight, t, tf.freq, doc)
-			}
-		}
-		return false, 0
-	case qNot:
-		ok, _ := idx.Match(n.children[0], doc, opts, stats)
-		return !ok, 0
-	case qOptional:
-		if ok, s := idx.Match(n.children[0], doc, opts, stats); ok {
-			return true, s * n.weight
-		}
-		return true, 0
-	case qNumeric:
-		f := idx.Field(n.field)
-		if f == nil || f.Type != FieldNumeric {
-			return false, 0
-		}
-		in := n.numRange()
-		for _, v := range doc.field(f.pos).nums {
-			if in.holds(v) {
-				return true, 0
-			}
-		}
-		return false, 0
-	case qTag:
-		return idx.matchTag(n, doc, stats)
-	case qGeo:
-		f := idx.Field(n.field)
-		if f == nil || f.Type != FieldGeo {
-			return false, 0
-		}
-		for _, v := range geoValues(doc.field(f.pos).nums) {
-			if n.geoHolds(v) {
-				return true, 0
-			}
-		}
-		return false, 0
-	}
-	return false, 0
-}
-
 func (n *qnode) numRange() numRange {
 	return numRange{lo: n.lo, hi: n.hi, loOpen: !n.loIncl, hiOpen: !n.hiIncl}
 }
@@ -1144,10 +1033,8 @@ func (n *qnode) geoHolds(v float64) bool {
 // Stats are the corpus figures BM25 scoring needs: the number of documents
 // and their total length, and an index term's or a tag's document count.
 type Stats struct {
-	Docs     int
-	total    uint64
-	termDocs func(term string) int
-	tagDocs  func(pos int, tag string) int
+	Docs  int
+	total uint64
 	// score is the documents' score, the index's default score.
 	score float64
 	// vectors are the query vectors of a query's vector ranges.
@@ -1155,9 +1042,6 @@ type Stats struct {
 	// noTagScore leaves tags out of scores, as RediSearch 8.10's tag
 	// readers do when they skip rich results (FT.HYBRID's text subquery).
 	noTagScore bool
-	// slopDocs are the documents the iterators found where SLOP or
-	// INORDER apply: they decide, on the results they read.
-	slopDocs map[*Document]bool
 }
 
 func (s *Stats) add(d *Document, sign int) {
@@ -1179,15 +1063,6 @@ func (s *Stats) avgLen() float64 {
 // idf is BM25's inverse document frequency of a term n documents hold.
 func (s *Stats) idf(n int) float64 {
 	return cmath.Log(1 + (float64(max(s.Docs, n)-n)+0.5)/(float64(n)+0.5))
-}
-
-func (s *Stats) termScore(weight float64, term string, freq uint32, doc *Document) float64 {
-	return s.bm25(weight, s.idf(s.termDocs(term)), float64(freq), doc)
-}
-
-// bm25 is one term's part of the document's BM25STD score.
-func (s *Stats) bm25(weight, idf, f float64, doc *Document) float64 {
-	return s.docScore(doc) * okapiValue(weight, idf, f, doc.length, s.avgLen())
 }
 
 // jsonText is a JSON document as RETURN or LOAD * shows it.

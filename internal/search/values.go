@@ -3,7 +3,6 @@ package search
 import (
 	"cmp"
 	"math"
-	"math/bits"
 	"slices"
 	"sort"
 )
@@ -191,26 +190,35 @@ func (x *valueIndex) bounds() (lo, hi float64, ok bool) {
 	return x.runs[0][0].num, last[len(last)-1].num, true
 }
 
-// ascending sorts ids and drops the repeated ones. Ids that lie close
-// together are marked in a bitmap, which costs no comparisons.
-func ascending(ids []int64) []int64 {
-	if len(ids) < 64 {
-		slices.Sort(ids)
-		return slices.Compact(ids)
+// inOrder sorts documents by id and drops the repeated ones. When their ids
+// lie close together each goes straight to its place in a table.
+func inOrder(docs []*Document) postings {
+	if len(docs) < 2 {
+		return docs
 	}
-	lo, hi := slices.Min(ids), slices.Max(ids)
-	if (hi-lo)/64 > int64(len(ids)) {
-		slices.Sort(ids)
-		return slices.Compact(ids)
+	lo, hi := docs[0].id, docs[0].id
+	sorted := true
+	last := lo - 1
+	for _, d := range docs {
+		sorted = sorted && d.id > last
+		last = d.id
+		lo, hi = min(lo, d.id), max(hi, d.id)
 	}
-	marks := make([]uint64, (hi-lo)/64+1)
-	for _, id := range ids {
-		marks[(id-lo)/64] |= 1 << uint((id-lo)%64)
+	if sorted {
+		return docs
 	}
-	out := ids[:0]
-	for i, word := range marks {
-		for ; word != 0; word &= word - 1 {
-			out = append(out, lo+int64(i*64+bits.TrailingZeros64(word)))
+	if (hi-lo)/16 > int64(len(docs)) {
+		slices.SortFunc(docs, func(a, b *Document) int { return cmp.Compare(a.id, b.id) })
+		return slices.Compact(docs)
+	}
+	table := make([]*Document, hi-lo+1)
+	for _, d := range docs {
+		table[d.id-lo] = d
+	}
+	out := docs[:0]
+	for _, d := range table {
+		if d != nil {
+			out = append(out, d)
 		}
 	}
 	return out

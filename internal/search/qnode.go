@@ -833,37 +833,6 @@ func tagChild(f *Field, c *qnode) (string, *qnode) {
 	return tagValue(f, c.str), nil
 }
 
-// matchTag scores a document's tags against a tag node: each child of the
-// union scores on its own, and an affix scores its first tag in order.
-func (idx *Index) matchTag(n *qnode, doc *Document, stats *Stats) (bool, float64) {
-	f := idx.Field(n.field)
-	if f == nil || f.Type != FieldTag {
-		return false, 0
-	}
-	tags := doc.field(f.pos).strs
-	matched, total := false, 0.0
-	for _, c := range n.children {
-		want, affix := tagChild(f, c)
-		best, found := "", false
-		for _, tag := range tags {
-			ok := tag == want
-			if affix != nil {
-				ok = tagAffixLongEnough(affix, want) && affixMatch(affix, want, tag)
-			}
-			if ok && (!found || tag < best) {
-				best, found = tag, true
-			}
-		}
-		if found {
-			matched = true
-			if !stats.noTagScore {
-				total += stats.bm25(1, stats.idf(stats.tagDocs(f.pos, best)), 1, doc)
-			}
-		}
-	}
-	return matched, total * n.weight
-}
-
 func (idx *Index) exactPhrase(n *qnode, doc *Document) bool {
 	stream := idx.wordStream(doc)
 	children := n.children
@@ -904,28 +873,6 @@ func applySlop(n *qnode, opts QueryOptions) {
 	}
 }
 
-// phraseWithin reports whether doc holds the intersection's terms within
-// its slop, in order with inOrder, as RediSearch's IndexResult_IsWithinRange
-// checks their positions: children without positions (negations, numeric
-// or tag filters) are left out.
-func (idx *Index) phraseWithin(n *qnode, doc *Document) bool {
-	stream := idx.wordStream(doc)
-	var offsets [][]int
-	for _, c := range n.children {
-		if pos := idx.nodeOffsets(c, stream); len(pos) > 0 {
-			offsets = append(offsets, pos)
-		}
-	}
-	if len(offsets) == 0 {
-		return true
-	}
-	slop := math.MaxInt32
-	if n.hasSlop {
-		slop = n.slop
-	}
-	return withinSlop(offsets, slop, n.inOrder)
-}
-
 // streamWord is a word of a document's text and the field it is in.
 type streamWord struct {
 	w string
@@ -944,35 +891,6 @@ func (idx *Index) wordStream(doc *Document) []streamWord {
 		if f := &idx.Fields[i]; f.Type == FieldText {
 			for _, w := range doc.field(i).strs {
 				out = append(out, streamWord{w, f, doc.lang, doc.position(len(out))})
-			}
-		}
-	}
-	return out
-}
-
-// nodeOffsets are the positions, from 1, of the words a query node matches
-// in the document's text: its terms, their stems, sounds and synonyms.
-func (idx *Index) nodeOffsets(n *qnode, stream []streamWord) []int {
-	var terms []string
-	var collect func(*qnode)
-	collect = func(n *qnode) {
-		if n.typ == qToken {
-			terms = append(terms, n.str)
-		}
-		if n.typ == qNot {
-			return
-		}
-		for _, c := range n.children {
-			collect(c)
-		}
-	}
-	collect(n)
-	var out []int
-	for _, sw := range stream {
-		for _, t := range terms {
-			if idx.termAt(t, sw) {
-				out = append(out, sw.pos)
-				break
 			}
 		}
 	}

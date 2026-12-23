@@ -48,12 +48,6 @@ func scorerOf(opts QueryOptions) string {
 	return scorerBM25Std
 }
 
-// scoredByMatch reports whether a scorer gives what Match does, BM25STD's
-// score, or makes its own of it.
-func scoredByMatch(scorer string) bool {
-	return scorer == scorerBM25Std || scorer == scorerBM25Norm || scorer == scorerBM25Tanh
-}
-
 // ScoreExplain is a line of EXPLAINSCORE's explanation and the lines it
 // rests on.
 type ScoreExplain struct {
@@ -98,14 +92,13 @@ func (x *ScoreExplain) under(line string) *ScoreExplain {
 // value of a single match, and the line that explains it. A group of
 // matches is its weight times the sum of theirs.
 type measure interface {
-	value(r *rsResult, d *Document) float64
-	line(r *rsResult, d *Document, value float64) string
+	value(r *match, d *Document) float64
+	line(r *match, d *Document, value float64) string
 	groupLine(weight, inner float64) string
 }
 
-// score is what scorer gives document d, for which the query's iterators
-// returned r. The explanation is nil unless explain is set.
-func (e *scoreEngine) score(scorer string, r *rsResult, d *Document, explain bool) scored {
+// score is what scorer gives document d, for which the query matched r. The explanation is nil unless explain is set.
+func (e *scoreEngine) score(scorer string, r *match, d *Document, explain bool) scored {
 	own := e.stats.docScore(d)
 	// whole is a score that has no parts to explain.
 	whole := func(v float64, format string, args ...any) scored {
@@ -169,8 +162,8 @@ func (e *scoreEngine) score(scorer string, r *rsResult, d *Document, explain boo
 
 // rate follows a result down to its single matches and adds their values
 // up.
-func rate(m measure, r *rsResult, d *Document, explain bool) (float64, *ScoreExplain) {
-	if r.typ&(resUnion|resIntersect) == 0 {
+func rate(m measure, r *match, d *Document, explain bool) (float64, *ScoreExplain) {
+	if !r.group() {
 		v := m.value(r, d)
 		if !explain {
 			return v, nil
@@ -178,7 +171,7 @@ func rate(m measure, r *rsResult, d *Document, explain bool) (float64, *ScoreExp
 		return v, &ScoreExplain{Str: m.line(r, d, v)}
 	}
 	_, best := m.(occurrences)
-	best = best && r.typ == resUnion
+	best = best && r.kind == matchOne
 	var x *ScoreExplain
 	if explain {
 		x = &ScoreExplain{Children: make([]*ScoreExplain, 0, len(r.children))}
@@ -223,17 +216,17 @@ func okapiValue(weight, idf, f float64, length uint32, avg float64) float64 {
 // input is the name, IDF and frequency of what a match counts as: a term
 // its own, a match of any document that of a term they all have. A match
 // that is neither, such as a number's, has no part in the score.
-func (okapi) input(r *rsResult) (name string, idf, f float64, ok bool) {
+func (okapi) input(r *match) (name string, idf, f float64, ok bool) {
 	switch {
-	case r.typ == resTerm:
+	case r.kind == matchTerm:
 		return r.term, r.idf, float64(r.freq), true
-	case r.typ == resVirtual && r.freq != 0 && r.weight != 0:
+	case r.kind == matchAny && r.freq != 0 && r.weight != 0:
 		return "*", 1, float64(r.freq), true
 	}
 	return "", 0, 0, false
 }
 
-func (m okapi) value(r *rsResult, d *Document) float64 {
+func (m okapi) value(r *match, d *Document) float64 {
 	_, idf, f, ok := m.input(r)
 	if !ok {
 		return 0
@@ -241,7 +234,7 @@ func (m okapi) value(r *rsResult, d *Document) float64 {
 	return okapiValue(r.weight, idf, f, d.length, m.avg)
 }
 
-func (m okapi) line(r *rsResult, d *Document, value float64) string {
+func (m okapi) line(r *match, d *Document, value float64) string {
 	name, idf, f, ok := m.input(r)
 	if !ok {
 		return "Irrelevant token -> score is 0"
@@ -263,20 +256,20 @@ type saturation struct {
 	avg float64
 }
 
-func (m saturation) value(r *rsResult, _ *Document) float64 {
+func (m saturation) value(r *match, _ *Document) float64 {
 	v, f := r.weight, float64(r.freq)
-	if r.typ == resTerm {
+	if r.kind == matchTerm {
 		v *= m.e.rarityOf(r)
 	}
 	return v * f / (f + bm25K1*(0.5+0.5*m.avg))
 }
 
-func (m saturation) line(r *rsResult, _ *Document, value float64) string {
+func (m saturation) line(r *match, _ *Document, value float64) string {
 	if r.freq == 0 {
 		return "Frequency 0 -> value 0"
 	}
 	idf := ""
-	if r.typ == resTerm {
+	if r.kind == matchTerm {
 		idf = explainf("IDF %v * ", m.e.rarityOf(r))
 	}
 	return explainf("(%v = Weight %v * %sF %d / (F %d + k1 1.2 * (1 - b 0.5 + b 0.5 * Average Len %v)))",
@@ -289,16 +282,16 @@ func (saturation) groupLine(weight, inner float64) string { return bm25GroupLine
 // fewer documents have it.
 type rarity struct{ e *scoreEngine }
 
-func (m rarity) value(r *rsResult, _ *Document) float64 {
+func (m rarity) value(r *match, _ *Document) float64 {
 	v := r.weight * float64(r.freq)
-	if r.typ == resTerm {
+	if r.kind == matchTerm {
 		v *= m.e.rarityOf(r)
 	}
 	return v
 }
 
-func (m rarity) line(r *rsResult, _ *Document, value float64) string {
-	if r.typ == resTerm {
+func (m rarity) line(r *match, _ *Document, value float64) string {
+	if r.kind == matchTerm {
 		return explainf("(TFIDF %v = Weight %v * TF %d * IDF %v)", value, r.weight, r.freq, m.e.rarityOf(r))
 	}
 	return explainf("(TFIDF %v = Weight %v * Frequency %d)", value, r.weight, r.freq)
@@ -312,9 +305,9 @@ func (rarity) groupLine(weight, inner float64) string {
 // match.
 type occurrences struct{}
 
-func (occurrences) value(r *rsResult, _ *Document) float64 { return r.weight * float64(r.freq) }
+func (occurrences) value(r *match, _ *Document) float64 { return r.weight * float64(r.freq) }
 
-func (occurrences) line(r *rsResult, _ *Document, value float64) string {
+func (occurrences) line(r *match, _ *Document, value float64) string {
 	return explainf("DISMAX %v = Weight %v * Frequency %d", value, r.weight, r.freq)
 }
 
@@ -325,12 +318,8 @@ func (occurrences) groupLine(weight, inner float64) string {
 // rarityOf is the IDF of TFIDF and BM25: the whole part of the base 2
 // logarithm of how many times over the documents hold those with the term,
 // and one more.
-func (e *scoreEngine) rarityOf(r *rsResult) float64 {
-	with := r.tagDocs
-	if with == 0 && r.term != "" {
-		with = e.stats.termDocs(r.term)
-	}
-	return math.Logb(1 + float64(e.stats.Docs+1)/float64(max(with, 1)))
+func (e *scoreEngine) rarityOf(r *match) float64 {
+	return math.Logb(1 + float64(e.stats.Docs+1)/float64(max(r.holders, 1)))
 }
 
 // spread is how far apart the matches of a group lie in the document, at
@@ -338,7 +327,7 @@ func (e *scoreEngine) rarityOf(r *rsResult) float64 {
 // where they come closest. Matches without a place in the text, such as a
 // number's or a tag's, do not count, unless none has one or they all fall
 // together: then it is one less than the group's size.
-func (e *scoreEngine) spread(r *rsResult, d *Document) int {
+func (e *scoreEngine) spread(r *match, d *Document) int {
 	if len(r.children) < 2 {
 		return 1
 	}
@@ -378,8 +367,8 @@ func closest(a, b []int) int {
 
 // positions are the places in the document's text, from 1 and in order,
 // where the terms of a result stand.
-func (e *scoreEngine) positions(r *rsResult, d *Document) []int {
-	if r.typ&(resUnion|resIntersect) != 0 {
+func (e *scoreEngine) positions(r *match, d *Document) []int {
+	if r.group() {
 		var all []int
 		for _, c := range r.children {
 			all = append(all, e.positions(c, d)...)
@@ -387,7 +376,7 @@ func (e *scoreEngine) positions(r *rsResult, d *Document) []int {
 		slices.Sort(all)
 		return all
 	}
-	if r.typ != resTerm || r.tagDocs != 0 || r.term == "" {
+	if r.kind != matchTerm || r.isTag || r.term == "" {
 		return nil
 	}
 	var out []int

@@ -109,7 +109,7 @@ func TestFTProfileVectorIterators(t *testing.T) {
 		{"hi", "@v:[VECTOR_RANGE 2 $b] hello", "INTERSECT Number of reading operations=1\n  TEXT Term=hello Number of reading operations=2 Estimated number of matches=7\n  ID-LIST-SORTED Number of reading operations=1\nRP Index:1 | Scorer:1 | Sorter:1"},
 		{"hi", "(@v:[VECTOR_RANGE 2 $b] | world)", "UNION Query type=UNION Number of reading operations=7\n  ID-LIST-SORTED Number of reading operations=3\n  TEXT Term=world Number of reading operations=6 Estimated number of matches=6\nRP Index:7 | Scorer:7 | Sorter:7"},
 		{"hi", "@v:[VECTOR_RANGE 3 $b]=>{$YIELD_DISTANCE_AS: d}", "METRIC SORTED BY ID - VECTOR DISTANCE Number of reading operations=3 Vector search mode=RANGE_QUERY\nRP Index:3 | Metrics Applier:3 | Scorer:3 | Sorter:3"},
-		{"hi", "-@v:[VECTOR_RANGE 0 $b]", "NOT Number of reading operations=13\n  ID-LIST-SORTED Number of reading operations=12\nRP Index:13 | Scorer:13 | Sorter:10"},
+		{"hi", "-@v:[VECTOR_RANGE 0 $b]", "NOT Number of reading operations=13\n  ID-LIST-SORTED Number of reading operations=0\nRP Index:13 | Scorer:13 | Sorter:10"},
 	} {
 		raw := h.do("FT.PROFILE", c.index, "SEARCH", "QUERY", c.query, "PARAMS", "2", "b", blob, "DIALECT", "2", "NOCONTENT")
 		if got := profileOutline(t, raw); got != c.want {
@@ -197,10 +197,10 @@ func TestFTProfileFailedDocumentTakesNoID(t *testing.T) {
 
 // RediSearch numbers every write it indexes: an overwrite takes a new id,
 // a deletion or a document that fails to index takes none, an expiry or
-// a rename keeps the document's id, and max_doc_id and its wildcard,
-// negation and optional iterators run to the last id given, deleted
-// documents' included (Redis 8.12, with its garbage collector run after
-// every write).
+// a rename keeps the document's id, and max_doc_id is the last id given
+// (Redis 8.12, with its garbage collector run after every write). Its
+// wildcard iterator reads the ids of deleted documents too; ours the
+// documents there are.
 func TestDocumentIDsAsRediSearchGivesThem(t *testing.T) {
 	h := newSearchHarness(t)
 	h.expect("+OK\r\n", "FT.CREATE", "mx", "PREFIX", "5", "a", "b", "c", "d", "e", "SCHEMA", "t", "TEXT", "v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2")
@@ -236,7 +236,7 @@ func TestDocumentIDsAsRediSearchGivesThem(t *testing.T) {
 		}
 		h.do(step...)
 	}
-	want := "2/2/2 2/3/3 2/5/5 1/5/5 1/5/5 2/6/6 3/7/7 3/7/7 3/7/7 2/7/7 2/7/7 2/7/7 2/8/8"
+	want := "2/2/2 2/3/2 2/5/2 1/5/1 1/5/1 2/6/2 3/7/3 3/7/3 3/7/3 2/7/2 2/7/2 2/7/2 2/8/2"
 	if g := strings.Join(got, " "); g != want {
 		t.Errorf("docs/max_doc_id/wildcard reads:\n got %s\nwant %s", g, want)
 	}
@@ -260,9 +260,9 @@ func TestTermReaderKeepsDeletedDocumentsFields(t *testing.T) {
 	for _, c := range []struct{ query, want string }{
 		{"@body:cafe", "TEXT Term=cafe Number of reading operations=0 Estimated number of matches=1\nRP Index:0 | Scorer:0 | Sorter:0"},
 		{"@body:zzz", "EMPTY Number of reading operations=0\nRP Index:0 | Scorer:0 | Sorter:0"},
-		// The optional reads to the last id, a's included, which the index
-		// processor skips.
-		{"~(cafe @body:cafe)", "OPTIONAL Number of reading operations=3\n  INTERSECT Number of reading operations=2\n    TEXT Term=cafe Number of reading operations=1 Estimated number of matches=1\n    TEXT Term=cafe Number of reading operations=0 Estimated number of matches=1\nRP Index:2 | Scorer:2 | Sorter:2"},
+		// Redis' optional reads to the last id, a's included, and asks its
+		// child for each; ours reads the documents there are.
+		{"~(cafe @body:cafe)", "OPTIONAL Number of reading operations=2\n  INTERSECT Number of reading operations=0\n    TEXT Term=cafe Number of reading operations=1 Estimated number of matches=1\n    TEXT Term=cafe Number of reading operations=0 Estimated number of matches=1\nRP Index:2 | Scorer:2 | Sorter:2"},
 	} {
 		if got := profileOutline(t, h.do("FT.PROFILE", "fm", "SEARCH", "QUERY", c.query, "NOCONTENT", "DIALECT", "1")); got != c.want {
 			t.Errorf("%q:\n got %s\nwant %s", c.query, got, c.want)

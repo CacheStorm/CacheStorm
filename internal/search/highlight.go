@@ -83,19 +83,18 @@ func (idx *Index) Highlighter(st *store.Store, n Node, opts QueryOptions, doc *D
 	if it == nil {
 		return h
 	}
-	status, res := it.skipTo(e.docID(doc))
-	if status != readOK || res == nil {
+	if d := it.seek(doc.id); d == nil || d.id != doc.id {
 		return h
 	}
 	h.found = true
-	h.collect(e, res)
+	h.collect(e, it.match())
 	return h
 }
 
 // collect lists the text terms of a result, in the query's order.
-func (h *DocHighlighter) collect(e *scoreEngine, r *rsResult) {
-	if r.typ == resTerm {
-		if r.tagDocs == 0 && r.term != "" {
+func (h *DocHighlighter) collect(e *scoreEngine, r *match) {
+	if r.kind == matchTerm {
+		if !r.isTag && r.term != "" {
 			h.terms = append(h.terms, matchedTerm{r.term, e.rarityOf(r)})
 		}
 		return

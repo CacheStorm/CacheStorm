@@ -2,387 +2,168 @@ package search
 
 import (
 	"math"
+	"slices"
 	"sort"
 )
 
-// scoreEngine builds RediSearch's iterators for a query over a cache and
-// scores the documents its root reads.
+// scoreEngine answers a query over a cache: it makes the query's walkers and
+// scores what they match.
 type scoreEngine struct {
 	idx   *Index
 	c     *docCache
 	stats *Stats
-	view  *engineView
-	rest  int64
-	// profile wraps each iterator in a counting one, for FT.PROFILE.
+	// profile counts the seeks of each walker, for FT.PROFILE.
 	profile bool
 	// payload is the query's PAYLOAD, which HAMMING compares.
 	payload    string
 	hasPayload bool
-	// inNot is set while a NOT's child is built: its unions are quick.
+	// inNot is set while a NOT's child is built, which need not tell all it
+	// matched.
 	inNot bool
 	// wordTerms keeps the answers of termAt.
 	wordTerms map[wordTerm]bool
 }
 
-func (e *scoreEngine) wrap(it rsIter) rsIter {
-	if it == nil || !e.profile {
-		return it
-	}
-	return &profIter{rsIter: it}
-}
-
-// engineView is a cache's documents by id, kept until the next write.
-type engineView struct {
-	byID  map[int64]*Document
-	maxID int64
-}
-
-func (c *docCache) engineView() *engineView {
-	if c.engine != nil {
-		return c.engine
-	}
-	v := &engineView{byID: make(map[int64]*Document, len(c.docs))}
-	for _, d := range c.docs {
-		v.byID[d.id] = d
-		v.maxID = max(v.maxID, d.id)
-	}
-	c.engine = v
-	return v
-}
-
-// needsEngine reports whether a query has a union or intersection whose
-// children score: only then do RediSearch's iterators score a document
-// differently from the sum of what it matches.
-func needsEngine(n *qnode) bool {
-	if n == nil {
-		return false
-	}
-	switch n.typ {
-	case qPrefix, qFuzzy, qWildcardQuery:
-		// A quick union scores the first term it finds a document in, in
-		// an order its reading changes.
-		return true
-	case qUnion, qPhrase, qOptional:
-		if len(n.children) > 1 || n.typ == qOptional {
-			return true
-		}
-	case qTag:
-		if len(n.children) > 1 {
-			return true
-		}
-	}
-	for _, c := range n.children {
-		if needsEngine(c) {
-			return true
-		}
-	}
-	return false
-}
-
 func newScoreEngine(idx *Index, c *docCache, stats *Stats) *scoreEngine {
-	return &scoreEngine{idx: idx, c: c, stats: stats, view: c.engineView(), rest: -c.minID}
+	return &scoreEngine{idx: idx, c: c, stats: stats}
 }
 
-// docID numbers documents from 1 as Redis does: those a rebuild read
-// (ids -n to -1) first, then the ones written since (ids 1, 2, ...).
-func (e *scoreEngine) docID(d *Document) int64 {
-	return e.rawDocID(d.id)
-}
-
-// rawDocID is the id of the document the cache numbers raw.
-func (e *scoreEngine) rawDocID(raw int64) int64 {
-	if raw < 0 {
-		return raw + e.rest + 1
+// ready returns w, counted when the query is profiled.
+func (e *scoreEngine) ready(w walker) walker {
+	if e.profile {
+		return &counted{walker: w}
 	}
-	return raw + e.rest
+	return w
 }
 
-func (e *scoreEngine) doc(id int64) *Document {
-	raw := id - e.rest
-	if id <= e.rest {
-		raw--
+// isEverything tells whether w finds every document.
+func isEverything(w walker) bool {
+	l, ok := bare(w).(*listed)
+	return ok && l.everything
+}
+
+// all is the list of every document.
+func (e *scoreEngine) all(weight float64, freq uint32) listed {
+	return listed{
+		docs: e.c.all, everything: true, about: int(e.c.maxDocID), label: "WILDCARD",
+		found: match{kind: matchAny, weight: weight, freq: freq},
 	}
-	return e.view.byID[raw]
 }
 
-// maxID is the last document id RediSearch gave, which its wildcard,
-// negation and optional iterators run to, a deleted document's included.
-func (e *scoreEngine) maxID() int64 {
-	top := e.rest
-	if e.view.maxID > 0 {
-		top += e.view.maxID
+// build makes the walker of n, nil when n can match nothing. fields are those
+// the nodes above n leave its terms.
+func (e *scoreEngine) build(n *qnode, fields uint64) walker {
+	if n == nil {
+		return nil
 	}
-	return max(top, e.c.maxDocID)
-}
-
-func (e *scoreEngine) entries(docs []*Document, term string, tag bool) []postingEntry {
-	out := make([]postingEntry, 0, len(docs))
-	for _, d := range docs {
-		if tag {
-			freq := uint32(1)
-			if e.stats.noTagScore {
-				freq = 0
-			}
-			out = append(out, postingEntry{id: e.docID(d), mask: math.MaxUint64, freq: freq})
-			continue
+	fields &= n.mask
+	switch n.typ {
+	case qToken:
+		return e.term(n.str, fields, n.weight)
+	case qPrefix, qFuzzy, qWildcardQuery:
+		members := make([]walker, len(n.terms))
+		for i, t := range n.terms {
+			members[i] = e.term(t, fields, 1)
 		}
-		tf := d.terms[term]
-		out = append(out, postingEntry{id: e.docID(d), mask: tf.mask, freq: tf.freq})
+		kind := map[qtype]string{qPrefix: "PREFIX", qFuzzy: "FUZZY", qWildcardQuery: "WILDCARD"}[n.typ]
+		return e.union(members, true, n.weight, kind+" - "+n.str)
+	case qUnion:
+		members := make([]walker, len(n.children))
+		for i, c := range n.children {
+			members[i] = e.build(c, fields)
+		}
+		return e.union(members, e.firstOnly(n), n.weight, "UNION")
+	case qPhrase:
+		return e.intersection(n, fields)
+	case qNot:
+		outer := e.inNot
+		e.inNot = true
+		member := e.build(n.children[0], fields)
+		e.inNot = outer
+		all := e.all(n.weight, 0)
+		switch {
+		case member == nil:
+			return e.ready(&all)
+		case isEverything(member):
+			return nil
+		}
+		return e.ready(&noneOf{listed: all, member: member})
+	case qOptional:
+		member := e.build(n.children[0], fields)
+		all := e.all(0, 1)
+		switch {
+		case member == nil:
+			return e.ready(&all)
+		case isEverything(member):
+			bare(member).(*listed).found.weight = n.weight
+			return member
+		}
+		return e.ready(&maybe{listed: all, member: member, weight: n.weight})
+	case qWildcard:
+		all := e.all(n.weight, 1)
+		return e.ready(&all)
+	case qIDs:
+		var docs []*Document
+		for k := range n.keys {
+			if d := e.c.docs[k]; d != nil {
+				docs = append(docs, d)
+			}
+		}
+		return e.ready(&listed{docs: inOrder(docs), label: "ID-LIST-SORTED", found: match{kind: matchAny, weight: 1}})
+	case qTag:
+		return e.tags(n)
+	case qNumeric, qGeo:
+		return e.numbers(n)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].id < out[j].id })
-	return out
+	return e.tested(n)
 }
 
-// reader opens a term's reader, nil when the term's inverted index never
-// took it in the fields of mask, as Redis_OpenReader returns none: the
-// index keeps the fields of documents since deleted.
-func (e *scoreEngine) reader(term string, mask uint64, weight float64) rsIter {
-	docs := e.c.terms[term]
-	if len(docs) == 0 {
+// firstOnly tells whether a union is content with its first match: under a
+// NOT nothing shows the others, and with a weight of 0 they score nothing.
+func (e *scoreEngine) firstOnly(n *qnode) bool { return e.inNot || n.weight == 0 }
+
+// term walks the documents with a term in one of the fields. It is nil when
+// the index has not seen the term there since a document first had it.
+func (e *scoreEngine) term(term string, fields uint64, weight float64) walker {
+	docs, seen := e.c.terms[term], e.c.termMasks[term]
+	if len(docs) == 0 || seen&fields == 0 {
 		return nil
 	}
-	if e.c.termMasks[term]&mask == 0 {
-		return nil
+	if seen&^fields == 0 {
+		fields = 0
 	}
-	r := newTermReader(e.entries(docs, term, false), mask, weight, e.stats.idf(len(docs)))
-	r.profTerm, r.cur.term = term, term
-	return e.wrap(r)
+	return e.ready(&listed{
+		docs: docs, fields: fields, label: "TEXT", name: term,
+		found: match{kind: matchTerm, term: term, weight: weight, idf: e.stats.idf(len(docs)), holders: len(docs)},
+	})
 }
 
-func (e *scoreEngine) tagReader(f *Field, value string, weight float64) rsIter {
+func (e *scoreEngine) tagged(f *Field, value string, weight float64) walker {
 	docs := e.c.tags[f.pos][value]
 	if len(docs) == 0 {
 		return nil
 	}
-	r := newTermReader(e.entries(docs, value, true), math.MaxUint64, weight, e.stats.idf(len(docs)))
-	r.profType, r.profTerm, r.cur.term = "TAG", value, value
-	r.cur.tagDocs = len(docs)
-	return e.wrap(r)
+	found := match{kind: matchTerm, isTag: true, term: value, weight: weight, freq: 1, idf: e.stats.idf(len(docs)), holders: len(docs)}
+	if e.stats.noTagScore {
+		found.freq = 0
+	}
+	return e.ready(&listed{docs: docs, label: "TAG", name: value, found: found})
 }
 
-// newUnion is build_union: empty children are dropped, a quick union of
-// a wildcard is the wildcard, and a single child stands alone.
-func (e *scoreEngine) newUnion(its []rsIter, quick bool, weight float64, queryType string) rsIter {
-	var kept []rsIter
-	for _, it := range its {
-		if !isEmptyIter(it) {
-			kept = append(kept, it)
-		}
-	}
-	if quick {
-		for _, it := range kept {
-			if isWildcardIter(it) {
-				return it
-			}
-		}
-	}
-	switch len(kept) {
-	case 0:
-		return nil
-	case 1:
-		return kept[0]
-	}
-	u := newUnionIter(kept, quick, weight)
-	u.queryType = queryType
-	return e.wrap(u)
-}
-
-// quickUnion tells whether a union node's iterator stops at its first
-// child: under a NOT, or with a weight of 0.
-func (e *scoreEngine) quickUnion(n *qnode) bool { return e.inNot || n.weight == 0 }
-
-func (e *scoreEngine) list(n *qnode) rsIter {
-	var ids []int64
-	for _, d := range e.view.byID {
-		if ok, _ := e.idx.Match(n, d, QueryOptions{}, e.stats); ok {
-			ids = append(ids, e.docID(d))
-		}
-	}
-	if len(ids) == 0 && n.typ != qVector {
-		return nil
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	l := newListIter(ids)
-	l.profType = map[qtype]string{qGeo: "GEO", qMissing: "MISSING", qVector: "ID-LIST-SORTED"}[n.typ]
-	if n.typ == qVector {
-		// A vector range is a lazy iterator, empty or not until it is
-		// read.
-		switch {
-		case n.byScore:
-			l.profType = "METRIC SORTED BY SCORE - VECTOR DISTANCE"
-		case n.yield != "":
-			l.profType = vectorMetricType
-		}
-		if f := e.idx.Field(n.field); f != nil {
-			for _, d := range e.view.byID {
-				if d.field(f.pos).vec != nil {
-					l.hint++
-				}
-			}
-		}
-	}
-	return e.wrap(l)
-}
-
-func (e *scoreEngine) build(n *qnode, mask uint64) rsIter {
-	if n == nil {
-		return nil
-	}
-	mask &= n.mask
-	switch n.typ {
-	case qToken:
-		return e.reader(n.str, mask, n.weight)
-	case qUnion:
-		its := make([]rsIter, len(n.children))
-		for i, c := range n.children {
-			its[i] = e.build(c, mask)
-		}
-		return e.newUnion(its, e.quickUnion(n), n.weight, "UNION")
-	case qPhrase:
-		if len(n.children) == 1 {
-			return e.build(n.children[0], mask)
-		}
-		// new_intersection_iterator: wildcards go when anything else is
-		// there, an empty child empties it, a single child stands alone.
-		var kept []rsIter
-		var wildcard rsIter
-		seen := false
-		for _, c := range n.children {
-			it := e.build(c, mask)
-			if isWildcardIter(it) {
-				if !seen {
-					wildcard = it
-				}
-				continue
-			}
-			seen, wildcard = true, nil
-			kept = append(kept, it)
-		}
-		if len(kept) == 0 {
-			return wildcard
-		}
-		for _, it := range kept {
-			if isEmptyIter(it) {
-				return nil
-			}
-		}
-		if len(kept) == 1 {
-			return kept[0]
-		}
-		var relevant func(*rsResult) bool
-		switch {
-		case n.exact:
-			relevant = func(r *rsResult) bool { d := e.doc(r.docID); return d != nil && e.idx.exactPhrase(n, d) }
-		case n.hasSlop || n.inOrder:
-			// SLOP and INORDER are checked on the result read, as
-			// RediSearch's intersection does.
-			slop := math.MaxInt32
-			if n.hasSlop {
-				slop = n.slop
-			}
-			relevant = func(r *rsResult) bool { return e.withinRange(r, slop, n.inOrder) }
-		}
-		return e.wrap(newIntersectIter(kept, n.exact || n.inOrder, n.weight, relevant))
-	case qPrefix, qFuzzy, qWildcardQuery:
-		var its []rsIter
-		for _, t := range n.terms {
-			if it := e.reader(t, mask, 1); it != nil {
-				its = append(its, it)
-			}
-		}
-		return e.newUnion(its, true, n.weight, map[qtype]string{qPrefix: "PREFIX", qFuzzy: "FUZZY", qWildcardQuery: "WILDCARD"}[n.typ]+" - "+n.str)
-	case qNot:
-		inNot := e.inNot
-		e.inNot = true
-		child := e.build(n.children[0], mask)
-		e.inNot = inNot
-		switch {
-		case isEmptyIter(child):
-			w := newWildcardIter(e.maxID(), n.weight)
-			w.cur.freq = 0
-			return e.wrap(w)
-		case isWildcardIter(child):
-			return nil
-		}
-		return e.wrap(newNotIter(child, e.maxID(), n.weight))
-	case qOptional:
-		child := e.build(n.children[0], mask)
-		switch {
-		case isEmptyIter(child):
-			return e.wrap(newWildcardIter(e.maxID(), 0))
-		case isWildcardIter(child):
-			child.base().cur.weight = n.weight
-			return child
-		}
-		return e.wrap(newOptionalIter(child, e.maxID(), n.weight))
-	case qWildcard:
-		return e.wrap(newWildcardIter(e.maxID(), n.weight))
-	case qIDs:
-		var ids []int64
-		seen := make(map[int64]bool, len(n.keys))
-		for k := range n.keys {
-			if d := e.c.docs[k]; d != nil {
-				if id := e.docID(d); !seen[id] {
-					seen[id] = true
-					ids = append(ids, id)
-				}
-			}
-		}
-		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-		return e.wrap(newIDListIter(ids))
-	case qTag:
-		return e.tag(n)
-	case qNumeric, qGeo:
-		return e.numbers(n)
-	}
-	return e.list(n)
-}
-
-// numbers reads a NUMERIC or GEO filter: the documents a number of which it
-// holds. FT.PROFILE names the reader by the numbers around the filter's, and
-// estimates it by how many those are.
-func (e *scoreEngine) numbers(n *qnode) rsIter {
-	f := e.idx.Field(n.field)
-	if f == nil {
-		return nil
-	}
-	span := e.c.reach(f, n)
-	if !span.touches() {
-		return nil
-	}
-	ids := make([]int64, 0, span.count)
-	for _, piece := range span.pieces {
-		for _, v := range piece {
-			if n.typ == qNumeric || n.geoHolds(v.num) {
-				ids = append(ids, e.docID(v.doc))
-			}
-		}
-	}
-	it := newListIter(ascending(ids))
-	for i := range it.entries {
-		it.entries[i].freq = 1
-	}
-	it.hint = min(span.near, e.c.values[f.pos].docs)
-	if n.typ == qNumeric {
-		it.profType, it.profTerm = "NUMERIC", numericRangeTerm(span.first, span.last)
-	} else {
-		it.profType, it.profTerm = "GEO", geoRangeTerm(span.first, span.last)
-	}
-	return e.wrap(it)
-}
-
-func (e *scoreEngine) tag(n *qnode) rsIter {
+func (e *scoreEngine) tags(n *qnode) walker {
 	f := e.idx.Field(n.field)
 	if f == nil || f.Type != FieldTag {
 		return nil
 	}
-	one := func(c *qnode) rsIter {
+	members := make([]walker, len(n.children))
+	for i, c := range n.children {
 		want, affix := tagChild(f, c)
 		if affix == nil {
-			return e.tagReader(f, want, n.weight)
+			members[i] = e.tagged(f, want, n.weight)
+			continue
 		}
 		if !tagAffixLongEnough(affix, want) {
-			return nil
+			continue
 		}
 		var values []string
 		for v := range e.c.tags[f.pos] {
@@ -391,86 +172,165 @@ func (e *scoreEngine) tag(n *qnode) rsIter {
 			}
 		}
 		sort.Strings(values)
-		var its []rsIter
-		for _, v := range values {
-			if it := e.tagReader(f, v, n.weight); it != nil {
-				its = append(its, it)
-			}
+		expanded := make([]walker, len(values))
+		for j, v := range values {
+			expanded[j] = e.tagged(f, v, n.weight)
 		}
-		return e.newUnion(its, true, n.weight, "PREFIX - "+want)
+		members[i] = e.union(expanded, true, n.weight, "PREFIX - "+want)
 	}
-	if len(n.children) == 1 {
-		return one(n.children[0])
-	}
-	its := make([]rsIter, len(n.children))
-	for i, c := range n.children {
-		its[i] = one(c)
-	}
-	return e.newUnion(its, e.quickUnion(n), n.weight, "TAG")
+	return e.union(members, e.firstOnly(n), n.weight, "TAG")
 }
 
-// matchedTerms reads the root to its end and lists, for each document,
-// the terms of its result's term readers in tree order, as RediSearch's
-// IndexResult_GetMatchedTerms does.
-func (e *scoreEngine) matchedTerms(root *qnode) map[*Document][]string {
-	it := e.build(root, allFields)
-	out := make(map[*Document][]string)
-	if it == nil {
-		return out
+// union joins the members that can match. One alone needs no union, and
+// beside a member that finds everything the others make no difference when
+// the first match is enough.
+func (e *scoreEngine) union(members []walker, first bool, weight float64, name string) walker {
+	members = slices.DeleteFunc(members, func(w walker) bool { return w == nil })
+	if first {
+		if i := slices.IndexFunc(members, isEverything); i >= 0 {
+			return members[i]
+		}
 	}
-	var collect func(r *rsResult, terms []string) []string
-	collect = func(r *rsResult, terms []string) []string {
+	switch len(members) {
+	case 0:
+		return nil
+	case 1:
+		return members[0]
+	}
+	u := newAnyOf(members, first, weight)
+	u.name = name
+	return e.ready(u)
+}
+
+// intersection joins the walkers of a phrase's children. Those that find
+// everything are left out, unless there is nothing else.
+func (e *scoreEngine) intersection(n *qnode, fields uint64) walker {
+	if len(n.children) == 1 {
+		return e.build(n.children[0], fields)
+	}
+	var members []walker
+	var everything walker
+	for _, c := range n.children {
+		w := e.build(c, fields)
 		switch {
-		case r.typ&(resUnion|resIntersect) != 0:
-			for _, c := range r.children {
-				terms = collect(c, terms)
-			}
-		case r.typ == resTerm && r.term != "":
-			terms = append(terms, r.term)
-		}
-		return terms
-	}
-	for {
-		rc, r := it.read()
-		if rc == readEOF {
-			return out
-		}
-		if rc != readOK || r == nil {
-			continue
-		}
-		if d := e.doc(r.docID); d != nil {
-			if _, seen := out[d]; !seen {
-				out[d] = collect(r, nil)
-			}
+		case w == nil:
+			return nil
+		case isEverything(w):
+			everything = w
+		default:
+			members = append(members, w)
 		}
 	}
+	switch len(members) {
+	case 0:
+		return everything
+	case 1:
+		return members[0]
+	}
+	a := newAllOf(members, n.exact || n.inOrder, n.weight)
+	switch {
+	case n.exact:
+		a.accept = func(d *Document) bool { return e.idx.exactPhrase(n, d) }
+	case n.hasSlop:
+		a.accept = func(d *Document) bool { return e.withinRange(a.match(), d, n.slop, n.inOrder) }
+	case n.inOrder:
+		a.accept = func(d *Document) bool { return e.withinRange(a.match(), d, math.MaxInt32, true) }
+	}
+	return e.ready(a)
+}
+
+// tested walks the documents a MISSING, GEOSHAPE or vector range clause holds
+// for, each of which is tried.
+func (e *scoreEngine) tested(n *qnode) walker {
+	l := &listed{label: map[qtype]string{qMissing: "MISSING", qVector: "ID-LIST-SORTED"}[n.typ], found: match{kind: matchValue, weight: 1}}
+	f := e.idx.Field(n.field)
+	for _, d := range e.c.all {
+		if e.holds(n, f, d) {
+			l.docs = append(l.docs, d)
+		}
+	}
+	if n.typ != qVector {
+		if len(l.docs) == 0 {
+			return nil
+		}
+		return e.ready(l)
+	}
+	// How many documents a vector range finds is not known before it is
+	// walked.
+	switch {
+	case n.byScore:
+		l.label = "METRIC SORTED BY SCORE - VECTOR DISTANCE"
+	case n.yield != "":
+		l.label = vectorMetricType
+	}
+	if f != nil {
+		for _, d := range e.c.all {
+			if d.field(f.pos).vec != nil {
+				l.about++
+			}
+		}
+	}
+	return e.ready(l)
+}
+
+func (e *scoreEngine) holds(n *qnode, f *Field, d *Document) bool {
+	if f == nil {
+		return false
+	}
+	v := d.field(f.pos)
+	switch n.typ {
+	case qMissing:
+		return len(v.strs) == 0 && len(v.nums) == 0 && v.vec == nil && len(v.raw) == 0
+	case qGeoShape:
+		return f.Type == FieldGeoShape && n.shape != nil && v.shape != nil && geoshapeMatch(n.dist, v.shape, n.shape)
+	case qVector:
+		return f.Vector != nil && e.stats.vectors != nil && v.vec != nil && f.Vector.distance(v.vec, e.stats.vectors[n]) <= n.radius
+	}
+	return false
+}
+
+// numbers walks the documents with a number a NUMERIC or GEO filter holds.
+// FT.PROFILE names the walker by the numbers around the filter's, and
+// estimates it by how many those are.
+func (e *scoreEngine) numbers(n *qnode) walker {
+	f := e.idx.Field(n.field)
+	if f == nil {
+		return nil
+	}
+	span := e.c.reach(f, n)
+	if !span.touches() {
+		return nil
+	}
+	docs := make([]*Document, 0, span.count)
+	for _, piece := range span.pieces {
+		for _, v := range piece {
+			if n.typ == qNumeric || n.geoHolds(v.num) {
+				docs = append(docs, v.doc)
+			}
+		}
+	}
+	l := &listed{docs: inOrder(docs), about: min(span.near, e.c.values[f.pos].docs), found: match{kind: matchValue, weight: 1, freq: 1}}
+	if n.typ == qNumeric {
+		l.label, l.name = "NUMERIC", numericRangeTerm(span.first, span.last)
+	} else {
+		l.label, l.name = "GEO", geoRangeTerm(span.first, span.last)
+	}
+	return e.ready(l)
+}
+
+// terms lists the terms and tags of a match, in the order of the query.
+func (m *match) terms(out []string) []string {
+	for _, c := range m.children {
+		out = c.terms(out)
+	}
+	if m.kind == matchTerm && m.term != "" {
+		out = append(out, m.term)
+	}
+	return out
 }
 
 // scored is a document's score and, when asked for, its explanation.
 type scored struct {
 	score   float64
 	explain *ScoreExplain
-}
-
-// scores rates each document the query's iterators return, explaining the
-// score when explain is set.
-func (e *scoreEngine) scores(root *qnode, scorer string, explain bool) map[*Document]scored {
-	out := make(map[*Document]scored)
-	it := e.build(root, allFields)
-	if it == nil {
-		return out
-	}
-	for status, r := it.read(); status != readEOF; status, r = it.read() {
-		if status != readOK || r == nil {
-			continue
-		}
-		d := e.doc(r.docID)
-		if d == nil {
-			continue
-		}
-		if _, done := out[d]; !done {
-			out[d] = e.score(scorer, r, d, explain)
-		}
-	}
-	return out
 }

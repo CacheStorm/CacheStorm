@@ -22,6 +22,7 @@ func TestFTProfileOfNumbers(t *testing.T) {
 	}
 	for _, q := range []struct{ query, want string }{
 		{"@n:[-inf +inf]", "NUMERIC Term=0 - 33 Number of reading operations=12 Estimated number of matches=12\nRP Index:12 | Scorer:12 | Sorter:10"},
+		{"-@n:[(3 9]", "NOT Number of reading operations=10\n  NUMERIC Term=0 - 33 Number of reading operations=2 Estimated number of matches=12\nRP Index:10 | Scorer:10 | Sorter:10"},
 		{"@n:[(3 9]", "NUMERIC Term=0 - 33 Number of reading operations=2 Estimated number of matches=12\nRP Index:2 | Scorer:2 | Sorter:2"},
 		{"@n:[4 5]", "NUMERIC Term=0 - 33 Number of reading operations=0 Estimated number of matches=12\nRP Index:0 | Scorer:0 | Sorter:0"},
 		{"@g:[4 40 100 km]", "GEO Term=1,40 - 12,40 Number of reading operations=3 Estimated number of matches=12\nRP Index:3 | Scorer:3 | Sorter:3"},
@@ -29,6 +30,9 @@ func TestFTProfileOfNumbers(t *testing.T) {
 		if got := profileOutline(t, h.do("FT.PROFILE", "i", "SEARCH", "QUERY", q.query, "NOCONTENT")); got != q.want {
 			t.Errorf("%q:\n got %s\nwant %s", q.query, got, q.want)
 		}
+	}
+	if got, want := profileOutline(t, h.do("FT.PROFILE", "i", "SEARCH", "QUERY", "*", "INKEYS", "2", "d:1", "d:4", "NOCONTENT")), "ID-LIST-SORTED Number of reading operations=2\nRP Index:2 | Scorer:2 | Sorter:2"; got != want {
+		t.Errorf("INKEYS:\n got %s\nwant %s", got, want)
 	}
 	info := h.do("FT.INFO", "i")
 	for _, want := range []string{"num_records\r\n:24\r\n", "total_inverted_index_blocks\r\n:2\r\n"} {
