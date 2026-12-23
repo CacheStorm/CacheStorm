@@ -22,6 +22,8 @@ type scoreEngine struct {
 	hasPayload bool
 	// inNot is set while a NOT's child is built: its unions are quick.
 	inNot bool
+	// wordTerms keeps the answers of termAt.
+	wordTerms map[wordTerm]bool
 }
 
 func (e *scoreEngine) wrap(it rsIter) rsIter {
@@ -509,63 +511,25 @@ type scored struct {
 	explain *ScoreExplain
 }
 
-// scores reads the root to its end and scores each document it returns,
-// explaining each score when explain is set.
+// scores rates each document the query's iterators return, explaining the
+// score when explain is set.
 func (e *scoreEngine) scores(root *qnode, scorer string, explain bool) map[*Document]scored {
-	it := e.build(root, allFields)
 	out := make(map[*Document]scored)
+	it := e.build(root, allFields)
 	if it == nil {
 		return out
 	}
-	for {
-		rc, r := it.read()
-		if rc == readEOF {
-			return out
-		}
-		if rc != readOK || r == nil {
+	for status, r := it.read(); status != readEOF; status, r = it.read() {
+		if status != readOK || r == nil {
 			continue
 		}
 		d := e.doc(r.docID)
 		if d == nil {
 			continue
 		}
-		if _, seen := out[d]; !seen {
-			var x *ScoreExplain
-			if explain {
-				x = &ScoreExplain{}
-			}
-			var s scored
-			s.score, s.explain = e.score(scorer, r, d, x)
-			out[d] = s
+		if _, done := out[d]; !done {
+			out[d] = e.score(scorer, r, d, explain)
 		}
 	}
-}
-
-func (e *scoreEngine) bm25(r *rsResult, d *Document, x *ScoreExplain) float64 {
-	switch {
-	case r.typ == resTerm:
-		return e.term(r.weight, r.idf, float64(r.freq), d, x, r.term)
-	case r.typ&(resUnion|resIntersect) != 0:
-		ret := 0.0
-		x.split(len(r.children))
-		for i, c := range r.children {
-			ret += e.bm25(c, d, x.child(i))
-		}
-		x.explain("(Weight %.2f * children BM25 %.2f)", r.weight, ret)
-		return ret * r.weight
-	case r.typ == resVirtual && r.freq != 0 && r.weight != 0:
-		return e.term(r.weight, 1, 1, d, x, "*")
-	}
-	x.explain("Irrelevant token -> score is 0")
-	return 0
-}
-
-func (e *scoreEngine) term(weight, idf, f float64, d *Document, x *ScoreExplain, term string) float64 {
-	const k1, b = float32(1.2), float32(0.75)
-	avg := e.stats.avgLen()
-	norm := float64(1-b) + float64(b*float32(d.length))/avg
-	ret := weight * idf * f * float64(k1+1) / (f + float64(k1)*norm)
-	x.explain("%s: (%.2f = Weight %.2f * IDF %.2f * (F %.2f * (k1 1.2 + 1)) / (F %.2f + k1 1.2 * (1 - b 0.75 + b 0.75 * Doc Len %d / Average Doc Len %.2f)))",
-		term, ret, weight, idf, f, f, d.length, avg)
-	return ret
+	return out
 }

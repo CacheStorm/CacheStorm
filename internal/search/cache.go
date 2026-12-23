@@ -411,7 +411,7 @@ func (idx *Index) OpenEmpty(st *store.Store) {
 	c.dirty = make(map[string]int64)
 	c.dirtyMu.Unlock()
 	c.reset()
-	c.stats.score = idx.Score
+	c.stats.score = float64(float32(idx.Score))
 	c.generation = st.Generation()
 }
 
@@ -461,12 +461,12 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 	c.dirty = make(map[string]int64)
 	c.built = true
 	c.dirtyMu.Unlock()
-	c.stats.score = idx.Score
+	c.stats.score = float64(float32(idx.Score))
 	if gen := st.Generation(); !built || c.generation != gen {
 		// A rebuild numbers the documents written since the last query
 		// by their writes, after the others.
 		c.reset()
-		c.stats.score = idx.Score
+		c.stats.score = float64(float32(idx.Score))
 		var all, rest, written []*Document
 		st.ForEachLive(func(key string, entry *store.Entry) error { //nolint:errcheck // the callback never fails
 			if idx.Covers(key) {
@@ -742,8 +742,8 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 		return nil, err
 	}
 	c.stats.vectors = qs
-	c.stats.v810, c.stats.noTagScore = true, opts.NoTagScore
-	defer func() { c.stats.v810, c.stats.noTagScore = false, false }()
+	c.stats.noTagScore = opts.NoTagScore
+	defer func() { c.stats.noTagScore = false }()
 	defer func() { c.stats.vectors = nil }()
 	if hasSlopPhrase(root) {
 		c.stats.slopDocs = newScoreEngine(idx, c, c.stats).matchedDocs(root)
@@ -786,7 +786,7 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 		}
 	}
 	scorer := scorerOf(opts)
-	if (needsEngine(root) || !bm25stdFamily(scorer) || opts.ExplainScore) && len(hits) > 0 {
+	if (needsEngine(root) || !scoredByMatch(scorer) || opts.ExplainScore) && len(hits) > 0 {
 		engine := newScoreEngine(idx, c, c.stats)
 		if opts.Extra != nil && opts.Extra.Payload != nil {
 			engine.payload, engine.hasPayload = *opts.Extra.Payload, true

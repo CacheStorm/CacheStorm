@@ -1056,7 +1056,7 @@ func cmdFTSEARCH(ctx *Context) error {
 				// RediSearch's NaN scores print as "nan".
 				score = math.NaN()
 			}
-			v := resp.DoubleValue(fpconvDtoa(score))
+			v := resp.DoubleValue(fpconv.D2string(score))
 			if req.opts.ExplainScore {
 				// [score, explanation]; a score nothing explains has none.
 				v = resp.ArrayValue([]*resp.Value{v})
@@ -2418,7 +2418,7 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 	results := make([]*resp.Value, 0, to-from)
 	for _, r := range a.rows[from:to] {
 		if a.withScores && !resp3 {
-			results = append(results, resp.DoubleValue(fpconvDtoa(r.Score())))
+			results = append(results, resp.DoubleValue(fpconv.D2string(r.Score())))
 		}
 		var required []*resp.Value
 		for _, name := range a.required {
@@ -2434,7 +2434,7 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 			row.Array = append([]*resp.Value{resp.SimpleString("required_fields"), resp.PairsValue(required)}, row.Array...)
 		}
 		if a.withScores && resp3 {
-			row.Array = append([]*resp.Value{resp.SimpleString("score"), resp.DoubleValue(fpconvDtoa(r.Score()))}, row.Array...)
+			row.Array = append([]*resp.Value{resp.SimpleString("score"), resp.DoubleValue(fpconv.D2string(r.Score()))}, row.Array...)
 		}
 		results = append(results, row)
 	}

@@ -6,8 +6,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 
 	"github.com/cachestorm/cachestorm/internal/cmath"
 	"github.com/cachestorm/cachestorm/internal/snowball"
@@ -31,6 +29,8 @@ type Document struct {
 	// occurs in.
 	terms  map[string]termFreq
 	length uint32
+	// maxFreq is the frequency of the most frequent term.
+	maxFreq uint32
 	// lang is the language the document's text was stemmed in.
 	lang string
 	// termOrder holds the terms as the document first gave them, the
@@ -174,7 +174,7 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 		if idx.HasScoreField {
 			if val, ok := v.Get(idx.ScoreField); ok {
 				if f, ok := RedisString2d(string(val)); ok {
-					doc.score, doc.scoreSet = f, true
+					doc.score, doc.scoreSet = float64(float32(f)), true
 				}
 			}
 		}
@@ -251,7 +251,7 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 		}
 		if n := first(idx.ScoreField); idx.HasScoreField && n != nil {
 			if f, err := strconv.ParseFloat(jsonOut(n), 64); err == nil && (n.Kind == store.JInt || n.Kind == store.JUint || n.Kind == store.JFloat) {
-				doc.score, doc.scoreSet = f, true
+				doc.score, doc.scoreSet = float64(float32(f)), true
 			}
 		}
 		if n := first(idx.LanguageField); idx.HasLanguageField && n != nil && n.Kind == store.JString {
@@ -564,6 +564,7 @@ func (d *Document) addTerm(t string, freq uint32, bit uint64) {
 	tf.freq += freq
 	tf.mask |= bit
 	d.terms[t] = tf
+	d.maxFreq = max(d.maxFreq, tf.freq)
 }
 
 // JSON type errors RediSearch's FieldSpec_CheckJsonType gives a value of
@@ -1011,7 +1012,7 @@ func (idx *Index) Match(n Node, doc *Document, opts QueryOptions, stats *Stats) 
 	}
 	switch n.typ {
 	case qWildcard:
-		return true, stats.bm25(1, 1, doc) * n.weight
+		return true, stats.bm25(n.weight, 1, 1, doc)
 	case qPhrase:
 		// RediSearch 8.10's intersection does not check the field mask: an
 		// intersection limited to no field (@title:(@body:(...))) keeps what
@@ -1047,7 +1048,7 @@ func (idx *Index) Match(n Node, doc *Document, opts QueryOptions, stats *Stats) 
 		if !ok || tf.mask&n.mask == 0 {
 			return false, 0
 		}
-		return true, stats.termScore(n.str, tf.freq, doc) * n.weight
+		return true, stats.termScore(n.weight, n.str, tf.freq, doc)
 	case qVector:
 		f := idx.Field(n.field)
 		if f == nil || f.Vector == nil || stats.vectors == nil {
@@ -1073,7 +1074,7 @@ func (idx *Index) Match(n Node, doc *Document, opts QueryOptions, stats *Stats) 
 		// A union that stops at its first term the document holds.
 		for _, t := range n.terms {
 			if tf, ok := doc.terms[t]; ok && tf.mask&n.mask != 0 {
-				return true, stats.termScore(t, tf.freq, doc) * n.weight
+				return true, stats.termScore(n.weight, t, tf.freq, doc)
 			}
 		}
 		return false, 0
@@ -1146,10 +1147,6 @@ type Stats struct {
 	score float64
 	// vectors are the query vectors of a query's vector ranges.
 	vectors map[*qnode][]float64
-	// v810 scores as RediSearch 8.10 does: BM25's IDF in double
-	// precision, and a union a skip passed keeps every child at the
-	// document it stopped on.
-	v810 bool
 	// noTagScore leaves tags out of scores, as RediSearch 8.10's tag
 	// readers do when they skip rich results (FT.HYBRID's text subquery).
 	noTagScore bool
@@ -1174,46 +1171,18 @@ func (s *Stats) avgLen() float64 {
 	return float64(s.total) / float64(s.Docs)
 }
 
-// idf is BM25's inverse document frequency of a term n documents hold,
-// computed in single precision as RediSearch does.
+// idf is BM25's inverse document frequency of a term n documents hold.
 func (s *Stats) idf(n int) float64 {
-	total := max(s.Docs, n)
-	if s.v810 {
-		return cmath.Log(1 + (float64(total-n)+0.5)/(float64(n)+0.5))
-	}
-	return logF32(1 + (float32(total-n)+0.5)/(float32(n)+0.5))
+	return cmath.Log(1 + (float64(max(s.Docs, n)-n)+0.5)/(float64(n)+0.5))
 }
 
-// logF32 is C's log of a single-precision argument, cached: the IDF
-// arguments repeat from query to query.
-var (
-	logCache     sync.Map
-	logCacheSize atomic.Int64
-)
-
-func logF32(x float32) float64 {
-	if v, ok := logCache.Load(x); ok {
-		return v.(float64)
-	}
-	v := cmath.Log(float64(x))
-	if logCacheSize.Add(1) > 1<<16 {
-		logCache.Clear()
-		logCacheSize.Store(1)
-	}
-	logCache.Store(x, v)
-	return v
+func (s *Stats) termScore(weight float64, term string, freq uint32, doc *Document) float64 {
+	return s.bm25(weight, s.idf(s.termDocs(term)), float64(freq), doc)
 }
 
-func (s *Stats) termScore(term string, freq uint32, doc *Document) float64 {
-	return s.bm25(s.idf(s.termDocs(term)), float64(freq), doc)
-}
-
-// bm25 is one term's BM25STD score, with RediSearch's single-precision
-// constants (k1 1.2, b 0.75) and the document score applied.
-func (s *Stats) bm25(idf, f float64, doc *Document) float64 {
-	const k1, b = float32(1.2), float32(0.75)
-	norm := float64(1-b) + float64(b*float32(doc.length))/s.avgLen()
-	return s.docScore(doc) * (idf * f * float64(k1+1) / (f + float64(k1)*norm))
+// bm25 is one term's part of the document's BM25STD score.
+func (s *Stats) bm25(weight, idf, f float64, doc *Document) float64 {
+	return s.docScore(doc) * okapiValue(weight, idf, f, doc.length, s.avgLen())
 }
 
 // jsonText is a JSON document as RETURN or LOAD * shows it.

@@ -2,6 +2,7 @@ package search
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -201,7 +202,7 @@ func (o *configOption) parse(arg string) (string, error) {
 		return "", errors.New("Invalid ON_TIMEOUT value") //nolint:staticcheck // RediSearch's reply text
 	case configScorer:
 		// A scorer is named exactly as it is registered.
-		if !scorerNames[arg] {
+		if !slices.Contains(scorerNames, arg) {
 			return "", CodedError("SEARCH_VALUE_BAD ", "Invalid default scorer value")
 		}
 		return arg, nil

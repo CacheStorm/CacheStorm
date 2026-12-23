@@ -857,7 +857,7 @@ func (idx *Index) matchTag(n *qnode, doc *Document, stats *Stats) (bool, float64
 		if found {
 			matched = true
 			if !stats.noTagScore {
-				total += stats.bm25(stats.idf(stats.tagDocs(f.pos, best)), 1, doc)
+				total += stats.bm25(1, stats.idf(stats.tagDocs(f.pos, best)), 1, doc)
 			}
 		}
 	}

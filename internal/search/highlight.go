@@ -96,7 +96,7 @@ func (idx *Index) Highlighter(st *store.Store, n Node, opts QueryOptions, doc *D
 func (h *DocHighlighter) collect(e *scoreEngine, r *rsResult) {
 	if r.typ == resTerm {
 		if r.tagDocs == 0 && r.term != "" {
-			h.terms = append(h.terms, matchedTerm{r.term, e.tfidfIDF(r)})
+			h.terms = append(h.terms, matchedTerm{r.term, e.rarityOf(r)})
 		}
 		return
 	}

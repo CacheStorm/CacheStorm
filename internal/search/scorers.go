@@ -5,371 +5,494 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
-	"sort"
+	"slices"
 	"strconv"
-	"strings"
 )
 
-// The scorers of RediSearch's ext/default.c. BM25STD is the default; the
-// others score the result tree the iterators return for a document as
-// RediSearch's do, including TFIDF's and BM25's division by the slop, the
-// distance between the terms of an intersection.
-var scorerNames = map[string]bool{
-	"BM25STD": true, "BM25STD.NORM": true, "BM25STD.TANH": true, "BM25": true,
-	"TFIDF": true, "TFIDF.DOCNORM": true, "DISMAX": true, "DOCSCORE": true, "HAMMING": true,
+// The names a SCORER argument takes, in capitals only.
+const (
+	scorerBM25Std    = "BM25STD"
+	scorerBM25Norm   = "BM25STD.NORM"
+	scorerBM25Tanh   = "BM25STD.TANH"
+	scorerBM25       = "BM25"
+	scorerTFIDF      = "TFIDF"
+	scorerTFIDFByLen = "TFIDF.DOCNORM"
+	scorerDisMax     = "DISMAX"
+	scorerDocScore   = "DOCSCORE"
+	scorerHamming    = "HAMMING"
+)
+
+var scorerNames = []string{
+	scorerBM25Std, scorerBM25Norm, scorerBM25Tanh, scorerBM25,
+	scorerTFIDF, scorerTFIDFByLen, scorerDisMax, scorerDocScore, scorerHamming,
 }
 
-// ParseScorer checks a SCORER argument, named exactly as RediSearch
-// registers it (BM25STD, not bm25std).
+// ParseScorer checks a SCORER argument.
 func ParseScorer(name string) (string, error) {
-	if !scorerNames[name] {
-		return "", errors.New("No such scorer " + name) //nolint:staticcheck // RediSearch's reply text
+	if !slices.Contains(scorerNames, name) {
+		return "", errors.New("No such scorer " + name) //nolint:staticcheck // Redis' reply text
 	}
 	return name, nil
 }
 
-// DefaultScorer is the scorer a query without SCORER uses.
+// DefaultScorer is the scorer of a query without SCORER.
 func DefaultScorer() string { return scorerOf(QueryOptions{}) }
 
-// scorerOf is the scorer a query uses: its SCORER, else the default.
 func scorerOf(opts QueryOptions) string {
 	if opts.Scorer != "" {
 		return opts.Scorer
 	}
-	if v := configValue("DEFAULT_SCORER"); v != nil && scorerNames[*v] {
+	if v := configValue("DEFAULT_SCORER"); v != nil && *v != "" {
 		return *v
 	}
-	return "BM25STD"
+	return scorerBM25Std
 }
 
-// bm25stdFamily reports whether the scorer is BM25STD or one of its
-// normalisations, which the plain match scores.
-func bm25stdFamily(scorer string) bool { return strings.HasPrefix(scorer, "BM25STD") }
+// scoredByMatch reports whether a scorer gives what Match does, BM25STD's
+// score, or makes its own of it.
+func scoredByMatch(scorer string) bool {
+	return scorer == scorerBM25Std || scorer == scorerBM25Norm || scorer == scorerBM25Tanh
+}
 
-// ScoreExplain is a node of EXPLAINSCORE's score explanation, RediSearch's
-// RSScoreExplain: a line of text and the lines it is made of.
+// ScoreExplain is a line of EXPLAINSCORE's explanation and the lines it
+// rests on.
 type ScoreExplain struct {
 	Str      string
 	Children []*ScoreExplain
 }
 
-// explain sets the node's text; a nil node, when no explanation is asked
-// for, takes none.
-func (x *ScoreExplain) explain(format string, args ...any) {
-	if x != nil {
-		x.Str = fmt.Sprintf(format, args...)
+// figure is a number in an explanation, with two decimals.
+type figure float64
+
+func (f figure) String() string {
+	v := float64(f)
+	switch {
+	case math.IsInf(v, 1):
+		return "inf"
+	case math.IsInf(v, -1):
+		return "-inf"
+	case v != v && math.Signbit(v):
+		return "-nan"
+	case v != v:
+		return "nan"
 	}
+	return strconv.FormatFloat(v, 'f', 2, 64)
 }
 
-// split gives the node n children to explain an aggregate's.
-func (x *ScoreExplain) split(n int) {
-	if x != nil {
-		x.Children = make([]*ScoreExplain, n)
-		for i := range x.Children {
-			x.Children[i] = &ScoreExplain{}
+// explainf is Sprintf with figures for the float64s.
+func explainf(format string, args ...any) string {
+	for i, a := range args {
+		if v, ok := a.(float64); ok {
+			args[i] = figure(v)
 		}
 	}
+	return fmt.Sprintf(format, args...)
 }
 
-func (x *ScoreExplain) child(i int) *ScoreExplain {
-	if x == nil {
-		return nil
+// under puts a line above x.
+func (x *ScoreExplain) under(line string) *ScoreExplain {
+	return &ScoreExplain{Str: line, Children: []*ScoreExplain{x}}
+}
+
+// measure is how a scorer rates what a query matched in a document: the
+// value of a single match, and the line that explains it. A group of
+// matches is its weight times the sum of theirs.
+type measure interface {
+	value(r *rsResult, d *Document) float64
+	line(r *rsResult, d *Document, value float64) string
+	groupLine(weight, inner float64) string
+}
+
+// score is what scorer gives document d, for which the query's iterators
+// returned r. The explanation is nil unless explain is set.
+func (e *scoreEngine) score(scorer string, r *rsResult, d *Document, explain bool) scored {
+	own := e.stats.docScore(d)
+	// whole is a score that has no parts to explain.
+	whole := func(v float64, format string, args ...any) scored {
+		s := scored{score: v}
+		if explain {
+			s.explain = &ScoreExplain{Str: explainf(format, args...)}
+		}
+		return s
 	}
-	return x.Children[i]
-}
-
-// explainParent is RediSearch's strExpCreateParent: a node above x, for
-// the scorer's final line.
-func explainParent(x *ScoreExplain) *ScoreExplain {
-	if x == nil {
-		return nil
+	// final is a score made of the matches' rating.
+	final := func(v float64, parts *ScoreExplain, format string, args ...any) scored {
+		s := scored{score: v}
+		if explain {
+			s.explain = parts.under(explainf(format, args...))
+		}
+		return s
 	}
-	return &ScoreExplain{Children: []*ScoreExplain{x}}
-}
-
-// score is scorer's score of document d, which the root returned as r,
-// and, when x is not nil, the explanation EXPLAINSCORE gives for it, built
-// as RediSearch 8.2's ext/default.c builds it.
-func (e *scoreEngine) score(scorer string, r *rsResult, d *Document, x *ScoreExplain) (float64, *ScoreExplain) {
 	switch scorer {
-	case "TFIDF", "TFIDF.DOCNORM":
-		norm, what := d.maxFreq(), "max frequency"
-		if scorer == "TFIDF.DOCNORM" {
+	case scorerDocScore:
+		return whole(own, "Document's score is %v", own)
+	case scorerHamming:
+		diff, ok := payloadDistance(d, e.payload, e.hasPayload)
+		if !ok {
+			return whole(0, "Payloads provided to scorer vary in length")
+		}
+		v := 1 / float64(diff+1)
+		return whole(v, "String length is %d. Bit count is %d. Result is (1 / count + 1) = %v", len(e.payload), diff, v)
+	case scorerDisMax:
+		v, x := rate(occurrences{}, r, d, explain)
+		return scored{v, x}
+	case scorerTFIDF, scorerTFIDFByLen:
+		norm, what := d.maxFreq, "max frequency"
+		if scorer == scorerTFIDFByLen {
 			norm, what = d.length, "length"
 		}
-		if e.stats.docScore(d) == 0 {
-			x.explain("Document score is 0")
-			return 0, x
+		if own == 0 {
+			return whole(0, "Document score is 0")
 		}
 		if norm == 0 {
-			x.explain("Document %s is 0", what)
-			return 0, x
+			return whole(0, "Document %s is 0", what)
 		}
-		raw := e.tfidf(r, x)
-		x = explainParent(x)
-		slop := e.slop(r, d)
-		x.explain("Final TFIDF : words TFIDF %.2f * document score %.2f / norm %d / slop %d", raw, e.stats.docScore(d), norm, slop)
-		return e.stats.docScore(d) * raw / float64(norm) / float64(slop), x
-	case "BM25":
-		raw := e.bm25Legacy(r, x)
-		x = explainParent(x)
-		slop := e.slop(r, d)
-		x.explain("Final BM25 : words BM25 %.2f * document score %.2f / slop %d", raw, e.stats.docScore(d), slop)
-		return e.stats.docScore(d) * raw / float64(slop), x
-	case "DISMAX":
-		// RediSearch's DISMAX leaves the document score out.
-		return e.dismax(r, x), x
-	case "DOCSCORE":
-		x.explain("Document's score is %.2f", e.stats.docScore(d))
-		return e.stats.docScore(d), x
-	case "HAMMING":
-		// The bits that differ between the query's payload and the
-		// document's, both of one length.
-		if !d.hasPayload || d.payload == "" || len(d.payload) != len(e.payload) || !e.hasPayload {
-			x.explain("Payloads provided to scorer vary in length")
-			return 0, x
+		words, x := rate(rarity{e}, r, d, explain)
+		v := own * words / float64(norm)
+		if v < 0 {
+			return final(0, x, "TFIDF score of %v is smaller than minimum score %v", v, 0.0)
 		}
-		count := 0
-		for i := 0; i < len(d.payload); i++ {
-			count += bits.OnesCount8(d.payload[i] ^ e.payload[i])
+		apart := e.spread(r, d)
+		return final(v/float64(apart), x, "Final TFIDF : words TFIDF %v * document score %v / norm %d / slop %d", words, own, norm, apart)
+	case scorerBM25:
+		words, x := rate(saturation{e, e.stats.avgLen()}, r, d, explain)
+		v := own * words
+		if v < 0 {
+			return final(0, x, "BM25 score of %v is smaller than minimum score %v", words, v)
 		}
-		result := 1 / float64(count+1)
-		x.explain("String length is %d. Bit count is %d. Result is (1 / count + 1) = %.2f", len(d.payload), count, result)
-		return result, x
+		apart := e.spread(r, d)
+		return final(v/float64(apart), x, "Final BM25 : words BM25 %v * document score %v / slop %d", words, own, apart)
 	}
-	raw := e.bm25(r, d, x)
-	x = explainParent(x)
-	x.explain("Final BM25 : words BM25 %.2f * document score %.2f", raw, e.stats.docScore(d))
-	return e.stats.docScore(d) * raw, x
+	words, x := rate(okapi{e.stats.avgLen()}, r, d, explain)
+	return final(own*words, x, "Final BM25 : words BM25 %v * document score %v", words, own)
 }
 
-// tfidfIDF is the IDF TFIDF and BM25 use: logb(1 + N/n), N being the
-// size of RediSearch's document table, one more than the documents, and n
-// the documents with the term or tag value.
-func (e *scoreEngine) tfidfIDF(r *rsResult) float64 {
-	n := r.tagDocs
-	if n == 0 {
-		n = e.stats.termDocs(r.term)
+// rate follows a result down to its single matches and adds their values
+// up.
+func rate(m measure, r *rsResult, d *Document, explain bool) (float64, *ScoreExplain) {
+	if r.typ&(resUnion|resIntersect) == 0 {
+		v := m.value(r, d)
+		if !explain {
+			return v, nil
+		}
+		return v, &ScoreExplain{Str: m.line(r, d, v)}
 	}
-	if n == 0 {
-		n = 1
+	_, best := m.(occurrences)
+	best = best && r.typ == resUnion
+	var x *ScoreExplain
+	if explain {
+		x = &ScoreExplain{Children: make([]*ScoreExplain, 0, len(r.children))}
 	}
-	return math.Logb(float64(float32(1)) + float64(e.stats.Docs+1)/float64(n))
+	inner := 0.0
+	for _, c := range r.children {
+		v, part := rate(m, c, d, explain)
+		if best {
+			inner = max(inner, v)
+		} else {
+			inner += v
+		}
+		if explain {
+			x.Children = append(x.Children, part)
+		}
+	}
+	if explain {
+		x.Str = m.groupLine(r.weight, inner)
+	}
+	return r.weight * inner, x
 }
 
-func (e *scoreEngine) tfidf(r *rsResult, x *ScoreExplain) float64 {
+// okapi is BM25 as BM25STD has it: rare terms count more, repeating one
+// counts less each time, and long documents count less.
+type okapi struct{ avg float64 }
+
+// BM25's constants: how soon repetition stops counting, and how much the
+// document's length does.
+// They are in single precision, as in Redis, whose scores show it.
+var (
+	bm25K1     = float64(float32(1.2))
+	bm25K1Plus = float64(float32(1.2) + 1)
+)
+
+const bm25B = 0.75
+
+// okapiValue is BM25 for one term.
+func okapiValue(weight, idf, f float64, length uint32, avg float64) float64 {
+	return weight * idf * f * bm25K1Plus / (f + bm25K1*(1-bm25B+bm25B*float64(length)/avg))
+}
+
+// input is the name, IDF and frequency of what a match counts as: a term
+// its own, a match of any document that of a term they all have. A match
+// that is neither, such as a number's, has no part in the score.
+func (okapi) input(r *rsResult) (name string, idf, f float64, ok bool) {
 	switch {
 	case r.typ == resTerm:
-		idf := e.tfidfIDF(r)
-		res := r.weight * float64(r.freq) * idf
-		x.explain("(TFIDF %.2f = Weight %.2f * TF %d * IDF %.2f)", res, r.weight, r.freq, idf)
-		return res
-	case r.typ&(resUnion|resIntersect) != 0:
-		ret := 0.0
-		x.split(len(r.children))
-		for i, c := range r.children {
-			ret += e.tfidf(c, x.child(i))
-		}
-		x.explain("(Weight %.2f * total children TFIDF %.2f)", r.weight, ret)
-		return r.weight * ret
+		return r.term, r.idf, float64(r.freq), true
+	case r.typ == resVirtual && r.freq != 0 && r.weight != 0:
+		return "*", 1, float64(r.freq), true
 	}
-	x.explain("(TFIDF %.2f = Weight %.2f * Frequency %d)", r.weight*float64(r.freq), r.weight, r.freq)
-	return r.weight * float64(r.freq)
+	return "", 0, 0, false
 }
 
-// bm25Legacy is the BM25 scorer RediSearch kept beside BM25STD: b 0.5, and
-// the average document length where the document's own belongs.
-func (e *scoreEngine) bm25Legacy(r *rsResult, x *ScoreExplain) float64 {
-	const k1, b = float32(1.2), float32(0.5)
-	f := float64(r.freq)
-	avg := e.stats.avgLen()
-	denom := func() float64 { return f + float64(k1)*(float64(1-b)+float64(b)*avg) }
-	switch {
-	case r.typ == resTerm:
-		idf := e.tfidfIDF(r)
-		ret := idf * f / denom()
-		// RediSearch 8.10 weighs the term itself too.
-		if e.stats.v810 {
-			ret = r.weight * idf * f / denom()
-		}
-		x.explain("(%.2f = Weight %.2f * IDF %.2f * F %d / (F %d + k1 1.2 * (1 - b 0.5 + b 0.5 * Average Len %.2f)))", ret, r.weight, idf, r.freq, r.freq, avg)
-		return ret
-	case r.typ&(resUnion|resIntersect) != 0:
-		ret := 0.0
-		x.split(len(r.children))
-		for i, c := range r.children {
-			ret += e.bm25Legacy(c, x.child(i))
-		}
-		x.explain("(Weight %.2f * children BM25 %.2f)", r.weight, ret)
-		return ret * r.weight
-	case f != 0:
-		ret := r.weight * f / denom()
-		x.explain("(%.2f = Weight %.2f * F %d / (F %d + k1 1.2 * (1 - b 0.5 + b 0.5 * Average Len %.2f)))", ret, r.weight, r.freq, r.freq, avg)
-		return ret
+func (m okapi) value(r *rsResult, d *Document) float64 {
+	_, idf, f, ok := m.input(r)
+	if !ok {
+		return 0
 	}
-	x.explain("Frequency 0 -> value 0")
-	return 0
+	return okapiValue(r.weight, idf, f, d.length, m.avg)
 }
 
-// dismax sums an intersection's children and takes a union's best.
-func (e *scoreEngine) dismax(r *rsResult, x *ScoreExplain) float64 {
-	ret := 0.0
-	switch {
-	case r.typ&(resIntersect|resUnion) != 0:
-		x.split(len(r.children))
-		for i, c := range r.children {
-			v := e.dismax(c, x.child(i))
-			if r.typ&resIntersect != 0 {
-				ret += v
-			} else {
-				ret = max(ret, v)
-			}
-		}
-		x.explain("%.2f = Weight %.2f * children DISMAX %.2f", r.weight*ret, r.weight, ret)
-	default:
-		ret = float64(r.freq)
-		x.explain("DISMAX %.2f = Weight %.2f * Frequency %d", r.weight*ret, r.weight, r.freq)
+func (m okapi) line(r *rsResult, d *Document, value float64) string {
+	name, idf, f, ok := m.input(r)
+	if !ok {
+		return "Irrelevant token -> score is 0"
 	}
-	return r.weight * ret
+	return explainf("%s: (%v = Weight %v * IDF %v * (F %v * (k1 1.2 + 1)) / (F %v + k1 1.2 * (1 - b 0.75 + b 0.75 * Doc Len %d / Average Doc Len %v)))",
+		name, value, r.weight, idf, f, f, d.length, m.avg)
 }
 
-// maxFreq is the frequency of the document's most frequent term.
-func (d *Document) maxFreq() uint32 {
-	m := uint32(0)
-	for _, tf := range d.terms {
-		m = max(m, tf.freq)
-	}
-	return m
+func (okapi) groupLine(weight, inner float64) string { return bm25GroupLine(weight, inner) }
+
+func bm25GroupLine(weight, inner float64) string {
+	return explainf("(Weight %v * children BM25 %v)", weight, inner)
 }
 
-// slop is RediSearch's IndexResult_MinOffsetDelta: for an aggregate, over
-// each child and the next that have positions, the nearest distance
-// between their positions; the square root of the sum of their squares,
-// truncated, or the number of children less one when it is 0.
-func (e *scoreEngine) slop(r *rsResult, d *Document) int {
-	if r.typ&(resUnion|resIntersect) == 0 || len(r.children) <= 1 {
+// saturation is the older BM25: another IDF, and the average length alone
+// where BM25STD has the document's own over it.
+type saturation struct {
+	e   *scoreEngine
+	avg float64
+}
+
+func (m saturation) value(r *rsResult, _ *Document) float64 {
+	v, f := r.weight, float64(r.freq)
+	if r.typ == resTerm {
+		v *= m.e.rarityOf(r)
+	}
+	return v * f / (f + bm25K1*(0.5+0.5*m.avg))
+}
+
+func (m saturation) line(r *rsResult, _ *Document, value float64) string {
+	if r.freq == 0 {
+		return "Frequency 0 -> value 0"
+	}
+	idf := ""
+	if r.typ == resTerm {
+		idf = explainf("IDF %v * ", m.e.rarityOf(r))
+	}
+	return explainf("(%v = Weight %v * %sF %d / (F %d + k1 1.2 * (1 - b 0.5 + b 0.5 * Average Len %v)))",
+		value, r.weight, idf, r.freq, r.freq, m.avg)
+}
+
+func (saturation) groupLine(weight, inner float64) string { return bm25GroupLine(weight, inner) }
+
+// rarity is TF-IDF: a term counts as often as it occurs, the more the
+// fewer documents have it.
+type rarity struct{ e *scoreEngine }
+
+func (m rarity) value(r *rsResult, _ *Document) float64 {
+	v := r.weight * float64(r.freq)
+	if r.typ == resTerm {
+		v *= m.e.rarityOf(r)
+	}
+	return v
+}
+
+func (m rarity) line(r *rsResult, _ *Document, value float64) string {
+	if r.typ == resTerm {
+		return explainf("(TFIDF %v = Weight %v * TF %d * IDF %v)", value, r.weight, r.freq, m.e.rarityOf(r))
+	}
+	return explainf("(TFIDF %v = Weight %v * Frequency %d)", value, r.weight, r.freq)
+}
+
+func (rarity) groupLine(weight, inner float64) string {
+	return explainf("(Weight %v * total children TFIDF %v)", weight, inner)
+}
+
+// occurrences is DISMAX, which counts them; a union is worth its best
+// match.
+type occurrences struct{}
+
+func (occurrences) value(r *rsResult, _ *Document) float64 { return r.weight * float64(r.freq) }
+
+func (occurrences) line(r *rsResult, _ *Document, value float64) string {
+	return explainf("DISMAX %v = Weight %v * Frequency %d", value, r.weight, r.freq)
+}
+
+func (occurrences) groupLine(weight, inner float64) string {
+	return explainf("%v = Weight %v * children DISMAX %v", weight*inner, weight, inner)
+}
+
+// rarityOf is the IDF of TFIDF and BM25: the whole part of the base 2
+// logarithm of how many times over the documents hold those with the term,
+// and one more.
+func (e *scoreEngine) rarityOf(r *rsResult) float64 {
+	with := r.tagDocs
+	if with == 0 && r.term != "" {
+		with = e.stats.termDocs(r.term)
+	}
+	return math.Logb(1 + float64(e.stats.Docs+1)/float64(max(with, 1)))
+}
+
+// spread is how far apart the matches of a group lie in the document, at
+// least 1: the root of the squared distances from each to the next, taken
+// where they come closest. Matches without a place in the text, such as a
+// number's or a tag's, do not count, unless none has one or they all fall
+// together: then it is one less than the group's size.
+func (e *scoreEngine) spread(r *rsResult, d *Document) int {
+	if len(r.children) < 2 {
 		return 1
 	}
-	stream := e.idx.wordStream(d)
-	dist, num := 0, len(r.children)
-	for i := 0; i < num; {
-		for i < num && !hasOffsets(r.children[i]) {
-			i++
-		}
-		if i == num {
-			break
-		}
-		v1 := e.offsets(r.children[i], stream)
-		i++
-		for i < num && !hasOffsets(r.children[i]) {
-			i++
-		}
-		if i == num {
-			break
-		}
-		v2 := e.offsets(r.children[i], stream)
-		if len(v1) == 0 || len(v2) == 0 {
+	sum := 0
+	var last []int
+	for _, c := range r.children {
+		at := e.positions(c, d)
+		if len(at) == 0 {
 			continue
 		}
-		a, b := 0, 0
-		cd := absDelta(v2[0], v1[0])
-		for cd > 1 && a < len(v1) && b < len(v2) {
-			cd = min(absDelta(v2[b], v1[a]), cd)
-			if v2[b] > v1[a] {
-				a++
-			} else {
-				b++
-			}
+		if last != nil {
+			gap := closest(last, at)
+			sum += gap * gap
 		}
-		dist += cd * cd
+		last = at
 	}
-	if dist == 0 {
-		return num - 1
+	if sum == 0 {
+		return len(r.children) - 1
 	}
-	return int(math.Sqrt(float64(dist)))
+	return int(math.Sqrt(float64(sum)))
 }
 
-func absDelta(a, b int) int {
-	if a > b {
-		return a - b
-	}
-	return b - a
-}
-
-func hasOffsets(r *rsResult) bool {
-	if r.typ == resTerm {
-		return r.freq > 0
-	}
-	for _, c := range r.children {
-		if hasOffsets(c) {
-			return true
+// closest is the least distance between a number of a and one of b, both
+// sorted. Neighbors are as close as two words get, so the search ends there;
+// one word in both lists counts as 0 if it is met first.
+func closest(a, b []int) int {
+	best := math.MaxInt32
+	for best > 1 && len(a) > 0 && len(b) > 0 {
+		if a[0] < b[0] {
+			best, a = min(best, b[0]-a[0]), a[1:]
+		} else {
+			best, b = min(best, a[0]-b[0]), b[1:]
 		}
 	}
-	return false
+	return best
 }
 
-// offsets are the positions, from 1, where a result's terms were recorded
-// in the document's text; an aggregate's are its children's, merged.
-func (e *scoreEngine) offsets(r *rsResult, stream []streamWord) []int {
-	if r.typ != resTerm {
-		var out []int
+// positions are the places in the document's text, from 1 and in order,
+// where the terms of a result stand.
+func (e *scoreEngine) positions(r *rsResult, d *Document) []int {
+	if r.typ&(resUnion|resIntersect) != 0 {
+		var all []int
 		for _, c := range r.children {
-			out = append(out, e.offsets(c, stream)...)
+			all = append(all, e.positions(c, d)...)
 		}
-		sort.Ints(out)
-		return out
+		slices.Sort(all)
+		return all
+	}
+	if r.typ != resTerm || r.tagDocs != 0 || r.term == "" {
+		return nil
 	}
 	var out []int
-	for _, sw := range stream {
-		if e.idx.termAt(r.term, sw) {
-			out = append(out, sw.pos)
+	ord := 0
+	for i := range e.idx.Fields {
+		f := &e.idx.Fields[i]
+		if f.Type != FieldText {
+			continue
+		}
+		for _, w := range d.field(i).strs {
+			if e.termAt(r.term, streamWord{w: w, f: f, lang: d.lang}) {
+				out = append(out, d.position(ord))
+			}
+			ord++
 		}
 	}
 	return out
 }
 
-// normalizeScores applies BM25STD.NORM (each score over the highest) and
-// BM25STD.TANH (tanh of the score over BM25STD_TANH_FACTOR).
+// wordTerm is the question whether a word was indexed as a term too.
+type wordTerm struct {
+	term string
+	word streamWord
+}
+
+// termAt is Index.termAt, which may take stemming the word, asked once for
+// each word.
+func (e *scoreEngine) termAt(term string, w streamWord) bool {
+	if w.w == term {
+		return true
+	}
+	if c := term[0]; c != '+' && c != '<' && c != '~' {
+		return false
+	}
+	k := wordTerm{term, w}
+	at, known := e.wordTerms[k]
+	if !known {
+		if e.wordTerms == nil {
+			e.wordTerms = make(map[wordTerm]bool)
+		}
+		at = e.idx.termAt(term, w)
+		e.wordTerms[k] = at
+	}
+	return at
+}
+
+// payloadDistance counts the bits in which the document's payload and the
+// query's differ; ok is false when they cannot be compared.
+func payloadDistance(d *Document, payload string, given bool) (n int, ok bool) {
+	own, has := d.Payload()
+	if !given || !has || len(own) != len(payload) || payload == "" {
+		return 0, false
+	}
+	for i := range len(payload) {
+		n += bits.OnesCount8(own[i] ^ payload[i])
+	}
+	return n, true
+}
+
+// normalizeScores turns BM25STD's scores into BM25STD.NORM's, shares of
+// the best one, or BM25STD.TANH's, which lie between -1 and 1.
 func normalizeScores(scorer string, hits []Hit) {
 	switch scorer {
-	case "BM25STD.NORM":
-		top := 0.0
-		for _, h := range hits {
-			top = max(top, h.Score)
-		}
+	case scorerBM25Norm:
+		best := 0.0
 		for i := range hits {
-			orig := hits[i].Score
-			if top > 0 {
-				hits[i].Score /= top
-			}
-			hits[i].Explain.explain("Final BM25STD.NORM: %.2f = Original Score: %.2f / Max Score: %.2f", hits[i].Score, orig, top)
-		}
-	case "BM25STD.TANH":
-		factor := 4.0
-		if v := configValue("BM25STD_TANH_FACTOR"); v != nil {
-			if f, err := strconv.ParseFloat(*v, 64); err == nil && f >= 1 {
-				factor = f
+			if hits[i].Score > best {
+				best = hits[i].Score
 			}
 		}
 		for i := range hits {
-			if x := explainParent(hits[i].Explain); x != nil {
-				x.explain("Final Normalized BM25 : tanh(stretch factor 1/%d * Final BM25 %.2f)", int(factor), hits[i].Score)
-				hits[i].Explain = x
+			h := &hits[i]
+			was := h.Score
+			if best != 0 {
+				h.Score = was / best
 			}
-			hits[i].Score = tanhScore(hits[i].Score / factor)
+			if h.Explain != nil {
+				h.Explain = &ScoreExplain{
+					Str:      explainf("Final BM25STD.NORM: %v = Original Score: %v / Max Score: %v", h.Score, was, best),
+					Children: h.Explain.Children,
+				}
+			}
+		}
+	case scorerBM25Tanh:
+		factor := configInt("BM25STD_TANH_FACTOR", 4)
+		for i := range hits {
+			h := &hits[i]
+			was := h.Score
+			h.Score = tanh(was * (1 / float64(factor)))
+			if h.Explain != nil {
+				h.Explain = h.Explain.under(explainf("Final Normalized BM25 : tanh(stretch factor 1/%d * Final BM25 %v)", factor, was))
+			}
 		}
 	}
 }
 
-// tanhScore is tanh(x) from e^2x-1, by the identity that loses less on each
-// side of 1. It is a unit or two off in the last place, as Redis' scores are.
-func tanhScore(x float64) float64 {
+// tanh is computed from e^2x - 1, which keeps the digits of a small x: as
+// 1 - 2/(e^2x + 1) from 1 on, and below as (1 - e^-2x) / (1 + e^-2x).
+func tanh(x float64) float64 {
 	switch {
 	case x < 0:
-		return -tanhScore(-x)
-	case x < 1:
-		t := math.Expm1(-2 * x)
-		return -t / (t + 2)
+		return -tanh(-x)
+	case x >= 1:
+		return 1 - 2/(math.Expm1(2*x)+2)
 	}
-	return 1 - 2/(math.Expm1(2*x)+2)
+	m := math.Expm1(-2 * x)
+	return -m / (m + 2)
 }

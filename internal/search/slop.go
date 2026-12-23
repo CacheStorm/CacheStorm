@@ -88,10 +88,9 @@ func (e *scoreEngine) withinRange(r *rsResult, slop int, inOrder bool) bool {
 	if d == nil || len(r.children) <= 1 {
 		return true
 	}
-	stream := e.idx.wordStream(d)
 	var lists [][]int
 	for _, child := range r.children {
-		if at := e.offsets(child, stream); len(at) > 0 {
+		if at := e.positions(child, d); len(at) > 0 {
 			lists = append(lists, at)
 		}
 	}
