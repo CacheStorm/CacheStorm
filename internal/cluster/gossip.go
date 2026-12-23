@@ -101,17 +101,22 @@ func gossipOf(n *Node) gossipEntry {
 	return gossipEntry{id: n.ID, ip: n.IP, port: n.Port, cport: n.CPort, tlsPort: n.TLSPort, flags: n.Flags, pingSent: n.PingSent, pongRecv: n.PongRecv}
 }
 
-// sendPingLocked sends a PING, PONG or MEET on l with a gossip section of a
-// few random nodes and every node in PFAIL, as clusterSendPing does.
-func (c *Cluster) sendPingLocked(l *link, typ msgType) {
-	if !l.up() {
-		return
-	}
-	m := c.headerLocked(typ)
-	m.secret = c.secret
-	if c.tagDigest != nil {
-		m.tagDigest, m.hasTagDigest = c.tagDigest(), true
-	}
+const (
+	// newcomerMs is how long a node counts as new to this one.
+	newcomerMs = 10000
+	// newcomerGossip is how many nodes a message tells a new node about.
+	newcomerGossip = 100
+)
+
+// newcomer reports whether the node on l joined a moment ago.
+func newcomer(l *link) bool {
+	return l.node != nil && (l.node.Flags&FlagHandshake != 0 || nowMs()-l.node.ctime < newcomerMs)
+}
+
+// gossipForLocked chooses the nodes a message on l tells about: every one in
+// PFAIL and a few random others. A node that has just joined hears of all, so
+// a CLUSTER REPLICATE or SETSLOT sent to it finds the node it names.
+func (c *Cluster) gossipForLocked(l *link) []gossipEntry {
 	wanted := len(c.nodes) / 10
 	if wanted < 3 {
 		wanted = 3
@@ -120,6 +125,7 @@ func (c *Cluster) sendPingLocked(l *link, typ msgType) {
 		wanted = fresh
 	}
 	var candidates, pfail []*Node
+	var out []gossipEntry
 	for _, n := range c.nodes {
 		switch {
 		case n == c.myself || n.Flags&(FlagHandshake|FlagNoAddr) != 0:
@@ -130,16 +136,33 @@ func (c *Cluster) sendPingLocked(l *link, typ msgType) {
 			candidates = append(candidates, n)
 		}
 	}
+	if newcomer(l) {
+		wanted = newcomerGossip
+	}
 	rand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
 	if wanted > len(candidates) {
 		wanted = len(candidates)
 	}
 	for _, n := range candidates[:max(wanted, 0)] {
-		m.gossip = append(m.gossip, gossipOf(n))
+		out = append(out, gossipOf(n))
 	}
 	for _, n := range pfail {
-		m.gossip = append(m.gossip, gossipOf(n))
+		out = append(out, gossipOf(n))
 	}
+	return out
+}
+
+// sendPingLocked sends a PING, PONG or MEET on l.
+func (c *Cluster) sendPingLocked(l *link, typ msgType) {
+	if !l.up() {
+		return
+	}
+	m := c.headerLocked(typ)
+	m.secret = c.secret
+	if c.tagDigest != nil {
+		m.tagDigest, m.hasTagDigest = c.tagDigest(), true
+	}
+	m.gossip = c.gossipForLocked(l)
 	if !l.inbound && typ == msgPing {
 		l.node.PingSent = nowMs()
 	}

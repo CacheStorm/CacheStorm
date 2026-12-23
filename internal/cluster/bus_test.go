@@ -207,6 +207,32 @@ func TestBusMeetMyself(t *testing.T) {
 	}
 }
 
+func TestNewNodeHearsOfEveryNode(t *testing.T) {
+	c := New("", Options{})
+	c.SetMyself("127.0.0.1", 7000, 17000, 0, "")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	old := nowMs() - newcomerMs
+	for i := 1; i <= 20; i++ {
+		n := &Node{ID: NewID(), IP: "127.0.0.1", Port: 7000 + i, CPort: 17000 + i, Flags: FlagMaster, link: &link{}}
+		n.link.node = n
+		c.addNodeLocked(n)
+		n.ctime = old
+	}
+	joined := &Node{ID: NewID(), IP: "127.0.0.1", Port: 8000, CPort: 18000, Flags: FlagMaster}
+	joined.link, joined.inbound = &link{node: joined}, &link{node: joined, inbound: true}
+	c.addNodeLocked(joined)
+	for _, l := range []*link{joined.link, joined.inbound} {
+		if got := len(c.gossipForLocked(l)); got < 20 {
+			t.Errorf("a new node hears of %d nodes", got)
+		}
+	}
+	joined.ctime = old
+	if got := len(c.gossipForLocked(joined.link)); got != 3 {
+		t.Errorf("an old node hears of %d nodes", got)
+	}
+}
+
 // The tag hierarchy digest rides after the secret; a PING without one (from
 // an older node) decodes with none.
 func TestMessageTagDigest(t *testing.T) {

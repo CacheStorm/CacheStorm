@@ -24,9 +24,12 @@ func TestAOFRestoreKeepsDeadlineAndHistory(t *testing.T) {
 			case "absolute":
 				run("RESTORE", "h", strconv.FormatInt(time.Now().Add(time.Minute).UnixMilli(), 10), string(payload), "ABSTTL")
 			case "persist":
-				run("RESTORE", "h", "150", string(payload))
+				run("RESTORE", "h", "1500", string(payload))
 				run("HSET", "h", "after", "two")
 				run("PERSIST", "h")
+				if at, ok := s.store.ExpiryDeadline("h"); !ok || at != 0 {
+					t.Fatal("PERSIST came after the key expired")
+				}
 			case "exec":
 				run("MULTI")
 				run("RESTORE", "h", "60000", string(payload))
@@ -42,7 +45,7 @@ func TestAOFRestoreKeepsDeadlineAndHistory(t *testing.T) {
 			}
 			stopReplServer(s)
 			if mode == "persist" {
-				time.Sleep(160 * time.Millisecond)
+				time.Sleep(1600 * time.Millisecond)
 			} else {
 				time.Sleep(5 * time.Millisecond)
 			}
