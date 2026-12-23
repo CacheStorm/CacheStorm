@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes internal/search/fold_table.go: the first code point of each
 character's full Unicode case folding, where it differs from the character,
-as libnu's nu_tofold gives RediSearch's suggestion trie."""
+for case-insensitive completion (FT.SUGGET)."""
 import sys, unicodedata
 
 pairs = []

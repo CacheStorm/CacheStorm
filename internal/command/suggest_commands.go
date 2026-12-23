@@ -14,7 +14,7 @@ import (
 )
 
 // FT.SUGADD, FT.SUGGET, FT.SUGDEL and FT.SUGLEN keep auto-complete
-// dictionaries in keys of RediSearch's trie type, with its scoring.
+// dictionaries in keys, scored as RediSearch scores them.
 
 func RegisterSuggestCommands(router *Router) {
 	for name, handler := range map[string]func(*Context) error{
@@ -26,7 +26,7 @@ func RegisterSuggestCommands(router *Router) {
 
 type suggestValue struct {
 	mu   sync.Mutex
-	trie *search.Trie
+	dict *search.Suggestions
 }
 
 func (v *suggestValue) Type() store.DataType { return store.DataTypeSuggest }
@@ -36,13 +36,13 @@ func (v *suggestValue) ExtensionType() byte  { return store.ExtensionSuggest }
 func (v *suggestValue) SizeOf() int64 {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.trie.Bytes()
+	return v.dict.Bytes()
 }
 
 func (v *suggestValue) Clone() store.Value {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return &suggestValue{trie: v.trie.Clone()}
+	return &suggestValue{dict: v.dict.Clone()}
 }
 
 // MarshalBinary writes the entries as RediSearch saves them, in iteration
@@ -52,7 +52,7 @@ func (v *suggestValue) MarshalBinary() ([]byte, error) {
 	defer v.mu.Unlock()
 	var body []byte
 	n := uint64(0)
-	v.trie.Each(func(s []byte, score float32, payload []byte) {
+	v.dict.Each(func(s []byte, score float32, payload []byte) {
 		body = binary.LittleEndian.AppendUint64(body, uint64(len(s)))
 		body = append(body, s...)
 		body = binary.LittleEndian.AppendUint64(body, math.Float64bits(float64(score)))
@@ -83,7 +83,7 @@ func decodeSuggest(data []byte) (store.Value, error) {
 	if !ok {
 		return nil, store.ErrExtensionFormat
 	}
-	t := search.NewTrie()
+	t := search.NewSuggestions()
 	for range count {
 		n, ok := u64()
 		s, ok2 := take(n)
@@ -93,14 +93,12 @@ func decodeSuggest(data []byte) (store.Value, error) {
 		if !ok || !ok2 || !ok3 || !ok4 || !ok5 {
 			return nil, store.ErrExtensionFormat
 		}
-		if err := t.Insert(s, math.Float64frombits(bits), false, payload); err != nil {
-			return nil, store.ErrExtensionFormat
-		}
+		t.Insert(s, math.Float64frombits(bits), false, payload)
 	}
 	if len(data) != 0 {
 		return nil, store.ErrExtensionFormat
 	}
-	return &suggestValue{trie: t}, nil
+	return &suggestValue{dict: t}, nil
 }
 
 func init() { store.RegisterExtension(store.ExtensionSuggest, decodeSuggest) }
@@ -156,18 +154,15 @@ func cmdFTSUGADD(ctx *Context) error {
 		return ctx.WriteError(errors.New("ERR invalid score"))
 	}
 	if v == nil {
-		v = &suggestValue{trie: search.NewTrie()}
+		v = &suggestValue{dict: search.NewSuggestions()}
 		if err := ctx.Store.Set(key, v, store.SetOptions{}); err != nil {
 			return ctx.WriteError(err)
 		}
 	}
 	v.mu.Lock()
-	err = v.trie.Insert(ctx.Arg(1), score, incr, payload)
-	size := v.trie.Size()
+	v.dict.Insert(ctx.Arg(1), score, incr, payload)
+	size := v.dict.Size()
 	v.mu.Unlock()
-	if err != nil {
-		return ctx.WriteError(err)
-	}
 	valueWritten(ctx, key)
 	return ctx.WriteInteger(int64(size))
 }
@@ -185,7 +180,7 @@ func cmdFTSUGLEN(ctx *Context) error {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return ctx.WriteInteger(int64(v.trie.Size()))
+	return ctx.WriteInteger(int64(v.dict.Size()))
 }
 
 // cmdFTSUGDEL deletes a string; the key goes with its last one.
@@ -202,15 +197,18 @@ func cmdFTSUGDEL(ctx *Context) error {
 		return ctx.WriteInteger(0)
 	}
 	v.mu.Lock()
-	rc := v.trie.Delete(ctx.Arg(1))
-	empty := v.trie.Size() == 0
+	deleted := v.dict.Delete(ctx.Arg(1))
+	empty := v.dict.Size() == 0
 	v.mu.Unlock()
 	if empty {
 		ctx.Store.Delete(key)
 	} else {
 		valueWritten(ctx, key)
 	}
-	return ctx.WriteInteger(int64(rc))
+	if deleted {
+		return ctx.WriteInteger(1)
+	}
+	return ctx.WriteInteger(0)
 }
 
 // cmdFTSUGGET is FT.SUGGET key prefix [FUZZY] [MAX n] [WITHSCORES] [TRIM]
@@ -265,7 +263,7 @@ func cmdFTSUGGET(ctx *Context) error {
 		dist = 1
 	}
 	v.mu.Lock()
-	found, ok := v.trie.Search(prefix, num, dist, trim)
+	found, ok := v.dict.Complete(prefix, num, dist, trim)
 	v.mu.Unlock()
 	if !ok {
 		return ctx.WriteError(errors.New("Invalid query")) //nolint:staticcheck // RediSearch's reply text

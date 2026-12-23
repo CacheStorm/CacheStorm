@@ -138,7 +138,7 @@
 {"cmd": ["ft.sugdel", "s", "-BcABd"], "want": ":1\r\n"}
 {"cmd": ["ft.sugget", "s", "c", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*12\r\n$1\r\nc\r\n,2147483648\r\n$3\r\npl2\r\n$3\r\nBA-\r\n,0.13548758625984192\r\n$1\r\np\r\n$3\r\nB-B\r\n,0.07813586294651031\r\n_\r\n$7\r\n-Beaa-B\r\n,0.0020460770465433598\r\n$1\r\np\r\n"}
 {"cmd": ["ft.sugget", "s", "ed", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*0\r\n"}
-{"cmd": ["ft.sugget", "s", "B-", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*6\r\n$3\r\nB-B\r\n,0.7071067690849304\r\n_\r\n$3\r\nBA-\r\n,0.16593772172927856\r\n$1\r\np\r\n"}
+{"cmd": ["ft.sugget", "s", "B-", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*9\r\n$3\r\nB-B\r\n,0.7071067690849304\r\n_\r\n$3\r\nBA-\r\n,0.16593772172927856\r\n$1\r\np\r\n$7\r\n-Beaa-B\r\n,0.002210015896707773\r\n$1\r\np\r\n"}
 {"cmd": ["ft.sugget", "s", "B-B", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*6\r\n$3\r\nB-B\r\n,1\r\n_\r\n$7\r\n-Beaa-B\r\n,0.002420951146632433\r\n$1\r\np\r\n"}
 {"cmd": ["ft.sugget", "s", "c", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*12\r\n$1\r\nc\r\n,2147483648\r\n$3\r\npl2\r\n$3\r\nBA-\r\n,0.13548758625984192\r\n$1\r\np\r\n$3\r\nB-B\r\n,0.07813586294651031\r\n_\r\n$7\r\n-Beaa-B\r\n,0.0020460770465433598\r\n$1\r\np\r\n"}
 {"cmd": ["flushall"]}
@@ -165,7 +165,7 @@
 {"cmd": ["ft.sugdel", "s", "ayaéxéy"], "want": ":0\r\n"}
 {"cmd": ["ft.sugadd", "s", "baxed", "2"], "want": ":8\r\n"}
 {"cmd": ["ft.sugadd", "s", "e", "4", "INCR", "PAYLOAD", ""], "want": ":9\r\n"}
-{"cmd": ["ft.sugget", "s", "a", "MAX", "9", "WITHSCORES", "FUZZY", "WITHPAYLOADS"], "want": "*27\r\n$2\r\nde\r\n,inf\r\n$1\r\np\r\n$3\r\nady\r\n,1.8278908729553223\r\n$1\r\np\r\n$4\r\nébd\r\n,0.7620590925216675\r\n_\r\n$1\r\ne\r\n,0.5413411259651184\r\n_\r\n$3\r\nxxy\r\n,0.31254345178604126\r\n_\r\n$9\r\neyyéydé\r\n,0.2443527728319168\r\n_\r\n$7\r\necaéé\r\n,0.12104755640029907\r\n_\r\n$5\r\nbaxed\r\n,0.12104755640029907\r\n$3\r\npl7\r\n$6\r\néayca\r\n,-0.15130944550037384\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "a", "MAX", "9", "WITHSCORES", "FUZZY", "WITHPAYLOADS"], "want": "*27\r\n$2\r\nde\r\n,inf\r\n$1\r\np\r\n$3\r\nady\r\n,1.8278908729553223\r\n$1\r\np\r\n$4\r\nébd\r\n,0.7620590925216675\r\n_\r\n$1\r\ne\r\n,0.5413411259651184\r\n_\r\n$3\r\nxxy\r\n,0.31254345178604126\r\n_\r\n$9\r\neyyéydé\r\n,0.2443527728319168\r\n_\r\n$5\r\nbaxed\r\n,0.12104755640029907\r\n$3\r\npl7\r\n$7\r\necaéé\r\n,0.12104755640029907\r\n_\r\n$6\r\néayca\r\n,-0.15130944550037384\r\n_\r\n"}
 {"cmd": ["ft.sugadd", "s", "b", "0"], "want": ":10\r\n"}
 {"cmd": ["ft.sugget", "s", "ec", "FUZZY", "MAX", "3", "WITHSCORES"], "want": "*6\r\n$7\r\necaéé\r\n,1\r\n$1\r\ne\r\n,0.38278597593307495\r\n$9\r\neyyéydé\r\n,0.26393115520477295\r\n"}
 {"cmd": ["ft.sugadd", "s", "ybeyd", "9.388"], "want": ":11\r\n"}
@@ -282,7 +282,7 @@
 {"cmd": ["ft.sugget", "s", "y", "WITHSCORES", "MAX", "10"], "want": "*2\r\n$2\r\nyB\r\n,2.0499024391174316\r\n"}
 {"cmd": ["ft.sugdel", "s", "d"], "want": ":1\r\n"}
 {"cmd": ["ft.sugadd", "s", "d", "6.948"], "want": ":4\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001", "WITHSCORES", "WITHPAYLOADS"], "want": "*12\r\n$1\r\nd\r\n,6.947999954223633\r\n_\r\n$2\r\nyB\r\n,2.0499024391174316\r\n_\r\n$7\r\ne\u0001bbdbe\r\n,1.5118578672409058\r\n_\r\n$3\r\neby\r\n,0\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001", "WITHSCORES", "WITHPAYLOADS"], "want": "*0\r\n"}
 {"cmd": ["ft.sugdel", "s", "bad\u0001B"], "want": ":0\r\n"}
 {"cmd": ["ft.sugadd", "s", "eby", "5", "PAYLOAD", "pl1"], "want": ":4\r\n"}
 {"cmd": ["ft.sugadd", "s", "d", "4.633"], "want": ":4\r\n"}
@@ -336,7 +336,7 @@
 {"cmd": ["ft.sugget", "s", "B", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*24\r\n$2\r\nyB\r\n,inf\r\n_\r\n$3\r\nBbd\r\n,4.477351188659668\r\n_\r\n$1\r\n\u0001\r\n,1.3808258771896362\r\n$3\r\npl4\r\n$5\r\nbad\u0001B\r\n,0.4472135901451111\r\n_\r\n$3\r\neby\r\n,0.31254345178604126\r\n$3\r\npl6\r\n$7\r\ne\u0001bbdbe\r\n,0.10230385512113571\r\n$3\r\npl9\r\n$3\r\na\u0001d\r\n,0.0745416134595871\r\n_\r\n$8\r\n\u0001\u0001aeBdyb\r\n,0.04784824699163437\r\n$3\r\npl6\r\n"}
 {"cmd": ["ft.sugget", "s", "d", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*24\r\n$2\r\nyB\r\n,inf\r\n_\r\n$1\r\n\u0001\r\n,1.3808258771896362\r\n$3\r\npl4\r\n$3\r\nBbd\r\n,0.6059436202049255\r\n_\r\n$3\r\neby\r\n,0.31254345178604126\r\n$3\r\npl6\r\n$7\r\ne\u0001bbdbe\r\n,0.10230385512113571\r\n$3\r\npl9\r\n$3\r\na\u0001d\r\n,0.0745416134595871\r\n_\r\n$5\r\nbad\u0001B\r\n,0.060523778200149536\r\n_\r\n$8\r\n\u0001\u0001aeBdyb\r\n,0.04784824699163437\r\n$3\r\npl6\r\n"}
 {"cmd": ["ft.sugget", "s", "d", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*24\r\n$2\r\nyB\r\n,inf\r\n_\r\n$1\r\n\u0001\r\n,1.3808258771896362\r\n$3\r\npl4\r\n$3\r\nBbd\r\n,0.6059436202049255\r\n_\r\n$3\r\neby\r\n,0.31254345178604126\r\n$3\r\npl6\r\n$7\r\ne\u0001bbdbe\r\n,0.10230385512113571\r\n$3\r\npl9\r\n$3\r\na\u0001d\r\n,0.0745416134595871\r\n_\r\n$5\r\nbad\u0001B\r\n,0.060523778200149536\r\n_\r\n$8\r\n\u0001\u0001aeBdyb\r\n,0.04784824699163437\r\n$3\r\npl6\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001\u0001", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*24\r\n$2\r\nyB\r\n,inf\r\n_\r\n$3\r\nBbd\r\n,5.483613014221191\r\n_\r\n$3\r\neby\r\n,2.8284270763397217\r\n$3\r\npl6\r\n$1\r\n\u0001\r\n,0.9763913154602051\r\n$3\r\npl4\r\n$7\r\ne\u0001bbdbe\r\n,0.8164966106414795\r\n$3\r\npl9\r\n$3\r\na\u0001d\r\n,0.6745798587799072\r\n_\r\n$5\r\nbad\u0001B\r\n,0.5\r\n_\r\n$8\r\n\u0001\u0001aeBdyb\r\n,0.37796446681022644\r\n$3\r\npl6\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001\u0001", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*12\r\n$1\r\n\u0001\r\n,0.9763913154602051\r\n$3\r\npl4\r\n$8\r\n\u0001\u0001aeBdyb\r\n,0.37796446681022644\r\n$3\r\npl6\r\n$7\r\ne\u0001bbdbe\r\n,0.11050079762935638\r\n$3\r\npl9\r\n$3\r\na\u0001d\r\n,0.09129445999860764\r\n_\r\n"}
 {"cmd": ["flushall"]}
 {"cmd": ["ft.sugadd", "s", "ceß", "5", "PAYLOAD", "pl9"], "want": ":1\r\n"}
 {"cmd": ["ft.sugdel", "s", "ceß"], "want": ":1\r\n"}
@@ -653,10 +653,10 @@
 {"cmd": ["ft.sugget", "s", " e ", "WITHPAYLOADS"], "want": "*2\r\n$3\r\n e \r\n_\r\n"}
 {"cmd": ["ft.sugadd", "s", "bB", "4"], "want": ":11\r\n"}
 {"cmd": ["ft.sugget", "s", "eBc", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*6\r\n$3\r\neBc\r\n,6.644999980926514\r\n$1\r\np\r\n$5\r\nebbbe\r\n,0.5669538378715515\r\n$3\r\npl2\r\n"}
-{"cmd": ["ft.sugget", "s", "e", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$1\r\ne\r\n,2147483648\r\n_\r\n$3\r\neBc\r\n,3.8364925384521484\r\n$1\r\np\r\n$5\r\nebbbe\r\n,3.2449817657470703\r\n$3\r\npl2\r\n$2\r\nee\r\n,2.1213202476501465\r\n_\r\n$2\r\nbB\r\n,0.38278597593307495\r\n_\r\n$4\r\nyybe\r\n,0.2706705629825592\r\n_\r\n$1\r\na\r\n,0.20395027101039886\r\n_\r\n$4\r\nybed\r\n,0.1353352814912796\r\n_\r\n$4\r\nd  b\r\n,0.1353352814912796\r\n_\r\n$3\r\n e \r\n,0.07813586294651031\r\n_\r\n"}
-{"cmd": ["ft.sugget", "s", " e", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*15\r\n$3\r\n e \r\n,0.7071067690849304\r\n_\r\n$3\r\neBc\r\n,0.6359032392501831\r\n$1\r\np\r\n$5\r\nebbbe\r\n,0.49099642038345337\r\n$3\r\npl2\r\n$2\r\nee\r\n,0.406005859375\r\n_\r\n$1\r\ne\r\n,0.09569649398326874\r\n_\r\n"}
-{"cmd": ["ft.sugget", "s", "e", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$1\r\ne\r\n,2147483648\r\n_\r\n$3\r\neBc\r\n,3.8364925384521484\r\n$1\r\np\r\n$5\r\nebbbe\r\n,3.2449817657470703\r\n$3\r\npl2\r\n$2\r\nee\r\n,2.1213202476501465\r\n_\r\n$2\r\nbB\r\n,0.38278597593307495\r\n_\r\n$4\r\nyybe\r\n,0.2706705629825592\r\n_\r\n$1\r\na\r\n,0.20395027101039886\r\n_\r\n$4\r\nybed\r\n,0.1353352814912796\r\n_\r\n$4\r\nd  b\r\n,0.1353352814912796\r\n_\r\n$3\r\n e \r\n,0.07813586294651031\r\n_\r\n"}
-{"cmd": ["ft.sugget", "s", " e", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*15\r\n$3\r\n e \r\n,0.7071067690849304\r\n_\r\n$3\r\neBc\r\n,0.6359032392501831\r\n$1\r\np\r\n$5\r\nebbbe\r\n,0.49099642038345337\r\n$3\r\npl2\r\n$2\r\nee\r\n,0.406005859375\r\n_\r\n$1\r\ne\r\n,0.09569649398326874\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "e", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$1\r\ne\r\n,2147483648\r\n_\r\n$3\r\neBc\r\n,3.8364925384521484\r\n$1\r\np\r\n$5\r\nebbbe\r\n,3.2449817657470703\r\n$3\r\npl2\r\n$2\r\nee\r\n,2.1213202476501465\r\n_\r\n$2\r\nbB\r\n,0.38278597593307495\r\n_\r\n$4\r\nyybe\r\n,0.2706705629825592\r\n_\r\n$1\r\na\r\n,0.20395027101039886\r\n_\r\n$4\r\nd  b\r\n,0.1353352814912796\r\n_\r\n$4\r\nybed\r\n,0.1353352814912796\r\n_\r\n$3\r\n e \r\n,0.07813586294651031\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", " e", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*18\r\n$3\r\n e \r\n,0.7071067690849304\r\n_\r\n$3\r\neBc\r\n,0.6359032392501831\r\n$1\r\np\r\n$5\r\nebbbe\r\n,0.49099642038345337\r\n$3\r\npl2\r\n$2\r\nee\r\n,0.406005859375\r\n_\r\n$1\r\ne\r\n,0.09569649398326874\r\n_\r\n$4\r\ne d \r\n,-0.1953396499156952\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "e", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$1\r\ne\r\n,2147483648\r\n_\r\n$3\r\neBc\r\n,3.8364925384521484\r\n$1\r\np\r\n$5\r\nebbbe\r\n,3.2449817657470703\r\n$3\r\npl2\r\n$2\r\nee\r\n,2.1213202476501465\r\n_\r\n$2\r\nbB\r\n,0.38278597593307495\r\n_\r\n$4\r\nyybe\r\n,0.2706705629825592\r\n_\r\n$1\r\na\r\n,0.20395027101039886\r\n_\r\n$4\r\nd  b\r\n,0.1353352814912796\r\n_\r\n$4\r\nybed\r\n,0.1353352814912796\r\n_\r\n$3\r\n e \r\n,0.07813586294651031\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", " e", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*18\r\n$3\r\n e \r\n,0.7071067690849304\r\n_\r\n$3\r\neBc\r\n,0.6359032392501831\r\n$1\r\np\r\n$5\r\nebbbe\r\n,0.49099642038345337\r\n$3\r\npl2\r\n$2\r\nee\r\n,0.406005859375\r\n_\r\n$1\r\ne\r\n,0.09569649398326874\r\n_\r\n$4\r\ne d \r\n,-0.1953396499156952\r\n_\r\n"}
 {"cmd": ["flushall"]}
 {"cmd": ["ft.sugadd", "s", "a", "5"], "want": ":1\r\n"}
 {"cmd": ["ft.sugadd", "s", "édb", "0.484"], "want": ":2\r\n"}
@@ -981,7 +981,7 @@
 {"cmd": ["ft.sugadd", "s", "ß σeabc", "0.614"], "want": ":9\r\n"}
 {"cmd": ["ft.sugadd", "s", "ß σeabc", "5"], "want": ":9\r\n"}
 {"cmd": ["ft.sugget", "s", "bd", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*9\r\n$2\r\nbd\r\n,2147483648\r\n_\r\n$1\r\nd\r\n,0.7578205466270447\r\n$3\r\npl7\r\n$10\r\ndßcσeß \r\n,0.05525039881467819\r\n_\r\n"}
-{"cmd": ["ft.sugget", "s", "ßσ ", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*3\r\n$5\r\nßσ \r\n,0\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "ßσ ", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*6\r\n$9\r\nß σeabc\r\n,0.3906792998313904\r\n_\r\n$5\r\nßσ \r\n,0\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", " c", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*6\r\n$2\r\n c\r\n,2147483648\r\n_\r\n$1\r\n \r\n,0.4219258725643158\r\n$1\r\np\r\n"}
 {"cmd": ["ft.sugget", "s", "d", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*27\r\n$1\r\nd\r\n,2147483648\r\n$3\r\npl7\r\n$2\r\n c\r\n,0.8818432092666626\r\n_\r\n$5\r\naσσ\r\n,0.7060356140136719\r\n_\r\n$1\r\n \r\n,0.5966932773590088\r\n$1\r\np\r\n$10\r\naß bßacb\r\n,0.3794844448566437\r\n$1\r\np\r\n$10\r\ndßcσeß \r\n,0.37796446681022644\r\n_\r\n$2\r\nbd\r\n,0.27436187863349915\r\n_\r\n$9\r\nß σeabc\r\n,0.2557596266269684\r\n_\r\n$5\r\nßσ \r\n,0\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "ßσ", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*9\r\n$5\r\naσσ\r\n,0.8647134900093079\r\n_\r\n$9\r\nß σeabc\r\n,0.3383381962776184\r\n_\r\n$5\r\nßσ \r\n,0\r\n_\r\n"}
@@ -1006,7 +1006,7 @@
 {"cmd": ["ft.sugget", "s", "aß", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*6\r\n$3\r\naß\r\n,1518500224\r\n_\r\n$7\r\naéeeé\r\n,0.07813586294651031\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "ßcßßdAa", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*0\r\n"}
 {"cmd": ["ft.sugget", "s", "ßcß", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*0\r\n"}
-{"cmd": ["ft.sugget", "s", "éa", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*9\r\n$3\r\néa\r\n,1518500224\r\n_\r\n$4\r\néaa\r\n,1.5859999656677246\r\n_\r\n$3\r\naß\r\n,0.4784824550151825\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "éa", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*12\r\n$3\r\néa\r\n,1518500224\r\n_\r\n$4\r\néaa\r\n,1.5859999656677246\r\n_\r\n$3\r\naß\r\n,0.4784824550151825\r\n_\r\n$7\r\naéeeé\r\n,0.07813586294651031\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "b", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*15\r\n$3\r\naß\r\n,0.4784824550151825\r\n_\r\n$3\r\ncdb\r\n,0.3906792998313904\r\n_\r\n$3\r\néa\r\n,0.32996153831481934\r\n_\r\n$4\r\néaa\r\n,0.12392347306013107\r\n_\r\n$7\r\naéeeé\r\n,0.060523778200149536\r\n_\r\n"}
 {"cmd": ["flushall"]}
 {"cmd": ["hello", "3"]}
@@ -1030,8 +1030,8 @@
 {"cmd": ["ft.sugadd", "s", "abbBİaİ\u0001", "0.934", "PAYLOAD", ""], "want": ":7\r\n"}
 {"cmd": ["ft.suglen", "s"], "want": ":7\r\n"}
 {"cmd": ["ft.sugadd", "s", "decbb", "6.637", "PAYLOAD", "pl8"], "want": ":7\r\n"}
-{"cmd": ["ft.sugget", "s", "cd\u0001\u0001", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*9\r\n$5\r\ndecbb\r\n,0.635137677192688\r\n$3\r\npl8\r\n$6\r\ncd\u0001\u0001e\u0001\r\n,0.5773502588272095\r\n_\r\n$9\r\nd\u0001cbİcBa\r\n,0.1815713346004486\r\n_\r\n"}
-{"cmd": ["ft.sugget", "s", "d\u0001c", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*6\r\n$5\r\ndecbb\r\n,3.831873893737793\r\n$3\r\npl8\r\n$9\r\nd\u0001cbİcBa\r\n,1.2247449159622192\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "cd\u0001\u0001", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*3\r\n$6\r\ncd\u0001\u0001e\u0001\r\n,0.5773502588272095\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "d\u0001c", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*6\r\n$9\r\nd\u0001cb\u0130cBa\r\n,1.2247449159622192\r\n_\r\n$5\r\ndecbb\r\n,0.5185877084732056\r\n$3\r\npl8\r\n"}
 {"cmd": ["ft.sugget", "s", "Bc", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*3\r\n$6\r\ncd\u0001\u0001e\u0001\r\n,0.060523778200149536\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "c", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*21\r\n$2\r\nae\r\n,0.9136144518852234\r\n_\r\n$6\r\ncd\u0001\u0001e\u0001\r\n,0.40824830532073975\r\n_\r\n$5\r\ndecbb\r\n,0.4016963243484497\r\n$3\r\npl8\r\n$5\r\nİİa\r\n,0.31254345178604126\r\n_\r\n$9\r\nd\u0001cbİcBa\r\n,0.1435447484254837\r\n_\r\n$5\r\n\u0001b\u0001ee\r\n,0.10803494602441788\r\n_\r\n$10\r\nabbBİaİ\u0001\r\n,0.04469026252627373\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "ae", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*9\r\n$2\r\nae\r\n,2147483648\r\n_\r\n$5\r\ndecbb\r\n,0.44911015033721924\r\n$3\r\npl8\r\n$10\r\nabbBİaİ\u0001\r\n,0.04777590185403824\r\n_\r\n"}
@@ -1088,7 +1088,7 @@
 {"cmd": ["ft.sugadd", "s", "\u0001A", "4.581"], "want": ":1\r\n"}
 {"cmd": ["ft.sugadd", "s", "cσAbbσ", "4", "PAYLOAD", "pl9"], "want": ":2\r\n"}
 {"cmd": ["ft.sugget", "s", "e", "FUZZY", "WITHSCORES"], "want": "*4\r\n$2\r\n\u0001A\r\n,0.43838563561439514\r\n$8\r\ncσAbbσ\r\n,0.22100159525871277\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001A", "WITHPAYLOADS", "FUZZY"], "want": "*4\r\n$2\r\n\u0001A\r\n_\r\n$8\r\ncσAbbσ\r\n$3\r\npl9\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001A", "WITHPAYLOADS", "FUZZY"], "want": "*2\r\n$2\r\n\u0001A\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "EBBB", "WITHPAYLOADS", "WITHSCORES", "MAX", "6"], "want": "*0\r\n"}
 {"cmd": ["ft.sugget", "s", "aA", "WITHSCORES"], "want": "*0\r\n"}
 {"cmd": ["ft.sugadd", "s", "dcA", "4.167", "INCR"], "want": ":3\r\n"}
@@ -1096,7 +1096,7 @@
 {"cmd": ["ft.sugget", "s", "EC\u0001ΣB", "WITHSCORES", "FUZZY"], "want": "*0\r\n"}
 {"cmd": ["ft.sugadd", "s", "d\u0001", "0.995"], "want": ":4\r\n"}
 {"cmd": ["ft.sugget", "s", "d", "MAX", "8", "WITHSCORES"], "want": "*4\r\n$3\r\ndcA\r\n,2.405818462371826\r\n$2\r\nd\u0001\r\n,0.7035712599754333\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001", "FUZZY", "WITHSCORES", "MAX", "5"], "want": "*8\r\n$2\r\n\u0001A\r\n,3.2392561435699463\r\n$3\r\ndcA\r\n,2.405818462371826\r\n$8\r\ncσAbbσ\r\n,1.632993221282959\r\n$2\r\nd\u0001\r\n,0.7035712599754333\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001", "FUZZY", "WITHSCORES", "MAX", "5"], "want": "*8\r\n$2\r\n\u0001A\r\n,3.2392561435699463\r\n$3\r\ndcA\r\n,0.3255921006202698\r\n$8\r\nc\u03c3Abb\u03c3\r\n,0.22100159525871277\r\n$2\r\nd\u0001\r\n,0.09521801024675369\r\n"}
 {"cmd": ["ft.sugadd", "s", "\u0001", "6.296"], "want": ":5\r\n"}
 {"cmd": ["ft.sugdel", "s", "dcσ"], "want": ":0\r\n"}
 {"cmd": ["ft.suglen", "s"], "want": ":5\r\n"}
@@ -1117,11 +1117,11 @@
 {"cmd": ["ft.sugadd", "s", "\u0001A", "8.106", "INCR"], "want": ":9\r\n"}
 {"cmd": ["ft.sugadd", "s", "aeae\u0001bbd", "1.666"], "want": ":9\r\n"}
 {"cmd": ["ft.sugadd", "s", "d\u0001", "8.159"], "want": ":9\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001", "WITHSCORES"], "want": "*10\r\n$1\r\n\u0001\r\n,2147483648\r\n$2\r\n\u0001A\r\n,12.015865325927734\r\n$8\r\ncσAbbσ\r\n,6.668735504150391\r\n$2\r\nd\u0001\r\n,5.769284725189209\r\n$4\r\ndcσ\r\n,5.380327224731445\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001", "WITHSCORES"], "want": "*4\r\n$1\r\n\u0001\r\n,2147483648\r\n$2\r\n\u0001A\r\n,12.015865325927734\r\n"}
 {"cmd": ["ft.sugget", "s", "ca", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*15\r\n$2\r\nca\r\n,2147483648\r\n_\r\n$2\r\n\u0001A\r\n,2.2997524738311768\r\n_\r\n$8\r\ncσAbbσ\r\n,0.9886558651924133\r\n$3\r\npl9\r\n$3\r\ndcA\r\n,0.39876726269721985\r\n_\r\n$8\r\naeae\u0001bbd\r\n,0.0852191150188446\r\n_\r\n"}
-{"cmd": ["ft.sugget", "s", "bd\u0001", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*12\r\n$3\r\nbd\u0001\r\n,2147483648\r\n_\r\n$4\r\ndcσ\r\n,1.261189579963684\r\n_\r\n$2\r\nd\u0001\r\n,0.7807877063751221\r\n_\r\n$3\r\ndcA\r\n,0.5639420747756958\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "bd\u0001", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*6\r\n$3\r\nbd\u0001\r\n,2147483648\r\n_\r\n$2\r\nd\u0001\r\n,0.7807877063751221\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "ca", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*15\r\n$2\r\nca\r\n,2147483648\r\n_\r\n$2\r\n\u0001A\r\n,2.2997524738311768\r\n_\r\n$8\r\ncσAbbσ\r\n,0.9886558651924133\r\n$3\r\npl9\r\n$3\r\ndcA\r\n,0.39876726269721985\r\n_\r\n$8\r\naeae\u0001bbd\r\n,0.0852191150188446\r\n_\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*27\r\n$1\r\n\u0001\r\n,2147483648\r\n_\r\n$2\r\n\u0001A\r\n,12.015865325927734\r\n_\r\n$8\r\ncσAbbσ\r\n,6.668735504150391\r\n$3\r\npl9\r\n$2\r\nd\u0001\r\n,5.769284725189209\r\n_\r\n$4\r\ndcσ\r\n,5.380327224731445\r\n_\r\n$3\r\ndcA\r\n,2.405818462371826\r\n_\r\n$2\r\nca\r\n,2.1213202476501465\r\n_\r\n$8\r\naeae\u0001bbd\r\n,0.5890199542045593\r\n_\r\n$3\r\nbd\u0001\r\n,0.5773502588272095\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*27\r\n$1\r\n\u0001\r\n,2147483648\r\n_\r\n$2\r\n\u0001A\r\n,12.015865325927734\r\n_\r\n$8\r\nc\u03c3Abb\u03c3\r\n,0.902515172958374\r\n$3\r\npl9\r\n$2\r\nd\u0001\r\n,0.7807877063751221\r\n_\r\n$4\r\ndc\u03c3\r\n,0.7281481623649597\r\n_\r\n$3\r\ndcA\r\n,0.3255921006202698\r\n_\r\n$2\r\nca\r\n,0.2870894968509674\r\n_\r\n$8\r\naeae\u0001bbd\r\n,0.07971517741680145\r\n_\r\n$3\r\nbd\u0001\r\n,0.07813586294651031\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "d", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*27\r\n$2\r\nd\u0001\r\n,5.769284725189209\r\n_\r\n$4\r\ndcσ\r\n,5.380327224731445\r\n_\r\n$3\r\ndcA\r\n,2.405818462371826\r\n_\r\n$2\r\n\u0001A\r\n,1.6261705160140991\r\n_\r\n$8\r\ncσAbbσ\r\n,0.902515172958374\r\n$3\r\npl9\r\n$1\r\n\u0001\r\n,0.8520709276199341\r\n_\r\n$2\r\nca\r\n,0.2870894968509674\r\n_\r\n$8\r\naeae\u0001bbd\r\n,0.07971517741680145\r\n_\r\n$3\r\nbd\u0001\r\n,0.07813586294651031\r\n_\r\n"}
 {"cmd": ["flushall"]}
 {"cmd": ["hello", "3"]}
@@ -1255,7 +1255,7 @@
 {"cmd": ["ft.sugadd", "s", "beb", "1"], "want": ":11\r\n"}
 {"cmd": ["ft.sugadd", "s", "ßcda", "3", "PAYLOAD", "pl0"], "want": ":11\r\n"}
 {"cmd": ["ft.sugadd", "s", "cdBba ß", "1.575"], "want": ":12\r\n"}
-{"cmd": ["ft.sugget", "s", "e", "FUZZY", "WITHSCORES", "MAX", "11"], "want": "*22\r\n$3\r\naß\r\n,0.9495964050292969\r\n$2\r\n e\r\n,0.48862627148628235\r\n$5\r\ncdced\r\n,0.3026188910007477\r\n$2\r\nBb\r\n,0.2870894968509674\r\n$3\r\nbd \r\n,0.23440758883953094\r\n$5\r\nßcda\r\n,0.2030029296875\r\n$3\r\ncß\r\n,0.1436404436826706\r\n$1\r\nb\r\n,0.1125989556312561\r\n$8\r\ncdBba ß\r\n,0.08056429028511047\r\n$3\r\nbeb\r\n,0.07813586294651031\r\n$7\r\naddaBB \r\n,0.05964314937591553\r\n"}
+{"cmd": ["ft.sugget", "s", "e", "FUZZY", "WITHSCORES", "MAX", "11"], "want": "*22\r\n$1\r\ne\r\n,2147483648\r\n$3\r\naß\r\n,0.9495964050292969\r\n$2\r\n e\r\n,0.48862627148628235\r\n$5\r\ncdced\r\n,0.3026188910007477\r\n$2\r\nBb\r\n,0.2870894968509674\r\n$3\r\nbd \r\n,0.23440758883953094\r\n$5\r\nßcda\r\n,0.2030029296875\r\n$3\r\ncß\r\n,0.1436404436826706\r\n$1\r\nb\r\n,0.1125989556312561\r\n$8\r\ncdBba ß\r\n,0.08056429028511047\r\n$3\r\nbeb\r\n,0.07813586294651031\r\n"}
 {"cmd": ["ft.sugdel", "s", "cce"], "want": ":0\r\n"}
 {"cmd": ["ft.sugadd", "s", "beb", "9.190", "PAYLOAD", "pl1"], "want": ":12\r\n"}
 {"cmd": ["ft.sugadd", "s", "b", "5", "PAYLOAD", ""], "want": ":12\r\n"}
@@ -1337,7 +1337,7 @@
 {"cmd": ["ft.sugadd", "s", "ae", "7.209"], "want": ":6\r\n"}
 {"cmd": ["ft.sugadd", "s", "ba\u0001ecc", "2", "INCR"], "want": ":7\r\n"}
 {"cmd": ["ft.sugadd", "s", "cce", "3", "INCR"], "want": ":8\r\n"}
-{"cmd": ["ft.sugget", "s", "B\u0001", "MAX", "3", "WITHSCORES"], "want": "*2\r\n$6\r\nba\u0001ecc\r\n,0.8944271802902222\r\n"}
+{"cmd": ["ft.sugget", "s", "B\u0001", "MAX", "3", "WITHSCORES"], "want": "*0\r\n"}
 {"cmd": ["ft.sugget", "s", "a", "WITHSCORES", "MAX", "3", "FUZZY"], "want": "*6\r\n$2\r\nae\r\n,5.097532749176025\r\n$7\r\nad\u0001İac\r\n,0.8164966106414795\r\n$1\r\nb\r\n,0.5413411259651184\r\n"}
 {"cmd": ["ft.sugdel", "s", "eb"], "want": ":0\r\n"}
 {"cmd": ["ft.sugadd", "s", "cce", "7.025"], "want": ":8\r\n"}
@@ -1361,7 +1361,7 @@
 {"cmd": ["ft.sugget", "s", "İxx", "MAX", "8", "WITHPAYLOADS", "WITHSCORES", "FUZZY"], "want": "*0\r\n"}
 {"cmd": ["ft.sugdel", "s", "\u0001"], "want": ":0\r\n"}
 {"cmd": ["ft.sugdel", "s", "ad\u0001İac"], "want": ":0\r\n"}
-{"cmd": ["ft.sugget", "s", "E\u0001\u0001", "FUZZY"], "want": "*5\r\n$4\r\nea\u0001\u0001\r\n$5\r\neİee\r\n$3\r\ncce\r\n$3\r\nxİ\r\n$8\r\neceeebcd\r\n"}
+{"cmd": ["ft.sugget", "s", "E\u0001\u0001", "FUZZY"], "want": "*1\r\n$4\r\nea\u0001\u0001\r\n"}
 {"cmd": ["ft.suglen", "s"], "want": ":10\r\n"}
 {"cmd": ["ft.sugadd", "s", "bİa", "0.958"], "want": ":11\r\n"}
 {"cmd": ["ft.sugadd", "s", "xeccexad", "1e-50", "PAYLOAD", "p"], "want": ":11\r\n"}
@@ -1386,7 +1386,7 @@
 {"cmd": ["ft.sugget", "s", "e", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$4\r\nea\u0001\u0001\r\n,inf\r\n_\r\n$2\r\neb\r\n,5.18733549118042\r\n_\r\n$5\r\neİee\r\n,4.7835001945495605\r\n_\r\n$1\r\n\u0001\r\n,1.1600940227508545\r\n$1\r\np\r\n$2\r\nea\r\n,0.8195368051528931\r\n_\r\n$2\r\nae\r\n,0.738011360168457\r\n_\r\n$3\r\ncce\r\n,0.654231607913971\r\n_\r\n$1\r\nb\r\n,0.5413411259651184\r\n_\r\n$7\r\naİacİ\r\n,0.5197176933288574\r\n$1\r\np\r\n$3\r\nxİ\r\n,0.44642412662506104\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "xeccexa", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*3\r\n$8\r\nxeccexad\r\n,0\r\n$1\r\np\r\n"}
 {"cmd": ["ft.sugget", "s", "e", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$4\r\nea\u0001\u0001\r\n,inf\r\n_\r\n$2\r\neb\r\n,5.18733549118042\r\n_\r\n$5\r\neİee\r\n,4.7835001945495605\r\n_\r\n$1\r\n\u0001\r\n,1.1600940227508545\r\n$1\r\np\r\n$2\r\nea\r\n,0.8195368051528931\r\n_\r\n$2\r\nae\r\n,0.738011360168457\r\n_\r\n$3\r\ncce\r\n,0.654231607913971\r\n_\r\n$1\r\nb\r\n,0.5413411259651184\r\n_\r\n$7\r\naİacİ\r\n,0.5197176933288574\r\n$1\r\np\r\n$3\r\nxİ\r\n,0.44642412662506104\r\n_\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$4\r\nea\u0001\u0001\r\n,inf\r\n_\r\n$1\r\n\u0001\r\n,2147483648\r\n$1\r\np\r\n$2\r\nae\r\n,5.453207492828369\r\n_\r\n$2\r\neb\r\n,5.18733549118042\r\n_\r\n$3\r\ncce\r\n,4.834153652191162\r\n_\r\n$5\r\neİee\r\n,4.7835001945495605\r\n_\r\n$1\r\nb\r\n,4\r\n_\r\n$7\r\naİacİ\r\n,3.8402230739593506\r\n$1\r\np\r\n$3\r\nxİ\r\n,3.2986531257629395\r\n_\r\n$2\r\nea\r\n,0.8195368051528931\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$4\r\nea\u0001\u0001\r\n,inf\r\n_\r\n$1\r\n\u0001\r\n,2147483648\r\n$1\r\np\r\n$2\r\nae\r\n,0.738011360168457\r\n_\r\n$2\r\neb\r\n,0.7020294666290283\r\n_\r\n$3\r\ncce\r\n,0.654231607913971\r\n_\r\n$5\r\ne\u0130ee\r\n,0.6473763585090637\r\n_\r\n$1\r\nb\r\n,0.5413411259651184\r\n_\r\n$7\r\na\u0130ac\u0130\r\n,0.5197176933288574\r\n$1\r\np\r\n$3\r\nx\u0130\r\n,0.44642412662506104\r\n_\r\n$2\r\nea\r\n,0.1109122484922409\r\n_\r\n"}
 {"cmd": ["flushall"]}
 {"cmd": ["ft.sugget", "s", "ddςa", "WITHPAYLOADS", "MAX", "7"], "want": "*0\r\n"}
 {"cmd": ["ft.sugadd", "s", "a", "2.941"], "want": ":1\r\n"}
@@ -1623,7 +1623,7 @@
 {"cmd": ["ft.sugadd", "s", "c", "1.723", "INCR", "PAYLOAD", ""], "want": ":6\r\n"}
 {"cmd": ["ft.sugadd", "s", "AΣ", "3.630"], "want": ":7\r\n"}
 {"cmd": ["ft.sugadd", "s", "A\u0001c", "6.436", "PAYLOAD", "pl8"], "want": ":8\r\n"}
-{"cmd": ["ft.sugget", "s", "b\u0001", "WITHSCORES", "MAX", "11"], "want": "*2\r\n$6\r\nbA\u0001AΣ\r\n,1\r\n"}
+{"cmd": ["ft.sugget", "s", "b\u0001", "WITHSCORES", "MAX", "11"], "want": "*0\r\n"}
 {"cmd": ["ft.sugadd", "s", "\u0001bded", "2.360"], "want": ":9\r\n"}
 {"cmd": ["ft.sugdel", "s", "aAΣ\u0001"], "want": ":1\r\n"}
 {"cmd": ["ft.sugadd", "s", "A\u0001c", "5", "INCR", "PAYLOAD", ""], "want": ":8\r\n"}
@@ -1663,7 +1663,7 @@
 {"cmd": ["ft.sugadd", "s", "b", "9.555", "INCR", "PAYLOAD", ""], "want": ":8\r\n"}
 {"cmd": ["ft.sugadd", "s", "a", "5"], "want": ":8\r\n"}
 {"cmd": ["ft.sugadd", "s", "d", "4", "PAYLOAD", "p"], "want": ":9\r\n"}
-{"cmd": ["ft.sugget", "s", "B", "WITHPAYLOADS", "FUZZY"], "want": "*10\r\n$1\r\nb\r\n_\r\n$4\r\nBcde\r\n_\r\n$3\r\nade\r\n_\r\n$1\r\nz\r\n_\r\n$1\r\na\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "B", "WITHPAYLOADS", "FUZZY"], "want": "*10\r\n$1\r\nb\r\n_\r\n$4\r\nBcde\r\n_\r\n$3\r\nade\r\n_\r\n$1\r\na\r\n_\r\n$1\r\nz\r\n_\r\n"}
 {"cmd": ["ft.sugadd", "s", "ab", "1", "INCR"], "want": ":10\r\n"}
 {"cmd": ["ft.sugadd", "s", "bBeyy", "3.696"], "want": ":10\r\n"}
 {"cmd": ["ft.sugadd", "s", "zza", "9.930"], "want": ":11\r\n"}
@@ -1698,11 +1698,11 @@
 {"cmd": ["ft.sugdel", "s", "e\u0001σ"], "want": ":1\r\n"}
 {"cmd": ["ft.sugdel", "s", "czz"], "want": ":0\r\n"}
 {"cmd": ["ft.suglen", "s"], "want": ":1\r\n"}
-{"cmd": ["ft.sugget", "s", "b\u0001c", "WITHSCORES", "FUZZY"], "want": "*2\r\n$2\r\nbe\r\n,0.2870894968509674\r\n"}
+{"cmd": ["ft.sugget", "s", "b\u0001c", "WITHSCORES", "FUZZY"], "want": "*0\r\n"}
 {"cmd": ["ft.sugadd", "s", "czz", "8.718"], "want": ":2\r\n"}
 {"cmd": ["ft.sugdel", "s", "be"], "want": ":1\r\n"}
 {"cmd": ["ft.sugadd", "s", "be", "0"], "want": ":2\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001Z", "FUZZY", "WITHPAYLOADS"], "want": "*4\r\n$3\r\nczz\r\n_\r\n$2\r\nbe\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001Z", "FUZZY", "WITHPAYLOADS"], "want": "*2\r\n$3\r\nczz\r\n_\r\n"}
 {"cmd": ["ft.sugdel", "s", "e\u0001σ"], "want": ":0\r\n"}
 {"cmd": ["ft.sugget", "s", "C", "WITHPAYLOADS", "FUZZY"], "want": "*4\r\n$3\r\nczz\r\n_\r\n$2\r\nbe\r\n_\r\n"}
 {"cmd": ["ft.sugadd", "s", "\u0001z", "4.024"], "want": ":3\r\n"}
@@ -1710,8 +1710,8 @@
 {"cmd": ["ft.sugadd", "s", "e\u0001σ", "8.581", "INCR"], "want": ":5\r\n"}
 {"cmd": ["ft.sugadd", "s", "be", "3.852"], "want": ":5\r\n"}
 {"cmd": ["ft.sugget", "s", "be", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*6\r\n$2\r\nbe\r\n,2147483648\r\n_\r\n$4\r\ne\u0001σ\r\n,0.8211716413497925\r\n_\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001z", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*15\r\n$2\r\n\u0001z\r\n,2147483648\r\n_\r\n$3\r\nczz\r\n,6.164556980133057\r\n_\r\n$4\r\ne\u0001σ\r\n,0.8211716413497925\r\n_\r\n$2\r\nbe\r\n,0.5213115215301514\r\n_\r\n$6\r\ndaσza\r\n,0.18405598402023315\r\n_\r\n"}
-{"cmd": ["ft.sugget", "s", "b\u0001", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*15\r\n$2\r\nbe\r\n,2147483648\r\n_\r\n$3\r\nczz\r\n,0.8342821002006531\r\n_\r\n$4\r\ne\u0001σ\r\n,0.8211716413497925\r\n_\r\n$2\r\n\u0001z\r\n,0.5445892214775085\r\n_\r\n$6\r\ndaσza\r\n,0.18405598402023315\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001z", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*6\r\n$2\r\n\u0001z\r\n,2147483648\r\n_\r\n$3\r\nczz\r\n,0.8342821002006531\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "b\u0001", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*9\r\n$2\r\nbe\r\n,290630304\r\n_\r\n$4\r\ne\u0001\u03c3\r\n,0.8211716413497925\r\n_\r\n$2\r\n\u0001z\r\n,0.5445892214775085\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "be", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*6\r\n$2\r\nbe\r\n,2147483648\r\n_\r\n$4\r\ne\u0001σ\r\n,0.8211716413497925\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "c", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*15\r\n$3\r\nczz\r\n,5.033339977264404\r\n_\r\n$4\r\ne\u0001σ\r\n,0.6704838275909424\r\n_\r\n$2\r\n\u0001z\r\n,0.3850827217102051\r\n_\r\n$2\r\nbe\r\n,0.36862289905548096\r\n_\r\n$6\r\ndaσza\r\n,0.1646246761083603\r\n_\r\n"}
 {"cmd": ["flushall"]}
@@ -1819,7 +1819,7 @@
 {"cmd": ["ft.sugadd", "s", "bbσdz\u0001σσzaz", "3", "INCR", "PAYLOAD", "pl8"], "want": ":8\r\n"}
 {"cmd": ["ft.sugadd", "s", "dd\u0001", "5.160"], "want": ":9\r\n"}
 {"cmd": ["ft.sugadd", "s", "ca", "0", "PAYLOAD", ""], "want": ":10\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001σ", "WITHPAYLOADS", "FUZZY"], "want": "*10\r\n$4\r\n\u0001zd\u0001\r\n_\r\n$3\r\ndd\u0001\r\n_\r\n$4\r\naeaa\r\n_\r\n$1\r\nz\r\n_\r\n$7\r\nedbzσ\u0001\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001\u03c3", "WITHPAYLOADS", "FUZZY"], "want": "*4\r\n$4\r\n\u0001zd\u0001\r\n_\r\n$7\r\n\u03c3ebecz\r\n_\r\n"}
 {"cmd": ["ft.sugadd", "s", "a", "5.984"], "want": ":11\r\n"}
 {"cmd": ["ft.sugadd", "s", "bdea\u0001c", "3"], "want": ":12\r\n"}
 {"cmd": ["ft.sugadd", "s", "a\u0001ed", "7.085"], "want": ":13\r\n"}
@@ -1830,7 +1830,7 @@
 {"cmd": ["ft.sugget", "s", "e"], "want": "*3\r\n$1\r\ne\r\n$7\r\nedbzσ\u0001\r\n$3\r\nezd\r\n"}
 {"cmd": ["ft.sugadd", "s", "\u0001\u0001", "8.665", "INCR"], "want": ":16\r\n"}
 {"cmd": ["ft.sugget", "s", "eσσa", "MAX", "4"], "want": "*0\r\n"}
-{"cmd": ["ft.sugget", "s", "A\u0001", "MAX", "10"], "want": "*4\r\n$2\r\na\u0001\r\n$4\r\na\u0001ed\r\n$4\r\naeaa\r\n$3\r\naac\r\n"}
+{"cmd": ["ft.sugget", "s", "A\u0001", "MAX", "10"], "want": "*2\r\n$2\r\na\u0001\r\n$4\r\na\u0001ed\r\n"}
 {"cmd": ["ft.sugadd", "s", "bdea\u0001c", "5"], "want": ":16\r\n"}
 {"cmd": ["ft.sugadd", "s", "cσσdd\u0001be\u0001σ", "4.847", "PAYLOAD", "pl0"], "want": ":17\r\n"}
 {"cmd": ["ft.sugadd", "s", "ce", "8.641"], "want": ":18\r\n"}
@@ -1929,7 +1929,7 @@
 {"cmd": ["ft.sugadd", "s", "σ", "4.529"], "want": ":41\r\n"}
 {"cmd": ["ft.sugadd", "s", "cac", "-1", "INCR"], "want": ":42\r\n"}
 {"cmd": ["ft.sugdel", "s", "a\u0001"], "want": ":1\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001", "WITHPAYLOADS", "WITHSCORES"], "want": "*15\r\n$1\r\n\u0001\r\n,2147483648\r\n_\r\n$2\r\n\u0001d\r\n,6.936010360717773\r\n_\r\n$2\r\nzd\r\n,5.859793663024902\r\n$1\r\np\r\n$1\r\na\r\n,5\r\n_\r\n$2\r\n\u0001z\r\n,4.926413059234619\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001", "WITHPAYLOADS", "WITHSCORES"], "want": "*15\r\n$1\r\n\u0001\r\n,2147483648\r\n_\r\n$2\r\n\u0001d\r\n,6.936010360717773\r\n_\r\n$2\r\n\u0001z\r\n,4.926413059234619\r\n_\r\n$2\r\n\u0001\u0001\r\n,3.143089771270752\r\n_\r\n$3\r\n\u0001bd\r\n,2.886751413345337\r\n_\r\n"}
 {"cmd": ["ft.sugadd", "s", "aeaa", "0.122"], "want": ":42\r\n"}
 {"cmd": ["ft.sugget", "s", "azcσσ", "MAX", "4", "WITHSCORES", "FUZZY"], "want": "*0\r\n"}
 {"cmd": ["ft.sugadd", "s", "σdcc", "3"], "want": ":43\r\n"}
@@ -1963,7 +1963,7 @@
 {"cmd": ["ft.sugadd", "s", "bc", "2"], "want": ":49\r\n"}
 {"cmd": ["ft.sugget", "s", "e", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$1\r\ne\r\n,2147483648\r\n_\r\n$3\r\neσ\r\n,3.535533905029297\r\n$3\r\npl5\r\n$4\r\neddb\r\n,2\r\n_\r\n$3\r\nezd\r\n,1.7320507764816284\r\n_\r\n$7\r\nedbzσ\u0001\r\n,1.406415343284607\r\n_\r\n$1\r\nd\r\n,1.11922287940979\r\n_\r\n$2\r\n\u0001d\r\n,0.9386869668960571\r\n_\r\n$2\r\nzd\r\n,0.7930368781089783\r\n$1\r\np\r\n$1\r\na\r\n,0.6766763925552368\r\n_\r\n$3\r\naac\r\n,0.6266496181488037\r\n$3\r\npl7\r\n"}
 {"cmd": ["ft.sugget", "s", "daσ", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*6\r\n$7\r\ndaσbed\r\n,1.154700517654419\r\n_\r\n$3\r\naσ\r\n,0.16142870485782623\r\n$3\r\npl0\r\n"}
-{"cmd": ["ft.sugget", "s", "zc", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$2\r\nzd\r\n,290630304\r\n$1\r\np\r\n$2\r\nca\r\n,0.8775140047073364\r\n_\r\n$4\r\ndceb\r\n,0.6926743984222412\r\n_\r\n$3\r\nzzc\r\n,0.5112106800079346\r\n$1\r\np\r\n$3\r\ncdb\r\n,0.38278597593307495\r\n$3\r\npl9\r\n$2\r\nbc\r\n,0.2706705629825592\r\n_\r\n$2\r\nce\r\n,0.24685156345367432\r\n_\r\n$3\r\n\u0001cb\r\n,0.198187455534935\r\n_\r\n$1\r\nc\r\n,0.19139298796653748\r\n$3\r\npl9\r\n$10\r\nbcczzcdcσ\r\n,0.14938223361968994\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "zc", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$2\r\nzd\r\n,290630304\r\n$1\r\np\r\n$2\r\nca\r\n,0.8775140047073364\r\n_\r\n$4\r\ndceb\r\n,0.6926743984222412\r\n_\r\n$3\r\nzzc\r\n,0.5112106800079346\r\n$1\r\np\r\n$3\r\ncdb\r\n,0.38278597593307495\r\n$3\r\npl9\r\n$2\r\nbc\r\n,0.2706705629825592\r\n_\r\n$2\r\nce\r\n,0.24685156345367432\r\n_\r\n$3\r\n\u0001cb\r\n,0.198187455534935\r\n_\r\n$1\r\nc\r\n,0.19139298796653748\r\n_\r\n$10\r\nbcczzcdc\u03c3\r\n,0.14938223361968994\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "a", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$1\r\na\r\n,2147483648\r\n_\r\n$3\r\naac\r\n,4.630349636077881\r\n$3\r\npl7\r\n$4\r\na\u0001ed\r\n,3.5425000190734863\r\n_\r\n$4\r\naeaa\r\n,2\r\n$1\r\np\r\n$9\r\naz\u0001zceσz\r\n,1.7677669525146484\r\n_\r\n$3\r\naσ\r\n,1.460882544517517\r\n$3\r\npl0\r\n$1\r\ne\r\n,1.2675502300262451\r\n_\r\n$1\r\nd\r\n,1.11922287940979\r\n_\r\n$2\r\n\u0001d\r\n,0.9386869668960571\r\n_\r\n$2\r\nzd\r\n,0.7930368781089783\r\n$1\r\np\r\n"}
 {"cmd": ["ft.sugget", "s", "a\u0001ed", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*3\r\n$4\r\na\u0001ed\r\n,2147483648\r\n_\r\n"}
 {"cmd": ["flushall"]}
@@ -1988,7 +1988,7 @@
 {"cmd": ["ft.sugadd", "s", "\u0001e", "1", "INCR"], "want": ":9\r\n"}
 {"cmd": ["ft.sugadd", "s", "cdc", "3"], "want": ":10\r\n"}
 {"cmd": ["ft.sugdel", "s", "b\u0001"], "want": ":1\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001B"], "want": "*3\r\n$11\r\n\u0001bb\u0001\u0001éaée\r\n$7\r\nabéee\u0001\r\n$4\r\ncb\u0001d\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001B"], "want": "*1\r\n$11\r\n\u0001bb\u0001\u0001\u00e9a\u00e9e\r\n"}
 {"cmd": ["ft.sugadd", "s", "bd\u0001", "0.860"], "want": ":10\r\n"}
 {"cmd": ["ft.sugget", "s", "DECDB"], "want": "*0\r\n"}
 {"cmd": ["ft.sugget", "s", "BB", "MAX", "4"], "want": "*0\r\n"}
@@ -2014,7 +2014,7 @@
 {"cmd": ["ft.sugadd", "s", "bd\u0001", "3", "PAYLOAD", "pl6"], "want": ":15\r\n"}
 {"cmd": ["ft.sugget", "s", "E", "WITHSCORES"], "want": "*2\r\n$1\r\ne\r\n,2147483648\r\n"}
 {"cmd": ["ft.sugget", "s", "de", "FUZZY", "MAX", "2"], "want": "*2\r\n$1\r\ne\r\n$4\r\naeé\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001Aa", "WITHSCORES", "FUZZY"], "want": "*4\r\n$14\r\ndAébaébébca\r\n,0.33630815148353577\r\n$12\r\nbéad\u0001abbéd\r\n,0.23924122750759125\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001Aa", "WITHSCORES", "FUZZY"], "want": "*0\r\n"}
 {"cmd": ["ft.sugget", "s", "d", "MAX", "1", "WITHSCORES"], "want": "*2\r\n$14\r\ndAébaébébca\r\n,2.2477669715881348\r\n"}
 {"cmd": ["ft.sugadd", "s", "Ae\u0001d", "1", "INCR", "PAYLOAD", "p"], "want": ":15\r\n"}
 {"cmd": ["ft.sugadd", "s", "abéee\u0001", "1"], "want": ":15\r\n"}
@@ -2117,7 +2117,7 @@
 {"cmd": ["ft.sugadd", "s", "ec", "1", "INCR"], "want": ":27\r\n"}
 {"cmd": ["ft.sugdel", "s", "bdéA"], "want": ":1\r\n"}
 {"cmd": ["ft.sugadd", "s", "cc", "1"], "want": ":27\r\n"}
-{"cmd": ["ft.sugget", "s", "c", "MAX", "8", "WITHPAYLOADS", "WITHSCORES"], "want": "*18\r\n$1\r\nc\r\n,2147483648\r\n_\r\n$7\r\nc\u0001ebée\r\n,4.066969394683838\r\n$1\r\np\r\n$2\r\ncc\r\n,0.7071067690849304\r\n_\r\n$4\r\ncb\u0001d\r\n,0.5\r\n$3\r\npl6\r\n$3\r\ncdc\r\n,-0.5773502588272095\r\n_\r\n$3\r\nccb\r\n,-0.5773502588272095\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "c", "MAX", "8", "WITHPAYLOADS", "WITHSCORES"], "want": "*18\r\n$1\r\nc\r\n,2147483648\r\n_\r\n$7\r\nc\u0001eb\u00e9e\r\n,4.066969394683838\r\n$1\r\np\r\n$2\r\ncc\r\n,0.7071067690849304\r\n_\r\n$4\r\ncb\u0001d\r\n,0.5\r\n$3\r\npl6\r\n$3\r\nccb\r\n,-0.5773502588272095\r\n_\r\n$3\r\ncdc\r\n,-0.5773502588272095\r\n_\r\n"}
 {"cmd": ["ft.sugadd", "s", "\u0001c", "3"], "want": ":28\r\n"}
 {"cmd": ["ft.sugadd", "s", "édcabAcbeAbA", "1", "INCR"], "want": ":28\r\n"}
 {"cmd": ["ft.sugdel", "s", "cA\u0001Adaa"], "want": ":0\r\n"}
@@ -2219,12 +2219,12 @@
 {"cmd": ["ft.sugadd", "s", "daA", "4"], "want": ":24\r\n"}
 {"cmd": ["ft.sugget", "s", "bd", "MAX", "3", "WITHSCORES", "WITHPAYLOADS"], "want": "*3\r\n$5\r\nbdéA\r\n,2.886751413345337\r\n_\r\n"}
 {"cmd": ["ft.sugadd", "s", "abéee\u0001", "1.365"], "want": ":25\r\n"}
-{"cmd": ["ft.sugget", "s", "eé", "FUZZY", "WITHPAYLOADS", "MAX", "7"], "want": "*14\r\n$2\r\nec\r\n$1\r\np\r\n$4\r\naeé\r\n_\r\n$1\r\ne\r\n_\r\n$13\r\nédcabAcbeAbA\r\n$1\r\np\r\n$9\r\neebadbéd\r\n_\r\n$3\r\ncé\r\n_\r\n$4\r\nébe\r\n$1\r\np\r\n"}
+{"cmd": ["ft.sugget", "s", "eé", "FUZZY", "WITHPAYLOADS", "MAX", "7"], "want": "*14\r\n$2\r\nec\r\n$1\r\np\r\n$4\r\naeé\r\n_\r\n$1\r\ne\r\n_\r\n$13\r\nédcabAcbeAbA\r\n$1\r\np\r\n$9\r\neebadbéd\r\n_\r\n$3\r\ncé\r\n_\r\n$2\r\né\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "déé", "MAX", "2", "WITHPAYLOADS", "WITHSCORES"], "want": "*0\r\n"}
 {"cmd": ["ft.sugadd", "s", "ccb", "3"], "want": ":25\r\n"}
 {"cmd": ["ft.sugget", "s", "cééAee", "MAX", "6", "FUZZY", "WITHSCORES"], "want": "*0\r\n"}
 {"cmd": ["ft.sugadd", "s", "é", "2"], "want": ":25\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001aCA", "FUZZY"], "want": "*3\r\n$13\r\nédcabAcbeAbA\r\n$3\r\ndaA\r\n$7\r\ncA\u0001Adaa\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001aCA", "FUZZY"], "want": "*0\r\n"}
 {"cmd": ["ft.sugdel", "s", "eebadbéd"], "want": ":1\r\n"}
 {"cmd": ["ft.sugget", "s", "dAébaébébc", "FUZZY", "MAX", "8", "WITHSCORES", "WITHPAYLOADS"], "want": "*3\r\n$14\r\ndAébaébébca\r\n,5.524664878845215\r\n_\r\n"}
 {"cmd": ["ft.sugadd", "s", "cb\u0001d", "0", "INCR"], "want": ":25\r\n"}
@@ -2248,7 +2248,7 @@
 {"cmd": ["ft.sugadd", "s", "e", "2"], "want": ":25\r\n"}
 {"cmd": ["ft.sugadd", "s", "e", "4"], "want": ":25\r\n"}
 {"cmd": ["ft.sugadd", "s", "\u0001Aadd", "0.851"], "want": ":26\r\n"}
-{"cmd": ["ft.sugget", "s", "BB", "FUZZY", "WITHPAYLOADS"], "want": "*10\r\n$2\r\nbe\r\n_\r\n$2\r\nb\u0001\r\n$1\r\np\r\n$5\r\nbbbbb\r\n$1\r\np\r\n$7\r\ndb\u0001éé\r\n_\r\n$5\r\nbdéA\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "BB", "FUZZY", "WITHPAYLOADS"], "want": "*10\r\n$2\r\nb\u0001\r\n$1\r\np\r\n$2\r\nbe\r\n_\r\n$5\r\nbbbbb\r\n$1\r\np\r\n$7\r\ndb\u0001\u00e9\u00e9\r\n_\r\n$5\r\nbd\u00e9A\r\n_\r\n"}
 {"cmd": ["ft.sugadd", "s", "cc", "0.636"], "want": ":26\r\n"}
 {"cmd": ["ft.sugget", "s", "a", "WITHSCORES"], "want": "*8\r\n$4\r\naeé\r\n,3.2475953102111816\r\n$8\r\nAedacéc\r\n,1.5118578672409058\r\n$4\r\nAe\u0001d\r\n,1.4630000591278076\r\n$7\r\nabéee\u0001\r\n,0.5572589039802551\r\n"}
 {"cmd": ["ft.sugadd", "s", "c", "2.381"], "want": ":27\r\n"}
@@ -2256,7 +2256,7 @@
 {"cmd": ["ft.sugadd", "s", "béad\u0001abbéd", "4"], "want": ":27\r\n"}
 {"cmd": ["ft.sugadd", "s", "cA\u0001Adaa", "5"], "want": ":27\r\n"}
 {"cmd": ["ft.sugadd", "s", "be", "0.138", "INCR"], "want": ":27\r\n"}
-{"cmd": ["ft.sugget", "s", "e\u0001", "WITHPAYLOADS"], "want": "*2\r\n$2\r\nec\r\n$1\r\np\r\n"}
+{"cmd": ["ft.sugget", "s", "e\u0001", "WITHPAYLOADS"], "want": "*0\r\n"}
 {"cmd": ["ft.sugadd", "s", "ac", "6.688"], "want": ":28\r\n"}
 {"cmd": ["ft.sugadd", "s", "c", "6.984", "PAYLOAD", ""], "want": ":28\r\n"}
 {"cmd": ["ft.sugadd", "s", "dcédaa", "2"], "want": ":29\r\n"}
@@ -2275,7 +2275,7 @@
 {"cmd": ["ft.sugadd", "s", "e", "4", "INCR"], "want": ":30\r\n"}
 {"cmd": ["ft.sugadd", "s", "cc", "9.061", "PAYLOAD", "p"], "want": ":30\r\n"}
 {"cmd": ["ft.sugdel", "s", "e"], "want": ":1\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001", "FUZZY", "MAX", "8"], "want": "*8\r\n$1\r\nc\r\n$2\r\nbe\r\n$2\r\ncc\r\n$2\r\nac\r\n$7\r\ndb\u0001éé\r\n$3\r\nccb\r\n$4\r\naeé\r\n$11\r\n\u0001bb\u0001\u0001éaée\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001", "FUZZY", "MAX", "8"], "want": "*8\r\n$11\r\n\u0001bb\u0001\u0001\u00e9a\u00e9e\r\n$5\r\n\u0001Aadd\r\n$1\r\nc\r\n$2\r\nbe\r\n$2\r\ncc\r\n$2\r\nac\r\n$7\r\ndb\u0001\u00e9\u00e9\r\n$3\r\nccb\r\n"}
 {"cmd": ["ft.sugadd", "s", "e", "2.751"], "want": ":30\r\n"}
 {"cmd": ["ft.sugadd", "s", "é", "4", "INCR", "PAYLOAD", "pl3"], "want": ":30\r\n"}
 {"cmd": ["ft.suglen", "s"], "want": ":30\r\n"}
@@ -2289,7 +2289,7 @@
 {"cmd": ["ft.sugadd", "s", "eébébeeAéa", "3"], "want": ":33\r\n"}
 {"cmd": ["ft.sugadd", "s", "édcabAcbeAbA", "6.433", "PAYLOAD", ""], "want": ":33\r\n"}
 {"cmd": ["ft.sugget", "s", "c", "FUZZY", "WITHSCORES", "WITHPAYLOADS"], "want": "*15\r\n$1\r\nc\r\n,2147483648\r\n_\r\n$2\r\ncc\r\n,6.407094478607178\r\n$1\r\np\r\n$3\r\nccb\r\n,4.041451930999756\r\n_\r\n$7\r\nc\u0001ebée\r\n,2.041241407394409\r\n_\r\n$3\r\ncdc\r\n,1.154700517654419\r\n$1\r\np\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001B"], "want": "*5\r\n$7\r\ndb\u0001éé\r\n$11\r\n\u0001bb\u0001\u0001éaée\r\n$5\r\nbbbbb\r\n$7\r\nabéee\u0001\r\n$4\r\nébe\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001B"], "want": "*1\r\n$11\r\n\u0001bb\u0001\u0001\u00e9a\u00e9e\r\n"}
 {"cmd": ["ft.sugadd", "s", "écc", "3"], "want": ":33\r\n"}
 {"cmd": ["ft.sugget", "s", "édcab", "MAX", "7", "FUZZY", "WITHSCORES"], "want": "*2\r\n$13\r\nédcabAcbeAbA\r\n,2.431445598602295\r\n"}
 {"cmd": ["ft.suglen", "s"], "want": ":33\r\n"}
@@ -2300,7 +2300,7 @@
 {"cmd": ["ft.sugadd", "s", "éadbb\u0001bdéa", "0.053", "INCR", "PAYLOAD", ""], "want": ":33\r\n"}
 {"cmd": ["ft.sugget", "s", "e", "FUZZY", "WITHSCORES", "MAX", "10"], "want": "*20\r\n$1\r\ne\r\n,2147483648\r\n$1\r\nc\r\n,0.9909249544143677\r\n$13\r\neébébeeAéa\r\n,0.9486833214759827\r\n$2\r\nbe\r\n,0.8931353092193604\r\n$2\r\ncc\r\n,0.8671059012413025\r\n$2\r\né\r\n,0.81201171875\r\n$2\r\nac\r\n,0.6400181651115417\r\n$7\r\ndb\u0001éé\r\n,0.5758838057518005\r\n$3\r\nccb\r\n,0.5469510555267334\r\n$4\r\naeé\r\n,0.43951424956321716\r\n"}
 {"cmd": ["ft.sugget", "s", "aBaC"], "want": "*0\r\n"}
-{"cmd": ["ft.sugget", "s", "\u0001c", "WITHPAYLOADS"], "want": "*10\r\n$2\r\ncc\r\n$1\r\np\r\n$2\r\nac\r\n_\r\n$3\r\nccb\r\n_\r\n$4\r\nécc\r\n_\r\n$7\r\ndcédaa\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "\u0001c", "WITHPAYLOADS"], "want": "*0\r\n"}
 {"cmd": ["ft.sugadd", "s", "cdc", "1.487", "INCR", "PAYLOAD", "p"], "want": ":33\r\n"}
 {"cmd": ["ft.sugget", "s", "a", "WITHSCORES", "FUZZY"], "want": "*10\r\n$2\r\nac\r\n,4.729130268096924\r\n$4\r\naeé\r\n,3.2475953102111816\r\n$8\r\nAedacéc\r\n,1.5118578672409058\r\n$4\r\nAe\u0001d\r\n,1.4630000591278076\r\n$1\r\nc\r\n,0.9909249544143677\r\n"}
 {"cmd": ["ft.sugdel", "s", "A\u0001be"], "want": ":0\r\n"}
@@ -2309,7 +2309,7 @@
 {"cmd": ["ft.sugadd", "s", "béad\u0001abbéd", "3", "PAYLOAD", "pl0"], "want": ":34\r\n"}
 {"cmd": ["ft.sugadd", "s", "cc", "4", "INCR"], "want": ":34\r\n"}
 {"cmd": ["ft.sugadd", "s", "c", "4.246", "INCR"], "want": ":34\r\n"}
-{"cmd": ["ft.sugget", "s", "Ae\u0001d", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*6\r\n$4\r\nAe\u0001d\r\n,2.9260001182556152\r\n$1\r\np\r\n$4\r\naeé\r\n,0.5382928252220154\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "Ae\u0001d", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*6\r\n$4\r\nAe\u0001d\r\n,2.9260001182556152\r\n$1\r\np\r\n$8\r\nAedac\u00e9c\r\n,0.2706705629825592\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "eébébeeAéa", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*3\r\n$13\r\neébébeeAéa\r\n,1073741824\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "éd", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$13\r\nédcabAcbeAbA\r\n,2.0342931747436523\r\n$1\r\np\r\n$7\r\ndb\u0001éé\r\n,0.7434628009796143\r\n_\r\n$3\r\ndaA\r\n,0.5413411259651184\r\n_\r\n$5\r\nbdéA\r\n,0.4784824550151825\r\n_\r\n$3\r\ncdc\r\n,0.471914142370224\r\n$1\r\np\r\n$2\r\né\r\n,0.4688151776790619\r\n$3\r\npl3\r\n$4\r\nécc\r\n,0.406005859375\r\n_\r\n$3\r\nbd\u0001\r\n,0.2916475236415863\r\n$1\r\np\r\n$7\r\ndcédaa\r\n,0.1630113422870636\r\n_\r\n$12\r\néadbb\u0001bdéa\r\n,0.06435589492321014\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "c", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$1\r\nc\r\n,2147483648\r\n$1\r\np\r\n$2\r\ncc\r\n,9.23552131652832\r\n$1\r\np\r\n$3\r\nccb\r\n,4.041451930999756\r\n_\r\n$7\r\nc\u0001ebée\r\n,2.041241407394409\r\n_\r\n$3\r\ncdc\r\n,2.0132203102111816\r\n$1\r\np\r\n$2\r\nbe\r\n,0.8931353092193604\r\n_\r\n$2\r\né\r\n,0.81201171875\r\n$3\r\npl3\r\n$2\r\nac\r\n,0.6400181651115417\r\n_\r\n$7\r\ndb\u0001éé\r\n,0.5758838057518005\r\n_\r\n$4\r\naeé\r\n,0.43951424956321716\r\n_\r\n"}
@@ -2458,8 +2458,8 @@
 {"cmd": ["ft.sugget", "s", "a", "MAX", "10"], "want": "*6\r\n$1\r\na\r\n$3\r\nacd\r\n$3\r\nacc\r\n$2\r\nay\r\n$5\r\naycab\r\n$2\r\nax\r\n"}
 {"cmd": ["ft.sugadd", "s", "acxc", "4"], "want": ":34\r\n"}
 {"cmd": ["ft.sugget", "s", "yyddσeσye", "WITHSCORES", "WITHPAYLOADS", "MAX", "3"], "want": "*0\r\n"}
-{"cmd": ["ft.sugget", "s", "b", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$6\r\ndσbyy\r\n,inf\r\n$1\r\np\r\n$8\r\ncdeydeby\r\n,inf\r\n_\r\n$1\r\nb\r\n,2147483648\r\n_\r\n$3\r\nbea\r\n,9.008974075317383\r\n_\r\n$5\r\nbdcbc\r\n,3.425208806991577\r\n_\r\n$2\r\nbd\r\n,1.5528066158294678\r\n_\r\n$2\r\nby\r\n,1.2261230945587158\r\n_\r\n$2\r\nσ\r\n,1.0826822519302368\r\n_\r\n$5\r\nbcaac\r\n,0.8944271802902222\r\n$3\r\npl2\r\n$2\r\nxy\r\n,0.7457628846168518\r\n$1\r\np\r\n"}
-{"cmd": ["ft.sugget", "s", "y", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$6\r\ndσbyy\r\n,inf\r\n$1\r\np\r\n$8\r\ncdeydeby\r\n,inf\r\n_\r\n$1\r\ny\r\n,2147483648\r\n$1\r\np\r\n$3\r\nbea\r\n,1.2192320823669434\r\n_\r\n$8\r\nyeeeσdd\r\n,1.133893370628357\r\n_\r\n$2\r\nσ\r\n,1.0826822519302368\r\n_\r\n$12\r\nybedbabcdxye\r\n,0.8660253882408142\r\n_\r\n$2\r\nxy\r\n,0.7457628846168518\r\n$1\r\np\r\n$10\r\nyebbeeayσ\r\n,0.6666666865348816\r\n_\r\n$3\r\nacd\r\n,0.572032630443573\r\n_\r\n"}
+{"cmd": ["ft.sugget", "s", "b", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$8\r\ncdeydeby\r\n,inf\r\n_\r\n$6\r\ndσbyy\r\n,inf\r\n$1\r\np\r\n$1\r\nb\r\n,2147483648\r\n_\r\n$3\r\nbea\r\n,9.008974075317383\r\n_\r\n$5\r\nbdcbc\r\n,3.425208806991577\r\n_\r\n$2\r\nbd\r\n,1.5528066158294678\r\n_\r\n$2\r\nby\r\n,1.2261230945587158\r\n_\r\n$2\r\nσ\r\n,1.0826822519302368\r\n_\r\n$5\r\nbcaac\r\n,0.8944271802902222\r\n$3\r\npl2\r\n$2\r\nxy\r\n,0.7457628846168518\r\n$1\r\np\r\n"}
+{"cmd": ["ft.sugget", "s", "y", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*30\r\n$8\r\ncdeydeby\r\n,inf\r\n_\r\n$6\r\ndσbyy\r\n,inf\r\n$1\r\np\r\n$1\r\ny\r\n,2147483648\r\n$1\r\np\r\n$3\r\nbea\r\n,1.2192320823669434\r\n_\r\n$8\r\nyeeeσdd\r\n,1.133893370628357\r\n_\r\n$2\r\nσ\r\n,1.0826822519302368\r\n_\r\n$12\r\nybedbabcdxye\r\n,0.8660253882408142\r\n_\r\n$2\r\nxy\r\n,0.7457628846168518\r\n$1\r\np\r\n$10\r\nyebbeeayσ\r\n,0.6666666865348816\r\n_\r\n$3\r\nacd\r\n,0.572032630443573\r\n_\r\n"}
 {"cmd": ["ft.sugget", "s", "bcaac", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*3\r\n$5\r\nbcaac\r\n,2147483648\r\n$3\r\npl2\r\n"}
 {"cmd": ["ft.sugget", "s", "abxybycbebad", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*0\r\n"}
 {"cmd": ["ft.sugget", "s", "bdcb", "FUZZY", "MAX", "10", "WITHSCORES", "WITHPAYLOADS"], "want": "*3\r\n$5\r\nbdcbc\r\n,5.415730953216553\r\n_\r\n"}

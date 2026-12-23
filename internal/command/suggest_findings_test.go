@@ -45,8 +45,8 @@ func TestSuggestFindings(t *testing.T) {
 	h.expect(":3\r\n", "FT.SUGADD", "n", "hex", "-inf")
 	h.expect(":4\r\n", "FT.SUGADD", "n", "hey", "5")
 	h.expect(":0\r\n", "FT.SUGDEL", "n", "hez")
-	h.expect("*6\r\n$2\r\nhe\r\n$10\r\n2147483648\r\n$3\r\nhey\r\n$17\r\n3.535533905029297\r\n$4\r\nhelp\r\n$20\r\n5.773502562078647e-5\r\n", "FT.SUGGET", "n", "he", "WITHSCORES", "MAX", "10")
-	h.expect("*6\r\n$2\r\nhe\r\n$3\r\nnan\r\n$3\r\nhey\r\n$17\r\n2.886751413345337\r\n$4\r\nhelp\r\n$20\r\n4.999999873689376e-5\r\n", "FT.SUGGET", "n", "h", "FUZZY", "WITHSCORES", "MAX", "10")
+	h.expect("*8\r\n$2\r\nhe\r\n$10\r\n2147483648\r\n$3\r\nhey\r\n$17\r\n3.535533905029297\r\n$4\r\nhelp\r\n$20\r\n5.773502562078647e-5\r\n$3\r\nhex\r\n$4\r\n-inf\r\n", "FT.SUGGET", "n", "he", "WITHSCORES", "MAX", "10")
+	h.expect("*8\r\n$2\r\nhe\r\n$3\r\nnan\r\n$3\r\nhey\r\n$17\r\n2.886751413345337\r\n$4\r\nhelp\r\n$20\r\n4.999999873689376e-5\r\n$3\r\nhex\r\n$4\r\n-inf\r\n", "FT.SUGGET", "n", "h", "FUZZY", "WITHSCORES", "MAX", "10")
 	// a module's doubles are replied as addReplyDouble formats them: integral values below 2^62 in full
 	h.expect("+OK\r\n", "TDIGEST.CREATE", "t")
 	h.expect("$3\r\nnan\r\n", "TDIGEST.MAX", "t")

@@ -14,6 +14,15 @@ entries past the vector's new end through uninitialized pointers, which
 corrupts its heap, and Redis crashes a few commands later. A MAX above a
 few thousand is not sent either: Redis allocates a heap of that size and
 dies of it.
+
+FT.SUGGET differs in ways CacheStorm keeps on purpose, which matches()
+allows for: equal scores come in alphabetical order (Redis' order is its
+heap's), FUZZY finds every string within an edit of the prefix (Redis misses
+some), and scores below -2^31 or hidden behind a better one with a MAX are
+given (Redis drops them). So Redis' suggestions must be among CacheStorm's,
+with the same scores and payloads, and CacheStorm's scores never worse. A
+string deleted and added again gets its old payload back in Redis, not in
+CacheStorm. Replies with a NaN score, which has no order, are not compared.
 """
 import importlib.util
 import os
@@ -55,17 +64,37 @@ def command(r):
         return ["FT.SUGLEN", k]
     if x < 0.62:
         return list(r.choice(MISC))
-    opts = []
-    for word in ("FUZZY", "WITHSCORES", "WITHPAYLOADS"):
-        if r.random() < 0.4:
-            opts.append(word)
+    prefix = r.choice(PREFIXES)
+    opts = ["WITHSCORES"]
+    if prefix and r.random() < 0.4:
+        opts.append("FUZZY")
+    if r.random() < 0.4:
+        opts.append("WITHPAYLOADS")
     if r.random() < 0.4:
         opts += ["MAX", r.choice(MAXES)]
     if r.random() < 0.15:
         opts.append(r.choice(["OPTIMIZE", "BOGUS"]))
     if r.random() < 0.2:
         r.shuffle(opts)
-    return ["FT.SUGGET", k, r.choice(PREFIXES)] + opts
+    return ["FT.SUGGET", k, prefix] + opts
+
+
+def matches(cmd, a, b):
+    if a == b:
+        return True
+    if cmd[0] != "FT.SUGGET" or not isinstance(a, list) or not isinstance(b, list) or len(a) < len(b):
+        return False
+    width = 3 if "WITHPAYLOADS" in cmd else 2
+    a, b = ([x[i:i + width] for i in range(0, len(x), width)] for x in (a, b))
+    scores = [[float(row[1]) for row in x] for x in (a, b)]
+    if any(x != x for x in scores[0] + scores[1]):
+        return True
+    if any(x < y for x, y in zip(*scores)):
+        return False
+    ours = {row[0]: row for row in a}
+    most = cmd[cmd.index("MAX") + 1] if "MAX" in cmd else "5"
+    full = len(a) < (float.fromhex(most) if "x" in most else int(float(most)))
+    return all(ours[row[0]] in (row, row[:2] + [None]) if row[0] in ours else not full and float(row[1]) <= scores[0][-1] for row in b)
 
 
 def main():
@@ -80,7 +109,7 @@ def main():
         cmd = command(r)
         history.append(cmd)
         ra, rb = a.cmd(*cmd), b.cmd(*cmd)
-        if ra != rb:
+        if not matches(cmd, ra, rb):
             print("seed", seed, "step", i, "DIVERGE:", cmd)
             print("  cachestorm:", ra)
             print("  redis     :", rb)

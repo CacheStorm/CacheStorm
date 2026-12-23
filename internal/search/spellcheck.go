@@ -1,37 +1,38 @@
 package search
 
 import (
+	"maps"
+	"slices"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
-// The spell-check dictionaries (FT.DICTADD) belong to the server, not to an
-// index, as in RediSearch; FLUSHALL clears them.
-
-func (m *IndexManager) dictsLocked() map[string]map[string]bool {
-	if m.dicts == nil {
-		m.dicts = make(map[string]map[string]bool)
-	}
-	return m.dicts
+// dictionaryTerm reports whether a dictionary holds t: not when it is empty
+// or has 256 characters or more.
+func dictionaryTerm(t string) bool {
+	return t != "" && utf8.RuneCountInString(t) < maxSuggestRunes
 }
 
-// DictAdd adds terms to a dictionary and returns how many were new. Like
-// RediSearch's trie, it ignores empty and over-long terms.
+// DictAdd adds terms to a dictionary and returns how many were new.
 func (m *IndexManager) DictAdd(name string, terms []string) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	dicts := m.dictsLocked()
-	d := dicts[name]
-	if d == nil {
-		d = make(map[string]bool)
-		dicts[name] = d
-	}
+	d := m.dicts[name]
 	added := 0
 	for _, t := range terms {
-		if !dictStorable(t) || d[t] {
+		if !dictionaryTerm(t) || d[t] {
 			continue
+		}
+		if d == nil {
+			d = map[string]bool{}
+			if m.dicts == nil {
+				m.dicts = map[string]map[string]bool{}
+			}
+			m.dicts[name] = d
 		}
 		d[t] = true
 		added++
@@ -39,50 +40,28 @@ func (m *IndexManager) DictAdd(name string, terms []string) int {
 	return added
 }
 
-func dictStorable(t string) bool {
-	if len(t) > trieMaxString*2 {
-		return false
-	}
-	n := len(utf8Runes([]byte(t), false))
-	return n > 0 && n < trieMaxString
-}
-
-// DictDel deletes terms from a dictionary and returns how many it held;
-// an emptied dictionary goes.
+// DictDel deletes terms from a dictionary and returns how many it held; a
+// dictionary goes with its last one.
 func (m *IndexManager) DictDel(name string, terms []string) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	d := m.dictsLocked()[name]
-	if d == nil {
-		return 0
-	}
-	n := 0
+	d := m.dicts[name]
+	before := len(d)
 	for _, t := range terms {
-		if d[t] {
-			delete(d, t)
-			n++
-		}
+		delete(d, t)
 	}
+	deleted := before - len(d)
 	if len(d) == 0 {
 		delete(m.dicts, name)
 	}
-	return n
+	return deleted
 }
 
-// DictDump returns a dictionary's terms in RediSearch's trie order.
+// DictDump returns a dictionary's terms in order.
 func (m *IndexManager) DictDump(name string) []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return sortedTerms(m.dicts[name])
-}
-
-func sortedTerms(d map[string]bool) []string {
-	out := make([]string, 0, len(d))
-	for t := range d {
-		out = append(out, t)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(m.dicts[name]))
 }
 
 // DictExists reports whether a dictionary has terms.
@@ -92,9 +71,18 @@ func (m *IndexManager) DictExists(name string) bool {
 	return len(m.dicts[name]) > 0
 }
 
-// SpellTerm is one query term FT.SPELLCHECK reports: Found when the index
-// holds it (shown with FULLSCOREINFO), else its suggestions, best first,
-// with their scores.
+// dictCommandsLocked are the FT.DICTADD commands that make the dictionaries
+// again.
+func (m *IndexManager) dictCommandsLocked() [][]string {
+	var out [][]string
+	for _, name := range slices.Sorted(maps.Keys(m.dicts)) {
+		out = append(out, append([]string{"FT.DICTADD", name}, slices.Sorted(maps.Keys(m.dicts[name]))...))
+	}
+	return out
+}
+
+// SpellTerm is a query term FT.SPELLCHECK reports: Found when the index has
+// it, else with the terms suggested for it, best first, and their scores.
 type SpellTerm struct {
 	Term        string
 	Found       bool
@@ -102,20 +90,30 @@ type SpellTerm struct {
 	Scores      []float64
 }
 
-// SpellCheck checks the query's terms as RediSearch does: a term the index
-// lacks and no EXCLUDE dictionary holds gets the index terms (stems and
-// synonym groups included) and INCLUDE dictionary terms within distance
-// edits, scored by how many documents hold them, divided by the number of
-// documents unless full.
+type spellChecker struct {
+	cache    *docCache
+	distance uint8
+	include  []string
+	exclude  map[string]bool
+	divisor  float64
+	full     bool
+}
+
+// SpellCheck looks up the query's terms. One that neither the index nor an
+// EXCLUDE dictionary has gets the index's terms within distance edits, when
+// they were indexed in the fields searched, by the share of the documents
+// that have them in any field (with full, their number), and after them the
+// INCLUDE dictionaries' terms that the index lacks. It also returns the number of documents.
 func (m *IndexManager) SpellCheck(idx *Index, st *store.Store, n Node, distance int, include, exclude []string, full bool) ([]SpellTerm, int) {
+	s := &spellChecker{distance: uint8(distance), exclude: map[string]bool{}, divisor: 1, full: full}
 	m.mu.RLock()
-	includeDicts := make([][]string, 0, len(include))
 	for _, name := range include {
-		includeDicts = append(includeDicts, sortedTerms(m.dicts[name]))
+		s.include = append(s.include, slices.Sorted(maps.Keys(m.dicts[name]))...)
 	}
-	excludeDicts := make([]map[string]bool, 0, len(exclude))
 	for _, name := range exclude {
-		excludeDicts = append(excludeDicts, lowerSet(m.dicts[name]))
+		for t := range m.dicts[name] {
+			s.exclude[strings.ToLower(t)] = true
+		}
 	}
 	m.mu.RUnlock()
 
@@ -123,153 +121,87 @@ func (m *IndexManager) SpellCheck(idx *Index, st *store.Store, n Node, distance 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.syncLocked(idx, st)
-	total := len(c.docs)
-	terms := make([]string, 0, len(c.terms))
-	for t := range c.terms {
-		if t != "" {
-			terms = append(terms, t)
-		}
+	s.cache = c
+	if !full && len(c.docs) > 0 {
+		s.divisor = float64(len(c.docs))
 	}
-	sort.Strings(terms)
-	divisor := float64(total)
-	if full || total == 0 {
-		divisor = 1
-	}
-	var out []SpellTerm
-	var walk func(q *qnode)
-	walk = func(q *qnode) {
-		if q == nil {
-			return
-		}
-		if q.typ == qToken && !q.expanded && q.str != "" {
-			if r, ok := c.spellTerm(q, terms, includeDicts, excludeDicts, distance, divisor, full); ok {
-				out = append(out, r)
-			}
-		}
-		for _, ch := range q.children {
-			walk(ch)
-		}
-	}
-	walk(n)
-	return out, total
+	return s.check(n, nil), len(c.docs)
 }
 
-func lowerSet(d map[string]bool) map[string]bool {
-	out := make(map[string]bool, len(d))
-	for t := range d {
-		out[strings.ToLower(t)] = true
+func (s *spellChecker) check(n Node, out []SpellTerm) []SpellTerm {
+	if n == nil {
+		return out
+	}
+	if n.typ == qToken && !n.expanded {
+		term := strings.ToLower(n.str)
+		switch {
+		case len(s.cache.terms[term]) > 0:
+			if s.full {
+				out = append(out, SpellTerm{Term: term, Found: true})
+			}
+		case !s.exclude[term]:
+			out = append(out, s.suggest(term, n.mask))
+		}
+	}
+	for _, child := range n.children {
+		out = s.check(child, out)
 	}
 	return out
 }
 
-func (c *docCache) spellTerm(q *qnode, terms []string, include [][]string, exclude []map[string]bool, distance int, divisor float64, full bool) (SpellTerm, bool) {
-	term := strings.ToLower(q.str)
-	if _, ok := c.terms[term]; ok {
-		return SpellTerm{Term: q.str, Found: true}, full
+func (s *spellChecker) suggest(term string, mask uint64) SpellTerm {
+	type candidate struct {
+		term  string
+		score float64
 	}
-	for _, d := range exclude {
-		if d[term] {
-			return SpellTerm{}, false
-		}
-	}
-	sugg := NewTrie()
-	// exists is RediSearch's case-insensitive lookup of a suggestion, with
-	// the score it holds.
-	exists := func(s string) (float32, bool) {
-		var score float32
-		found := false
-		sugg.Each(func(b []byte, sc float32, _ []byte) {
-			if !found && strings.EqualFold(string(b), s) {
-				score, found = sc, true
-			}
-		})
-		return score, found
-	}
-	add := func(s string, score float64, incr bool) {
-		cur, ok := exists(s)
-		if score == 0 {
-			score = -1
-		}
-		if !incr {
-			if !ok {
-				// Too many suggestions under one prefix drop this one, as
-				// RediSearch's trie refuses it.
-				if err := sugg.Insert([]byte(s), score, false, nil); err != nil {
-					return
-				}
-			}
-			return
-		}
-		if ok && score == -1 {
-			return
-		}
-		if !ok || cur == -1 {
-			incr = false
-		}
-		if err := sugg.Insert([]byte(s), score, incr, nil); err != nil {
-			return
+	var found []candidate
+	seen := map[string]bool{}
+	near := nearTo(term, s.distance)
+	for t, docs := range s.cache.terms {
+		if s.cache.termMasks[t]&mask != 0 && near(t) {
+			seen[t] = true
+			found = append(found, candidate{t, float64(len(docs)) / s.divisor})
 		}
 	}
-	score := func(s string) float64 {
-		docs, ok := c.terms[s]
-		if !ok {
-			return 0
-		}
-		for _, d := range docs {
-			if d.terms[s].mask&q.mask != 0 {
-				return float64(len(docs))
-			}
-		}
-		return -1
-	}
-	filter := newDFAFilter(utf8Runes([]byte(term), false), distance, false)
-	filter.lower = true
-	near := func(t string) bool { return filter.matchWord(utf8Runes([]byte(t), false)) }
-	for _, t := range terms {
-		if near(t) {
-			if s := score(t); s != -1 {
-				add(t, s, true)
-			}
+	for _, t := range s.include {
+		if lower := strings.ToLower(t); !seen[lower] && len(s.cache.terms[t]) == 0 && near(t) {
+			seen[lower] = true
+			found = append(found, candidate{term: t})
 		}
 	}
-	for _, d := range include {
-		for _, t := range d {
-			if near(t) {
-				if s := score(t); s != -1 {
-					add(t, s, false)
-				}
-			}
+	sort.Slice(found, func(i, j int) bool {
+		if found[i].score != found[j].score {
+			return found[i].score > found[j].score
 		}
-	}
-	r := SpellTerm{Term: q.str}
-	type entry struct {
-		s     string
-		score float32
-	}
-	var found []entry
-	sugg.Each(func(b []byte, sc float32, _ []byte) { found = append(found, entry{string(b), sc}) })
-	sort.SliceStable(found, func(i, j int) bool { return found[i].score > found[j].score })
-	for _, e := range found {
-		r.Suggestions = append(r.Suggestions, e.s)
-		if e.score == -1 {
-			r.Scores = append(r.Scores, 0)
-		} else {
-			r.Scores = append(r.Scores, float64(e.score)/divisor)
-		}
-	}
-	return r, true
-}
-
-// DictCommands are the FT.DICTADD commands that rebuild the dictionaries.
-func (m *IndexManager) dictCommandsLocked() [][]string {
-	var out [][]string
-	names := make([]string, 0, len(m.dicts))
-	for name := range m.dicts {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		out = append(out, append([]string{"FT.DICTADD", name}, sortedTerms(m.dicts[name])...))
+		return found[i].term < found[j].term
+	})
+	out := SpellTerm{Term: term}
+	for _, f := range found {
+		out.Suggestions = append(out.Suggestions, f.term)
+		out.Scores = append(out.Scores, f.score)
 	}
 	return out
+}
+
+// nearTo returns a test of whether a word, case aside, is within most edits
+// of term. A word one edit further passes too when the edit that is too many
+// is at its last character, so two swapped letters at a word's end count as
+// one edit.
+func nearTo(term string, most uint8) func(string) bool {
+	target := runesOf(term)
+	start := firstRow(len(target), most+1)
+	row := make([]uint8, len(start))
+	return func(word string) bool {
+		copy(row, start)
+		before := row[len(target)]
+		for word != "" {
+			r, n := runeAt(word)
+			word = word[n:]
+			before = row[len(target)]
+			if editRow(row, target, unicode.ToLower(r), most+1) > most {
+				return false
+			}
+		}
+		return min(before, row[len(target)]) <= most
+	}
 }

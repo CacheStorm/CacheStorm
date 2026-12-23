@@ -99,7 +99,8 @@ func TestSearchReplaysVectorCorpus(t *testing.T) {
 // testdata/redisearch_spellcheck_r8.jsonl holds FT.SPELLCHECK on random
 // documents, with misspelt terms, distances 1 to 4 and INCLUDE and
 // EXCLUDE dictionaries, and FT.DICTADD, FT.DICTDEL and FT.DICTDUMP, with
-// Redis 8.2's replies.
+// Redis 8.2's replies, except that terms of equal score come in alphabetical
+// order.
 func TestSearchReplaysSpellCheckCorpus(t *testing.T) {
 	router := NewRouter()
 	RegisterSearchCommands(router)
@@ -175,7 +176,10 @@ func TestSearchReplaysExpressionCorpus(t *testing.T) {
 
 // testdata/redisearch_suggest_r8.jsonl holds auto-complete dictionaries
 // built and queried at random (scores, INCR, payloads, deletes, fuzzy and
-// case-folded prefixes) with Redis 8.2's replies. TRIM is left out where it
+// case-folded prefixes) with Redis 8.2's replies, except that equal scores
+// come in alphabetical order, that FUZZY finds every string within an edit
+// (Redis misses some), that a negative score does not hide an exact match,
+// and that the character \x01 stands for itself. TRIM is left out where it
 // would drop results: RediSearch then frees results it still replies with.
 func TestSuggestReplaysCorpus(t *testing.T) {
 	router := NewRouter()
