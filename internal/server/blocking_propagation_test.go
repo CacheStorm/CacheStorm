@@ -38,7 +38,8 @@ func TestServedBlockingPopsRecordTheKeyTheyTook(t *testing.T) {
 			served := make(chan string, 1)
 			go func() { served <- str(b.do(tc.cmd...)) }()
 			eventually(t, 5*time.Second, "client blocked", func() bool {
-				return strings.Contains(str(c.do("INFO", "clients")), "blocked_clients:1")
+				return strings.Contains(str(c.do("INFO", "clients")), "blocked_clients:1") &&
+					master.Store().KeyNotifier().WaiterCount("k2") == 1
 			})
 			c.do("MULTI")
 			c.do(tc.fill("k2")...)
