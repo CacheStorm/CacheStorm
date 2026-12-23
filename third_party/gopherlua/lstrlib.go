@@ -1,23 +1,24 @@
 package lua
 
-// The pattern matching of Lua 5.1's lstrlib.c, as Redis embeds it: match()
-// and its helpers, str_find_aux, gmatch, gsub and their capture handling,
-// with Redis 8.12's additions (a recursion limit of MAXCCALLS that fails
-// with "pattern too complex", and a check every LUA_MATCH_HOOK_INTERVAL
-// calls of match() so a long match can still be killed). Patterns and
+// The pattern matching of Lua 5.1's lstrlib.c (MIT, see
+// THIRD_PARTY_NOTICES.md): match() and its helpers, str_find_aux, gmatch,
+// gsub and their capture handling. CacheStorm adds a limit of maxCCalls
+// nested calls, which fails with "pattern too complex" as Lua 5.2 does, and
+// a look every matchCheckInterval calls of match() at whether the script is
+// to stop, so that a long match can still be killed. Patterns and
 // subjects are read as C strings: past the end, and at an embedded NUL in
 // a pattern, the next byte is '\0'.
 
 import "bytes"
 
 const (
-	capUnfinished       = -1
-	capPosition         = -2
-	luaMaxCaptures      = 32
-	maxCCalls           = 200
-	luaMatchHookInteval = 100000
-	lEsc                = '%'
-	luaSpecials         = "^$*+?.([%-"
+	capUnfinished      = -1
+	capPosition        = -2
+	luaMaxCaptures     = 32
+	maxCCalls          = 200
+	matchCheckInterval = 100000
+	lEsc               = '%'
+	luaSpecials        = "^$*+?.([%-"
 )
 
 type matchCapture struct {
@@ -36,7 +37,7 @@ type matchState struct {
 }
 
 func newMatchState(L *LState, src, pat string) *matchState {
-	return &matchState{L: L, src: src, pat: pat, matchdepth: maxCCalls, matchcount: luaMatchHookInteval}
+	return &matchState{L: L, src: src, pat: pat, matchdepth: maxCCalls, matchcount: matchCheckInterval}
 }
 
 // p is the pattern byte at i, '\0' past its end (or at an embedded NUL).
@@ -281,8 +282,8 @@ func (ms *matchState) matchCapture(s, l int) int {
 	return -1
 }
 
-// matchHook is Redis' match_run_hook: a script being killed stops here as
-// it stops between two instructions.
+// matchHook stops a script being killed, as it would stop between two
+// instructions.
 func (ms *matchState) matchHook() {
 	if ctx := ms.L.ctx; ctx != nil {
 		select {
@@ -297,7 +298,7 @@ func (ms *matchState) matchHook() {
 // or -1.
 func (ms *matchState) match(s, p int) int {
 	if ms.matchcount == 0 {
-		ms.matchcount = luaMatchHookInteval
+		ms.matchcount = matchCheckInterval
 		ms.matchHook()
 	}
 	ms.matchcount--

@@ -67,15 +67,22 @@ func LVCanConvToString(v LValue) bool {
 
 // LVAsNumber tries to convert a given LValue to a number.
 func LVAsNumber(v LValue) LNumber {
+	n, _ := LVToNumber(v)
+	return n
+}
+
+// LVToNumber returns a number, or a string that reads as one; ok is false,
+// and the number 0, for any other value.
+func LVToNumber(v LValue) (n LNumber, ok bool) {
 	switch lv := v.(type) {
 	case LNumber:
-		return lv
+		return lv, true
 	case LString:
 		if num, err := parseNumber(string(lv)); err == nil {
-			return num
+			return num, true
 		}
 	}
-	return LNumber(0)
+	return 0, false
 }
 
 type LNilType struct{}

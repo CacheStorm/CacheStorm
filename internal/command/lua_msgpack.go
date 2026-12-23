@@ -2,15 +2,13 @@ package command
 
 import (
 	"bytes"
-
 	"math"
 	"sort"
 
 	lua "github.com/cachestorm/cachestorm/third_party/gopherlua"
 )
 
-// cmsgpackMaxNesting is lua-cmsgpack's LUACMSGPACK_MAX_NESTING: deeper
-// tables encode as nil.
+// cmsgpackMaxNesting is how deep tables nest; deeper ones encode as nil.
 const cmsgpackMaxNesting = 16
 
 // openCMsgpack installs the lua-cmsgpack library Redis bundles.

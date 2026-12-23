@@ -1,283 +1,304 @@
 package command
 
 import (
-	"bytes"
 	"encoding/binary"
 	"math"
+	"strings"
 
 	lua "github.com/cachestorm/cachestorm/third_party/gopherlua"
 )
 
-// structMaxIntSize and structMaxAlign are lua_struct.c's MAXINTSIZE and the
-// alignment of a double on the 64-bit platforms Redis runs on.
+// Lua scripts have a struct library to write and read binary data:
+//
+//	struct.pack(format, v1, v2, ...)     the values as a string
+//	struct.unpack(format, data [, pos])  the values in data, then the position after them
+//	struct.size(format)                  the length of what the format describes
+//
+// A format is made of these options, and spaces:
+//
+//	>  <       big endian, little endian (at first)
+//	![n]       align numbers to their size, at most to n (8), a power of two
+//	x          a zero byte
+//	b B        a signed and an unsigned byte
+//	h H        2 bytes
+//	i[n] I[n]  n bytes (4), at most 32
+//	l L T      8 bytes
+//	f d        a float and a double
+//	s          a string and a zero byte
+//	c[n]       n characters (1); c0 packs a whole string, and unpacks as many
+//	           characters as the number before it says
 const (
-	structMaxIntSize = 32
-	structMaxAlign   = 8
+	structMaxInteger   = 32
+	structDefaultAlign = 8
 )
 
-type structHeader struct {
-	little bool
-	align  int
-}
-
-// openStruct installs Roberto Ierusalimschy's struct library as Redis
-// bundles it: struct.pack, struct.unpack and struct.size.
 func openStruct(L *lua.LState) {
-	mod := L.NewTable()
-	mod.RawSetString("pack", L.NewFunction(structPack))
-	mod.RawSetString("unpack", L.NewFunction(structUnpack))
-	mod.RawSetString("size", L.NewFunction(structSize))
-	L.SetGlobal("struct", mod)
+	L.SetGlobal("struct", L.SetFuncs(L.NewTable(), map[string]lua.LGFunction{
+		"pack": structPack, "unpack": structUnpack, "size": structSize,
+	}))
 }
 
-func structGetNum(L *lua.LState, f string, i *int, df int) int {
-	if *i >= len(f) || f[*i] < '0' || f[*i] > '9' {
-		return df
-	}
-	a := 0
-	for *i < len(f) && f[*i] >= '0' && f[*i] <= '9' {
-		d := int(f[*i] - '0')
-		if a > math.MaxInt32/10 || a*10 > math.MaxInt32-d {
-			L.RaiseError("integral size overflow")
+// structFormat reads a format option by option.
+type structFormat struct {
+	L     *lua.LState
+	text  string
+	big   bool
+	align int
+	// limit is where the data to unpack ends.
+	limit int
+}
+
+// structOption is a letter of a format with the bytes it takes and the bytes
+// of padding before them.
+type structOption struct {
+	letter byte
+	size   int
+	pad    int
+}
+
+func newStructFormat(L *lua.LState) *structFormat {
+	return &structFormat{L: L, text: L.CheckString(1), align: 1, limit: math.MaxInt}
+}
+
+// number reads the number the text starts with, def when there is none.
+func (f *structFormat) number(def int) int {
+	n, digits := 0, 0
+	for ; digits < len(f.text) && f.text[digits] >= '0' && f.text[digits] <= '9'; digits++ {
+		digit := int(f.text[digits] - '0')
+		if n > (math.MaxInt32-digit)/10 {
+			f.L.RaiseError("integral size overflow")
 		}
-		a = a*10 + d
-		*i++
+		n = n*10 + digit
 	}
-	return a
+	if f.text = f.text[digits:]; digits == 0 {
+		return def
+	}
+	return n
 }
 
-func structOptSize(L *lua.LState, opt byte, f string, i *int) int {
-	switch opt {
-	case 'B', 'b', 'x':
-		return 1
-	case 'H', 'h':
-		return 2
-	case 'f':
-		return 4
-	case 'L', 'l', 'T', 'd':
-		return 8
-	case 'c':
-		return structGetNum(L, f, i, 1)
-	case 'i', 'I':
-		sz := structGetNum(L, f, i, 4)
-		if sz > structMaxIntSize {
-			L.RaiseError("integral size %d is larger than limit of %d", sz, structMaxIntSize)
+// next returns the option that follows pos bytes of data, and false at the
+// end of the format. It applies the options that say how to read others.
+func (f *structFormat) next(pos int) (structOption, bool) {
+	for f.text != "" {
+		letter := f.text[0]
+		f.text = f.text[1:]
+		// Past the end of the data every option is an error, but a wrong size
+		// is told first.
+		if pos > f.limit && letter != 'c' && letter != 'i' && letter != 'I' {
+			f.tooShort()
 		}
-		return sz
-	}
-	return 0
-}
-
-func structToAlign(n int, h *structHeader, opt byte, size int) int {
-	if size == 0 || opt == 'c' {
-		return 0
-	}
-	if size > h.align {
-		size = h.align
-	}
-	return (size - (n & (size - 1))) & (size - 1)
-}
-
-func structControl(L *lua.LState, opt byte, f string, i *int, h *structHeader) {
-	switch opt {
-	case ' ':
-	case '>':
-		h.little = false
-	case '<':
-		h.little = true
-	case '!':
-		a := structGetNum(L, f, i, structMaxAlign)
-		if a == 0 || a&(a-1) != 0 {
-			L.RaiseError("alignment %d is not a power of 2", a)
+		switch letter {
+		case ' ':
+		case '<', '>':
+			f.big = letter == '>'
+		case '!':
+			if f.align = f.number(structDefaultAlign); f.align < 1 || f.align&(f.align-1) != 0 {
+				f.L.RaiseError("alignment %d is not a power of 2", f.align)
+			}
+		case 'x', 'b', 'B':
+			return structOption{letter: letter, size: 1}, true
+		case 'c':
+			return structOption{letter: letter, size: f.number(1)}, true
+		case 'h', 'H':
+			return f.aligned(letter, 2, pos), true
+		case 'f':
+			return f.aligned(letter, 4, pos), true
+		case 'd', 'l', 'L', 'T':
+			return f.aligned(letter, 8, pos), true
+		case 'i', 'I':
+			size := f.number(4)
+			if size > structMaxInteger {
+				f.L.RaiseError("integral size %d is larger than limit of %d", size, structMaxInteger)
+			}
+			return f.aligned(letter, size, pos), true
+		default:
+			return structOption{letter: letter}, true
 		}
-		h.align = a
-	default:
-		L.ArgError(1, "invalid format option '"+string(opt)+"'")
 	}
+	return structOption{}, false
 }
 
-func structIsInt(opt byte) bool {
-	switch opt {
-	case 'b', 'B', 'h', 'H', 'l', 'L', 'T', 'i', 'I':
-		return true
+// aligned pads the option to a multiple of its size. Sizes that are no power
+// of two get the padding that Redis' masks give them.
+func (f *structFormat) aligned(letter byte, size, pos int) structOption {
+	opt := structOption{letter: letter, size: size}
+	if to := min(size, f.align); to > 1 {
+		opt.pad = (to - pos&(to-1)) & (to - 1)
 	}
-	return false
+	return opt
+}
+
+func (f *structFormat) tooShort() { f.L.ArgError(2, "data string too short") }
+
+func (f *structFormat) invalid(letter byte) {
+	f.L.ArgError(1, "invalid format option '"+string([]byte{letter})+"'")
 }
 
 func structPack(L *lua.LState) int {
-	f := L.CheckString(1)
-	h := structHeader{little: true, align: 1}
-	arg := 2
-	// lua_struct.c pushes a nil mark after the arguments, so the first
-	// missing one is reported as nil.
+	f := newStructFormat(L)
+	// The first value missing is nil in the error, as in Redis.
 	L.Push(lua.LNil)
-	var b bytes.Buffer
-	for i := 0; i < len(f); {
-		opt := f[i]
-		i++
-		size := structOptSize(L, opt, f, &i)
-		for pad := structToAlign(b.Len(), &h, opt, size); pad > 0; pad-- {
-			b.WriteByte(0)
-		}
-		switch {
-		case structIsInt(opt):
-			n := float64(L.CheckNumber(arg))
-			arg++
-			var v uint64
-			if n < 0 {
-				v = uint64(int64(n))
-			} else {
-				v = uint64(n)
+	var out []byte
+	arg := 2
+	for opt, ok := f.next(0); ok; opt, ok = f.next(len(out)) {
+		out = append(out, make([]byte, opt.pad)...)
+		switch opt.letter {
+		case 'x':
+			out = append(out, 0)
+			continue
+		case 'b', 'B', 'h', 'H', 'i', 'I', 'l', 'L', 'T':
+			out = f.appendInteger(out, structInteger(float64(L.CheckNumber(arg))), opt.size)
+		case 'f':
+			out = f.appendInteger(out, uint64(math.Float32bits(float32(L.CheckNumber(arg)))), 4)
+		case 'd':
+			out = f.appendInteger(out, math.Float64bits(float64(L.CheckNumber(arg))), 8)
+		case 's':
+			out = append(append(out, L.CheckString(arg)...), 0)
+		case 'c':
+			text := L.CheckString(arg)
+			if opt.size > len(text) {
+				L.ArgError(arg+1, "string too short")
 			}
-			buf := make([]byte, size)
-			for j := 0; j < size && j < 8; j++ {
-				if h.little {
-					buf[j] = byte(v >> (8 * j))
-				} else {
-					buf[size-1-j] = byte(v >> (8 * j))
-				}
+			if opt.size > 0 {
+				text = text[:opt.size]
 			}
-			b.Write(buf)
-		case opt == 'x':
-			b.WriteByte(0)
-		case opt == 'f':
-			b.Write(structOrder(h).AppendUint32(nil, math.Float32bits(float32(L.CheckNumber(arg)))))
-			arg++
-		case opt == 'd':
-			b.Write(structOrder(h).AppendUint64(nil, math.Float64bits(float64(L.CheckNumber(arg)))))
-			arg++
-		case opt == 'c' || opt == 's':
-			s := L.CheckString(arg)
-			arg++
-			if size == 0 {
-				size = len(s)
-			}
-			if len(s) < size {
-				L.ArgError(arg, "string too short")
-			}
-			b.WriteString(s[:size])
-			if opt == 's' {
-				b.WriteByte(0)
-			}
+			out = append(out, text...)
 		default:
-			structControl(L, opt, f, &i, &h)
+			f.invalid(opt.letter)
 		}
+		arg++
 	}
-	L.Push(lua.LString(b.String()))
+	L.Push(lua.LString(out))
 	return 1
 }
 
-type structByteOrder interface {
-	binary.ByteOrder
-	binary.AppendByteOrder
+// structInteger is the 64 bits of a number as an integer. Numbers past what
+// they hold, and NaN, are the lowest signed one.
+func structInteger(n float64) uint64 {
+	switch {
+	case n >= 1<<63 && n < 1<<64:
+		return uint64(n)
+	case n >= -1<<63 && n < 1<<63:
+		return uint64(int64(n))
+	}
+	return 1 << 63
 }
 
-func structOrder(h structHeader) structByteOrder {
-	if h.little {
-		return binary.LittleEndian
+// appendInteger writes the low bytes of n, and zeros past its 8.
+func (f *structFormat) appendInteger(out []byte, n uint64, size int) []byte {
+	start := len(out)
+	out = append(out, make([]byte, size)...)
+	for i := range min(size, 8) {
+		at := start + i
+		if f.big {
+			at = len(out) - 1 - i
+		}
+		out[at] = byte(n >> (8 * i))
 	}
-	return binary.BigEndian
+	return out
+}
+
+// integer reads a number of len(data) bytes, of which the low 8 count.
+func (f *structFormat) integer(data []byte) uint64 {
+	var low [8]byte
+	size := min(len(data), 8)
+	if f.big {
+		copy(low[8-size:], data[len(data)-size:])
+		return binary.BigEndian.Uint64(low[:])
+	}
+	copy(low[:], data[:size])
+	return binary.LittleEndian.Uint64(low[:])
 }
 
 func structUnpack(L *lua.LState) int {
-	f := L.CheckString(1)
+	f := newStructFormat(L)
 	data := L.CheckString(2)
-	ld := len(data)
-	pos := int(L.OptInt64(3, 1)) - 1
-	if pos < 0 {
-		L.ArgError(3, "offset must be 1 or greater")
-	}
-	h := structHeader{little: true, align: 1}
-	n := 0
-	for i := 0; i < len(f); {
-		opt := f[i]
-		i++
-		size := structOptSize(L, opt, f, &i)
-		pos += structToAlign(pos, &h, opt, size)
-		if size > ld || pos > ld-size {
-			L.ArgError(2, "data string too short")
+	f.limit = len(data)
+	pos := 0
+	if L.Get(3) != lua.LNil {
+		// A negative position is past the end, as in Redis.
+		start := math.Trunc(float64(L.CheckNumber(3)))
+		if start == 0 {
+			L.ArgError(3, "offset must be 1 or greater")
 		}
-		switch {
-		case structIsInt(opt):
-			var v uint64
-			for j := 0; j < size; j++ {
-				c := data[pos+size-1-j]
-				if !h.little {
-					c = data[pos+j]
-				}
-				v = v<<8 | uint64(c)
+		if !(start > 0 && start < math.MaxInt32) {
+			start = math.MaxInt32
+		}
+		pos = int(start) - 1
+	}
+	var values []lua.LValue
+	for opt, ok := f.next(pos); ok; opt, ok = f.next(pos) {
+		pos += opt.pad
+		if pos > len(data) || opt.size > len(data)-pos {
+			f.tooShort()
+		}
+		if opt.letter == 'c' && opt.size == 0 {
+			// The number before says how many characters, and is no value.
+			last := len(values) - 1
+			var n lua.LNumber
+			numeric := false
+			if last >= 0 {
+				n, numeric = lua.LVToNumber(values[last])
 			}
-			res := float64(v)
-			if opt >= 'a' && opt <= 'z' {
-				if size < 8 && size > 0 && v&(1<<(size*8-1)) != 0 {
-					v |= ^uint64(0) << (size * 8)
-				}
-				res = float64(int64(v))
+			if !numeric {
+				L.RaiseError("format 'c0' needs a previous size")
 			}
-			L.Push(lua.LNumber(res))
-			n++
-		case opt == 'x':
-		case opt == 'f':
-			L.Push(lua.LNumber(math.Float32frombits(structOrder(h).Uint32([]byte(data[pos : pos+4])))))
-			n++
-		case opt == 'd':
-			L.Push(lua.LNumber(math.Float64frombits(structOrder(h).Uint64([]byte(data[pos : pos+8])))))
-			n++
-		case opt == 'c':
-			if size == 0 {
-				prev, ok := L.Get(-1).(lua.LNumber)
-				if n == 0 || !ok {
-					L.RaiseError("format 'c0' needs a previous size")
-				}
-				size = int(prev)
-				L.Pop(1)
-				n--
-				if size < 0 || size > ld || pos > ld-size {
-					L.ArgError(2, "data string too short")
-				}
+			if !(n > -1 && n < lua.LNumber(len(data)-pos+1)) {
+				f.tooShort()
 			}
-			L.Push(lua.LString(data[pos : pos+size]))
-			n++
-		case opt == 's':
-			e := bytes.IndexByte([]byte(data[pos:]), 0)
-			if e < 0 {
+			opt.size = int(n)
+			values = values[:last]
+		}
+		field := data[pos : pos+opt.size]
+		switch opt.letter {
+		case 'x':
+		case 'b', 'h', 'i', 'l':
+			n := int64(f.integer([]byte(field)))
+			if unused := 64 - 8*opt.size; unused > 0 && unused < 64 {
+				n = n << unused >> unused
+			}
+			values = append(values, lua.LNumber(n))
+		case 'B', 'H', 'I', 'L', 'T':
+			values = append(values, lua.LNumber(f.integer([]byte(field))))
+		case 'f':
+			values = append(values, lua.LNumber(math.Float32frombits(uint32(f.integer([]byte(field))))))
+		case 'd':
+			values = append(values, lua.LNumber(math.Float64frombits(f.integer([]byte(field)))))
+		case 's':
+			end := strings.IndexByte(data[pos:], 0)
+			if end < 0 {
 				L.RaiseError("unfinished string in data")
 			}
-			size = e + 1
-			L.Push(lua.LString(data[pos : pos+e]))
-			n++
+			values = append(values, lua.LString(data[pos:pos+end]))
+			pos += end + 1
+		case 'c':
+			values = append(values, lua.LString(field))
 		default:
-			structControl(L, opt, f, &i, &h)
+			f.invalid(opt.letter)
 		}
-		pos += size
+		pos += opt.size
+	}
+	for _, v := range values {
+		L.Push(v)
 	}
 	L.Push(lua.LNumber(pos + 1))
-	return n + 1
+	return len(values) + 1
 }
 
 func structSize(L *lua.LState) int {
-	f := L.CheckString(1)
-	h := structHeader{little: true, align: 1}
-	pos := 0
-	for i := 0; i < len(f); {
-		opt := f[i]
-		i++
-		size := structOptSize(L, opt, f, &i)
-		pos += structToAlign(pos, &h, opt, size)
-		if opt == 's' {
+	f := newStructFormat(L)
+	size := 0
+	for opt, ok := f.next(0); ok; opt, ok = f.next(size) {
+		switch {
+		case opt.letter == 's':
 			L.ArgError(1, "option 's' has no fixed size")
-		} else if opt == 'c' && size == 0 {
+		case opt.letter == 'c' && opt.size == 0:
 			L.ArgError(1, "option 'c0' has no fixed size")
+		case !isAlnumRune(rune(opt.letter)):
+			f.invalid(opt.letter)
 		}
-		if !isAlnum(opt) {
-			structControl(L, opt, f, &i, &h)
-		}
-		pos += size
+		size += opt.pad + opt.size
 	}
-	L.Push(lua.LNumber(pos))
+	L.Push(lua.LNumber(size))
 	return 1
-}
-
-func isAlnum(c byte) bool {
-	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
