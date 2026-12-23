@@ -147,12 +147,12 @@ func (c cell) number() (float64, bool) {
 		return c.f, true
 	}
 	if c.sduo {
-		return parseCNumber(c.ds)
+		return readNumber(c.ds)
 	}
 	if c.dnull {
 		return 0, false
 	}
-	return parseCNumber(c.v)
+	return readNumber(c.v)
 }
 
 func (c cell) hash(seed uint64) uint64 {

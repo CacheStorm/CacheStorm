@@ -423,7 +423,7 @@ func HybridOrder(keys []string, size int) []string {
 	}
 	es := make([]entry, len(keys))
 	for i, k := range keys {
-		es[i] = entry{k, sipHash12([]byte(cString(k))) & (n - 1), i}
+		es[i] = entry{k, sipHash12([]byte(CString(k))) & (n - 1), i}
 	}
 	sort.Slice(es, func(i, j int) bool {
 		if es[i].bucket != es[j].bucket {

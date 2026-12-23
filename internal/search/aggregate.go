@@ -522,7 +522,7 @@ func (r *Row) LoadAs(name, as string) {
 			case store.JNull:
 				r.setDuoNull(as, out)
 			default:
-				r.Set(as, out)
+				r.setDuoText(as, out, jsonOut(first))
 			}
 			if r.expand {
 				if r.expanded == nil {
@@ -840,7 +840,7 @@ func CompareJSONSort(a, b JSONSortValue) (int, error) {
 		if x != x || y != y {
 			return 0
 		}
-		return cmpNum(x, y)
+		return orderNumbers(x, y)
 	}
 	switch {
 	case a.Kind == JSONSortNull && b.Kind == JSONSortNull:

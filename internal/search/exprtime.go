@@ -1,443 +1,564 @@
 package search
 
 import (
-	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// tmTime is C's struct tm in UTC.
-type tmTime struct {
-	sec, min, hour, mday, mon, year, wday, yday int
+const daySeconds = 24 * 60 * 60
+
+// calendar is a moment as a calendar shows it, in UTC. The fields may lie
+// outside their ranges: second 60, or day 0 for the last of the month before.
+type calendar struct {
+	year, month, day, hour, minute, second int
 }
 
-func gmtime(t int64) tmTime {
-	u := time.Unix(t, 0).UTC()
-	return tmTime{sec: u.Second(), min: u.Minute(), hour: u.Hour(), mday: u.Day(), mon: int(u.Month()) - 1,
-		year: u.Year() - 1900, wday: int(u.Weekday()), yday: u.YearDay() - 1}
+func (c calendar) time() time.Time {
+	return time.Date(c.year, time.Month(c.month), c.day, c.hour, c.minute, c.second, 0, time.UTC)
 }
 
-// fastTimegm is RediSearch's fast_timegm, whose leap years are every
-// fourth from 1972.
-func (t tmTime) fastTimegm() float64 {
-	years := int64(t.year - 70)
-	leaps := (years + 1) / 4
-	days := int64(t.yday) + years*365 + leaps
-	return float64(days*86400 + int64(t.hour)*3600 + int64(t.min)*60 + int64(t.sec))
+// yearStart is when a year starts, in seconds since 1970. As in Redis every
+// fourth year is a leap year, so it is late from 2101 on.
+func yearStart(year int) int {
+	return ((year-1970)*365 + (year-1969)/4) * daySeconds
 }
 
-// timegm is C's timegm, normalizing the fields as mktime does.
-func (t tmTime) timegm() int64 {
-	return time.Date(t.year+1900, time.Month(t.mon+1), t.mday, t.hour, t.min, t.sec, 0, time.UTC).Unix()
+func dayStart(t time.Time) int { return yearStart(t.Year()) + (t.YearDay()-1)*daySeconds }
+
+// datePart holds the functions that read a part of a time.
+var datePart = map[string]func(t time.Time) int{
+	"hour":        func(t time.Time) int { return dayStart(t) + t.Hour()*3600 },
+	"day":         dayStart,
+	"month":       func(t time.Time) int { return yearStart(t.Year()) + (t.YearDay()-t.Day())*daySeconds },
+	"year":        func(t time.Time) int { return t.Year() },
+	"dayofweek":   func(t time.Time) int { return int(t.Weekday()) },
+	"dayofmonth":  func(t time.Time) int { return t.Day() },
+	"dayofyear":   func(t time.Time) int { return t.YearDay() - 1 },
+	"monthofyear": func(t time.Time) int { return int(t.Month()) - 1 },
 }
 
-// dateFunc reads a timestamp as RediSearch's date functions do: a number
-// not below 0, truncated to whole seconds; anything else is null.
-func dateFunc(f func(tmTime) float64) func(*exprEval, []xval) (xval, int) {
-	return func(_ *exprEval, a []xval) (xval, int) {
-		d, ok := a[0].toNumber()
-		if !ok || d < 0 {
-			return xval{t: xNull}, evalOK
+// timeOf reads a value as seconds since 1970. A time in a year that no int32
+// counts from 1900 is none.
+func timeOf(c cell) (time.Time, bool) {
+	f, ok := c.asNumber()
+	if !ok || !(math.Abs(f) < 1<<56) {
+		return time.Time{}, false
+	}
+	t := time.Unix(int64(f), 0).UTC()
+	return t, t.Year()-1900 >= math.MinInt32 && t.Year()-1900 <= math.MaxInt32
+}
+
+// startOfMinute rounds a time down to its minute. It is plain arithmetic, so
+// unlike the other functions it takes any number that is not below 0.
+func startOfMinute(_ *evaluation, args []cell) (cell, answer) {
+	f, ok := args[0].asNumber()
+	if !ok || f < 0 {
+		return nullCell, found
+	}
+	return numberCell(settle(math.Trunc(f)-math.Mod(math.Trunc(f), 60), f)), found
+}
+
+// ofTime is a function of a time since 1970.
+func ofTime(read func(time.Time) int) func(*evaluation, []cell) (cell, answer) {
+	return func(_ *evaluation, args []cell) (cell, answer) {
+		t, ok := timeOf(args[0])
+		if f, _ := args[0].asNumber(); !ok || f < 0 {
+			return nullCell, found
 		}
-		t, ok := cGmtime(cTimeT(d))
-		if !ok {
-			return xval{t: xNull}, evalOK
+		return numberCell(float64(read(t))), found
+	}
+}
+
+// longestTime is the longest text timefmt makes.
+const longestTime = 1023
+
+func formatTime(ev *evaluation, args []cell) (cell, answer) {
+	layout := "%FT%TZ"
+	if len(args) > 1 {
+		if c, a := ev.texts("time", args, 1); a != found {
+			return c, a
 		}
-		return xnum(f(t)), evalOK
+		layout = CString(args[1].v)
 	}
-}
-
-// cTimeT is C's (time_t) cast on x86, which makes INT64_MIN of a value it
-// cannot hold.
-func cTimeT(d float64) int64 {
-	if d != d || d >= 1<<63 || d < -1<<63 {
-		return math.MinInt64
-	}
-	return int64(d)
-}
-
-// cGmtime is glibc's gmtime_r, which fails when the year does not fit an
-// int.
-func cGmtime(t int64) (tmTime, bool) {
-	days := t / 86400
-	if t%86400 < 0 {
-		days--
-	}
-	year := 1970 + float64(days)/365.2425
-	if year-1900 > math.MaxInt32 || year-1900 < math.MinInt32 {
-		return tmTime{}, false
-	}
-	return gmtime(t), true
-}
-
-func fnDayOfWeek(_ *exprEval, a []xval) (xval, int) {
-	d, ok := a[0].toNumber()
-	if !ok || d < 0 {
-		return xval{t: xNull}, evalOK
-	}
-	t := cTimeT(d)
-	days := t / 86400
-	if t%86400 < 0 {
-		days--
-	}
-	w := (4 + days) % 7
-	if w < 0 {
-		w += 7
-	}
-	return xnum(float64(w)), evalOK
-}
-
-func fnMinute(_ *exprEval, a []xval) (xval, int) {
-	d, ok := a[0].toNumber()
-	if !ok || d < 0 {
-		return xval{t: xNull}, evalOK
-	}
-	return xnum(math.Floor(d - cFmod(d, 60))), evalOK
-}
-
-func fnTimefmt(ev *exprEval, a []xval) (xval, int) {
-	format := "%FT%TZ"
-	if len(a) == 2 {
-		if a[1].t != xStr {
-			ev.st.setCoded("SEARCH_PARSE_ARGS ", fmt.Sprintf("Invalid type (%d) for argument 1 in function 'time'. VALIDATE_ARG__TYPE(v, RSValueType_String) was false.", a[1].t))
-			return xval{}, evalErr
-		}
-		format = cString(a[1].s)
-	}
-	d, ok := a[0].toNumber()
+	t, ok := timeOf(args[0])
 	if !ok {
-		return xval{t: xNull}, evalOK
+		return nullCell, found
 	}
-	tt := cTimeT(d)
-	tm, ok := cGmtime(tt)
+	out := strftime(layout, t)
+	if out == "" || len(out) > longestTime {
+		return nullCell, found
+	}
+	return textCell(out), found
+}
+
+func parseTime(ev *evaluation, args []cell) (cell, answer) {
+	if c, a := ev.texts("parsetime", args, 0); a != found {
+		return c, a
+	}
+	t, ok := strptime(CString(args[0].v), CString(args[1].v))
 	if !ok {
-		return xval{t: xNull}, evalOK
+		return nullCell, found
 	}
-	out := strftime(format, tm, tt)
-	if out == "" || len(out) >= 1024 {
-		return xval{t: xNull}, evalOK
-	}
-	return xstr(out), evalOK
+	return numberCell(float64(t.Unix())), found
 }
 
-var (
-	cDays   = []string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}
-	cMonths = []string{"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"}
-)
-
-// isoWeek is the ISO 8601 week and its year, as glibc's %V and %G.
-func isoWeek(t tmTime) (int, int) {
-	y, w := time.Date(t.year+1900, time.Month(t.mon+1), t.mday, 0, 0, 0, 0, time.UTC).ISOWeek()
-	return w, y
+// timeShorthand holds the conversions that stand for a longer layout.
+var timeShorthand = map[byte]string{
+	'c': "%a %b %e %H:%M:%S %Y", 'D': "%m/%d/%y", 'F': "%Y-%m-%d", 'R': "%H:%M", 'r': "%I:%M:%S %p",
+	'T': "%H:%M:%S", 'x': "%m/%d/%y", 'X': "%H:%M:%S",
 }
 
-// strftime is glibc's in the C locale, for UTC.
-func strftime(format string, t tmTime, epoch int64) string {
-	var b strings.Builder
-	hour12 := t.hour % 12
-	if hour12 == 0 {
-		hour12 = 12
+// takes reports whether the E or O before a conversion means anything there.
+func takes(modifier, c byte) bool {
+	if modifier == 'E' {
+		return strings.IndexByte("cCnpPrRstTuxXyYzZ%", c) >= 0
 	}
-	for i := 0; i < len(format); i++ {
-		c := format[i]
-		if c != '%' || i+1 >= len(format) {
-			b.WriteByte(c)
+	return strings.IndexByte("aAcDFxXY", c) < 0
+}
+
+// weekOf is the number of the week t is in, when weeks start on the given day
+// and the first one starts with the year's first such day.
+func weekOf(t time.Time, starts time.Weekday) int {
+	return (t.YearDay() + 6 - int(t.Weekday()-starts+7)%7) / 7
+}
+
+// strftime writes a time as the C function does in the C locale. Between the %
+// and the conversion a flag (_ or - or 0 to pad with spaces, nothing or zeros,
+// ^ or # to change the case) and a width may stand. What is no conversion is
+// written as it is.
+func strftime(layout string, t time.Time) string {
+	var out strings.Builder
+	for {
+		before, after, more := strings.Cut(layout, "%")
+		out.WriteString(before)
+		if !more {
+			return out.String()
+		}
+		n := spec(&out, after, t)
+		layout = after[n:]
+	}
+}
+
+// spec writes the conversion s starts with, and returns how long it is.
+func spec(out *strings.Builder, s string, t time.Time) int {
+	n := 0
+	var pad byte
+	upper, swap := false, false
+	for ; n < len(s) && strings.IndexByte("_-0^#", s[n]) >= 0; n++ {
+		switch s[n] {
+		case '^':
+			upper = true
+		case '#':
+			swap = true
+		default:
+			pad = s[n]
+		}
+	}
+	width := 0
+	for ; n < len(s) && isDigit(s[n]); n++ {
+		width = min(width*10+int(s[n]-'0'), longestTime+1)
+	}
+	var modifier, c byte
+	if n < len(s) && (s[n] == 'E' || s[n] == 'O') {
+		modifier = s[n]
+		n++
+	}
+	if n < len(s) {
+		c = s[n]
+		n++
+	}
+	c2 := conversion(c, t)
+	if c2 == nil || modifier != 0 && !takes(modifier, c) {
+		c, c2 = 0, &converted{text: "%" + s[:n]}
+	}
+	text, least, fill := c2.text, c2.least, c2.fill
+	switch {
+	case swap && (c == 'p' || c == 'Z'):
+		text = strings.ToLower(text)
+	case upper && c != 'P' && c != 'c', swap && c != 0 && strings.IndexByte("aAbBh", c) >= 0:
+		text = strings.ToUpper(text)
+	case c == 'c':
+		width = 0
+		if upper {
+			text = strings.ToUpper(text)
+		}
+	}
+	if fill == 0 {
+		fill = ' '
+	}
+	switch pad {
+	case '0':
+		fill = '0'
+	case '_':
+		fill = ' '
+	case '-':
+		least, fill = 0, ' '
+	}
+	sign := ""
+	if c == 'z' {
+		// The sign takes the width by itself, and so does the number.
+		blank := byte(' ')
+		if pad == '0' {
+			blank = '0'
+		}
+		out.WriteString(strings.Repeat(string(blank), max(0, width-1)))
+		out.WriteByte('+')
+	} else if fill == '0' && c2.number && text[0] == '-' {
+		sign, text = "-", text[1:]
+		width--
+	}
+	gap := strings.Repeat(string(fill), max(0, max(width, least)-len(text)))
+	out.WriteString(sign + gap + text)
+	return n
+}
+
+// converted is what a conversion writes: the least characters of it, and what
+// fills them up, a space unless given.
+type converted struct {
+	text   string
+	least  int
+	fill   byte
+	number bool
+}
+
+// conversion returns nil for what is no conversion.
+func conversion(c byte, t time.Time) *converted {
+	number := func(n, least int, fill byte) *converted {
+		return &converted{strconv.Itoa(n), least, fill, true}
+	}
+	text := func(s string) *converted { return &converted{text: s} }
+	year, century := t.Year(), int(math.Floor(float64(t.Year())/100))
+	isoYear, isoWeek := t.ISOWeek()
+	half := (t.Hour()+11)%12 + 1
+	switch c {
+	case 'a':
+		return text(t.Weekday().String()[:3])
+	case 'A':
+		return text(t.Weekday().String())
+	case 'b', 'h':
+		return text(t.Month().String()[:3])
+	case 'B':
+		return text(t.Month().String())
+	case 'C':
+		return number(century, 2, '0')
+	case 'd':
+		return number(t.Day(), 2, '0')
+	case 'e':
+		return number(t.Day(), 2, ' ')
+	case 'g':
+		return number((isoYear%100+100)%100, 2, '0')
+	case 'G':
+		return number(isoYear, 1, '0')
+	case 'H':
+		return number(t.Hour(), 2, '0')
+	case 'I':
+		return number(half, 2, '0')
+	case 'j':
+		return number(t.YearDay(), 3, '0')
+	case 'k':
+		return number(t.Hour(), 2, ' ')
+	case 'l':
+		return number(half, 2, ' ')
+	case 'm':
+		return number(int(t.Month()), 2, '0')
+	case 'M':
+		return number(t.Minute(), 2, '0')
+	case 'n':
+		return text("\n")
+	case 'p', 'P':
+		s := "AM"
+		if t.Hour() >= 12 {
+			s = "PM"
+		}
+		if c == 'P' {
+			s = strings.ToLower(s)
+		}
+		return text(s)
+	case 's':
+		return number(int(t.Unix()), 1, ' ')
+	case 'S':
+		return number(t.Second(), 2, '0')
+	case 't':
+		return text("\t")
+	case 'u':
+		return number(int(t.Weekday()+6)%7+1, 1, '0')
+	case 'U':
+		return number(weekOf(t, time.Sunday), 2, '0')
+	case 'V':
+		return number(isoWeek, 2, '0')
+	case 'w':
+		return number(int(t.Weekday()), 1, '0')
+	case 'W':
+		return number(weekOf(t, time.Monday), 2, '0')
+	case 'y':
+		return number(year-century*100, 2, '0')
+	case 'Y':
+		return number(year, 1, '0')
+	case 'z':
+		return number(0, 4, '0')
+	case 'Z':
+		return text("GMT")
+	case '%':
+		return text("%")
+	}
+	if long, ok := timeShorthand[c]; ok {
+		return text(strftime(long, t))
+	}
+	return nil
+}
+
+// timeReader is what strptime has read so far; -1 stands for what it has not.
+type timeReader struct {
+	calendar
+	century, shortYear     int
+	halfHour               int
+	afternoon              bool
+	yearDay, weekDay       int
+	sundayWeek, mondayWeek int
+	dated                  bool
+	hasMonth, hasDay       bool
+}
+
+// strptime reads a time as the C function does in the C locale. What the
+// layout does not name is that of the last day before 1900, or day 0 of the
+// month.
+func strptime(s, layout string) (time.Time, bool) {
+	r := &timeReader{calendar: calendar{year: 1900, month: 1}, century: -1, shortYear: -1, halfHour: -1, yearDay: -1,
+		weekDay: -1, sundayWeek: -1, mondayWeek: -1}
+	if _, ok := r.read(s, layout); !ok {
+		return time.Time{}, false
+	}
+	r.finish()
+	return r.time(), true
+}
+
+func skipSpace(s string) string {
+	for s != "" && IsCSpaceByte(s[0]) {
+		s = s[1:]
+	}
+	return s
+}
+
+func (r *timeReader) read(s, layout string) (rest string, ok bool) {
+	for i := 0; i < len(layout); i++ {
+		c := layout[i]
+		if IsCSpaceByte(c) {
+			s = skipSpace(s)
+			continue
+		}
+		if c != '%' {
+			if s == "" || s[0] != c {
+				return "", false
+			}
+			s = s[1:]
 			continue
 		}
 		i++
-		switch format[i] {
-		case 'a':
-			b.WriteString(cDays[t.wday][:3])
-		case 'A':
-			b.WriteString(cDays[t.wday])
-		case 'b', 'h':
-			b.WriteString(cMonths[t.mon][:3])
-		case 'B':
-			b.WriteString(cMonths[t.mon])
-		case 'c':
-			b.WriteString(strftime("%a %b %e %H:%M:%S %Y", t, epoch))
-		case 'C':
-			fmt.Fprintf(&b, "%02d", (t.year+1900)/100)
-		case 'd':
-			fmt.Fprintf(&b, "%02d", t.mday)
-		case 'D':
-			b.WriteString(strftime("%m/%d/%y", t, epoch))
-		case 'e':
-			fmt.Fprintf(&b, "%2d", t.mday)
-		case 'F':
-			b.WriteString(strftime("%Y-%m-%d", t, epoch))
-		case 'g':
-			_, y := isoWeek(t)
-			fmt.Fprintf(&b, "%02d", y%100)
-		case 'G':
-			_, y := isoWeek(t)
-			fmt.Fprintf(&b, "%d", y)
-		case 'H':
-			fmt.Fprintf(&b, "%02d", t.hour)
-		case 'I':
-			fmt.Fprintf(&b, "%02d", hour12)
-		case 'j':
-			fmt.Fprintf(&b, "%03d", t.yday+1)
-		case 'k':
-			fmt.Fprintf(&b, "%2d", t.hour)
-		case 'l':
-			fmt.Fprintf(&b, "%2d", hour12)
-		case 'm':
-			fmt.Fprintf(&b, "%02d", t.mon+1)
-		case 'M':
-			fmt.Fprintf(&b, "%02d", t.min)
-		case 'n':
-			b.WriteByte('\n')
-		case 'p':
-			if t.hour < 12 {
-				b.WriteString("AM")
-			} else {
-				b.WriteString("PM")
+		for i < len(layout) && strings.IndexByte("_-^#0123456789", layout[i]) >= 0 {
+			i++
+		}
+		if i < len(layout) && (layout[i] == 'E' || layout[i] == 'O') {
+			takes := "cCxXY"
+			if layout[i] == 'O' {
+				takes = "bBhdeHImMSUVWwy"
 			}
-		case 'P':
-			if t.hour < 12 {
-				b.WriteString("am")
-			} else {
-				b.WriteString("pm")
+			if i++; i == len(layout) || strings.IndexByte(takes, layout[i]) < 0 {
+				return "", false
 			}
-		case 'r':
-			b.WriteString(strftime("%I:%M:%S %p", t, epoch))
-		case 'R':
-			b.WriteString(strftime("%H:%M", t, epoch))
-		case 's':
-			fmt.Fprintf(&b, "%d", epoch)
-		case 'S':
-			fmt.Fprintf(&b, "%02d", t.sec)
-		case 't':
-			b.WriteByte('\t')
-		case 'T':
-			b.WriteString(strftime("%H:%M:%S", t, epoch))
-		case 'u':
-			fmt.Fprintf(&b, "%d", (t.wday+6)%7+1)
-		case 'U':
-			fmt.Fprintf(&b, "%02d", (t.yday+7-t.wday)/7)
-		case 'V':
-			w, _ := isoWeek(t)
-			fmt.Fprintf(&b, "%02d", w)
-		case 'w':
-			fmt.Fprintf(&b, "%d", t.wday)
-		case 'W':
-			fmt.Fprintf(&b, "%02d", (t.yday+7-(t.wday+6)%7)/7)
-		case 'x':
-			b.WriteString(strftime("%m/%d/%y", t, epoch))
-		case 'X':
-			b.WriteString(strftime("%H:%M:%S", t, epoch))
-		case 'y':
-			fmt.Fprintf(&b, "%02d", (t.year+1900)%100)
-		case 'Y':
-			fmt.Fprintf(&b, "%d", t.year+1900)
-		case 'z':
-			b.WriteString("+0000")
-		case 'Z':
-			b.WriteString("GMT")
-		case '%':
-			b.WriteByte('%')
-		default:
-			b.WriteByte('%')
-			b.WriteByte(format[i])
+		}
+		if i == len(layout) {
+			return "", false
+		}
+		if s, ok = r.conversion(layout[i], s); !ok {
+			return "", false
 		}
 	}
-	return b.String()
+	return s, true
 }
 
-func fnParsetime(ev *exprEval, a []xval) (xval, int) {
-	if !validate(ev, "parsetime", a, 0, false) || !validate(ev, "parsetime", a, 1, false) {
-		return xval{}, evalErr
-	}
-	t, ok := strptime(cString(a[0].s), cString(a[1].s))
-	if !ok {
-		return xval{t: xNull}, evalOK
-	}
-	return xnum(float64(t.timegm())), evalOK
-}
-
-// strptime is glibc's for the C locale's conversions RediSearch users
-// write; the fields it does not set stay 0, so a missing day is the 0th.
-func strptime(s, format string) (tmTime, bool) {
-	var t tmTime
-	pm, have12 := false, false
-	century, haveCentury := 0, false
+// number reads up to most digits after any spaces, a number from low to high.
+// It leaves a digit once any more would make the number too high.
+func number(s string, most, low, high int) (n int, rest string, ok bool) {
+	s = strings.TrimLeft(s, " ")
 	i := 0
-	skipSpace := func() {
-		for i < len(s) && isCSpace(s[i]) {
-			i++
-		}
+	for i < min(most, len(s)) && isDigit(s[i]) && (i == 0 || n*10 <= high) {
+		n = n*10 + int(s[i]-'0')
+		i++
 	}
-	// number is glibc's get_number: digits after spaces, at most n of
-	// them, and no more once another would pass hi.
-	number := func(n int, lo, hi int) (int, bool) {
-		skipSpace()
-		if i >= len(s) || !isDigit(s[i]) {
-			return 0, false
-		}
-		v := 0
-		for {
-			v = v*10 + int(s[i]-'0')
-			i++
-			n--
-			if n <= 0 || v*10 > hi || i >= len(s) || !isDigit(s[i]) {
-				break
+	return n, s[i:], i > 0 && n >= low && n <= high
+}
+
+// name reads one of the names of what is counted from 0 to count, in full or
+// its first three letters, in any case.
+func name(s string, count int, names func(i int) string) (n int, rest string, ok bool) {
+	for i := range count {
+		full := names(i)
+		for _, text := range []string{full, full[:3]} {
+			if len(s) >= len(text) && strings.EqualFold(s[:len(text)], text) {
+				return i, s[len(text):], true
 			}
 		}
-		return v, v >= lo && v <= hi
 	}
-	name := func(names []string) (int, bool) {
-		for k, n := range names {
-			for _, cand := range []string{n, n[:3]} {
-				if len(s)-i >= len(cand) && strings.EqualFold(s[i:i+len(cand)], cand) {
-					i += len(cand)
-					return k, true
-				}
-			}
+	return 0, s, false
+}
+
+func (r *timeReader) conversion(c byte, s string) (rest string, ok bool) {
+	var n int
+	switch c {
+	case '%':
+		return strings.CutPrefix(s, "%")
+	case 'n', 't':
+		return skipSpace(s), true
+	case 'a', 'A':
+		n, s, ok = name(s, 7, func(i int) string { return time.Weekday(i).String() })
+		r.weekDay = n
+	case 'b', 'B', 'h':
+		n, s, ok = name(s, 12, func(i int) string { return time.Month(i + 1).String() })
+		r.month, r.hasMonth = n+1, true
+	case 'C':
+		n, s, ok = number(s, 2, 0, 99)
+		r.century, r.dated = n, true
+	case 'd', 'e':
+		n, s, ok = number(s, 2, 1, 31)
+		r.day, r.hasDay = n, true
+	case 'g':
+		_, s, ok = number(s, 2, 0, 99)
+	case 'G':
+		if s == "" || !isDigit(s[0]) {
+			return "", false
 		}
-		return 0, false
-	}
-	var conv func(f string) bool
-	conv = func(f string) bool {
-		for j := 0; j < len(f); j++ {
-			c := f[j]
-			if isCSpace(c) {
-				skipSpace()
-				continue
-			}
-			if c != '%' || j+1 >= len(f) {
-				if i >= len(s) || s[i] != c {
-					return false
-				}
-				i++
-				continue
-			}
-			j++
-			var ok bool
-			switch f[j] {
-			case '%':
-				ok = i < len(s) && s[i] == '%'
-				i++
-			case 'a', 'A':
-				skipSpace()
-				t.wday, ok = name(cDays)
-			case 'b', 'B', 'h':
-				skipSpace()
-				t.mon, ok = name(cMonths)
-			case 'C':
-				century, ok = number(2, 0, 99)
-				haveCentury = true
-			case 'd', 'e':
-				t.mday, ok = number(2, 1, 31)
-			case 'D':
-				ok = conv("%m/%d/%y")
-			case 'F':
-				ok = conv("%Y-%m-%d")
-			case 'H', 'k':
-				t.hour, ok = number(2, 0, 23)
-				have12 = false
-			case 'I', 'l':
-				t.hour, ok = number(2, 1, 12)
-				t.hour %= 12
-				have12 = true
-			case 'j':
-				var d int
-				d, ok = number(3, 1, 366)
-				t.yday = d - 1
-			case 'm':
-				var m int
-				m, ok = number(2, 1, 12)
-				t.mon = m - 1
-			case 'M':
-				t.min, ok = number(2, 0, 59)
-			case 'n', 't':
-				skipSpace()
-				ok = true
-			case 'p', 'P':
-				skipSpace()
-				switch {
-				case len(s)-i >= 2 && strings.EqualFold(s[i:i+2], "AM"):
-					pm, ok = false, true
-				case len(s)-i >= 2 && strings.EqualFold(s[i:i+2], "PM"):
-					pm, ok = true, true
-				}
-				i += 2
-			case 'r':
-				ok = conv("%I:%M:%S %p")
-			case 'R':
-				ok = conv("%H:%M")
-			case 's':
-				neg := i < len(s) && s[i] == '-'
-				if neg {
-					i++
-				}
-				var v int
-				v, ok = number(19, 0, math.MaxInt)
-				if neg {
-					v = -v
-				}
-				if ok {
-					t = gmtime(int64(v))
-				}
-			case 'S':
-				t.sec, ok = number(2, 0, 61)
-			case 'T':
-				ok = conv("%H:%M:%S")
-			case 'u':
-				var d int
-				d, ok = number(1, 1, 7)
-				t.wday = d % 7
-			case 'w':
-				t.wday, ok = number(1, 0, 6)
-			case 'y':
-				var y int
-				y, ok = number(2, 0, 99)
-				if y < 69 {
-					y += 100
-				}
-				t.year = y
-			case 'Y':
-				var y int
-				y, ok = number(4, 0, 9999)
-				t.year = y - 1900
-			case 'z':
-				skipSpace()
-				if i < len(s) && s[i] == 'Z' {
-					i++
-					ok = true
-					break
-				}
-				if i < len(s) && (s[i] == '+' || s[i] == '-') {
-					i++
-					start := i
-					for i < len(s) && i-start < 4 && (isDigit(s[i]) || s[i] == ':') {
-						i++
-					}
-					ok = i > start
-				}
-			case 'Z':
-				for i < len(s) && !isCSpace(s[i]) {
-					i++
-				}
-				ok = true
-			default:
-				return false
-			}
-			if !ok {
-				return false
-			}
+		return s[digits(s, 0):], true
+	case 'H', 'k':
+		n, s, ok = number(s, 2, 0, 23)
+		r.hour, r.halfHour = n, -1
+	case 'I', 'l':
+		n, s, ok = number(s, 2, 1, 12)
+		r.halfHour = n % 12
+	case 'j':
+		n, s, ok = number(s, 3, 1, 366)
+		r.yearDay = n
+	case 'm':
+		n, s, ok = number(s, 2, 1, 12)
+		r.month, r.hasMonth = n, true
+	case 'M':
+		n, s, ok = number(s, 2, 0, 59)
+		r.minute = n
+	case 'p':
+		if len(s) < 2 || s[1]|0x20 != 'm' || s[0]|0x20 != 'a' && s[0]|0x20 != 'p' {
+			return "", false
 		}
-		return true
+		r.afternoon = s[0]|0x20 == 'p'
+		return s[2:], true
+	case 's':
+		end := digits(s, 0)
+		sec, err := strconv.ParseInt(s[:end], 10, 64)
+		if err != nil {
+			return "", false
+		}
+		t := time.Unix(sec, 0).UTC()
+		r.calendar = calendar{t.Year(), int(t.Month()), t.Day(), t.Hour(), t.Minute(), t.Second()}
+		return s[end:], true
+	case 'S':
+		n, s, ok = number(s, 2, 0, 61)
+		r.second = n
+	case 'u':
+		n, s, ok = number(s, 1, 1, 7)
+		r.weekDay = n % 7
+	case 'U':
+		n, s, ok = number(s, 2, 0, 53)
+		r.sundayWeek = n
+	case 'V':
+		_, s, ok = number(s, 2, 0, 53)
+	case 'w':
+		n, s, ok = number(s, 1, 0, 6)
+		r.weekDay = n
+	case 'W':
+		n, s, ok = number(s, 2, 0, 53)
+		r.mondayWeek = n
+	case 'y':
+		n, s, ok = number(s, 2, 0, 99)
+		r.shortYear, r.dated = n, true
+	case 'Y':
+		n, s, ok = number(s, 4, 0, 9999)
+		r.year, r.shortYear, r.dated = n, -1, true
+	case 'z':
+		return zone(skipSpace(s))
+	case 'Z':
+		for s = skipSpace(s); s != "" && !IsCSpaceByte(s[0]); {
+			s = s[1:]
+		}
+		return s, true
+	default:
+		long, isLong := timeShorthand[c]
+		if !isLong {
+			return "", false
+		}
+		return r.read(s, long)
 	}
-	if !conv(format) {
-		return t, false
+	return s, ok
+}
+
+// zone reads a distance from UTC, which changes nothing: Z, or a sign, two
+// digits for the hours and maybe two for the minutes, after a colon or not.
+func zone(s string) (rest string, ok bool) {
+	if s == "" || s[0] == 'Z' {
+		return strings.CutPrefix(s, "Z")
 	}
-	if have12 && pm {
-		t.hour += 12
+	if s[0] != '+' && s[0] != '-' || digits(s, 1) < 3 {
+		return "", false
 	}
-	if haveCentury {
-		t.year = century*100 + t.year%100 - 1900
+	s, colon := strings.CutPrefix(s[3:], ":")
+	switch digits(s, 0) {
+	case 0:
+		return s, !colon || s == ""
+	case 1:
+		return "", false
 	}
-	return t, true
+	return s[2:], s[0] < '6'
+}
+
+// finish works out the date from what was read in parts.
+func (r *timeReader) finish() {
+	if r.halfHour >= 0 {
+		if r.hour = r.halfHour; r.afternoon {
+			r.hour += 12
+		}
+	}
+	switch {
+	case r.century >= 0:
+		r.year = r.century*100 + max(0, r.shortYear)
+	case r.shortYear >= 69:
+		r.year = 1900 + r.shortYear
+	case r.shortYear >= 0:
+		r.year = 2000 + r.shortYear
+	}
+	switch {
+	case r.yearDay > 0 && r.weekDay < 0 && (r.dated || r.hasMonth || r.hasDay):
+		r.setYearDay(r.yearDay)
+	case r.sundayWeek >= 0 && r.weekDay >= 0:
+		r.setWeek(r.sundayWeek, time.Sunday)
+	case r.mondayWeek >= 0 && r.weekDay >= 0:
+		r.setWeek(r.mondayWeek, time.Monday)
+	}
+}
+
+// setWeek sets the date to the day read in the week of the year with that
+// number, when weeks start on the given day.
+func (r *timeReader) setWeek(week int, starts time.Weekday) {
+	first := time.Date(r.year, 1, 1, 0, 0, 0, 0, time.UTC).Weekday()
+	r.setYearDay(1 + int(starts-first+7)%7 + (week-1)*7 + int(time.Weekday(r.weekDay)-starts+7)%7)
+}
+
+// setYearDay sets the month and the day to those of a day of the year, but not
+// one that was read.
+func (r *timeReader) setYearDay(day int) {
+	t := time.Date(r.year, 1, day, 0, 0, 0, 0, time.UTC)
+	if !r.hasMonth {
+		r.month = int(t.Month())
+	}
+	if !r.hasDay {
+		r.day = t.Day()
+	}
 }

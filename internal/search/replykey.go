@@ -31,7 +31,7 @@ func (k ReplyKey) Coerce() ReplyKey {
 	if k.Kind != KeyStr {
 		return k
 	}
-	f, _ := parseCNumber(k.Str)
+	f, _ := readNumber(k.Str)
 	return ReplyKey{Kind: KeyNum, Num: f}
 }
 
