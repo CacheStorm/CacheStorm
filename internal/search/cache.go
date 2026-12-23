@@ -65,8 +65,8 @@ type docCache struct {
 	// every document it took, deleted ones included, until the term is
 	// gone, and opens a reader for a field only by them.
 	termMasks map[string]uint64
-	// numTrees are the NUMERIC fields' range trees, by schema position.
-	numTrees map[int]*nrTree
+	// values are the NUMERIC and GEO fields' numbers, by schema position.
+	values map[int]*valueIndex
 	// termBlocks and tagBlocks are the terms' and the TAG fields' values'
 	// inverted index blocks, which FT.INFO counts.
 	termBlocks map[string]ivBlocks
@@ -85,7 +85,7 @@ func (c *docCache) reset() {
 	c.docs = make(map[string]*Document)
 	c.terms = make(map[string][]*Document)
 	c.termMasks = make(map[string]uint64)
-	c.numTrees = make(map[int]*nrTree)
+	c.values = make(map[int]*valueIndex)
 	c.termBlocks = make(map[string]ivBlocks)
 	c.tagBlocks = make(map[int]map[string]ivBlocks)
 	c.tags = make(map[int]map[string][]*Document)
@@ -147,6 +147,18 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 		}
 	}
 	for i := range idx.Fields {
+		if nums := filedValues(&idx.Fields[i], d.field(i).nums); len(nums) > 0 {
+			x := c.values[i]
+			if x == nil {
+				x = &valueIndex{}
+				c.values[i] = x
+			}
+			if add {
+				x.add(d, nums)
+			} else {
+				x.remove(d, nums)
+			}
+		}
 		if idx.Fields[i].Type != FieldTag {
 			continue
 		}
@@ -509,7 +521,6 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 		}
 		slices.SortFunc(all, func(a, b *Document) int { return cmp.Compare(a.id, b.id) })
 		for _, d := range all {
-			c.treeAdd(idx, d)
 			c.blocksAdd(idx, d)
 		}
 		c.minID = int64(-len(rest))
@@ -619,7 +630,6 @@ func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string, seq in
 	if !ok {
 		c.skipped++
 		if had {
-			c.treeGC(idx, old)
 			c.blocksGC(idx, old)
 		}
 		return nil
@@ -628,48 +638,16 @@ func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string, seq in
 	c.index(idx, doc, true)
 	// The new values go in before the garbage collector, run after the
 	// write, takes the old ones out.
-	c.treeAdd(idx, doc)
 	c.blocksAdd(idx, doc)
 	if had {
-		c.treeGC(idx, old)
 		c.blocksGC(idx, old)
 	}
 	return doc
 }
 
-// treeAdd files d's values in its NUMERIC fields' range trees.
-func (c *docCache) treeAdd(idx *Index, d *Document) {
-	parents := int(configInt("_NUMERIC_RANGES_PARENTS", 0))
-	for i := range idx.Fields {
-		nums := treeValues(&idx.Fields[i], d.field(i).nums)
-		if len(nums) == 0 {
-			continue
-		}
-		t := c.numTrees[i]
-		if t == nil {
-			t = newNRTree()
-			c.numTrees[i] = t
-		}
-		for _, v := range nums {
-			t.add(d.id, v, len(nums) > 1, parents)
-		}
-	}
-}
-
-// treeGC takes a deleted document's values out of the range trees.
-func (c *docCache) treeGC(idx *Index, d *Document) {
-	for i, t := range c.numTrees {
-		if i < len(idx.Fields) {
-			if nums := treeValues(&idx.Fields[i], d.field(i).nums); len(nums) > 0 {
-				t.gc(d.id, nums)
-			}
-		}
-	}
-}
-
-// treeValues are what a field files in its range tree: a NUMERIC field's
-// numbers, a GEO field's points as geohashes.
-func treeValues(f *Field, nums []float64) []float64 {
+// filedValues are the numbers a field files: a NUMERIC field's own, a GEO
+// field's points as the numbers of their cells.
+func filedValues(f *Field, nums []float64) []float64 {
 	switch {
 	case f.NoIndex:
 		return nil
@@ -855,17 +833,22 @@ func (c *docCache) candidates(idx *Index, n Node) (docSet, bool) {
 			}
 		}
 		return out, false
+	case qNumeric, qGeo:
+		return c.rangeCandidates(idx, n)
 	case qPhrase:
-		var out docSet
-		narrowed := false
+		// Each result is matched against the whole query, so the child that
+		// reaches the fewest documents is enough.
+		var best *qnode
+		least := math.MaxInt
 		for _, child := range n.children {
-			set, all := c.candidates(idx, child)
-			if all {
-				continue
+			if most, bounded := c.reachBound(idx, child); bounded && most < least {
+				best, least = child, most
 			}
-			out, narrowed = intersect(out, set, !narrowed), true
 		}
-		return out, !narrowed
+		if best == nil {
+			return nil, true
+		}
+		return c.candidates(idx, best)
 	case qIDs:
 		out := make(docSet)
 		for k := range n.keys {
@@ -890,22 +873,102 @@ func (c *docCache) candidates(idx *Index, n Node) (docSet, bool) {
 	return nil, true
 }
 
-// intersect returns a ∩ b; first means a is not set yet.
-func intersect(a, b docSet, first bool) docSet {
-	if first {
-		return b
+// rangeCandidates are the documents a NUMERIC or GEO filter reaches, unless
+// they may be more than half the index.
+func (c *docCache) rangeCandidates(idx *Index, n *qnode) (docSet, bool) {
+	f := idx.Field(n.field)
+	if f == nil || f.NoIndex {
+		return nil, true
 	}
-	out := make(docSet)
-	small, large := a, b
-	if len(b) < len(a) {
-		small, large = b, a
+	span := c.reach(f, n)
+	if span.count > len(c.docs)/2 {
+		return nil, true
 	}
-	for d := range small {
-		if _, ok := large[d]; ok {
-			out[d] = struct{}{}
+	out := make(docSet, span.count)
+	for _, piece := range span.pieces {
+		for _, v := range piece {
+			out[v.doc] = struct{}{}
 		}
 	}
-	return out
+	return out, false
+}
+
+// reach finds what a NUMERIC or GEO filter's numbers are in f's index. A
+// circle's are those of the boxes that cover it, so some may be outside it.
+func (c *docCache) reach(f *Field, n *qnode) valueSpan {
+	var span valueSpan
+	x := c.values[f.pos]
+	switch {
+	case n.typ == qNumeric && f.Type == FieldNumeric:
+		x.find(n.numRange(), &span)
+	case n.typ == qGeo && f.Type == FieldGeo && geoOnGrid(n.lon, n.lat) && n.radius >= 0:
+		for _, box := range geoBoxes(store.GeoPoint{Lon: n.lon, Lat: n.lat}, n.radius*geoMeters[n.unit]) {
+			x.find(numRange{lo: box[0], hi: box[1], hiOpen: true}, &span)
+		}
+	}
+	return span
+}
+
+// reachBound is at least the number of candidates n has; bounded is false
+// when they are all the documents.
+func (c *docCache) reachBound(idx *Index, n *qnode) (most int, bounded bool) {
+	if n == nil {
+		return 0, true
+	}
+	switch n.typ {
+	case qToken:
+		return len(c.terms[n.str]), true
+	case qPrefix, qFuzzy, qWildcardQuery:
+		for _, t := range n.terms {
+			most += len(c.terms[t])
+		}
+		return most, true
+	case qTag:
+		f := idx.Field(n.field)
+		if f == nil {
+			return 0, true
+		}
+		for _, ch := range n.children {
+			want, affix := tagChild(f, ch)
+			if affix == nil {
+				most += len(c.tags[f.pos][want])
+				continue
+			}
+			for t, list := range c.tags[f.pos] {
+				if affixMatch(affix, want, t) {
+					most += len(list)
+				}
+			}
+		}
+		return most, true
+	case qNumeric, qGeo:
+		f := idx.Field(n.field)
+		if f == nil || f.NoIndex {
+			return 0, false
+		}
+		most = c.reach(f, n).count
+		return most, most <= len(c.docs)/2
+	case qIDs:
+		return len(n.keys), true
+	case qPhrase:
+		most = math.MaxInt
+		for _, child := range n.children {
+			if m, ok := c.reachBound(idx, child); ok {
+				most, bounded = min(most, m), true
+			}
+		}
+		return most, bounded
+	case qUnion:
+		for _, child := range n.children {
+			m, ok := c.reachBound(idx, child)
+			if !ok {
+				return 0, false
+			}
+			most += m
+		}
+		return most, true
+	}
+	return 0, false
 }
 
 // Content returns the key's document as it is now, with its content for a
@@ -948,7 +1011,7 @@ type IndexInfo struct {
 	// MaxDocID is the highest document id given, deleted ones included.
 	MaxDocID int64
 	// Blocks counts the inverted indexes' blocks: the terms', the tag
-	// values' and the range trees' ranges'.
+	// values' and the runs NUMERIC and GEO fields' numbers are cut into.
 	Blocks                  int
 	TextRecords, TagRecords int
 	TagValues               int
@@ -996,14 +1059,12 @@ func (idx *Index) Info(st *store.Store) IndexInfo {
 			}
 		}
 	}
-	// The NUMERIC and GEO fields' range trees.
-	for i, t := range c.numTrees {
-		records, blocks := t.stats()
-		if records > 0 {
-			in.NumericRecords += records
-			numeric[i] += records
+	for i, x := range c.values {
+		if x.size > 0 {
+			in.NumericRecords += x.size
+			numeric[i] += x.size
 		}
-		in.Blocks += blocks
+		in.Blocks += len(x.runs)
 	}
 	in.NumericFields = len(numeric)
 	if idx.usage != nil {

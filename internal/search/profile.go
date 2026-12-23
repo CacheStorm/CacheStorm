@@ -194,8 +194,6 @@ func YieldsMetrics(n Node) bool {
 	return false
 }
 
-// numericRangeTerm is how FT.PROFILE names a numeric range: its lowest and
-// highest value.
 // geoRangeTerm is a GEO reader's term: the points its range's least and
 // greatest geohashes stand for.
 func geoRangeTerm(lo, hi float64) string {
@@ -204,6 +202,8 @@ func geoRangeTerm(lo, hi float64) string {
 	return fmt.Sprintf("%s,%s - %s,%s", g(first.Lon), g(first.Lat), g(last.Lon), g(last.Lat))
 }
 
+// numericRangeTerm is how FT.PROFILE names a numeric range: its lowest and
+// highest value.
 func numericRangeTerm(lo, hi float64) string {
 	g := func(f float64) string {
 		if math.IsInf(f, 0) {

@@ -3,8 +3,6 @@ package search
 import (
 	"math"
 	"sort"
-
-	"github.com/cachestorm/cachestorm/internal/store"
 )
 
 // scoreEngine builds RediSearch's iterators for a query over a cache and
@@ -33,35 +31,20 @@ func (e *scoreEngine) wrap(it rsIter) rsIter {
 	return &profIter{rsIter: it}
 }
 
-// engineView is a cache's documents by id and its NUMERIC fields' documents
-// in id order, kept until the next write.
+// engineView is a cache's documents by id, kept until the next write.
 type engineView struct {
 	byID  map[int64]*Document
-	nums  map[int][]*Document
 	maxID int64
 }
 
-func (c *docCache) engineView(idx *Index) *engineView {
+func (c *docCache) engineView() *engineView {
 	if c.engine != nil {
 		return c.engine
 	}
-	v := &engineView{byID: make(map[int64]*Document, len(c.docs)), nums: make(map[int][]*Document)}
-	all := make([]*Document, 0, len(c.docs))
+	v := &engineView{byID: make(map[int64]*Document, len(c.docs))}
 	for _, d := range c.docs {
 		v.byID[d.id] = d
 		v.maxID = max(v.maxID, d.id)
-		all = append(all, d)
-	}
-	SortByID(all)
-	for i := range idx.Fields {
-		if idx.Fields[i].Type != FieldNumeric {
-			continue
-		}
-		for _, d := range all {
-			if len(d.field(i).nums) > 0 {
-				v.nums[i] = append(v.nums[i], d)
-			}
-		}
 	}
 	c.engine = v
 	return v
@@ -97,7 +80,7 @@ func needsEngine(n *qnode) bool {
 }
 
 func newScoreEngine(idx *Index, c *docCache, stats *Stats) *scoreEngine {
-	return &scoreEngine{idx: idx, c: c, stats: stats, view: c.engineView(idx), rest: -c.minID}
+	return &scoreEngine{idx: idx, c: c, stats: stats, view: c.engineView(), rest: -c.minID}
 }
 
 // docID numbers documents from 1 as Redis does: those a rebuild read
@@ -349,85 +332,43 @@ func (e *scoreEngine) build(n *qnode, mask uint64) rsIter {
 		return e.wrap(newIDListIter(ids))
 	case qTag:
 		return e.tag(n)
-	case qNumeric:
-		return e.numeric(n)
-	case qGeo:
-		return e.geo(n)
+	case qNumeric, qGeo:
+		return e.numbers(n)
 	}
 	return e.list(n)
 }
 
-// numeric reads a NUMERIC filter as RediSearch 8.12 does: a reader for
-// each range of the field's range tree the filter reaches, in a union
-// that stops at its first match. A reader returns each document once,
-// when one of its values passes the filter; its estimate is the range's
-// document count.
-func (e *scoreEngine) numeric(n *qnode) rsIter {
+// numbers reads a NUMERIC or GEO filter: the documents a number of which it
+// holds. FT.PROFILE names the reader by the numbers around the filter's, and
+// estimates it by how many those are.
+func (e *scoreEngine) numbers(n *qnode) rsIter {
 	f := e.idx.Field(n.field)
-	if f == nil || f.Type != FieldNumeric {
+	if f == nil {
 		return nil
 	}
-	t := e.c.numTrees[f.pos]
-	if t == nil {
+	span := e.c.reach(f, n)
+	if !span.touches() {
 		return nil
 	}
-	pass := func(v float64) bool {
-		return (v > n.lo || v == n.lo && n.loIncl) && (v < n.hi || v == n.hi && n.hiIncl)
-	}
-	ranges := t.find(n.lo, n.hi)
-	its := make([]rsIter, 0, len(ranges))
-	for _, r := range ranges {
-		entries := make([]postingEntry, 0, r.docs)
-		for i, en := range r.entries {
-			if i == 0 || r.entries[i-1].doc != en.doc {
-				entries = append(entries, postingEntry{id: e.rawDocID(en.doc), freq: 1})
-			}
-			k := len(entries) - 1
-			if pass(en.val) {
-				entries[k].mask = 1
+	ids := make([]int64, 0, span.count)
+	for _, piece := range span.pieces {
+		for _, v := range piece {
+			if n.typ == qNumeric || n.geoHolds(v.num) {
+				ids = append(ids, e.docID(v.doc))
 			}
 		}
-		rd := newTermReader(entries, 1, 1, 0)
-		rd.cur.typ = resNumeric
-		rd.profType, rd.profTerm = "NUMERIC", numericRangeTerm(r.min, r.max)
-		its = append(its, e.wrap(rd))
 	}
-	return e.newUnion(its, true, 1, "NUMERIC")
-}
-
-// geo reads a GEO filter: for each box the circle reaches, a GEO reader per
-// range of the field's tree the box's numbers reach, all in one union that
-// stops at its first match.
-// A reader returns the range's documents a point of which is within the
-// radius, whether or not the point is in the box.
-func (e *scoreEngine) geo(n *qnode) rsIter {
-	f := e.idx.Field(n.field)
-	if f == nil || f.Type != FieldGeo || !geoOnGrid(n.lon, n.lat) || !(n.radius > 0) {
-		return nil
+	it := newListIter(ascending(ids))
+	for i := range it.entries {
+		it.entries[i].freq = 1
 	}
-	t := e.c.numTrees[f.pos]
-	if t == nil {
-		return nil
+	it.hint = min(span.near, e.c.values[f.pos].docs)
+	if n.typ == qNumeric {
+		it.profType, it.profTerm = "NUMERIC", numericRangeTerm(span.first, span.last)
+	} else {
+		it.profType, it.profTerm = "GEO", geoRangeTerm(span.first, span.last)
 	}
-	var its []rsIter
-	for _, box := range geoBoxes(store.GeoPoint{Lon: n.lon, Lat: n.lat}, n.radius*geoMeters[n.unit]) {
-		for _, r := range t.find(box[0], box[1]) {
-			entries := make([]postingEntry, 0, r.docs)
-			for i, en := range r.entries {
-				if i == 0 || r.entries[i-1].doc != en.doc {
-					entries = append(entries, postingEntry{id: e.rawDocID(en.doc), freq: 1})
-				}
-				if n.geoHolds(en.val) {
-					entries[len(entries)-1].mask = 1
-				}
-			}
-			rd := newTermReader(entries, 1, 1, 0)
-			rd.cur.typ = resNumeric
-			rd.profType, rd.profTerm = "GEO", geoRangeTerm(r.min, r.max)
-			its = append(its, e.wrap(rd))
-		}
-	}
-	return e.newUnion(its, true, 1, "GEO")
+	return e.wrap(it)
 }
 
 func (e *scoreEngine) tag(n *qnode) rsIter {

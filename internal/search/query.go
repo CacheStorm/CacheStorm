@@ -1091,8 +1091,9 @@ func (idx *Index) Match(n Node, doc *Document, opts QueryOptions, stats *Stats) 
 		if f == nil || f.Type != FieldNumeric {
 			return false, 0
 		}
+		in := n.numRange()
 		for _, v := range doc.field(f.pos).nums {
-			if (v > n.lo || v == n.lo && n.loIncl) && (v < n.hi || v == n.hi && n.hiIncl) {
+			if in.holds(v) {
 				return true, 0
 			}
 		}
@@ -1112,6 +1113,10 @@ func (idx *Index) Match(n Node, doc *Document, opts QueryOptions, stats *Stats) 
 		return false, 0
 	}
 	return false, 0
+}
+
+func (n *qnode) numRange() numRange {
+	return numRange{lo: n.lo, hi: n.hi, loOpen: !n.loIncl, hiOpen: !n.hiIncl}
 }
 
 // geoValues are the geohashes a GEO field's points are filed under.

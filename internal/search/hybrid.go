@@ -123,16 +123,11 @@ func (idx *Index) HybridFilterEmpty(st *store.Store, filter Node, opts QueryOpti
 			if f == nil {
 				return true
 			}
-			lo, hi, any := math.Inf(1), math.Inf(-1), false
 			c := idx.cache(st)
 			c.mu.Lock()
+			defer c.mu.Unlock()
 			c.syncLocked(idx, st)
-			for _, d := range c.docs {
-				for _, v := range d.field(f.pos).nums {
-					lo, hi, any = min(lo, v), max(hi, v), true
-				}
-			}
-			c.mu.Unlock()
+			lo, hi, any := c.values[f.pos].bounds()
 			return !any || hi < n.lo || lo > n.hi
 		case n.typ == qToken:
 			// A term no stem expanded (a number) whose reader the index

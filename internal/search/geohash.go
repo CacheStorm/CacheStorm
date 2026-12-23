@@ -7,7 +7,7 @@ import (
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
-// A GEO field's points are filed in its range tree under the number of the
+// A GEO field's points are filed in its value index under the number of the
 // cell they fall in, on a grid of 2^26 by 2^26 cells over the longitudes and
 // the Web Mercator latitudes. The number interleaves the bits of the cell's
 // column and row, so each quarter of the grid, and each quarter of that, is

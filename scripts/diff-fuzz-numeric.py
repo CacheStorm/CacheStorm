@@ -1,25 +1,22 @@
 #!/usr/bin/env python3
-"""Differential fuzzer for NUMERIC (and GEO) fields' range trees: random values written
-to and deleted from a hash index, then FT.PROFILE of random numeric ranges,
+"""Differential fuzzer for NUMERIC (and GEO) filters: random values written
+to and deleted from a hash index, then random ranges (or circles) searched,
 against Redis 8.12 (RediSearch 8.12.1).
 
     CACHESTORM_PORT=6420 REDIS_PORT=6417 python3 scripts/diff-fuzz-numeric.py SEED COUNT
 
-RediSearch splits a NUMERIC field's values into a tree of ranges as they
-gain distinct values, and a query reads one iterator per range it reaches,
-so the profile's iterators (their ranges, reads and estimates) and
-FT.INFO's records and blocks (of a second index holding the NUMERIC field
-alone) show the tree; a third index holds a TEXT and a TAG field, whose
-terms' and values' blocks FT.INFO counts too. Redis keeps a deleted
-document's values until its garbage collector runs, which the fuzzer runs
-after each write (_FT.DEBUG GC_FORCEINVOKE); CacheStorm collects at once.
-Each write is followed by a query on both servers, as CacheStorm indexes
-the writes when it next queries. Times are left out of the comparison.
+The documents found must be the same, and FT.INFO's records; a third index
+holds a TEXT and a TAG field, whose terms' and values' blocks FT.INFO counts
+too. How the field's values are cut into ranges, which FT.PROFILE shows, is
+each server's own and is not compared. Redis keeps a deleted document's
+values until its garbage collector runs, which the fuzzer runs after each
+write (_FT.DEBUG GC_FORCEINVOKE, for which Redis is started with
+--enable-debug-command yes); CacheStorm drops them at once. Each write
+is followed by a query on both servers, as CacheStorm indexes the writes
+when it next queries.
 
 FUZZ_DUMP=file writes the commands run, up to the one that diverged, as
-JSON. FUZZ_KEYS=n writes n keys (120). FUZZ_PARENTS=n keeps ranges on
-internal nodes up to n levels (_NUMERIC_RANGES_PARENTS, 0 to 2; the
-fuzzer sets it on both servers). Both servers are flushed first.
+JSON. FUZZ_KEYS=n writes n keys (120). Both servers are flushed first.
 """
 import importlib.util
 import json
@@ -70,7 +67,7 @@ def geo_query():
     q = "@g:[%s %s %d %s]" % (lon, lat, radius, unit)
     if random.random() < 0.2:
         q += " " + random.choice(["hello", "world", "-hello"])
-    return ["FT.PROFILE", "fz", "SEARCH", "QUERY", q, "LIMIT", "0", random.choice(["0", "3"]), "NOCONTENT"]
+    return ["FT.SEARCH", "fz", q, "LIMIT", "0", random.choice(["0", "10000"]), "NOCONTENT"]
 
 
 WORDS = ["hello", "world", "storm", "cache", "running", "jumps"]
@@ -97,33 +94,11 @@ def query():
     q = "@n:[%s %s]" % (lo, hi)
     if random.random() < 0.2:
         q += " " + random.choice(["hello", "world", "-hello"])
-    return ["FT.PROFILE", "fz", "SEARCH", "QUERY", q, "LIMIT", "0", random.choice(["0", "3"]), "NOCONTENT"]
+    return ["FT.SEARCH", "fz", q, "LIMIT", "0", random.choice(["0", "10000"]), "NOCONTENT"]
 
 
-def strip(v):
-    """The iterators' profile without times."""
-    if isinstance(v, list):
-        out, i = [], 0
-        while i < len(v):
-            if v[i] in ("Time", (b"Time"), ("+", "Time")) and i + 1 < len(v):
-                i += 2
-                continue
-            out.append(strip(v[i]))
-            i += 1
-        return out
-    return v
-
-
-def profile(reply):
-    if not isinstance(reply, list) or len(reply) < 2:
-        return reply
-    flat = json.dumps(reply, default=repr)
-    try:
-        shard = reply[1][1][0]
-        it = shard[shard.index(next(x for x in shard if "Iterators profile" in repr(x))) + 1]
-    except (IndexError, TypeError, ValueError, StopIteration):
-        return flat
-    return [reply[0], strip(it)]
+def found(reply):
+    return reply[:1] + sorted(reply[1:]) if isinstance(reply, list) else reply
 
 
 def info(conn):
@@ -133,7 +108,7 @@ def info(conn):
         if not isinstance(r, list):
             return r
         d = dict(zip([repr(x) for x in r[0::2]], r[1::2]))
-        pick = [k for k in d if any(f in k for f in ("num_records", "total_inverted_index_blocks", "num_docs", "num_terms"))]
+        pick = [k for k in d if any(f in k for f in ("num_records", "num_docs", "num_terms")) or index == "fzt" and "total_inverted_index_blocks" in k]
         out.append(sorted((k, d[k]) for k in pick))
     return out
 
@@ -143,10 +118,9 @@ def main():
     random.seed(seed)
     a = df.Conn(int(os.environ.get("CACHESTORM_PORT", "6420")))
     b = df.Conn(int(os.environ.get("REDIS_PORT", "6417")))
-    parents = os.environ.get("FUZZ_PARENTS", "0")
     for c in (a, b):
         c.cmd("FLUSHALL")
-        c.cmd("FT.CONFIG", "SET", "_NUMERIC_RANGES_PARENTS", parents)
+        c.cmd("FT.CONFIG", "SET", "FORK_GC_CLEAN_THRESHOLD", "0")
         c.cmd("FT.CREATE", "fz", "ON", "HASH", "PREFIX", "1", "d:", "SCHEMA", "n", "NUMERIC", "g", "GEO", "t", "TEXT")
         c.cmd("FT.CREATE", "fzn", "ON", "HASH", "PREFIX", "1", "d:", "SCHEMA", "n", "NUMERIC", "g", "GEO")
         c.cmd("FT.CREATE", "fzt", "ON", "HASH", "PREFIX", "1", "d:", "SCHEMA", "w", "TEXT", "tg", "TAG")
@@ -186,8 +160,8 @@ def main():
                     if c is b:
                         c.cmd("_FT.DEBUG", "GC_FORCEINVOKE", index)
                     c.cmd("FT.SEARCH", index, "*", "LIMIT", "0", "0")
-        elif cmd[0] == "FT.PROFILE":
-            ra, rb = profile(ra), profile(rb)
+        elif cmd[0] == "FT.SEARCH":
+            ra, rb = found(ra), found(rb)
         if ra != rb:
             print("seed", seed, "step", i, "DIVERGE:", " ".join(cmd))
             print("  cachestorm:", ra)
