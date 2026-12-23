@@ -117,7 +117,8 @@ func stemWeight(w float64) uint32 {
 }
 
 // Load reads key's value as idx indexes it; ok is false when the value is
-// not of the index's type. full keeps the content for replies.
+// not of the index's type. full keeps the content for replies, and leaves
+// the document without its TEXT fields' words, which replies do not need.
 func (idx *Index) Load(key string, entry *store.Entry, full bool) (*Document, bool) {
 	doc, f := idx.load(key, entry, full, false)
 	if f != nil && !f.kept {
@@ -350,7 +351,7 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 				}
 			}
 		case FieldText:
-			if f.NoIndex || check {
+			if f.NoIndex || check || full {
 				continue
 			}
 			bit, w, sw := fieldBit(i), termWeight(f.Weight), stemWeight(f.Weight)

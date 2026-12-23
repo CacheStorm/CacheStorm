@@ -26,8 +26,12 @@ type compiledArgs struct {
 	// expand is FORMAT EXPAND.
 	expand bool
 	// dialect is the last DIALECT, 0 when none is given.
-	dialect    int
+	dialect int
+	// highlight is set by a HIGHLIGHT or SUMMARIZE clause, and summaries
+	// holds what they ask for; returned are RETURN's fields.
 	highlight  bool
+	summaries  fieldList
+	returned   [][2]string
 	withScores bool
 	addScores  bool
 	// optimize is RediSearch's QEXEC_OPTIMIZE: WITHOUTCOUNT, or dialect 4
@@ -340,7 +344,7 @@ query:
 				return nil, errors.New(word + " is not supported on FT.AGGREGATE") //nolint:staticcheck // RediSearch's reply text
 			}
 			isSearch = true
-			last, err := (&fieldList{}).parseSummarize(ctx, c.pos, word == "HIGHLIGHT")
+			last, err := out.summaries.parseSummarize(ctx, c.pos, word == "HIGHLIGHT")
 			if err != nil {
 				return nil, err
 			}
@@ -420,15 +424,17 @@ query:
 		}
 		isSearch = true
 		for j := 0; j < len(returns); j++ {
+			field := [2]string{returns[j], returns[j]}
 			if j+1 < len(returns) && strings.EqualFold(cString(returns[j+1]), "AS") {
 				if j+2 >= len(returns) {
 					return nil, errors.New("RETURN path AS name - must be accompanied with NAME") //nolint:staticcheck // RediSearch's reply text
 				}
-				if strings.EqualFold(cString(returns[j+2]), "AS") {
+				if field[1] = returns[j+2]; strings.EqualFold(cString(field[1]), "AS") {
 					return nil, errors.New("Alias for RETURN cannot be `AS`") //nolint:staticcheck // RediSearch's reply text
 				}
 				j += 2
 			}
+			out.returned = append(out.returned, field)
 		}
 	}
 
@@ -616,7 +622,9 @@ func parseLegacyRange(s string, isMin bool) (float64, bool, bool) {
 // applyContext is AREQ_ApplyContext's checks before the query is parsed.
 func (c *compiledArgs) applyContext(idx *search.Index, resp3 bool) error {
 	if c.highlight && idx.JSON {
-		return errors.New("HIGHLIGHT/SUMMARIZE is not supported with JSON indexes") //nolint:staticcheck // RediSearch's reply text
+		if err := c.summaries.checkJSON(idx, c.returned); err != nil {
+			return err
+		}
 	}
 	if c.highlight && (idx.NoOffsets || idx.NoHighlight) {
 		return errors.New("Cannot use HIGHLIGHT/SUMMARIZE because NOOFSETS was specified at index level") //nolint:staticcheck // RediSearch's reply text, typo included

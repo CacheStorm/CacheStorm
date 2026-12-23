@@ -3,190 +3,214 @@ package command
 import (
 	"errors"
 	"math"
-	"strings"
 
 	"github.com/cachestorm/cachestorm/internal/search"
 )
 
-// FT.SEARCH's HIGHLIGHT and SUMMARIZE settings, kept as RediSearch's
-// FieldList keeps them: the fields the two name, then RETURN's (which,
-// when given, leaves only its own), each with the modes asked for it, and
-// a default for the fields none names.
+// summaryWish is what the HIGHLIGHT and SUMMARIZE clauses ask for a field,
+// or for all of them: each is nil until a clause sets it, and a later
+// clause replaces an earlier one.
+type summaryWish struct {
+	highlight, synopsis *search.SummarizeSpec
+}
 
+func (w summaryWish) empty() bool { return w.highlight == nil && w.synopsis == nil }
+
+// orElse fills what w does not ask for from what other does.
+func (w summaryWish) orElse(other summaryWish) summaryWish {
+	if w.highlight == nil {
+		w.highlight = other.highlight
+	}
+	if w.synopsis == nil {
+		w.synopsis = other.synopsis
+	}
+	return w
+}
+
+func (w summaryWish) spec() search.SummarizeSpec {
+	var out search.SummarizeSpec
+	if w.synopsis != nil {
+		out = *w.synopsis
+		out.Mode = search.SynopsisMode
+	}
+	if w.highlight != nil {
+		out.Open, out.Close = w.highlight.Open, w.highlight.Close
+		out.Mode |= search.HighlightMode
+	}
+	return out
+}
+
+// returnedField is a field the reply has under name, read from path.
 type returnedField struct {
 	name, path string
-	spec       search.SummarizeSpec
-	explicit   bool
+	wish       summaryWish
 }
 
+// fieldList is the fields a search's clauses name, in the order they do,
+// and what the clauses without FIELDS ask for: that goes for every field
+// when no field is named, else for the named ones.
 type fieldList struct {
-	fields []*returnedField
-	def    search.SummarizeSpec
+	fields []returnedField
+	all    summaryWish
 }
 
-func (l *fieldList) getCreate(name, path string) *returnedField {
-	for _, f := range l.fields {
-		if f.name == name {
-			return f
+// named returns the entry of the field name, adding one if there is none.
+func (l *fieldList) named(name, path string) *returnedField {
+	for i := range l.fields {
+		if l.fields[i].name == name {
+			return &l.fields[i]
 		}
 	}
-	if path == "" {
-		path = name
-	}
-	f := &returnedField{name: name, path: path}
-	l.fields = append(l.fields, f)
-	return f
+	l.fields = append(l.fields, returnedField{name: name, path: path})
+	return &l.fields[len(l.fields)-1]
 }
 
 // active reports whether any field is highlighted or summarized.
 func (l *fieldList) active() bool {
-	if l.def.Mode != 0 {
+	if !l.all.empty() {
 		return true
 	}
 	for _, f := range l.fields {
-		if f.spec.Mode != 0 {
+		if !f.wish.empty() {
 			return true
 		}
 	}
 	return false
 }
 
-// parseSummarize reads SUMMARIZE or HIGHLIGHT at args[i] and returns the
-// index of its last argument.
+// parseSummarize reads the clause whose arguments start at args[i], after
+// the word HIGHLIGHT or SUMMARIZE, and returns the index after them.
 func (l *fieldList) parseSummarize(ctx *Context, i int, highlight bool) (int, error) {
-	word := strings.ToUpper(ctx.ArgString(i))
-	bad := errors.New("Bad arguments for " + word) //nolint:staticcheck // RediSearch's reply text
-	def := search.SummarizeSpec{Len: 20, Frags: 3, Separator: "... ", Open: "<b>", Close: "</b>", HasTags: true}
-	// The cursor's index j is the command's argument j+1: it starts after
-	// the word.
 	c := searchArgCursor(ctx)
 	c.pos = i
-	var listed []*returnedField
-	if c.advanceIfC("FIELDS") {
-		names, rc := c.varArgs()
-		if rc != acOK {
-			return i, bad
-		}
-		for _, name := range names {
-			listed = append(listed, l.getCreate(name, ""))
-		}
-	}
-options:
-	for !c.atEnd() {
-		switch {
-		case highlight && c.advanceIfC("TAGS"):
-			if c.remaining() < 2 {
-				return i, bad
-			}
-			def.Open, _ = c.str()
-			def.Close, _ = c.str()
-		case !highlight && c.advanceIfC("LEN"):
-			v, rc := c.unsigned(false)
-			if rc != acOK {
-				return i, bad
-			}
-			def.Len = int(min(v, math.MaxInt32))
-		case !highlight && c.advanceIfC("FRAGS"):
-			v, rc := c.unsigned(false)
-			if rc != acOK {
-				return i, bad
-			}
-			def.Frags = int(uint16(v))
-		case !highlight && c.advanceIfC("SEPARATOR"):
-			sep, rc := c.str()
-			if rc != acOK {
-				return i, bad
-			}
-			def.Separator = sep
-		default:
-			break options
-		}
-	}
-	i = c.pos
-	set := func(s *search.SummarizeSpec) {
+	names, spec, ok := readSummaryClause(c, highlight)
+	if !ok {
+		word := "SUMMARIZE"
 		if highlight {
-			s.Open, s.Close, s.HasTags = def.Open, def.Close, true
-			s.Mode |= search.HighlightMode
+			word = "HIGHLIGHT"
+		}
+		return i, errors.New("Bad arguments for " + word) //nolint:staticcheck // Redis' reply text
+	}
+	ask := func(w *summaryWish) {
+		if highlight {
+			w.highlight = spec
 		} else {
-			s.Len, s.Frags, s.Separator = def.Len, def.Frags, def.Separator
-			s.Mode |= search.SynopsisMode
+			w.synopsis = spec
 		}
 	}
-	if len(listed) > 0 {
-		for _, f := range listed {
-			set(&f.spec)
-		}
-	} else {
-		set(&l.def)
+	if len(names) == 0 {
+		ask(&l.all)
 	}
-	return i, nil
+	for _, name := range names {
+		ask(&l.named(name, name).wish)
+	}
+	return c.pos, nil
 }
 
-// restrictReturn adds RETURN's fields and, as it was given, keeps only them.
-func (l *fieldList) restrictReturn(returns [][2]string) {
-	for _, r := range returns {
-		l.getCreate(r[1], r[0]).explicit = true
+// readSummaryClause reads [FIELDS n name ...] and then the clause's own
+// options, in any order, up to the first word that is none of them.
+func readSummaryClause(c *hcur, highlight bool) (names []string, spec *search.SummarizeSpec, ok bool) {
+	spec = &search.SummarizeSpec{Open: "<b>", Close: "</b>", Frags: 3, Len: 20, Separator: "... "}
+	rc := acOK
+	if c.advanceIfC("FIELDS") {
+		names, rc = c.varArgs()
 	}
-	kept := l.fields[:0]
+	for rc == acOK && !c.atEnd() {
+		var n int64
+		switch {
+		case highlight && c.advanceIfC("TAGS"):
+			if spec.Open, rc = c.str(); rc == acOK {
+				spec.Close, rc = c.str()
+			}
+		case highlight:
+			return names, spec, true
+		case c.advanceIfC("FRAGS"):
+			n, rc = c.unsigned(false)
+			spec.Frags = int(uint16(n)) // Redis keeps the low 16 bits
+		case c.advanceIfC("LEN"):
+			n, rc = c.unsigned(false)
+			spec.Len = int(min(n, math.MaxInt32))
+		case c.advanceIfC("SEPARATOR"):
+			spec.Separator, rc = c.str()
+		default:
+			return names, spec, true
+		}
+	}
+	return names, spec, rc == acOK
+}
+
+// restrictReturn leaves RETURN's fields only (each a path and the name it
+// is returned as), the ones a clause named first.
+func (l *fieldList) restrictReturn(returns [][2]string) {
+	returned := make(map[string]string, len(returns))
+	for _, r := range returns {
+		if _, again := returned[r[1]]; !again {
+			returned[r[1]] = r[0]
+		}
+	}
+	var kept []returnedField
 	for _, f := range l.fields {
-		if f.explicit {
+		if _, ok := returned[f.name]; ok {
 			kept = append(kept, f)
 		}
 	}
 	l.fields = kept
+	for _, r := range returns {
+		l.named(r[1], r[0])
+	}
 }
 
-// specFor is the settings a returned field is summarized with
-// (normalizeSettings), and false when it is left as it is.
+// specFor is how the field name is highlighted or summarized, and false
+// when it is left as it is.
 func (l *fieldList) specFor(name string) (search.SummarizeSpec, bool) {
-	if len(l.fields) == 0 {
-		return l.def, l.def.Mode != 0
+	wish := l.all
+	if len(l.fields) > 0 {
+		wish = summaryWish{}
+		for _, f := range l.fields {
+			if f.name == name {
+				wish = f.wish.orElse(l.all)
+				break
+			}
+		}
 	}
-	for _, f := range l.fields {
-		if f.name != name {
-			continue
-		}
-		if f.spec.Mode == 0 && l.def.Mode == 0 {
-			return search.SummarizeSpec{}, false
-		}
-		var out search.SummarizeSpec
-		src, def := f.spec, l.def
-		switch {
-		case def.Mode&search.HighlightMode != 0 && src.Mode&search.HighlightMode == 0:
-			out.Open, out.Close, out.HasTags = def.Open, def.Close, def.HasTags
-		case src.Mode != 0:
-			out.Open, out.Close, out.HasTags = src.Open, src.Close, src.HasTags
-		}
-		if def.Mode&search.SynopsisMode != 0 && src.Mode&search.SynopsisMode == 0 {
-			out.Len, out.Frags, out.Separator = def.Len, def.Frags, def.Separator
-		} else {
-			out.Len, out.Frags, out.Separator = src.Len, src.Frags, src.Separator
-		}
-		out.Mode = def.Mode | src.Mode
-		return out, true
-	}
-	return search.SummarizeSpec{}, false
+	return wish.spec(), !wish.empty()
 }
 
-// checkSummarized refuses, as RediSearch does when it builds the reply, a
-// summarized field the reply has no key for, or one not of the schema.
+// checkSummarized refuses a clause on a field that is not in the schema:
+// one a step made, one RETURN reads from elsewhere, or one the reply does
+// not have at all.
 func (l *fieldList) checkSummarized(idx *search.Index, req *searchRequest, sortName string) error {
 	for _, f := range l.fields {
-		if f.spec.Mode == 0 && l.def.Mode == 0 {
+		made := req.stepKeys != nil && req.stepKeys.written[f.name]
+		switch {
+		case f.wish.orElse(l.all).empty():
+		case made, req.returnSet && idx.Field(f.path) == nil:
+			return errors.New("Property `" + f.name + "` is not in schema") //nolint:staticcheck // Redis' reply text
+		case !req.returnSet && f.name != sortName && idx.Field(f.name) == nil:
+			return errors.New("No such property `" + f.name + "`") //nolint:staticcheck // Redis' reply text
+		}
+	}
+	return nil
+}
+
+// checkJSON refuses what a JSON document has no text for: clauses without
+// a RETURN that names fields, and one on a field whose path may give
+// several values.
+func (l fieldList) checkJSON(idx *search.Index, returns [][2]string) error {
+	if len(returns) == 0 {
+		return errors.New("HIGHLIGHT/SUMMARIZE on JSON indexes requires RETURN with explicit field names") //nolint:staticcheck // Redis' reply text
+	}
+	l.restrictReturn(returns)
+	for _, f := range l.fields {
+		if f.wish.orElse(l.all).empty() {
 			continue
 		}
-		// A key an APPLY wrote is no schema field to highlight.
-		if req.stepKeys != nil && req.stepKeys.written[f.name] {
-			return errors.New("Property `" + f.name + "` is not in schema") //nolint:staticcheck // RediSearch's reply text
+		from := f.name
+		if idx.Field(from) == nil {
+			from = f.path
 		}
-		if req.returnSet {
-			if idx.Field(f.path) == nil {
-				return errors.New("Property `" + f.name + "` is not in schema") //nolint:staticcheck // RediSearch's reply text
-			}
-			continue
-		}
-		if f.name != sortName && idx.Field(f.name) == nil {
-			return errors.New("No such property `" + f.name + "`") //nolint:staticcheck // RediSearch's reply text
+		if idx.MultiValued(from) {
+			return errors.New("HIGHLIGHT/SUMMARIZE is not supported for JSON fields with multi-value JSONPath") //nolint:staticcheck // Redis' reply text
 		}
 	}
 	return nil

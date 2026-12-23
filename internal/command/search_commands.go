@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -581,7 +582,6 @@ func parseLimit(ctx *Context, i int) (offset, num int, err error) {
 
 type searchRequest struct {
 	// highlight is set by HIGHLIGHT or SUMMARIZE.
-	highlight                           bool
 	noContent, withScores, withSortKeys bool
 	withPayloads                        bool
 	opts                                search.QueryOptions
@@ -683,22 +683,8 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			fields := spanArgs(ctx, i, last)
 			r.opts.InFields = fields
 		case "RETURN":
-			fields := spanArgs(ctx, i, last)
-			r.returnSet, r.returns = true, nil
-			for j := 0; j < len(fields); j++ {
-				name, as := fields[j], fields[j]
-				if j+1 < len(fields) && strings.EqualFold(fields[j+1], "AS") {
-					if j+2 >= len(fields) {
-						return nil, errors.New("RETURN path AS name - must be accompanied with NAME") //nolint:staticcheck // RediSearch's reply text
-					}
-					if as = fields[j+2]; strings.EqualFold(as, "AS") {
-						return nil, errors.New("Alias for RETURN cannot be `AS`") //nolint:staticcheck // RediSearch's reply text
-					}
-					j += 2
-				}
-				r.returns = append(r.returns, [2]string{name, as})
-			}
-			if len(fields) == 0 {
+			r.returnSet, r.returns = true, slices.Clone(comp.returned)
+			if len(r.returns) == 0 {
 				r.noContent = true
 			}
 		case "SORTBY":
@@ -724,10 +710,7 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 				r.opts.Params[params[j]] = params[j+1]
 			}
 		case "SUMMARIZE", "HIGHLIGHT":
-			r.highlight = true
-			if _, err := r.hl.parseSummarize(ctx, i, strings.EqualFold(ctx.ArgString(i), "HIGHLIGHT")); err != nil {
-				return nil, err
-			}
+			r.hl = comp.summaries
 		case "DIALECT":
 			r.opts.Dialect = comp.dialect
 		case "WITHCURSOR":
@@ -1092,7 +1075,7 @@ func cmdFTSEARCH(ctx *Context) error {
 		}
 		var hl *search.DocHighlighter
 		if !req.noContent && req.hl.active() {
-			hl = idx.Highlighter(ctx.Store, query, cached)
+			hl = idx.Highlighter(ctx.Store, query, req.opts, cached)
 		}
 		// The highlighter wrote the row's values before they reply.
 		text := replyText(idx, h.doc, req, h.yields, hl)
@@ -1265,6 +1248,9 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		}
 	}
 	value := replyText(idx, doc, req, yields, hl)
+	if doc.JSON != nil {
+		value = func(_, v string) string { return v }
+	}
 	var out []*resp.Value
 	// From dialect 3 on a JSON document's values are every match of their
 	// path, and FORMAT EXPAND sends them as RESP3 values.
@@ -1295,6 +1281,15 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 			if v, ok := yieldValue(yields, r[0]); ok {
 				values[r[1]] = v
 				continue
+			}
+			if doc.JSON != nil && hl != nil {
+				// A summarized text replies as it is in every dialect.
+				if text, ok := search.JSONText(idx, doc, r[0]); ok {
+					if out, changed := summarized(req, hl, r[1], text); changed {
+						expanded[r[1]] = resp.BulkString(out)
+						continue
+					}
+				}
 			}
 			if req.expand {
 				if ms, ok := search.JSONMatches(idx, doc, r[0]); ok {
@@ -1459,13 +1454,21 @@ func replyText(idx *search.Index, doc *search.Document, req *searchRequest, yiel
 				}
 			}
 		}
-		if spec, ok := req.hl.specFor(name); ok {
-			if out, changed := hl.Summarize(name, v, spec); changed {
-				return out
-			}
+		if out, changed := summarized(req, hl, name, v); changed {
+			return out
 		}
 		return v
 	}
+}
+
+// summarized is the text of the returned field name as the search's
+// HIGHLIGHT and SUMMARIZE clauses have it, false when they leave it.
+func summarized(req *searchRequest, hl *search.DocHighlighter, name, text string) (string, bool) {
+	spec, ok := req.hl.specFor(name)
+	if !ok {
+		return "", false
+	}
+	return hl.Summarize(name, text, spec)
 }
 
 func cmdFTAGGREGATE(ctx *Context) error {

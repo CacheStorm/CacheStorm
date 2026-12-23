@@ -893,6 +893,29 @@ func JSONNull(idx *Index, doc *Document, name string) bool {
 	return ok && n.Kind == store.JNull
 }
 
+// JSONText is the string a JSON document's field or path first matches,
+// false when that is no string.
+func JSONText(idx *Index, doc *Document, name string) (string, bool) {
+	n, ok := firstJSONMatch(idx, doc, name)
+	if !ok || n.Kind != store.JString {
+		return "", false
+	}
+	return n.Str, true
+}
+
+// MultiValued reports whether name, a field of a JSON index or a path, may
+// match several values of a document.
+func (idx *Index) MultiValued(name string) bool {
+	if f := idx.fieldByName(name); f != nil {
+		return f.path != nil && !f.path.Static()
+	}
+	if !strings.HasPrefix(name, "$") {
+		return false
+	}
+	p, err := parseJSONPathCached(name)
+	return err == nil && !p.Static()
+}
+
 // firstJSONMatch is the first match of a JSON document's field or path.
 func firstJSONMatch(idx *Index, doc *Document, name string) (*store.JNode, bool) {
 	var p *store.JSONPath
