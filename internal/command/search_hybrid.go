@@ -1517,10 +1517,6 @@ func tailError(err error) (warning string, fatal error) {
 // on a row ends the rows there; a sorter or grouper after it gets none.
 func (run *hybridRun) runTail(ctx *Context, rows []*hrow, total int) ([]*hrow, int, string, error) {
 	state := &search.EvalState{}
-	var lastID int64
-	if len(rows) > 0 {
-		lastID = rows[len(rows)-1].id
-	}
 	failed := false
 	warning := ""
 	fail := func(err error) error {
@@ -1569,7 +1565,6 @@ func (run *hybridRun) runTail(ctx *Context, rows []*hrow, total int) ([]*hrow, i
 					pos := inputs[st]
 					inputs[st]++
 					if st.kind == hsFilter {
-						lastID = hr.id
 						ft := &tr.filters[traceOf[st]]
 						keep, ok := st.expr.Keep(hr.r, state)
 						if !ok {
@@ -1617,7 +1612,7 @@ func (run *hybridRun) runTail(ctx *Context, rows []*hrow, total int) ([]*hrow, i
 			for i, hr := range rows {
 				in[i] = hr.r
 			}
-			out, err := search.GroupExact(in, props, reducers)
+			out, err := search.Group(in, props, reducers)
 			if err != nil {
 				return nil, total, "", hybridError(hcReducerNF, err.Error())
 			}
@@ -1625,9 +1620,6 @@ func (run *hybridRun) runTail(ctx *Context, rows []*hrow, total int) ([]*hrow, i
 			rows = make([]*hrow, len(out))
 			for i, r := range out {
 				r.Detach()
-				if i == 0 {
-					r.SetDocID(lastID)
-				}
 				rows[i] = &hrow{r: r}
 			}
 			total = len(rows)
@@ -1665,9 +1657,6 @@ func (run *hybridRun) runTail(ctx *Context, rows []*hrow, total int) ([]*hrow, i
 				if ts.limit > 0 {
 					rows = rows[:min(len(rows), int(ts.limit))]
 				}
-			}
-			if len(rows) > 0 {
-				lastID = rows[len(rows)-1].id
 			}
 		}
 	}

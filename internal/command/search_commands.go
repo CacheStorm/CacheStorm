@@ -1847,9 +1847,6 @@ func cmdFTAGGREGATE(ctx *Context) error {
 							readCap = at
 						}
 					}
-					if from < to {
-						search.PageDocID(rows[:from], rows[from])
-					}
 					rows = rows[from:to]
 				}
 				if len(pageDropped) > 0 {
@@ -1978,9 +1975,6 @@ func cmdFTAGGREGATE(ctx *Context) error {
 				if syntax {
 					continue
 				}
-				// A row a FILTER drops leaves its document id in the result
-				// RediSearch passes on, which a grouped row after it keeps.
-				var carry search.DocIDCarry
 				// removed are the rows a FILTER dropped before a page:
 				// those it dropped after one the page cut counted.
 				removed := make(map[*search.Row]bool)
@@ -1995,7 +1989,6 @@ func cmdFTAGGREGATE(ctx *Context) error {
 						if countOnly || limit > 0 && (ri-1 < offset || ri-1 >= offset+limit) {
 							continue
 						}
-						carry.Take(r)
 						if _, ok := failed[r]; ok {
 							for _, op := range ops {
 								if op.filter && op.trace.failAt < 0 {
@@ -2068,7 +2061,6 @@ func cmdFTAGGREGATE(ctx *Context) error {
 							if !keep {
 								drops++
 								dropped[r] = true
-								carry.Drop(r)
 								// The page counted the row: it goes once
 								// the page is cut.
 								if afterPage[r] {

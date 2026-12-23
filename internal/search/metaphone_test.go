@@ -34,3 +34,16 @@ func TestDoubleMetaphoneMatchesRediSearch(t *testing.T) {
 		t.Fatalf("only %d words", n)
 	}
 }
+
+func TestSoundCode(t *testing.T) {
+	for word, want := range map[string]string{
+		"Smith": "SM0", "Schmidt": "XMT", "Thumb": "0M", "laugh": "LF", "bough": "P", "night": "NT",
+		"Machiavelli": "MKFL", "accident": "AKST", "bacher": "PKR", "Caesar": "SSR", "edge": "AJ",
+		"Rogier": "RJ", "breaux": "PR", "island": "ALNT", "Filipowicz": "FLPT", "Mac Gregor": "MKRK",
+		"Dangerger": "TNJR", "Xavier": "SF", "Zhao": "J", "san jose": "SNHS", "": "", "é": "",
+	} {
+		if got := soundCode(word); got != want {
+			t.Errorf("%q: %s, want %s", word, got, want)
+		}
+	}
+}

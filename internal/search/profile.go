@@ -200,9 +200,8 @@ func YieldsMetrics(n Node) bool {
 // greatest geohashes stand for.
 func geoRangeTerm(lo, hi float64) string {
 	g := func(f float64) string { return strconv.FormatFloat(f, 'g', 6, 64) }
-	loLon, loLat := rsDecodeGeo(lo)
-	hiLon, hiLat := rsDecodeGeo(hi)
-	return fmt.Sprintf("%s,%s - %s,%s", g(loLon), g(loLat), g(hiLon), g(hiLat))
+	first, last := geoFiled(lo), geoFiled(hi)
+	return fmt.Sprintf("%s,%s - %s,%s", g(first.Lon), g(first.Lat), g(last.Lon), g(last.Lat))
 }
 
 func numericRangeTerm(lo, hi float64) string {

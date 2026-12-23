@@ -3,6 +3,8 @@ package search
 import (
 	"math"
 	"sort"
+
+	"github.com/cachestorm/cachestorm/internal/store"
 )
 
 // scoreEngine builds RediSearch's iterators for a query over a cache and
@@ -391,14 +393,14 @@ func (e *scoreEngine) numeric(n *qnode) rsIter {
 	return e.newUnion(its, true, 1, "NUMERIC")
 }
 
-// geo reads a GEO filter as RediSearch 8.12 does: for each geohash box the
-// circle covers (calc_ranges), a GEO reader per range of the field's tree
-// the box's hashes reach, all in one union that stops at its first match.
+// geo reads a GEO filter: for each box the circle reaches, a GEO reader per
+// range of the field's tree the box's numbers reach, all in one union that
+// stops at its first match.
 // A reader returns the range's documents a point of which is within the
 // radius, whether or not the point is in the box.
 func (e *scoreEngine) geo(n *qnode) rsIter {
 	f := e.idx.Field(n.field)
-	if f == nil || f.Type != FieldGeo || !rsValidCoords(n.lon, n.lat) || !(n.radius > 0) {
+	if f == nil || f.Type != FieldGeo || !geoOnGrid(n.lon, n.lat) || !(n.radius > 0) {
 		return nil
 	}
 	t := e.c.numTrees[f.pos]
@@ -406,11 +408,8 @@ func (e *scoreEngine) geo(n *qnode) rsIter {
 		return nil
 	}
 	var its []rsIter
-	for _, box := range rsGeoRangesFor(n.lon, n.lat, n.radius*geoMeters[n.unit]) {
-		if box[0] == box[1] {
-			continue
-		}
-		for _, r := range t.find(float64(box[0]), float64(box[1])) {
+	for _, box := range geoBoxes(store.GeoPoint{Lon: n.lon, Lat: n.lat}, n.radius*geoMeters[n.unit]) {
+		for _, r := range t.find(box[0], box[1]) {
 			entries := make([]postingEntry, 0, r.docs)
 			for i, en := range r.entries {
 				if i == 0 || r.entries[i-1].doc != en.doc {

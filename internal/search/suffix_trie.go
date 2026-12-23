@@ -1,121 +1,137 @@
 package search
 
 import (
+	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
-// suffixTrie is RediSearch's suffix trie for an index's TEXT fields
-// WITHSUFFIXTRIE (src/suffix.c, 8.12): each term is filed under every
-// suffix of it, rune by rune, in the order terms were first added. A suffix
-// query reads one suffix's terms, an infix query the suffixes that start
-// with it, and a w'...' pattern the suffixes that match its most selective
-// part, all in the trie's order: suffixes sorted, each suffix's terms in
-// the order they came. The order matters: a union of affix terms stops at
-// its first matching term, which then scores the document. As in
-// RediSearch, a term stays once added.
-type suffixTrie struct {
-	added    map[string]struct{}
-	suffixes map[string][]string
-	// keys are the suffixes, sorted when sorted is set.
-	keys   []string
-	sorted bool
+// suffixIndex finds the terms of the TEXT fields WITHSUFFIXTRIE that end
+// with, contain or match something. It files a term under each of its
+// suffixes. Reading goes through the suffixes in byte order and, under one,
+// the terms in the order they came. The order counts: a union of a query's
+// terms stops at the first one a document has, and that one scores it. A term
+// stays once added, as in Redis.
+type suffixIndex struct {
+	terms map[string][]string
+	known map[string]struct{}
+	// sorted holds the suffixes in order but those in fresh, which came
+	// since the last read.
+	sorted, fresh []string
 }
 
-func newSuffixTrie() *suffixTrie {
-	return &suffixTrie{added: make(map[string]struct{}), suffixes: make(map[string][]string), sorted: true}
+func newSuffixIndex() *suffixIndex {
+	return &suffixIndex{terms: make(map[string][]string), known: make(map[string]struct{})}
 }
 
-func (t *suffixTrie) has(term string) bool {
-	_, ok := t.added[term]
+func (x *suffixIndex) has(term string) bool {
+	_, ok := x.known[term]
 	return ok
 }
 
-func (t *suffixTrie) add(term string) {
-	if _, ok := t.added[term]; ok {
+func (x *suffixIndex) add(term string) {
+	if x.has(term) {
 		return
 	}
-	t.added[term] = struct{}{}
-	for j := range term {
-		s := term[j:]
-		list, ok := t.suffixes[s]
+	x.known[term] = struct{}{}
+	for at := range term {
+		suffix := term[at:]
+		terms, ok := x.terms[suffix]
 		if !ok {
-			t.keys = append(t.keys, s)
-			t.sorted = false
+			x.fresh = append(x.fresh, suffix)
 		}
-		t.suffixes[s] = append(list, term)
+		x.terms[suffix] = append(terms, term)
 	}
 }
 
-func (t *suffixTrie) sortedKeys() []string {
-	if !t.sorted {
-		sort.Strings(t.keys)
-		t.sorted = true
+// settle merges the fresh suffixes into the sorted ones, from the back so
+// that it needs no second list.
+func (x *suffixIndex) settle() {
+	if len(x.fresh) == 0 {
+		return
 	}
-	return t.keys
+	slices.Sort(x.fresh)
+	a, b := len(x.sorted)-1, len(x.fresh)-1
+	x.sorted = append(x.sorted, x.fresh...)
+	for at := len(x.sorted) - 1; b >= 0; at-- {
+		if a >= 0 && x.sorted[a] > x.fresh[b] {
+			x.sorted[at] = x.sorted[a]
+			a--
+		} else {
+			x.sorted[at] = x.fresh[b]
+			b--
+		}
+	}
+	x.fresh = nil
 }
 
-// each calls f with the terms an affix or pattern node reads from the
-// trie, in RediSearch's order; a term may come more than once.
-func (t *suffixTrie) each(n *qnode, s string, f func(string)) {
+// startingWith calls fn with each suffix that starts with prefix, in order.
+func (x *suffixIndex) startingWith(prefix string, fn func(suffix string)) {
+	x.settle()
+	for i := sort.SearchStrings(x.sorted, prefix); i < len(x.sorted) && strings.HasPrefix(x.sorted[i], prefix); i++ {
+		fn(x.sorted[i])
+	}
+}
+
+// each calls fn with the terms a suffix, infix or w'...' node matches with
+// the text s. An infix gives a term once for each place it is found in.
+func (x *suffixIndex) each(n *qnode, s string, fn func(term string)) {
+	all := func(suffix string) {
+		for _, term := range x.terms[suffix] {
+			fn(term)
+		}
+	}
 	switch {
-	case n.typ == qPrefix && !n.prefix:
-		for _, term := range t.suffixes[s] {
-			f(term)
-		}
-	case n.typ == qPrefix:
-		keys := t.sortedKeys()
-		for i := sort.SearchStrings(keys, s); i < len(keys) && strings.HasPrefix(keys[i], s); i++ {
-			for _, term := range t.suffixes[keys[i]] {
-				f(term)
-			}
-		}
 	case n.typ == qWildcardQuery:
-		token := wildcardToken(s)
-		for _, key := range t.sortedKeys() {
-			if !wildcardMatch(token, key) {
-				continue
+		part := patternKey(s)
+		if part == "" {
+			return
+		}
+		// The part starts with the text before its first wildcard.
+		fixed := part
+		if i := strings.IndexAny(part, "*?"); i >= 0 {
+			fixed = part[:i]
+		}
+		x.startingWith(fixed, func(suffix string) {
+			if !wildcardMatch(part, suffix) {
+				return
 			}
-			for _, term := range t.suffixes[key] {
+			for _, term := range x.terms[suffix] {
 				if wildcardMatch(s, term) {
-					f(term)
+					fn(term)
 				}
 			}
-		}
+		})
+	case n.prefix:
+		x.startingWith(s, all)
+	default:
+		all(s)
 	}
 }
 
-// wildcardToken is the part of a pattern RediSearch 8.12 looks the
-// suffix trie up by (Suffix_ChooseToken_rune): of the runs between *s, the
-// longest, less one for each ?, less 5 for a run a * follows, the later of
-// equals; with the * that follows it.
-func wildcardToken(pattern string) string {
-	p := []rune(pattern)
-	best, bestScore := "", -1<<31
-	for i := 0; i < len(p); {
-		for i < len(p) && p[i] == '*' {
-			i++
+// patternKey picks the part of a pattern to look suffixes up by. The parts
+// lie between the *s; a part a * follows takes it along, and then its matches
+// are the suffixes that start with it rather than equal it. The longest part
+// is the best, a ? in it counting against it and a * after it for more, and
+// the last among equals: Redis picks the same, which decides the order terms
+// are read in.
+func patternKey(pattern string) string {
+	const openEnd = 5
+	best, bestWorth := "", 0
+	for rest := pattern; rest != ""; {
+		part, after, open := strings.Cut(rest, "*")
+		rest = after
+		if part == "" {
+			continue
 		}
-		if i == len(p) {
-			break
+		worth := utf8.RuneCountInString(part) - strings.Count(part, "?")
+		if open {
+			worth -= openEnd
+			part += "*"
 		}
-		start, score := i, 1
-		for i < len(p) && p[i] != '*' {
-			if p[i] == '?' {
-				score--
-			}
-			i++
-		}
-		score += i - start
-		if i < len(p) {
-			score -= 5
-		}
-		if score >= bestScore {
-			bestScore = score
-			best = string(p[start:i])
-			if i < len(p) {
-				best += "*"
-			}
+		if best == "" || worth >= bestWorth {
+			best, bestWorth = part, worth
 		}
 	}
 	return best

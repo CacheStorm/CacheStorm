@@ -1116,7 +1116,7 @@ func (idx *Index) Match(n Node, doc *Document, opts QueryOptions, stats *Stats) 
 func geoValues(coords []float64) []float64 {
 	var out []float64
 	for i := 0; i+1 < len(coords); i += 2 {
-		if v, ok := rsEncodeGeo(coords[i], coords[i+1]); ok {
+		if v, ok := geoFile(coords[i], coords[i+1]); ok {
 			out = append(out, v)
 		}
 	}
@@ -1128,11 +1128,10 @@ func geoValues(coords []float64) []float64 {
 // haversine distance, in meters (a center past the WGS84 latitudes holds
 // nothing).
 func (n *qnode) geoHolds(v float64) bool {
-	if !rsValidCoords(n.lon, n.lat) {
+	if !geoOnGrid(n.lon, n.lat) {
 		return false
 	}
-	lon, lat := rsDecodeGeo(v)
-	return rsHaversine(n.lon, n.lat, lon, lat) <= n.radius*geoMeters[n.unit]
+	return geoInCircle(store.GeoPoint{Lon: n.lon, Lat: n.lat}, n.radius*geoMeters[n.unit], v)
 }
 
 // Stats are the corpus figures BM25 scoring needs: the number of documents

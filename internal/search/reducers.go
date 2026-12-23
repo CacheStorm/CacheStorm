@@ -214,13 +214,11 @@ func reduce(red Reducer, rows []*Row) (reduced, error) {
 	case "COUNT":
 		return numReduced(float64(len(rows))), nil
 	case "COUNT_DISTINCT":
-		// RediSearch 8.12 counts distinct hashes under a per-process
-		// key, which no two values share unless they are the same.
 		seen := make(map[string]bool)
 		var key []byte
 		for _, r := range rows {
 			if c := r.cell(arg(0)); c.present && (!c.null || c.ref) {
-				key = c.rsKey(key[:0])
+				key = c.appendIdentity(key[:0])
 				seen[string(key)] = true
 			}
 		}
@@ -229,7 +227,7 @@ func reduce(red Reducer, rows []*Row) (reduced, error) {
 		var h hll
 		for _, r := range rows {
 			if c := r.cell(arg(0)); c.present && (!c.null || c.ref) {
-				x := c.stableHash(0x5f61767a)
+				x := c.distinctHash(0x5f61767a)
 				h.add(uint32(x) ^ uint32(x>>32))
 			}
 		}
@@ -666,7 +664,7 @@ func cellsEqual(a, b cell) bool {
 		// and compares two pairs by their first values, a pair against
 		// a number by its first value read as one, and against a string
 		// as the empty string.
-		if !bytes.Equal(a.rsKey(nil), b.rsKey(nil)) {
+		if !bytes.Equal(a.appendIdentity(nil), b.appendIdentity(nil)) {
 			return false
 		}
 		p := a

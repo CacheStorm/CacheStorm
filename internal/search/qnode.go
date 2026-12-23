@@ -882,31 +882,7 @@ func (idx *Index) exactPhrase(n *qnode, doc *Document) bool {
 			}
 		}
 	}
-	return withinRangeInOrder(offsets, 0)
-}
-
-// withinRangeInOrder and withinRangeUnordered are RediSearch 8.10's range
-// checks over each term's positions; a single list is always within.
-func withinRangeInOrder(offsets [][]int, maxSlop int) bool {
-	return withinRangeInts(offsets, maxSlop, true)
-}
-
-func withinRangeUnordered(offsets [][]int, maxSlop int) bool {
-	return withinRangeInts(offsets, maxSlop, false)
-}
-
-func withinRangeInts(offsets [][]int, maxSlop int, inOrder bool) bool {
-	if len(offsets) <= 1 {
-		return true
-	}
-	lists := make([][]uint32, len(offsets))
-	for i, o := range offsets {
-		lists[i] = make([]uint32, len(o))
-		for k, p := range o {
-			lists[i][k] = uint32(p)
-		}
-	}
-	return withinRangeLists(lists, maxSlop, inOrder)
+	return withinSlop(offsets, 0, true)
 }
 
 // applySlop gives the intersections of a query SLOP and INORDER, where
@@ -947,10 +923,7 @@ func (idx *Index) phraseWithin(n *qnode, doc *Document) bool {
 	if n.hasSlop {
 		slop = n.slop
 	}
-	if n.inOrder {
-		return withinRangeInOrder(offsets, slop)
-	}
-	return withinRangeUnordered(offsets, slop)
+	return withinSlop(offsets, slop, n.inOrder)
 }
 
 // streamWord is a word of a document's text and the field it is in.
@@ -1055,8 +1028,8 @@ func applyAttribute(n *qnode, name, v string) error {
 		n.weight, n.weighted = w, true
 		return nil
 	case lname == "phonetic":
-		ph, err := phoneticAttribute(v)
-		if err != nil {
+		ph, ok := phoneticAttribute(v)
+		if !ok {
 			return invalid()
 		}
 		n.phonetic = ph

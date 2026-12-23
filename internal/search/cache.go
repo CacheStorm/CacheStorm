@@ -73,7 +73,7 @@ type docCache struct {
 	tagBlocks  map[int]map[string]ivBlocks
 	// suffix holds the terms RediSearch's suffix trie does: every term a
 	// document has had in a TEXT field WITHSUFFIXTRIE, but stems.
-	suffix *suffixTrie
+	suffix *suffixIndex
 	// bytes estimates the memory the cache holds, for INFO search.
 	bytes atomic.Int64
 }
@@ -89,7 +89,7 @@ func (c *docCache) reset() {
 	c.termBlocks = make(map[string]ivBlocks)
 	c.tagBlocks = make(map[int]map[string]ivBlocks)
 	c.tags = make(map[int]map[string][]*Document)
-	c.suffix = newSuffixTrie()
+	c.suffix = newSuffixIndex()
 	c.stats = &Stats{
 		termDocs: func(term string) int { return len(c.terms[term]) },
 		tagDocs:  func(pos int, tag string) int { return len(c.tags[pos][tag]) },

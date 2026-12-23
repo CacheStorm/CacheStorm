@@ -57,11 +57,9 @@ type Row struct {
 	numv map[string]float64
 	// docID orders a document's row as RediSearch's document id does.
 	docID int64
-	// noDocID marks a grouped row that sets no document id: RediSearch's
-	// result keeps the one it held, which a sorter's ties then compare.
-	noDocID bool
-	// terms are the query terms the row's document matched; a sorter
-	// drops them with the rest of its index result.
+	// grouped marks a row a GROUPBY made, which has no document id.
+	grouped bool
+	// terms are the query terms the row's document matched.
 	terms    []string
 	hasTerms bool
 	// score is what a sorter by score reads (FT.HYBRID's merged score).
@@ -957,19 +955,11 @@ func (red Reducer) Name() string {
 	return "__generated_alias" + strings.ToLower(red.Fn) + strings.ToLower(strings.Join(trimAt(red.Args), ","))
 }
 
-// Group groups rows by the props and runs the reducers on each group.
+// Group groups rows by the values of the props and runs the reducers on each
+// group. Groups come in the order of their first rows (Redis hashes them under
+// a key it picks at its start, so its order is another on every server). Each
+// item of a list value makes its own group, an empty list a null.
 func Group(rows []*Row, props []string, reducers []Reducer) ([]*Row, error) {
-	return group(rows, props, reducers, false)
-}
-
-// GroupExact groups rows as RediSearch 8.10 does: by the values
-// themselves (8.2 groups by a 64-bit hash of them, which two groups can
-// share), in the order they first come.
-func GroupExact(rows []*Row, props []string, reducers []Reducer) ([]*Row, error) {
-	return group(rows, props, reducers, true)
-}
-
-func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row, error) {
 	type group struct {
 		key  []string
 		null []bool
@@ -984,24 +974,17 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 		left []bool
 		rows []*Row
 	}
-	// Groups come in the order RediSearch's hash table holds their hashes;
-	// each item of a list value makes its own group, an empty list a null.
-	// RediSearch 8.12 keys that hash per process, so its order differs
-	// from one server to the next and no two groups share a hash; the
-	// order here is the one its hash under a zero key gives.
-	var table khashOrder
 	groups := make(map[string]*group)
-	byHash := make(map[uint64][]*group)
 	var order []*group
 	maxGroups := int(configInt("MAX_AGGREGATE_GROUPS", 1000000))
 	cells := make([]cell, len(props))
 	var key []byte
-	var extract func(r *Row, i int, h uint64, expansion int) error
-	extract = func(r *Row, i int, h uint64, expansion int) error {
+	var extract func(r *Row, i, expansion int) error
+	extract = func(r *Row, i, expansion int) error {
 		if i == len(props) {
 			key = key[:0]
 			for _, c := range cells {
-				key = c.rsKey(key)
+				key = c.appendIdentity(key)
 			}
 			g, ok := groups[string(key)]
 			if !ok {
@@ -1019,14 +1002,7 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 					g.left[j] = c.middle() != ""
 				}
 				groups[string(key)] = g
-				if exact {
-					order = append(order, g)
-				} else {
-					if len(byHash[h]) == 0 {
-						table.put(h)
-					}
-					byHash[h] = append(byHash[h], g)
-				}
+				order = append(order, g)
 			}
 			g.rows = append(g.rows, r)
 			return nil
@@ -1038,10 +1014,10 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 		switch {
 		case !c.isArr:
 			cells[i] = c
-			return extract(r, i+1, c.stableHash(h), expansion)
+			return extract(r, i+1, expansion)
 		case len(c.arr) == 0:
 			cells[i] = cell{present: true, null: true}
-			return extract(r, i+1, cells[i].stableHash(h), expansion)
+			return extract(r, i+1, expansion)
 		default:
 			if n := len(c.arr); n > 1 {
 				if expansion > maxGroups/n {
@@ -1051,7 +1027,7 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 			}
 			for _, item := range c.arr {
 				cells[i] = item
-				if err := extract(r, i+1, item.stableHash(h), expansion); err != nil {
+				if err := extract(r, i+1, expansion); err != nil {
 					return err
 				}
 			}
@@ -1059,13 +1035,8 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 		return nil
 	}
 	for _, r := range rows {
-		if err := extract(r, 0, 0, 1); err != nil {
+		if err := extract(r, 0, 1); err != nil {
 			return nil, err
-		}
-	}
-	if !exact {
-		for _, h := range table.order() {
-			order = append(order, byHash[h]...)
 		}
 	}
 	out := make([]*Row, 0, len(order))
@@ -1120,13 +1091,8 @@ func group(rows []*Row, props []string, reducers []Reducer, exact bool) ([]*Row,
 				row.Set(name, v.v)
 			}
 		}
-		row.noDocID = true
+		row.grouped = true
 		out = append(out, row)
-	}
-	// A grouper yields into the result its downstream lends it, which still
-	// holds the document id of the last row it read; it sets none itself.
-	if len(out) > 0 {
-		out[0].docID, out[0].noDocID = bufferDocID(rows), false
 	}
 	return out, nil
 }

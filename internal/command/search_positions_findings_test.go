@@ -112,15 +112,15 @@ func TestSearchSlopOrder(t *testing.T) {
 	// an empty SORTBY property is one nothing names
 	h.expect("-SEARCH_PROP_NOT_FOUND Property `` not loaded nor in schema\r\n", "FT.SEARCH", "s", "nosuchword", "SORTBY", "")
 	h.expect("*1\r\n:4\r\n", "FT.SEARCH", "s", "*", "SORTBY", "", "ASC", "LIMIT", "0", "0")
-	// a grouped row sets no document id: the result buffer still holds the last one a LIMIT dropped, which decides the sorter's ties
+	// equal groups keep their order when sorted up, and turn it when down
 	h.expect("+OK\r\n", "FT.CREATE", "g", "ON", "HASH", "PREFIX", "1", "g:", "SCHEMA", "t", "TAG", "n", "NUMERIC")
 	h.expect(":2\r\n", "HSET", "g:1", "t", "a", "n", "1")
 	h.expect(":2\r\n", "HSET", "g:2", "t", "b", "n", "2")
 	h.expect(":2\r\n", "HSET", "g:3", "t", "c", "n", "3")
 	h.expect(":2\r\n", "HSET", "g:4", "t", "d", "n", "4")
 	h.expect(":2\r\n", "HSET", "g:5", "t", "e", "n", "5")
-	h.expect("*2\r\n:4\r\n*4\r\n$1\r\nt\r\n$1\r\na\r\n$1\r\nc\r\n$1\r\n1\r\n", "FT.AGGREGATE", "g", "*", "LOAD", "1", "@t", "GROUPBY", "1", "@t", "LIMIT", "1", "100", "GROUPBY", "1", "@t", "REDUCE", "COUNT", "0", "AS", "c", "SORTBY", "2", "@c", "DESC", "MAX", "1")
-	h.expect("*3\r\n:4\r\n*4\r\n$1\r\nt\r\n$1\r\na\r\n$1\r\nc\r\n$1\r\n1\r\n*4\r\n$1\r\nt\r\n$1\r\nd\r\n$1\r\nc\r\n$1\r\n1\r\n", "FT.AGGREGATE", "g", "*", "LOAD", "1", "@t", "GROUPBY", "1", "@t", "LIMIT", "1", "100", "GROUPBY", "1", "@t", "REDUCE", "COUNT", "0", "AS", "c", "SORTBY", "2", "@c", "DESC", "MAX", "2")
-	h.expect("*5\r\n:4\r\n*4\r\n$1\r\nt\r\n$1\r\na\r\n$1\r\nc\r\n$1\r\n1\r\n*4\r\n$1\r\nt\r\n$1\r\nd\r\n$1\r\nc\r\n$1\r\n1\r\n*4\r\n$1\r\nt\r\n$1\r\nc\r\n$1\r\nc\r\n$1\r\n1\r\n*4\r\n$1\r\nt\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\n1\r\n", "FT.AGGREGATE", "g", "*", "LOAD", "1", "@t", "GROUPBY", "1", "@t", "LIMIT", "1", "100", "GROUPBY", "1", "@t", "REDUCE", "COUNT", "0", "AS", "c", "SORTBY", "2", "@c", "DESC")
+	h.expect("*2\r\n:4\r\n*4\r\n$1\r\nt\r\n$1\r\ne\r\n$1\r\nc\r\n$1\r\n1\r\n", "FT.AGGREGATE", "g", "*", "LOAD", "1", "@t", "GROUPBY", "1", "@t", "LIMIT", "1", "100", "GROUPBY", "1", "@t", "REDUCE", "COUNT", "0", "AS", "c", "SORTBY", "2", "@c", "DESC", "MAX", "1")
+	h.expect("*3\r\n:4\r\n*4\r\n$1\r\nt\r\n$1\r\ne\r\n$1\r\nc\r\n$1\r\n1\r\n*4\r\n$1\r\nt\r\n$1\r\nd\r\n$1\r\nc\r\n$1\r\n1\r\n", "FT.AGGREGATE", "g", "*", "LOAD", "1", "@t", "GROUPBY", "1", "@t", "LIMIT", "1", "100", "GROUPBY", "1", "@t", "REDUCE", "COUNT", "0", "AS", "c", "SORTBY", "2", "@c", "DESC", "MAX", "2")
+	h.expect("*5\r\n:4\r\n*4\r\n$1\r\nt\r\n$1\r\ne\r\n$1\r\nc\r\n$1\r\n1\r\n*4\r\n$1\r\nt\r\n$1\r\nd\r\n$1\r\nc\r\n$1\r\n1\r\n*4\r\n$1\r\nt\r\n$1\r\nc\r\n$1\r\nc\r\n$1\r\n1\r\n*4\r\n$1\r\nt\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\n1\r\n", "FT.AGGREGATE", "g", "*", "LOAD", "1", "@t", "GROUPBY", "1", "@t", "LIMIT", "1", "100", "GROUPBY", "1", "@t", "REDUCE", "COUNT", "0", "AS", "c", "SORTBY", "2", "@c", "DESC")
 	h.expect("*2\r\n:5\r\n*4\r\n$1\r\nt\r\n$1\r\ne\r\n$1\r\nc\r\n$1\r\n1\r\n", "FT.AGGREGATE", "g", "*", "LOAD", "1", "@t", "GROUPBY", "1", "@t", "LIMIT", "0", "100", "GROUPBY", "1", "@t", "REDUCE", "COUNT", "0", "AS", "c", "SORTBY", "2", "@c", "DESC", "MAX", "1")
 }
