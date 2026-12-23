@@ -848,9 +848,9 @@ func cmdCMSQUERY(ctx *Context) error {
 	return ctx.WriteArray(replies)
 }
 
-// cmdCMSMERGE follows RedisBloom's CMSketch_Merge check for check: the
-// destination, numkeys, the key and WEIGHTS counts, then each source's
-// weight, key, dimensions and cell size in turn.
+// cmdCMSMERGE answers the first error in Redis' order: the destination,
+// numkeys, the key and WEIGHTS counts, then each source's weight, key,
+// dimensions and cell size in turn.
 func cmdCMSMERGE(ctx *Context) error {
 	if ctx.ArgCount() < 3 {
 		return ctx.WriteError(arityError(ctx.Command))

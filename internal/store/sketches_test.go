@@ -154,3 +154,149 @@ func TestTopKKeepsHeavyItems(t *testing.T) {
 		t.Fatal("top list lost in the round trip")
 	}
 }
+
+func TestMurmurHashes(t *testing.T) {
+	if murmur64(nil, 0) != 0 || murmur32(nil, 0) != 0 {
+		t.Fatal("nothing hashes to 0")
+	}
+	long := []byte("0123456789abcdefg")
+	seen := map[uint64]int{}
+	for n := range long {
+		h := murmur64(long[:n+1], 7)
+		if m, ok := seen[h]; ok {
+			t.Fatalf("lengths %d and %d hash alike", m, n+1)
+		}
+		seen[h] = n + 1
+	}
+}
+
+func TestBloomChunksMoveAFilter(t *testing.T) {
+	b := NewBloomValue(10, 0.01, 2)
+	for i := range 100 {
+		b.Add(fmt.Append(nil, i))
+	}
+	loaded, err := BloomFromScanDumpHeader(b.ScanDumpHeader())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for at := int64(1); ; {
+		next, chunk := b.ScanDumpChunk(at, 7)
+		if next == 0 {
+			break
+		}
+		if err := loaded.LoadChunk(next, chunk); err != nil {
+			t.Fatal(err)
+		}
+		at = next
+	}
+	want, _ := b.MarshalBinary()
+	if got, _ := loaded.MarshalBinary(); !bytes.Equal(got, want) {
+		t.Fatal("the loaded filter differs")
+	}
+	for _, c := range []struct {
+		iter int64
+		size int
+		want error
+	}{{5, 0, ErrBloomBadData}, {3, 8, ErrBloomBadData}, {8, 8, ErrBloomNoLink}, {1 << 40, 8, ErrBloomNoLink}, {5002, 5000, ErrBloomTooBig}} {
+		if err := loaded.LoadChunk(c.iter, make([]byte, c.size)); err != c.want {
+			t.Errorf("LoadChunk(%d, %d bytes) = %v, want %v", c.iter, c.size, err, c.want)
+		}
+	}
+}
+
+func TestCuckooChunksMoveAFilter(t *testing.T) {
+	c := NewCuckooValue(16, 2, 20, 3)
+	for i := range 200 {
+		if ok, err := c.Add(fmt.Append(nil, i), false); !ok || err != nil {
+			t.Fatal(i, ok, err)
+		}
+	}
+	header := c.ScanDumpHeader()
+	loaded := CuckooFromScanDumpHeader(header)
+	if loaded == nil {
+		t.Fatal("the header was refused")
+	}
+	for at := int64(1); ; {
+		next, chunk := c.ScanDumpChunk(at, 9)
+		if next == 0 {
+			break
+		}
+		if !loaded.LoadChunk(next, chunk) {
+			t.Fatal("a chunk was refused at", at)
+		}
+		at = next
+	}
+	want, _ := c.MarshalBinary()
+	if got, _ := loaded.MarshalBinary(); !bytes.Equal(got, want) {
+		t.Fatal("the loaded filter differs")
+	}
+	if loaded.LoadChunk(5, nil) || loaded.LoadChunk(3, make([]byte, 8)) || loaded.LoadChunk(1<<40, make([]byte, 8)) {
+		t.Fatal("a chunk outside the filter was taken")
+	}
+	for name, edit := range map[string]func([]byte){
+		"no layers":               func(h []byte) { h[24] = 0 },
+		"too many layers":         func(h []byte) { h[31] = 1 },
+		"three buckets":           func(h []byte) { h[8] = 3 },
+		"a huge first layer":      func(h []byte) { h[13] = 1; h[8] = 0 },
+		"no slots in a bucket":    func(h []byte) { h[32] = 0 },
+		"no iterations":           func(h []byte) { h[34] = 0 },
+		"layers but no expansion": func(h []byte) { h[36] = 0 },
+	} {
+		h := bytes.Clone(header)
+		if edit(h); CuckooFromScanDumpHeader(h) != nil {
+			t.Error("accepted a header with", name)
+		}
+	}
+}
+
+func TestCuckooFullFilterStaysAsItWas(t *testing.T) {
+	c := NewCuckooValue(8, 2, 5, 0)
+	var added [][]byte
+	for i := range 200 {
+		before, _ := c.MarshalBinary()
+		item := fmt.Append(nil, i)
+		if _, err := c.Add(item, false); err == nil {
+			added = append(added, item)
+		} else if after, _ := c.MarshalBinary(); err != ErrCuckooFull || !bytes.Equal(before, after) {
+			t.Fatalf("a refused item changed the filter (%v)", err)
+		}
+	}
+	for _, item := range added {
+		if !c.Exists(item) {
+			t.Fatalf("%s was lost", item)
+		}
+	}
+}
+
+func TestCMSRefusedMergeChangesNothing(t *testing.T) {
+	a, b := NewCMSValue(20, 3, 1), NewCMSValue(20, 3, 1)
+	a.IncrBy([]byte("x"), 200)
+	b.IncrBy([]byte("x"), 100)
+	if err := a.Merge([]*CMSValue{a, b}, []int64{1, 1}); err != ErrCMSMergeOverflow || a.Query([]byte("x")) != 200 || a.Total() != 200 {
+		t.Fatal(err, a.Query([]byte("x")), a.Total())
+	}
+	if err := a.Merge([]*CMSValue{a, b}, []int64{1, -1}); err != nil || a.Query([]byte("x")) != 100 || a.Total() != 100 {
+		t.Fatal(err, a.Query([]byte("x")), a.Total())
+	}
+}
+
+func TestTopKKeepsAFullHeapInOrder(t *testing.T) {
+	k := NewTopKValue(3, 50, 5, 1)
+	for i, item := range []string{"a", "b", "c", "a", "b", "a"} {
+		if dropped, ok := k.Add([]byte(item), 5); ok {
+			t.Fatal(i, "dropped", dropped)
+		}
+	}
+	if dropped, ok := k.Add([]byte("d"), 3); ok || k.Query([]byte("d")) {
+		t.Fatal("a light item entered, dropping", dropped)
+	}
+	if dropped, ok := k.Add([]byte("d"), 3); !ok || dropped != "c" {
+		t.Fatal("d should drop c, dropped", dropped, ok)
+	}
+	if got := fmt.Sprint(k.List()); got != "[{a 15 true} {b 10 true} {d 6 true}]" {
+		t.Fatal(got)
+	}
+	if k.Count([]byte("c")) != 5 || k.Count([]byte("nobody")) != 0 {
+		t.Fatal(k.Count([]byte("c")), k.Count([]byte("nobody")))
+	}
+}

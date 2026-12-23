@@ -171,7 +171,7 @@ func appendRedisModuleValue(out []byte, value store.Value) ([]byte, bool) {
 // fingerprint, item length, item pointer (meaningless once saved), count.
 const topkHeapSlot = 24
 
-// appendTopK writes a top-k as RedisBloom's TopKRdbSave does: the sizes,
+// appendTopK writes a top-k as Redis saves it: the sizes,
 // the counters, the heap slots as raw structs, then each slot's item with
 // its NUL terminator ("" alone for an empty slot).
 func appendTopK(w *moduleWriter, t *store.TopKValue) {
