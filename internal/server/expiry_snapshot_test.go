@@ -19,7 +19,7 @@ func TestTransactionsAndScriptsRunAtOneTime(t *testing.T) {
 local s0 = t0[1] * 1000000 + t0[2]
 while true do
   local t = redis.call('TIME')
-  if t[1] * 1000000 + t[2] - s0 > 60000 then break end
+  if t[1] * 1000000 + t[2] - s0 > 400000 then break end
 end`
 	cfg := aofRewriteConfig(t, t.TempDir(), nil)
 	master := startReplServerCfg(t, cfg)
@@ -28,17 +28,17 @@ end`
 	c := dialRepl(t, master)
 
 	c.do("RPUSH", "j", "a", "b")
-	c.do("PEXPIRE", "j", "30")
+	c.do("PEXPIRE", "j", "350")
 	c.str("MULTI")
 	c.do("LMOVE", "j", "x", "LEFT", "LEFT")
-	c.do("DEBUG", "SLEEP", "0.06")
+	c.do("DEBUG", "SLEEP", "0.4")
 	c.do("RPUSH", "j", "y")
 	if got := str(c.do("EXEC")); got != "[a OK 2]" {
 		t.Fatalf("EXEC = %s, want [a OK 2] as Redis 8.2 answers", got)
 	}
 
 	c.do("RPUSH", "k", "a", "b")
-	c.do("PEXPIRE", "k", "30")
+	c.do("PEXPIRE", "k", "350")
 	script := "redis.call('LMOVE', 'k', 'z', 'LEFT', 'LEFT')\n" + wait + "\nreturn redis.call('RPUSH', 'k', 'y')"
 	if got := c.do("EVAL", script, "0").Int; got != 2 {
 		t.Fatalf("EVAL = %d, want 2 as Redis 8.2 answers", got)
