@@ -377,9 +377,9 @@ func scanArrange(ctx *Context, i int) (*aggregateArrange, error) {
 				if i+2 >= n {
 					return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for MAX: Expected an argument, but none provided")
 				}
-				c := &hcur{args: []string{ctx.ArgString(i + 2)}, end: 1, rstr: true}
-				m, rc := c.unsigned(false)
-				if rc != acOK {
+				c := search.NewArguments([]string{ctx.ArgString(i + 2)})
+				m, rc := c.Count()
+				if rc != "" {
 					return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for MAX: Could not convert argument to expected type")
 				}
 				a.limit = int(min(m, math.MaxInt32))
@@ -493,10 +493,10 @@ func buildReducer(red *search.Reducer, read func(string) bool) error {
 		}
 		return nil
 	}
-	c := &hcur{args: append(append([]string{}, red.Args...), red.Tail...), end: len(red.Args), rstr: true}
+	c := search.NewArguments(red.Args)
 	key := func() error {
-		s, rc := c.str()
-		if rc != acOK {
+		s, rc := c.Text()
+		if rc != "" {
 			return search.CodedError("SEARCH_PARSE_ARGS ", "Missing arguments for "+name)
 		}
 		s = strings.TrimPrefix(cString(s), "@")
@@ -506,8 +506,8 @@ func buildReducer(red *search.Reducer, read func(string) bool) error {
 		return nil
 	}
 	consumed := func() error {
-		if !c.atEnd() {
-			return search.CodedError("SEARCH_ARG_UNRECOGNIZED ", fmt.Sprint("Unknown argument `", cString(c.peek()), "` at position ", c.pos, " for ", name))
+		if c.Left() > 0 {
+			return search.CodedError("SEARCH_ARG_UNRECOGNIZED ", fmt.Sprint("Unknown argument `", cString(c.Peek()), "` at position ", c.At(), " for ", name))
 		}
 		return nil
 	}
@@ -516,27 +516,27 @@ func buildReducer(red *search.Reducer, read func(string) bool) error {
 	}
 	switch fn {
 	case "FIRST_VALUE":
-		if c.advanceIfC("BY") {
+		if c.Accept("BY") {
 			if err := key(); err != nil {
 				return err
 			}
-			if !c.advanceIfC("ASC") {
-				c.advanceIfC("DESC")
+			if !c.Accept("ASC") {
+				c.Accept("DESC")
 			}
 		}
 		return consumed()
 	case "QUANTILE":
-		pct, rc := c.double(false, false, false)
-		if rc != acOK {
+		pct, rc := c.Number()
+		if rc != "" {
 			return badArgs(name, rc)
 		}
 		if !(pct >= 0 && pct <= 1) {
 			return search.CodedError("SEARCH_PARSE_ARGS ", "Percentage must be between 0.0 and 1.0")
 		}
 		red.Params, red.HasParams = [2]float64{pct, 500}, true
-		if !c.atEnd() {
-			res, rc := c.unsigned(false)
-			if rc != acOK {
+		if c.Left() > 0 {
+			res, rc := c.Count()
+			if rc != "" {
 				return badArgs("<resolution>", rc)
 			}
 			if res < 1 || res > rsMaxSampleSize {
@@ -546,8 +546,8 @@ func buildReducer(red *search.Reducer, read func(string) bool) error {
 		}
 		return consumed()
 	case "RANDOM_SAMPLE":
-		size, rc := c.unsigned(false)
-		if rc != acOK {
+		size, rc := c.Count()
+		if rc != "" {
 			return badArgs("<sample size>", rc)
 		}
 		if size > rsMaxSampleSize {

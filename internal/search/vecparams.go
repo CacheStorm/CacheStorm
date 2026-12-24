@@ -131,7 +131,7 @@ func ResolveVectorParams(spec *VectorSpec, params [][2]string, qt VecQueryType) 
 // positiveInt reads a whole string as C does an integer: in base 16 after 0x,
 // in base 8 after a 0, else in base 10. The largest one stands for an overflow.
 func positiveInt(s string) (int64, bool) {
-	s = strings.TrimLeftFunc(s, func(r rune) bool { return r < 0x80 && IsCSpaceByte(byte(r)) })
+	s = trimSpaceLeft(s)
 	s = strings.TrimPrefix(s, "+")
 	base := 10
 	if len(s) > 1 && s[0] == '0' {
@@ -144,13 +144,13 @@ func positiveInt(s string) (int64, bool) {
 }
 
 // positiveFloat reports whether a whole string reads as a number above 0 that
-// a double holds. An infinity must be spelled as one; a NaN passes.
+// a double holds. A NaN passes.
 func positiveFloat(s string) bool {
 	const leastNormal = 0x1p-1022
-	f, ok := CStrtod(s)
-	ok = ok && !strings.Contains(s, "\x00")
-	if math.IsInf(f, 1) {
-		return ok && strings.ContainsAny(s, "nN")
+	s = trimSpaceLeft(s)
+	if strings.EqualFold(strings.TrimLeft(s, "+-"), "nan") {
+		return true
 	}
-	return ok && !(f < leastNormal) && f != math.MaxFloat64
+	f, ok := ParseNumber(s)
+	return ok && f >= leastNormal && f != math.MaxFloat64
 }

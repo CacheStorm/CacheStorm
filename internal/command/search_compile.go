@@ -59,78 +59,21 @@ var rsLanguages = map[string]bool{
 	"chinese": true,
 }
 
-func badArgs(name string, rc int) error {
-	return search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for "+cString(name)+": "+acStrerror(rc))
+func badArgs(name string, rc search.ArgError) error {
+	return search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for "+cString(name)+": "+string(rc))
 }
 
 // searchArgCursor is a cursor over the arguments after the index name,
 // the query first, as RediSearch's request reads them.
-func searchArgCursor(ctx *Context) *hcur {
+func searchArgCursor(ctx *Context) *search.Arguments {
 	args := make([]string, ctx.ArgCount()-1)
 	for i := range args {
 		args[i] = ctx.ArgString(i + 1)
 	}
 	// RediSearch 8.12 reads the request through RedisModuleStrings.
-	return &hcur{args: args, pos: 1, end: len(args), rstr: true}
-}
-
-// advanceIfC is AC_AdvanceIfMatch: strcasecmp, which stops at a NUL.
-func (c *hcur) advanceIfC(word string) bool {
-	if c.atEnd() || !strings.EqualFold(cString(c.args[c.pos]), word) {
-		return false
-	}
-	c.pos++
-	return true
-}
-
-// coalescedInt is AC_GetInt with AC_F_COALESCE: a number that reads only
-// as a double is cut to an integer, saturating out of range as RediSearch
-// 8.12 does; a NaN is no number.
-func (c *hcur) coalescedInt() (int64, int) {
-	if c.atEnd() {
-		return 0, acNoArg
-	}
-	v, ok := cStrtoll(c.args[c.pos])
-	if c.rstr {
-		v, ok = parseRedisInt([]byte(c.args[c.pos]))
-	}
-	if !ok {
-		d, ok := cStrtod(c.args[c.pos])
-		if c.rstr {
-			d, ok = redisString2d(c.args[c.pos])
-		} else if math.IsInf(d, 0) {
-			ok = false
-		}
-		if !ok || d != d {
-			return 0, acParse
-		}
-		switch {
-		case d >= 9223372036854775808.0:
-			v = math.MaxInt64
-		case d < -9223372036854775808.0:
-			v = math.MinInt64
-		default:
-			v = int64(d)
-		}
-	}
-	if v > math.MaxInt32 || v < math.MinInt32 {
-		return 0, acELimit
-	}
-	c.pos++
-	return v, acOK
-}
-
-// varArgs is AC_GetVarArgs: an unsigned count and that many arguments.
-func (c *hcur) varArgs() ([]string, int) {
-	n, rc := c.unsigned(false)
-	if rc != acOK {
-		return nil, rc
-	}
-	s, rc := c.slice(uint64(n))
-	if rc != acOK {
-		return nil, rc
-	}
-	return c.args[s.pos:s.end], acOK
+	c := search.NewArguments(args)
+	c.Seek(1)
+	return c
 }
 
 // arrangeState is what RediSearch's plan knows of the arrange step a
@@ -159,10 +102,10 @@ func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
 	// The cursor's index i is the command's argument i+1.
 	prev := -1
 	mark := func() {
-		if prev >= 0 && c.pos > prev {
-			out.spans[prev+1] = c.pos
+		if prev >= 0 && c.At() > prev {
+			out.spans[prev+1] = c.At()
 		}
-		prev = c.pos
+		prev = c.At()
 	}
 	var arrange arrangeState
 	paramsSet := false
@@ -173,21 +116,21 @@ func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
 
 	common := func() (bool, error) {
 		switch {
-		case c.advanceIfC("LIMIT"):
+		case c.Accept("LIMIT"):
 			arrange.exists = true
-			if c.remaining() < 2 {
+			if c.Left() < 2 {
 				return true, errLimitArity
 			}
-			off, rc := c.ulonglong()
-			if rc != acOK {
+			off, rc := c.Integer(0, math.MaxInt64)
+			if rc != "" {
 				return true, errLimitNumber
 			}
-			num, rc := c.ulonglong()
-			if rc != acOK {
+			num, rc := c.Integer(0, math.MaxInt64)
+			if rc != "" {
 				return true, errLimitNumber
 			}
 			return true, checkLimit(uint64(off), uint64(num), isSearch)
-		case c.advanceIfC("SORTBY"):
+		case c.Accept("SORTBY"):
 			if arrange.sorted {
 				if isSearch {
 					return true, search.CodedError("SEARCH_PARSE_ARGS ", "Multiple SORTBY steps are not allowed")
@@ -201,21 +144,21 @@ func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
 			if keys > 0 || arrange.exists || hasMax {
 				arrange.exists, arrange.sorted = true, true
 			}
-		case c.advanceIfC("TIMEOUT"):
-			if c.remaining() < 1 {
+		case c.Accept("TIMEOUT"):
+			if c.Left() < 1 {
 				return true, search.CodedError("SEARCH_PARSE_ARGS ", "Need argument for TIMEOUT")
 			}
-			if _, rc := c.longLong(true, false, false); rc != acOK {
+			if _, rc := c.Integer(0, math.MaxInt64); rc != "" {
 				return true, search.CodedError("SEARCH_PARSE_ARGS ", "TIMEOUT requires a non negative integer")
 			}
-		case c.advanceIfC("WITHCURSOR"):
+		case c.Accept("WITHCURSOR"):
 			if err := checkCursorSettings(c); err != nil {
 				return true, err
 			}
-		case c.advanceIfC("_NUM_SSTRING"), c.advanceIfC("WITHRAWIDS"):
-		case c.advanceIfC("PARAMS"):
-			params, rc := c.varArgs()
-			if rc != acOK {
+		case c.Accept("_NUM_SSTRING"), c.Accept("WITHRAWIDS"):
+		case c.Accept("PARAMS"):
+			params, rc := c.List()
+			if rc != "" {
 				return true, badArgs("PARAMS", rc)
 			}
 			if paramsSet {
@@ -233,21 +176,21 @@ func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
 				seen[name] = true
 			}
 			paramsSet = true
-		case c.advanceIfC("_REQUIRED_FIELDS"):
-			names, rc := c.varArgs()
-			if rc != acOK {
+		case c.Accept("_REQUIRED_FIELDS"):
+			names, rc := c.List()
+			if rc != "" {
 				return true, badArgs("_REQUIRED_FIELDS", rc)
 			}
 			out.required = make([]string, len(names))
 			for j, name := range names {
 				out.required[j] = cString(name)
 			}
-		case c.advanceIfC("DIALECT"):
-			if c.remaining() < 1 {
+		case c.Accept("DIALECT"):
+			if c.Left() < 1 {
 				return true, search.CodedError("SEARCH_PARSE_ARGS ", "Need an argument for DIALECT")
 			}
-			d, rc := c.unsigned(true)
-			if rc != acOK || d > 4 {
+			d, rc := c.Integer(1, math.MaxUint32)
+			if rc != "" || d > 4 {
 				return true, search.CodedError("SEARCH_PARSE_ARGS ", "DIALECT requires a non negative integer >=1 and <= 4")
 			}
 			out.dialect = int(d)
@@ -255,9 +198,9 @@ func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
 			if out.expand && d < 3 {
 				return true, search.CodedError("SEARCH_LIMIT_OVER ", "EXPAND format requires dialect 3 or greater")
 			}
-		case c.advanceIfC("FORMAT"):
-			format, rc := c.str()
-			if rc != acOK {
+		case c.Accept("FORMAT"):
+			format, rc := c.Text()
+			if rc != "" {
 				return true, search.CodedError("SEARCH_VALUE_BAD ", "Need an argument for FORMAT")
 			}
 			switch strings.ToUpper(cString(format)) {
@@ -268,13 +211,13 @@ func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
 			default:
 				return true, search.CodedError("SEARCH_PARSE_ARGS ", "FORMAT "+cString(format)+" is not supported")
 			}
-		case c.advanceIfC("_INDEX_PREFIXES"):
-			c.varArgs()
-		case c.advanceIfC("BM25STD_TANH_FACTOR"):
-			if c.remaining() < 1 {
+		case c.Accept("_INDEX_PREFIXES"):
+			c.List()
+		case c.Accept("BM25STD_TANH_FACTOR"):
+			if c.Left() < 1 {
 				return true, search.CodedError("SEARCH_PARSE_ARGS ", "Need an argument for BM25STD_TANH_FACTOR")
 			}
-			if _, rc := c.bounded(0, math.MaxInt64, true, true); rc != acOK {
+			if _, rc := c.Integer(1, math.MaxInt64); rc != "" {
 				return true, search.CodedError("SEARCH_PARSE_ARGS ", "BM25STD_TANH_FACTOR must be between 1 and 10000 inclusive")
 			}
 		default:
@@ -285,16 +228,16 @@ func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
 
 	// The query's options (parseQueryArgs).
 query:
-	for !c.atEnd() {
+	for c.Left() > 0 {
 		mark()
-		word := strings.ToUpper(c.peek())
-		if len(word) == len(c.peek()) {
+		word := strings.ToUpper(c.Peek())
+		if len(word) == len(c.Peek()) {
 			// AC_ParseArgSpec matches a whole argument.
 			switch word {
 			case "INFIELDS", "INKEYS", "RETURN":
-				c.pos++
-				list, rc := c.varArgs()
-				if rc != acOK {
+				c.Text()
+				list, rc := c.List()
+				if rc != "" {
 					return nil, badArgs(word, rc)
 				}
 				if word == "RETURN" {
@@ -302,15 +245,15 @@ query:
 				}
 				continue
 			case "SLOP":
-				c.pos++
-				if _, rc := c.coalescedInt(); rc != acOK {
+				c.Text()
+				if _, rc := c.Truncated(math.MinInt32, math.MaxInt32); rc != "" {
 					return nil, badArgs(word, rc)
 				}
 				continue
 			case "LANGUAGE", "EXPANDER", "SCORER", "PAYLOAD":
-				c.pos++
-				s, rc := c.str()
-				if rc != acOK {
+				c.Text()
+				s, rc := c.Text()
+				if rc != "" {
 					return nil, badArgs(word, rc)
 				}
 				switch word {
@@ -321,43 +264,43 @@ query:
 				}
 				continue
 			case "INORDER", "VERBATIM", "WITHSORTKEYS", "WITHPAYLOADS", "NOCONTENT", "NOSTOPWORDS":
-				c.pos++
+				c.Text()
 				continue
 			case "WITHSCORES":
-				c.pos++
+				c.Text()
 				withScores = true
 				continue
 			case "ADDSCORES":
-				c.pos++
+				c.Text()
 				addScores = true
 				continue
 			case "EXPLAINSCORE":
-				c.pos++
+				c.Text()
 				explainScore = true
 				continue
 			}
 		}
 		switch {
-		case c.advanceIfC("SUMMARIZE"), c.advanceIfC("HIGHLIGHT"):
-			word := strings.ToUpper(cString(c.args[c.pos-1]))
+		case c.Accept("SUMMARIZE"), c.Accept("HIGHLIGHT"):
+			word := strings.ToUpper(cString(word))
 			if isAggregate {
 				return nil, search.CodedError("SEARCH_PARSE_ARGS ", word+" is not supported on FT.AGGREGATE")
 			}
 			isSearch = true
-			last, err := out.summaries.parseSummarize(ctx, c.pos, word == "HIGHLIGHT")
+			last, err := out.summaries.parseSummarize(ctx, c.At(), word == "HIGHLIGHT")
 			if err != nil {
 				return nil, err
 			}
-			c.pos = last
+			c.Seek(last)
 			out.highlight = true
-		case isSearch && c.advanceIfC("FILTER"):
-			if c.remaining() < 3 {
+		case isSearch && c.Accept("FILTER"):
+			if c.Left() < 3 {
 				return nil, search.CodedError("SEARCH_PARSE_ARGS ", "FILTER requires 3 arguments")
 			}
-			c.pos++
+			c.Text()
 			for k, bound := range []string{"Bad lower range", "Bad upper range"} {
-				s := cString(c.args[c.pos])
-				c.pos++
+				s, _ := c.Text()
+				s = cString(s)
 				if s == "" {
 					emptyFilterValue = true
 				}
@@ -365,30 +308,25 @@ query:
 					return nil, search.CodedError("SEARCH_PARSE_ARGS ", bound+": "+strings.TrimPrefix(s, "("))
 				}
 			}
-		case isSearch && c.advanceIfC("GEOFILTER"):
-			if c.remaining() < 5 {
+		case isSearch && c.Accept("GEOFILTER"):
+			if c.Left() < 5 {
 				return nil, search.CodedError("SEARCH_PARSE_ARGS ", "GEOFILTER requires 5 arguments")
 			}
-			c.pos++
+			c.Text()
 			for _, name := range []string{"<lon>", "<lat>", "<radius>"} {
-				v, rc := c.double(false, false, true)
-				if rc != acOK {
+				if _, rc := c.Number(); rc != "" {
 					return nil, badArgs(name, rc)
 				}
-				if v == 0 && cString(c.args[c.pos]) == "" {
-					emptyFilterValue = true
-				}
-				c.pos++
 			}
-			unit, _ := c.str()
+			unit, _ := c.Text()
 			switch strings.ToLower(cString(unit)) {
 			case "m", "km", "mi", "ft":
 			default:
 				return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Unknown distance unit "+cString(unit))
 			}
-		case c.advanceIfC("WITHCOUNT"):
+		case c.Accept("WITHCOUNT"):
 			out.optimize, out.optimizeSet = false, true
-		case c.advanceIfC("WITHOUTCOUNT"):
+		case c.Accept("WITHOUTCOUNT"):
 			out.optimize, out.optimizeSet = true, true
 		default:
 			handled, err := common()
@@ -439,7 +377,7 @@ query:
 	}
 
 	// The steps (AREQ_Compile).
-	for !c.atEnd() {
+	for c.Left() > 0 {
 		mark()
 		handled, err := common()
 		if err != nil {
@@ -448,14 +386,15 @@ query:
 		if handled {
 			continue
 		}
-		out.steps[c.pos+1] = true
+		out.steps[c.At()+1] = true
+		word := c.Peek()
 		switch {
-		case c.advanceIfC("GROUPBY"):
+		case c.Accept("GROUPBY"):
 			if isSearch {
 				return nil, search.CodedError("SEARCH_QUERY_BAD ", "option `GROUPBY` is mutually exclusive with simple (i.e. search) options")
 			}
-			props, rc := c.varArgs()
-			if rc != acOK {
+			props, rc := c.List()
+			if rc != "" {
 				return nil, badArgs("GROUPBY", rc)
 			}
 			for _, p := range props {
@@ -465,46 +404,46 @@ query:
 				}
 			}
 			arrange = arrangeState{}
-			for c.advanceIfC("REDUCE") {
-				name, rc := c.str()
-				if rc != acOK {
+			for c.Accept("REDUCE") {
+				name, rc := c.Text()
+				if rc != "" {
 					// RediSearch formats the GROUPBY count's result here.
-					return nil, badArgs("REDUCE", acOK)
+					return nil, badArgs("REDUCE", "SUCCESS")
 				}
-				if _, rc := c.varArgs(); rc != acOK {
+				if _, rc := c.List(); rc != "" {
 					return nil, badArgs(name, rc)
 				}
-				if c.advanceIfC("AS") {
-					if _, rc := c.str(); rc != acOK {
+				if c.Accept("AS") {
+					if _, rc := c.Text(); rc != "" {
 						return nil, badArgs("AS", rc)
 					}
 				}
 			}
-		case c.advanceIfC("APPLY"), c.advanceIfC("FILTER"):
-			apply := strings.EqualFold(cString(c.args[c.pos-1]), "APPLY")
-			if _, rc := c.str(); rc != acOK {
+		case c.Accept("APPLY"), c.Accept("FILTER"):
+			apply := strings.EqualFold(cString(word), "APPLY")
+			if _, rc := c.Text(); rc != "" {
 				return nil, badArgs("APPLY/FILTER", rc)
 			}
-			if apply && c.advanceIfC("AS") {
-				if _, rc := c.str(); rc != acOK {
+			if apply && c.Accept("AS") {
+				if _, rc := c.Text(); rc != "" {
 					return nil, search.CodedError("SEARCH_PARSE_ARGS ", "AS needs argument")
 				}
 			}
-		case c.advanceIfC("LOAD"):
-			_, rc := c.varArgs()
-			if rc == acParse {
-				s, rc := c.str()
-				if rc != acOK {
+		case c.Accept("LOAD"):
+			_, rc := c.List()
+			if rc == search.ArgType {
+				s, rc := c.Text()
+				if rc != "" {
 					return nil, badArgs("LOAD", rc)
 				}
 				if cString(s) != "*" {
 					return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for LOAD: Expected number of fields or `*`")
 				}
-			} else if rc != acOK {
+			} else if rc != "" {
 				return nil, badArgs("LOAD", rc)
 			}
 		default:
-			return nil, search.CodedError("SEARCH_ARG_UNRECOGNIZED ", fmt.Sprint("Unknown argument `", cString(c.peek()), "` at position ", c.pos+2, " for <main>"))
+			return nil, search.CodedError("SEARCH_ARG_UNRECOGNIZED ", fmt.Sprint("Unknown argument `", cString(c.Peek()), "` at position ", c.At()+2, " for <main>"))
 		}
 	}
 	mark()
@@ -538,23 +477,23 @@ func checkLimit(off, num uint64, isSearch bool) error {
 // parseSortbyArgs is parseSortby: FT.SEARCH's one field and an optional
 // ASC or DESC, or FT.AGGREGATE's counted keys and an optional MAX. It
 // returns how many keys it read and whether MAX came.
-func parseSortbyArgs(c *hcur, legacy bool) (int, bool, error) {
+func parseSortbyArgs(c *search.Arguments, legacy bool) (int, bool, error) {
 	errBad := search.CodedError("SEARCH_PARSE_ARGS ", "Bad SORTBY arguments")
 	if legacy {
-		if c.atEnd() {
+		if c.Left() == 0 {
 			return 0, false, errBad
 		}
-		c.pos++
-		if !c.advanceIfC("DESC") {
-			c.advanceIfC("ASC")
+		c.Text()
+		if !c.Accept("DESC") {
+			c.Accept("ASC")
 		}
-		if c.advanceIfC("MAX") {
+		if c.Accept("MAX") {
 			return 0, false, search.CodedError("SEARCH_PARSE_ARGS ", "SORTBY MAX is not supported by FT.SEARCH")
 		}
 		return 1, false, nil
 	}
-	keys, rc := c.varArgs()
-	if rc != acOK {
+	keys, rc := c.List()
+	if rc != "" {
 		return 0, false, badArgs("SORTBY", rc)
 	}
 	n := 0
@@ -571,10 +510,10 @@ func parseSortbyArgs(c *hcur, legacy bool) (int, bool, error) {
 			return 0, false, search.CodedError("SEARCH_PARSE_ARGS ", "MISSING ASC or DESC after sort field ("+s+")")
 		}
 	}
-	if c.advanceIfC("MAX") {
+	if c.Accept("MAX") {
 		// RediSearch formats the comparison's result, not the code.
-		if _, rc := c.unsigned(false); rc != acOK {
-			return 0, false, badArgs("MAX", acParse)
+		if _, rc := c.Count(); rc != "" {
+			return 0, false, badArgs("MAX", search.ArgType)
 		}
 		return n, true, nil
 	}
@@ -583,14 +522,14 @@ func parseSortbyArgs(c *hcur, legacy bool) (int, bool, error) {
 
 // checkCursorSettings is parseCursorSettings' AC_ParseArgSpec over
 // MAXIDLE and COUNT.
-func checkCursorSettings(c *hcur) error {
-	for !c.atEnd() {
-		word := strings.ToUpper(c.peek())
-		if len(word) != len(c.peek()) || (word != "MAXIDLE" && word != "COUNT") {
+func checkCursorSettings(c *search.Arguments) error {
+	for c.Left() > 0 {
+		word := strings.ToUpper(c.Peek())
+		if len(word) != len(c.Peek()) || (word != "MAXIDLE" && word != "COUNT") {
 			return nil
 		}
-		c.pos++
-		if _, rc := c.unsigned(true); rc != acOK {
+		c.Text()
+		if _, rc := c.Integer(1, math.MaxUint32); rc != "" {
 			return badArgs(word, rc)
 		}
 	}
@@ -766,12 +705,12 @@ func checkLoadStep(ctx *Context, i int, grouped bool) error {
 	if err != nil {
 		return nil
 	}
-	c := &hcur{args: fields, end: len(fields), rstr: true}
-	for !c.atEnd() {
-		c.pos++
-		if c.advanceIfC("AS") {
-			name, rc := c.str()
-			if rc != acOK {
+	c := search.NewArguments(fields)
+	for c.Left() > 0 {
+		c.Text()
+		if c.Accept("AS") {
+			name, rc := c.Text()
+			if rc != "" {
 				return search.CodedError("SEARCH_PARSE_ARGS ", "LOAD path AS name - must be accompanied with NAME")
 			}
 			if strings.EqualFold(cString(name), "AS") {

@@ -149,7 +149,7 @@ func cmdFTSUGADD(ctx *Context) error {
 	}
 	// RedisModule_StringToDouble: Redis' string2d, which refuses an
 	// overflow, NaN and spaces.
-	score, ok := search.RedisString2d(ctx.ArgString(2))
+	score, ok := search.ParseNumber(ctx.ArgString(2))
 	if !ok {
 		return ctx.WriteError(errors.New("ERR invalid score"))
 	}
@@ -237,12 +237,12 @@ func cmdFTSUGGET(ctx *Context) error {
 			if i+1 >= ctx.ArgCount() {
 				return ctx.WriteError(search.CodedError("SEARCH_PARSE_ARGS ", "MAX: Expected an argument, but none provided"))
 			}
-			c := &hcur{args: []string{ctx.ArgString(i + 1)}, end: 1}
-			m, rc := c.coalescedUnsigned(true)
+			c := search.NewArguments([]string{ctx.ArgString(i + 1)})
+			m, rc := c.Truncated(1, math.MaxUint32)
 			switch rc {
-			case acParse:
+			case search.ArgType:
 				return ctx.WriteError(search.CodedError("SEARCH_PARSE_ARGS ", "MAX: Could not convert argument to expected type"))
-			case acELimit:
+			case search.ArgBounds:
 				return ctx.WriteError(search.CodedError("SEARCH_PARSE_ARGS ", "MAX: Value is outside acceptable bounds"))
 			}
 			num = int(m)

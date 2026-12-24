@@ -530,12 +530,12 @@ func cmdFTINFO(ctx *Context) error {
 // last one.
 func countedArgs(ctx *Context, i int) ([]string, int, error) {
 	c := searchArgCursor(ctx)
-	c.pos = i
-	list, rc := c.varArgs()
-	if rc != acOK {
+	c.Seek(i)
+	list, rc := c.List()
+	if rc != "" {
 		return nil, i, badArgs(strings.ToUpper(ctx.ArgString(i)), rc)
 	}
-	return append([]string(nil), list...), c.pos, nil
+	return append([]string(nil), list...), c.At(), nil
 }
 
 //nolint:staticcheck // RediSearch's reply texts
@@ -548,8 +548,8 @@ var (
 // parseDialect reads a DIALECT argument; anything but a number is the
 // default dialect.
 func parseDialect(s string) int {
-	c := &hcur{args: []string{s}, end: 1, rstr: true}
-	if d, rc := c.unsigned(true); rc == acOK && d <= 4 {
+	c := search.NewArguments([]string{s})
+	if d, rc := c.Integer(1, math.MaxUint32); rc == "" && d <= 4 {
 		return int(d)
 	}
 	return 1
@@ -558,13 +558,13 @@ func parseDialect(s string) int {
 // parseLimit reads the offset and count after LIMIT at args[i].
 func parseLimit(ctx *Context, i int) (offset, num int, err error) {
 	c := searchArgCursor(ctx)
-	c.pos = i
-	if c.remaining() < 2 {
+	c.Seek(i)
+	if c.Left() < 2 {
 		return 0, 0, errLimitArity
 	}
-	off, rc1 := c.ulonglong()
-	cnt, rc2 := c.ulonglong()
-	if rc1 != acOK || rc2 != acOK {
+	off, rc1 := c.Integer(0, math.MaxInt64)
+	cnt, rc2 := c.Integer(0, math.MaxInt64)
+	if rc1 != "" || rc2 != "" {
 		return 0, 0, errLimitNumber
 	}
 	if err := checkLimit(uint64(off), uint64(cnt), ctx.Command == "FT.SEARCH"); err != nil {
@@ -656,7 +656,7 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			}
 			var v [3]float64
 			for k := range v {
-				v[k], _ = cStrtod(ctx.ArgString(i + 2 + k))
+				v[k], _ = search.ParseNumber(ctx.ArgString(i + 2 + k))
 			}
 			f, err := search.GeoFilter(cString(ctx.ArgString(i+1)), v[0], v[1], v[2], cString(ctx.ArgString(i+5)))
 			if err != nil {
@@ -1912,6 +1912,11 @@ func cmdFTAGGREGATE(ctx *Context) error {
 						}
 						ops = append(ops, op)
 					case "LOAD":
+						if !syntax {
+							if err := checkLoadStep(ctx, j, grouped); err != nil {
+								return nil, err
+							}
+						}
 						if j+1 < n && ctx.ArgString(j+1) == "*" {
 							consumed[j] = j + 1
 							pipeline.prepareLoadAll(ctx, j)
@@ -2551,9 +2556,9 @@ func parseCursorSettings(ctx *Context, i int, cs *cursorSettings) (int, error) {
 		if i+2 >= ctx.ArgCount() {
 			return i, errors.New("Bad arguments for " + name + ": Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
 		}
-		c := &hcur{args: []string{ctx.ArgString(i + 2)}, end: 1, rstr: true}
-		v, rc := c.unsigned(true)
-		if rc != acOK {
+		c := search.NewArguments([]string{ctx.ArgString(i + 2)})
+		v, rc := c.Integer(1, math.MaxUint32)
+		if rc != "" {
 			return i, badArgs(name, rc)
 		}
 		if name == "COUNT" {
@@ -2616,8 +2621,8 @@ func cmdFTCURSOR(ctx *Context) error {
 	if _, ok := manager.Peek(ctx.ArgString(1)); !ok {
 		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(1)))
 	}
-	cid, err := strconv.ParseInt(ctx.ArgString(2), 10, 64)
-	if err != nil {
+	cid, ok := search.ParseDecimal(ctx.ArgString(2))
+	if !ok {
 		return ctx.WriteError(errors.New("Bad cursor ID")) //nolint:staticcheck // RediSearch's reply text
 	}
 	notFound := func() error {
@@ -2630,7 +2635,7 @@ func cmdFTCURSOR(ctx *Context) error {
 			if !strings.EqualFold(ctx.ArgString(3), "COUNT") {
 				return ctx.WriteError(search.CodedError("", "Unknown argument `"+ctx.ArgString(3)+"`"))
 			}
-			if count, err = strconv.ParseInt(ctx.ArgString(4), 10, 64); err != nil {
+			if count, ok = search.ParseDecimal(ctx.ArgString(4)); !ok {
 				return ctx.WriteError(fmt.Errorf("Bad value for COUNT: `%s`", ctx.ArgString(4))) //nolint:staticcheck // RediSearch's reply text
 			}
 		}
@@ -2776,20 +2781,22 @@ func cmdFTSPELLCHECK(ctx *Context) error {
 		rargs[i] = ctx.ArgString(i)
 	}
 	if p := argIndex(ctx, "DIALECT", 3); p > 0 {
-		c := &hcur{args: rargs, pos: p, end: len(rargs), rstr: true}
-		if c.atEnd() {
+		c := search.NewArguments(rargs)
+		c.Seek(p)
+		if c.Left() == 0 {
 			return ctx.WriteError(search.CodedError("SEARCH_PARSE_ARGS ", "Need an argument for DIALECT"))
 		}
-		d, rc := c.unsigned(true)
-		if rc != acOK || d > 4 {
+		d, rc := c.Integer(1, math.MaxUint32)
+		if rc != "" || d > 4 {
 			return ctx.WriteError(search.CodedError("SEARCH_PARSE_ARGS ", "DIALECT requires a non negative integer >=1 and <= 4"))
 		}
 		opts.Dialect = int(d)
 	}
 	if p := argIndex(ctx, "PARAMS", 3); p > 0 {
-		c := &hcur{args: rargs, pos: p, end: len(rargs), rstr: true}
-		params, rc := c.varArgs()
-		if rc != acOK {
+		c := search.NewArguments(rargs)
+		c.Seek(p)
+		params, rc := c.List()
+		if rc != "" {
 			return ctx.WriteError(badArgs("PARAMS", rc))
 		}
 		if len(params) == 0 || len(params)%2 != 0 {
@@ -2812,7 +2819,7 @@ func cmdFTSPELLCHECK(ctx *Context) error {
 		if p+1 >= n {
 			return ctx.WriteError(errors.New("DISTANCE arg is given but no DISTANCE comes after"))
 		}
-		d, ok := search.RedisString2ll(arg(p + 1))
+		d, ok := search.ParseDecimal(arg(p + 1))
 		if !ok || d < 1 || d > 4 {
 			return ctx.WriteError(errors.New("bad distance given, distance must be a natural number between 1 to 4"))
 		}
@@ -3093,7 +3100,7 @@ func explainQuery(ctx *Context) (string, error) {
 		case "GEOFILTER":
 			var v [3]float64
 			for k := range v {
-				v[k], _ = cStrtod(ctx.ArgString(i + 2 + k))
+				v[k], _ = search.ParseNumber(ctx.ArgString(i + 2 + k))
 			}
 			if f, err := search.GeoFilter(cString(ctx.ArgString(i+1)), v[0], v[1], v[2], cString(ctx.ArgString(i+5))); err == nil {
 				nodes = append(nodes, f)
@@ -3140,7 +3147,7 @@ func cmdFTADD(ctx *Context) error {
 	}
 	addArgs := func(msg string) error { return search.CodedError("SEARCH_ADD_ARGS ", msg) }
 	scoreStr := ctx.ArgString(2)
-	score, ok := search.RedisString2d(scoreStr)
+	score, ok := search.ParseNumber(scoreStr)
 	if !ok {
 		return ctx.WriteError(addArgs("Could not parse document score"))
 	}
@@ -3161,7 +3168,7 @@ func cmdFTADD(ctx *Context) error {
 			nocreate = true
 		case "PAYLOAD", "LANGUAGE", "IF":
 			if i+1 >= ctx.ArgCount() {
-				return ctx.WriteError(addArgs("Parsing error for document option " + strings.ToUpper(word) + ": " + acStrerror(acNoArg)))
+				return ctx.WriteError(addArgs("Parsing error for document option " + strings.ToUpper(word) + ": " + string(search.ArgMissing)))
 			}
 			i++
 			v := ctx.ArgString(i)
@@ -3332,8 +3339,8 @@ func (r *Router) TouchSearchKey(st *store.Store, key string) {
 // slopOption reads the value of the SLOP at i into opts; a negative slop
 // is no slop.
 func slopOption(ctx *Context, i int, opts *search.QueryOptions) {
-	c := &hcur{args: []string{ctx.ArgString(i + 1)}, end: 1, rstr: true}
-	v, _ := c.coalescedInt()
+	c := search.NewArguments([]string{ctx.ArgString(i + 1)})
+	v, _ := c.Truncated(math.MinInt32, math.MaxInt32)
 	opts.Slop, opts.HasSlop = int(v), v >= 0
 }
 

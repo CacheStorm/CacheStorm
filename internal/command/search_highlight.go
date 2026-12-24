@@ -81,7 +81,7 @@ func (l *fieldList) active() bool {
 // the word HIGHLIGHT or SUMMARIZE, and returns the index after them.
 func (l *fieldList) parseSummarize(ctx *Context, i int, highlight bool) (int, error) {
 	c := searchArgCursor(ctx)
-	c.pos = i
+	c.Seek(i)
 	names, spec, ok := readSummaryClause(c, highlight)
 	if !ok {
 		word := "SUMMARIZE"
@@ -103,39 +103,39 @@ func (l *fieldList) parseSummarize(ctx *Context, i int, highlight bool) (int, er
 	for _, name := range names {
 		ask(&l.named(name, name).wish)
 	}
-	return c.pos, nil
+	return c.At(), nil
 }
 
 // readSummaryClause reads [FIELDS n name ...] and then the clause's own
 // options, in any order, up to the first word that is none of them.
-func readSummaryClause(c *hcur, highlight bool) (names []string, spec *search.SummarizeSpec, ok bool) {
+func readSummaryClause(c *search.Arguments, highlight bool) (names []string, spec *search.SummarizeSpec, ok bool) {
 	spec = &search.SummarizeSpec{Open: "<b>", Close: "</b>", Frags: 3, Len: 20, Separator: "... "}
-	rc := acOK
-	if c.advanceIfC("FIELDS") {
-		names, rc = c.varArgs()
+	var rc search.ArgError
+	if c.Accept("FIELDS") {
+		names, rc = c.List()
 	}
-	for rc == acOK && !c.atEnd() {
+	for rc == "" && c.Left() > 0 {
 		var n int64
 		switch {
-		case highlight && c.advanceIfC("TAGS"):
-			if spec.Open, rc = c.str(); rc == acOK {
-				spec.Close, rc = c.str()
+		case highlight && c.Accept("TAGS"):
+			if spec.Open, rc = c.Text(); rc == "" {
+				spec.Close, rc = c.Text()
 			}
 		case highlight:
 			return names, spec, true
-		case c.advanceIfC("FRAGS"):
-			n, rc = c.unsigned(false)
+		case c.Accept("FRAGS"):
+			n, rc = c.Count()
 			spec.Frags = int(uint16(n)) // Redis keeps the low 16 bits
-		case c.advanceIfC("LEN"):
-			n, rc = c.unsigned(false)
+		case c.Accept("LEN"):
+			n, rc = c.Count()
 			spec.Len = int(min(n, math.MaxInt32))
-		case c.advanceIfC("SEPARATOR"):
-			spec.Separator, rc = c.str()
+		case c.Accept("SEPARATOR"):
+			spec.Separator, rc = c.Text()
 		default:
 			return names, spec, true
 		}
 	}
-	return names, spec, rc == acOK
+	return names, spec, rc == ""
 }
 
 // restrictReturn leaves RETURN's fields only (each a path and the name it

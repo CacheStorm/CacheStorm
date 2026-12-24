@@ -266,7 +266,7 @@ func propertyEnd(s string, i int) int {
 	return i
 }
 
-func escapable(c byte) bool { return asciiPunct(c) || IsCSpaceByte(c) }
+func escapable(c byte) bool { return asciiPunct(c) || isSpace(c) }
 
 // stringEnd returns the end of the string whose quote is at i, i if it never
 // ends. A quote after a backslash ends it only if no later one does, and a

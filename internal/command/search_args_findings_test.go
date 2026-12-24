@@ -1,6 +1,9 @@
 package command
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // Found by scripts/diff-fuzz-search.py and diff-fuzz-aggregate.py with
 // FUZZ_ARGERR; the replies are Redis 8.2's.
@@ -113,4 +116,66 @@ func TestAggregateArgumentsReducersAndScores(t *testing.T) {
 	h.expect("*5\r\n:2\r\n$18\r\n1.1578947401443016\r\n*2\r\n$1\r\nn\r\n$1\r\n5\r\n$18\r\n0.8799999980926514\r\n*2\r\n$1\r\nn\r\n$1\r\n1\r\n", "FT.AGGREGATE", "ax", "*", "WITHSCORES", "LOAD", "1", "@n", "SORTBY", "2", "@n", "DESC")
 	h.expect("*5\r\n:2\r\n$1\r\n0\r\n*2\r\n$1\r\nn\r\n$1\r\n1\r\n$1\r\n0\r\n*2\r\n$1\r\nn\r\n$1\r\n5\r\n", "FT.AGGREGATE", "ax", "*", "WITHSCORES", "GROUPBY", "1", "@n", "SORTBY", "1", "@n")
 	h.expect("*2\r\n:1\r\n*2\r\n$9\r\nADDSCORES\r\n$1\r\n1\r\n", "FT.AGGREGATE", "ax", "*", "APPLY", "1", "AS", "ADDSCORES", "LIMIT", "0", "1")
+}
+
+// Replies of Redis 8.12, but for a clause's own name inside its block, which
+// Redis passes over.
+func TestHybridArguments(t *testing.T) {
+	h := newSearchHarness(t)
+	h.expect("+OK\r\n", strings.Fields("FT.CREATE hy SCHEMA t TEXT n NUMERIC v VECTOR FLAT 6 TYPE FLOAT32 DIM 2 DISTANCE_METRIC L2")...)
+	const noDialect = "-SEARCH_PARSE_ARGS DIALECT is not supported in FT.HYBRID or any of its subqueries. Please check the documentation on search-default-dialect configuration."
+	const ok = "-SEARCH_PARAM_NOT_FOUND Parameter not found `b`" // The arguments are right.
+	for _, c := range []struct{ args, reply string }{
+		{"FOO", "-SEARCH_PARSE_ARGS FOO: Unknown argument"},
+		{"LIMIT 0 1 LIMIT 0 2", "-SEARCH_PARSE_ARGS LIMIT: Argument specified multiple times"},
+		{"LIMIT 1", "-SEARCH_PARSE_ARGS LIMIT: Not enough arguments were provided"},
+		{"LIMIT 9223372036854775807 1", "-SEARCH_PARSE_ARGS LIMIT offset + count overflow"},
+		{"LIMIT x 1 SORTBY 0", "-SEARCH_PARSE_ARGS LIMIT offset must be a non-negative integer"},
+		{"SORTBY 0", "-SEARCH_PARSE_ARGS SORTBY: Invalid argument count"},
+		{"SORTBY x @t", "-SEARCH_PARSE_ARGS SORTBY: Failed to parse the argument count"},
+		{"SORTBY 5 @t", "-SEARCH_PARSE_ARGS SORTBY: Not enough arguments were provided based on argument count"},
+		{"NOSORT SORTBY 1 t", "-SEARCH_PARSE_ARGS NOSORT is not allowed with SORTBY"},
+		{"SORTBY\x00 1 @t", ok},
+		{"TIMEOUT -1", ok},
+		{"TIMEOUT 1.5", "-SEARCH_PARSE_ARGS TIMEOUT: Could not convert argument to expected type"},
+		{"DIALECT x", noDialect},
+		{"NOSORT DIALECT x", "-SEARCH_PARSE_ARGS DIALECT: Could not convert argument to expected type"},
+		{"NOSORT DIALECT 9", "-SEARCH_PARSE_ARGS DIALECT: Value above maximum"},
+		{"NOSORT DIALECT 2", noDialect},
+		{"FORMAT x", "-SEARCH_PARSE_ARGS FORMAT: Invalid value for argument"},
+		{"COMBINE RRF 1 WINDOW", "-SEARCH_PARSE_ARGS RRF expects pairs of key value arguments, argument count must be an even number"},
+		{"COMBINE RRF 2 WINDOW 0", "-SEARCH_PARSE_ARGS WINDOW: Value below minimum"},
+		{"COMBINE RRF 2 WINDOW 2147483648", "-SEARCH_PARSE_ARGS WINDOW: Value is outside acceptable bounds"},
+		{"COMBINE RRF 2 CONSTANT nan", "-SEARCH_PARSE_ARGS CONSTANT: Could not convert argument to expected type"},
+		{"COMBINE RRF 0 COMBINE", ok},
+		{"COMBINE LINEAR 2 ALPHA 1", "-SEARCH_SYNTAX Missing value for BETA"},
+		{"COMBINE LINEAR 2 YIELD_SCORE_AS s YIELD_SCORE_AS z", "-SEARCH_PARSE_ARGS YIELD_SCORE_AS specified more than once"},
+		{"GROUPBY 0", "-SEARCH_PARSE_ARGS Bad arguments for GROUPBY: Expected at least one property"},
+		{"GROUPBY 1 @t REDUCE COUNT x", "-SEARCH_PARSE_ARGS Bad arguments for COUNT: Could not convert argument to expected type"},
+		{"EXPLAINSCORE GROUPBY 1 @t", "-SEARCH_PARSE_ARGS EXPLAINSCORE is not supported with GROUPBY"},
+		{"LOAD 1.0 @t", "-SEARCH_PARSE_ARGS Bad arguments for LOAD: Expected number of fields or `*`"},
+		{"LOAD 2 @t AS", "-SEARCH_PARSE_ARGS LOAD path AS name - must be accompanied with NAME"},
+		{"FILTER 3 a POLICY x", "-SEARCH_PARSE_ARGS POLICY: Invalid value for argument"},
+		{"FILTER 4 a FILTER POLICY ADHOC", "-SEARCH_PARSE_ARGS FILTER: Unknown argument"},
+		{"FILTER 2 a", "-SEARCH_SYNTAX Not enough arguments in FILTER, specified 2 but provided only 1"},
+		{"KNN 2 K 0", "-SEARCH_SYNTAX Invalid K value"},
+		{"KNN 4 K 5", "-SEARCH_SYNTAX Expected arguments 4, but 2 were provided"},
+		{"KNN 4 K 5 K 6", "-SEARCH_PARAM_DUP Duplicate K argument"},
+		{"KNN 4 K 5 SHARD_K_RATIO 0x1p-1", "-SEARCH_QUERY_BAD Invalid shard k ratio value '0x1p-1'"},
+		{"RANGE 2 RADIUS nan", "-SEARCH_SYNTAX Invalid RADIUS value"},
+		{"RANGE 2 EPSILON 1", "-SEARCH_PARSE_ARGS Missing required argument RADIUS"},
+	} {
+		h.expect(c.reply+"\r\n", append(strings.Fields("FT.HYBRID hy SEARCH a VSIM @v $b"), strings.Split(c.args, " ")...)...)
+	}
+}
+
+// LOAD after a GROUPBY is an error wherever it comes: a group has no document.
+func TestLoadAfterGroup(t *testing.T) {
+	h := newSearchHarness(t)
+	h.expect("+OK\r\n", strings.Fields("FT.CREATE lg SCHEMA t TEXT n NUMERIC")...)
+	h.expect(":2\r\n", "HSET", "d", "t", "a", "n", "1")
+	for _, steps := range []string{"LOAD 1 @n", "FILTER 1 LOAD 1 @n", "APPLY 1 AS x LOAD 3 @x AS y", "FILTER 1 LOAD *", "LIMIT 0 2 FILTER 1 LOAD 1 @__key"} {
+		h.expect("-SEARCH_QUERY_BAD LOAD cannot be applied after projectors or reducers\r\n", strings.Fields("FT.AGGREGATE lg * GROUPBY 1 @t "+steps)...)
+	}
+	h.expect("-Bad cursor ID\r\n", "FT.CURSOR", "READ", "lg", "05")
 }

@@ -11,7 +11,7 @@ import (
 // infinity, nan or nan(...) in any case; one too large is infinite.
 func scanFloat(s string) (value float64, length int) {
 	at := 0
-	for at < len(s) && IsCSpaceByte(s[at]) {
+	for at < len(s) && isSpace(s[at]) {
 		at++
 	}
 	start := at
@@ -85,7 +85,7 @@ func nanNote(s string) int {
 
 func onlySpace(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if !IsCSpaceByte(s[i]) {
+		if !isSpace(s[i]) {
 			return false
 		}
 	}
@@ -110,5 +110,5 @@ func FastFloatWhole(s string) (float64, bool) {
 // is 0.
 func FastFloatPrefix(s string) (float64, bool) {
 	value, n := scanFloat(s)
-	return value, n > 0 || s != "" && IsCSpaceByte(s[0])
+	return value, n > 0 || s != "" && isSpace(s[0])
 }

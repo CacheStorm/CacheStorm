@@ -177,7 +177,7 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 		})
 		if idx.HasScoreField {
 			if val, ok := v.Get(idx.ScoreField); ok {
-				if f, ok := RedisString2d(string(val)); ok {
+				if f, ok := ParseNumber(string(val)); ok {
 					doc.score, doc.scoreSet = float64(float32(f)), true
 				}
 			}
@@ -412,7 +412,7 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 // parseIndexNumber reads a NUMERIC field's value as RediSearch does, with
 // Redis' strtod: hex and inf too, not NaN, spaces or a value out of range.
 func parseIndexNumber(s string) (float64, error) {
-	f, ok := RedisString2d(s)
+	f, ok := ParseNumber(s)
 	if !ok {
 		return 0, strconv.ErrSyntax
 	}

@@ -17,68 +17,14 @@ const (
 	narrowTextFields = 32
 )
 
-// What is wrong with an argument.
-const (
-	argMissing = "Expected an argument, but none provided"
-	argType    = "Could not convert argument to expected type"
-	argBounds  = "Value is outside acceptable bounds"
-	argUnknown = "Unknown argument"
-)
-
 func parseArgsError(format string, args ...any) error {
 	return CodedError("SEARCH_PARSE_ARGS ", fmt.Sprintf(format, args...))
 }
 
-// definition reads the arguments of FT.CREATE and FT.ALTER.
-type definition struct {
-	args []string
-	at   int
-}
-
-func (d *definition) left() int { return len(d.args) - d.at }
-
-// next takes an argument; there must be one.
-func (d *definition) next() string {
-	d.at++
-	return d.args[d.at-1]
-}
-
-// accept takes the next argument if it is the word.
-func (d *definition) accept(word string) bool {
-	if d.left() == 0 || !strings.EqualFold(CString(d.args[d.at]), word) {
-		return false
-	}
-	d.at++
-	return true
-}
-
-// integer takes a whole number of at least low.
-func (d *definition) integer(low int64) (n int64, wrong string) {
-	if d.left() == 0 {
-		return 0, argMissing
-	}
-	n, ok := RArgInt(d.args[d.at])
-	switch {
-	case !ok:
-		return 0, argType
-	case n < low:
-		return 0, argBounds
-	}
-	d.at++
-	return n, ""
-}
-
-// list takes a count and as many arguments.
-func (d *definition) list() ([]string, string) {
-	n, wrong := d.integer(0)
-	if wrong != "" {
-		return nil, wrong
-	}
-	if n > int64(d.left()) {
-		return nil, argMissing
-	}
-	d.at += int(n)
-	return append([]string(nil), d.args[d.at-int(n):d.at]...), ""
+// next reads an argument that is there.
+func next(d *Arguments) string {
+	s, _ := d.Text()
+	return s
 }
 
 // ParseIndex reads an FT.CREATE definition: the arguments after the index
@@ -93,36 +39,36 @@ func ParseIndex(name string, args []string) (*Index, error) {
 	flags := map[string]*bool{"NOOFFSETS": &idx.NoOffsets, "NOHL": &idx.NoHighlight, "NOFIELDS": &idx.NoFields, "NOFREQS": &idx.NoFreqs,
 		"MAXTEXTFIELDS": &idx.MaxTextFields, "SKIPINITIALSCAN": &idx.SkipInitialScan, "ASYNC": new(bool), "NOSCOREIDX": new(bool)}
 
-	d := &definition{args: args}
+	d := NewArguments(args)
 options:
-	for d.left() > 0 {
-		word := strings.ToUpper(CString(d.args[d.at]))
+	for d.Left() > 0 {
+		word := strings.ToUpper(CString(d.Peek()))
 		if flag := flags[word]; flag != nil {
 			*flag = true
 			d.at++
 			continue
 		}
 		_, text := texts[word]
-		wrong := ""
+		wrong := ArgError("")
 		switch {
 		case text:
-			if d.at++; d.left() == 0 {
-				wrong = argMissing
+			if d.at++; d.Left() == 0 {
+				wrong = ArgMissing
 				break
 			}
-			value := CString(d.next())
+			value := CString(next(d))
 			texts[word] = &value
 		case word == "PREFIX":
 			d.at++
-			idx.Prefixes, wrong = d.list()
+			idx.Prefixes, wrong = d.List()
 		case word == "STOPWORDS":
 			d.at++
 			var words []string
-			words, wrong = d.list()
+			words, wrong = d.List()
 			idx.Stopwords = stopwordSet(words)
 		case word == "TEMPORARY":
 			d.at++
-			_, wrong = d.integer(math.MinInt64)
+			_, wrong = d.Integer(math.MinInt64, math.MaxInt64)
 		default:
 			break options
 		}
@@ -133,9 +79,9 @@ options:
 	if err := idx.setOptions(texts); err != nil {
 		return nil, err
 	}
-	if !d.accept("SCHEMA") {
-		if d.left() > 0 {
-			return nil, CodedError("SEARCH_ARG_UNRECOGNIZED ", "Unknown argument `"+CString(d.next())+"`")
+	if !d.Accept("SCHEMA") {
+		if d.Left() > 0 {
+			return nil, CodedError("SEARCH_ARG_UNRECOGNIZED ", "Unknown argument `"+CString(next(d))+"`")
 		}
 		return nil, parseArgsError("No schema found")
 	}
@@ -207,8 +153,8 @@ func (idx *Index) setOptions(texts map[string]*string) error {
 // parseFields reads the fields that follow in the schema, to add to those of
 // the index: altered tells an index that exists from a new one, which makes
 // room for its TEXT fields.
-func (idx *Index) parseFields(d *definition, altered bool) ([]Field, error) {
-	if d.left() == 0 {
+func (idx *Index) parseFields(d *Arguments, altered bool) ([]Field, error) {
+	if d.Left() == 0 {
 		return nil, ErrSchemaMissing
 	}
 	names := map[string]bool{}
@@ -225,18 +171,18 @@ func (idx *Index) parseFields(d *definition, altered bool) ([]Field, error) {
 	}
 	wide := !altered || idx.MaxTextFields || texts > narrowTextFields && !idx.NoFields
 	var fields []Field
-	for d.left() > 0 {
+	for d.Left() > 0 {
 		if len(names) >= maxFields {
 			return nil, CodedError("SEARCH_LIMIT_OVER ", fmt.Sprintf("Schema is limited to %d fields", maxFields))
 		}
 		f := Field{Weight: 1, pos: len(idx.Fields) + len(fields)}
-		f.Identifier = d.next()
+		f.Identifier = next(d)
 		f.Name = f.Identifier
-		if d.accept("AS") {
-			if d.left() == 0 {
+		if d.Accept("AS") {
+			if d.Left() == 0 {
 				return nil, parseArgsError("AS requires an argument")
 			}
-			f.Name, f.alias = d.next(), true
+			f.Name, f.alias = next(d), true
 		}
 		if strings.Contains(f.Identifier+f.Name, "\x00") {
 			return nil, CodedError("SEARCH_QUERY_BAD ", "Field name cannot contain null bytes")
@@ -290,8 +236,8 @@ func (idx *Index) checkPath(f *Field) error {
 
 // parse reads a field's type and options: those of the type in any order, then
 // SORTABLE and NOINDEX.
-func (f *Field) parse(d *definition, idx *Index) error {
-	if d.left() == 0 {
+func (f *Field) parse(d *Arguments, idx *Index) error {
+	if d.Left() == 0 {
 		return parseArgsError("Field `%s` does not have a type", f.Name)
 	}
 	f.Separator = ','
@@ -302,24 +248,24 @@ func (f *Field) parse(d *definition, idx *Index) error {
 	flags := map[string]*bool{"INDEXMISSING": &f.IndexMissing}
 	once := true
 	switch {
-	case d.accept("TEXT"):
+	case d.Accept("TEXT"):
 		f.Type, once = FieldText, false
 		flags["NOSTEM"], flags["WITHSUFFIXTRIE"], flags["INDEXEMPTY"] = &f.NoStem, &f.WithSuffixTrie, &f.IndexEmpty
-	case d.accept("TAG"):
+	case d.Accept("TAG"):
 		f.Type, once = FieldTag, false
 		flags["CASESENSITIVE"], flags["WITHSUFFIXTRIE"], flags["INDEXEMPTY"] = &f.CaseSensitive, &f.WithSuffixTrie, &f.IndexEmpty
-	case d.accept("NUMERIC"):
+	case d.Accept("NUMERIC"):
 		f.Type = FieldNumeric
-	case d.accept("GEO"):
+	case d.Accept("GEO"):
 		f.Type = FieldGeo
-	case d.accept("GEOSHAPE"):
+	case d.Accept("GEOSHAPE"):
 		f.Type, f.CoordSystem = FieldGeoShape, "SPHERICAL"
-		if d.accept("FLAT") {
+		if d.Accept("FLAT") {
 			f.CoordSystem = "FLAT"
 		} else {
-			d.accept("SPHERICAL")
+			d.Accept("SPHERICAL")
 		}
-	case d.accept("VECTOR"):
+	case d.Accept("VECTOR"):
 		f.Type = FieldVector
 		if err := idx.checkPath(f); err != nil {
 			return err
@@ -329,7 +275,7 @@ func (f *Field) parse(d *definition, idx *Index) error {
 			return err
 		}
 		f.Vector = spec
-		f.IndexMissing = d.accept("INDEXMISSING")
+		f.IndexMissing = d.Accept("INDEXMISSING")
 		return nil
 	default:
 		return parseArgsError("Invalid field type for field `%s`", f.Name)
@@ -337,7 +283,7 @@ func (f *Field) parse(d *definition, idx *Index) error {
 	for {
 		known, err := f.option(d)
 		for word, flag := range flags {
-			if !known && d.accept(word) {
+			if !known && d.Accept(word) {
 				*flag, known = true, true
 			}
 		}
@@ -349,10 +295,10 @@ func (f *Field) parse(d *definition, idx *Index) error {
 		}
 	}
 	for {
-		if d.accept("SORTABLE") {
+		if d.Accept("SORTABLE") {
 			f.Sortable = true
-			f.UNF = d.accept("UNF") || f.UNF
-		} else if d.accept("NOINDEX") {
+			f.UNF = d.Accept("UNF") || f.UNF
+		} else if d.Accept("NOINDEX") {
 			f.NoIndex = true
 		} else {
 			break
@@ -368,32 +314,32 @@ func (f *Field) parse(d *definition, idx *Index) error {
 
 // option reads an option of a TEXT or TAG field that has a value, if one is
 // next.
-func (f *Field) option(d *definition) (bool, error) {
+func (f *Field) option(d *Arguments) (bool, error) {
 	switch {
-	case f.Type == FieldText && d.accept("WEIGHT"):
-		if d.left() == 0 {
-			return true, parseArgsError("Bad arguments for weight: %s", argType)
+	case f.Type == FieldText && d.Accept("WEIGHT"):
+		if d.Left() == 0 {
+			return true, parseArgsError("Bad arguments for weight: %s", ArgType)
 		}
-		weight, ok := RedisString2d(d.next())
+		weight, ok := ParseNumber(next(d))
 		if !ok {
-			return true, parseArgsError("Bad arguments for weight: %s", argType)
+			return true, parseArgsError("Bad arguments for weight: %s", ArgType)
 		}
 		f.Weight = weight
-	case f.Type == FieldText && d.accept("PHONETIC"):
-		if d.left() == 0 {
+	case f.Type == FieldText && d.Accept("PHONETIC"):
+		if d.Left() == 0 {
 			return true, parseArgsError("PHONETIC requires an argument")
 		}
-		switch CString(d.next()) {
+		switch CString(next(d)) {
 		case "dm:en", "dm:fr", "dm:pt", "dm:es":
 			f.Phonetic = true
 		default:
 			return true, CodedError("SEARCH_QUERY_BAD ", "Matcher Format: <2 chars algorithm>:<2 chars language>. Support algorithms: double metaphone (dm). Supported languages: English (en), French (fr), Portuguese (pt) and Spanish (es)")
 		}
-	case f.Type == FieldTag && d.accept("SEPARATOR"):
-		if d.left() == 0 {
+	case f.Type == FieldTag && d.Accept("SEPARATOR"):
+		if d.Left() == 0 {
 			return true, parseArgsError("SEPARATOR requires an argument")
 		}
-		separator := d.next()
+		separator := next(d)
 		if len(separator) != 1 {
 			// The placeholder is Redis' own.
 			return true, CodedError("SEARCH_PARSE_ARGS ", "Tag separator must be a single character. Got `%s`"+CString(separator))
@@ -426,18 +372,18 @@ const minTraining = 1024
 
 // parseVectorSpec reads a VECTOR field's algorithm, the count of its
 // parameters' arguments, and those.
-func parseVectorSpec(d *definition) (*VectorSpec, error) {
+func parseVectorSpec(d *Arguments) (*VectorSpec, error) {
 	const about = "Bad arguments for vector similarity "
-	if d.left() == 0 {
-		return nil, parseArgsError(about+"algorithm: %s", argMissing)
+	if d.Left() == 0 {
+		return nil, parseArgsError(about+"algorithm: %s", ArgMissing)
 	}
-	spec := &VectorSpec{Algorithm: strings.ToUpper(d.next())}
+	spec := &VectorSpec{Algorithm: strings.ToUpper(next(d))}
 	params := vectorAlgorithms[spec.Algorithm]
 	if params == nil {
-		return nil, parseArgsError(about+"algorithm: %s", argUnknown)
+		return nil, parseArgsError(about+"algorithm: %s", ArgUnknown)
 	}
-	n, wrong := d.integer(0)
-	left := int64(d.left())
+	n, wrong := d.Integer(0, math.MaxInt64)
+	left := int64(d.Left())
 	switch {
 	case wrong != "":
 		return nil, parseArgsError(about+"number of parameters: %s", wrong)
@@ -448,7 +394,7 @@ func parseVectorSpec(d *definition) (*VectorSpec, error) {
 	}
 	given := map[string]string{}
 	for end := d.at + int(min(n, left)); d.at < end; {
-		written := CString(d.next())
+		written := CString(next(d))
 		name := strings.ToUpper(written)
 		least, known := params[name]
 		switch {
@@ -459,36 +405,36 @@ func parseVectorSpec(d *definition) (*VectorSpec, error) {
 			return nil, parseArgsError("Bad arguments for algorithm %s: %s", spec.Algorithm, written)
 		}
 		if d.at == end {
-			return nil, parseArgsError(about+"%s index `%s`: %s", spec.Algorithm, name, argMissing)
+			return nil, parseArgsError(about+"%s index `%s`: %s", spec.Algorithm, name, ArgMissing)
 		}
-		wrong := ""
-		value := CString(d.args[d.at])
+		wrong := ArgError("")
+		value := CString(d.Peek())
 		switch name {
 		case "TYPE":
-			if spec.Type = strings.ToUpper(d.args[d.at]); vectorTypeSizes[spec.Type] == 0 {
-				wrong = argUnknown
+			if spec.Type = strings.ToUpper(d.Peek()); vectorTypeSizes[spec.Type] == 0 {
+				wrong = ArgUnknown
 			} else if spec.Algorithm == "SVS-VAMANA" && spec.Type != "FLOAT16" && spec.Type != "FLOAT32" {
 				return nil, parseArgsError("Not supported data type is given. Expected: FLOAT16, FLOAT32")
 			}
 			d.at++
 		case "DIM":
 			var dim int64
-			if dim, wrong = d.integer(1); wrong == "" && dim > math.MaxInt32 {
-				wrong = argBounds
+			if dim, wrong = d.Integer(1, math.MaxInt64); wrong == "" && dim > math.MaxInt32 {
+				wrong = ArgBounds
 			}
 			spec.Dim = int(min(dim, math.MaxInt32))
 		case "DISTANCE_METRIC":
 			if spec.Metric = strings.ToUpper(value); spec.Metric != "L2" && spec.Metric != "IP" && spec.Metric != "COSINE" {
-				wrong = argUnknown
+				wrong = ArgUnknown
 			}
 			d.at++
 		default:
-			wrong = d.vectorParam(least)
+			wrong = vectorParam(d, least)
 			given[name] = value
-			if n, ok := RArgInt(value); wrong == "" && name == "TRAINING_THRESHOLD" && ok && n < minTraining {
+			if n, ok := ParseInteger(value); wrong == "" && name == "TRAINING_THRESHOLD" && ok && n < minTraining {
 				return nil, parseArgsError("Invalid TRAINING_THRESHOLD: cannot be lower than DEFAULT_BLOCK_SIZE (%d)", minTraining)
 			}
-			spec.Params = append(spec.Params, [2]string{name, d.args[d.at-1]})
+			spec.Params = append(spec.Params, [2]string{name, value})
 		}
 		if wrong != "" {
 			return nil, parseArgsError(about+"%s index `%s`: %s", spec.Algorithm, name, wrong)
@@ -504,24 +450,24 @@ func parseVectorSpec(d *definition) (*VectorSpec, error) {
 }
 
 // vectorParam takes the value of an algorithm's parameter.
-func (d *definition) vectorParam(least int64) (wrong string) {
+func vectorParam(d *Arguments, least int64) (wrong ArgError) {
 	switch least {
 	case anyNumber:
-		if n, ok := RedisString2d(d.args[d.at]); !ok {
-			return argType
+		if n, ok := ParseNumber(d.Peek()); !ok {
+			return ArgType
 		} else if n < 0 {
-			return argBounds
+			return ArgBounds
 		}
 	case oneOf:
 		known := false
 		for _, name := range vectorCompressions {
-			known = known || strings.EqualFold(name, CString(d.args[d.at]))
+			known = known || strings.EqualFold(name, CString(d.Peek()))
 		}
 		if !known {
-			return argUnknown
+			return ArgUnknown
 		}
 	default:
-		_, wrong = d.integer(least)
+		_, wrong = d.Integer(least, math.MaxInt64)
 		return wrong
 	}
 	d.at++

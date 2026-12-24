@@ -335,7 +335,7 @@ func strptime(s, layout string) (time.Time, bool) {
 }
 
 func skipSpace(s string) string {
-	for s != "" && IsCSpaceByte(s[0]) {
+	for s != "" && isSpace(s[0]) {
 		s = s[1:]
 	}
 	return s
@@ -344,7 +344,7 @@ func skipSpace(s string) string {
 func (r *timeReader) read(s, layout string) (rest string, ok bool) {
 	for i := 0; i < len(layout); i++ {
 		c := layout[i]
-		if IsCSpaceByte(c) {
+		if isSpace(c) {
 			s = skipSpace(s)
 			continue
 		}
@@ -486,7 +486,7 @@ func (r *timeReader) conversion(c byte, s string) (rest string, ok bool) {
 	case 'z':
 		return zone(skipSpace(s))
 	case 'Z':
-		for s = skipSpace(s); s != "" && !IsCSpaceByte(s[0]); {
+		for s = skipSpace(s); s != "" && !isSpace(s[0]); {
 			s = s[1:]
 		}
 		return s, true

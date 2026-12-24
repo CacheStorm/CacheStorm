@@ -126,7 +126,7 @@ func stopwordSet(words []string) map[string]bool {
 // the documents are indexed again; with SKIPINITIALSCAN those indexed
 // before keep their old fields until their keys are written.
 func (idx *Index) Alter(args []string, skip bool) (*Index, error) {
-	added, err := idx.parseFields(&definition{args: args}, true)
+	added, err := idx.parseFields(NewArguments(args), true)
 	if err != nil {
 		return nil, err
 	}

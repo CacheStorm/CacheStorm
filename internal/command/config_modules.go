@@ -325,7 +325,7 @@ func init() {
 	}
 	md := &moduleDefaults
 	configParams["bf-error-rate"] = &configParam{kind: cfgString, def: "0.01", check: func(name, value string) (string, error) {
-		v, ok := search.RedisString2d(value)
+		v, ok := search.ParseNumber(value)
 		if !ok {
 			return "", ConfigSetError(name, "Invalid value for `bf-error-rate`")
 		}
@@ -392,7 +392,7 @@ func init() {
 		md.Unlock()
 	}}
 	configParams["ts-ignore-max-val-diff"] = &configParam{kind: cfgString, def: "0.000000", check: func(name, value string) (string, error) {
-		v, ok := search.RedisString2d(value)
+		v, ok := search.ParseNumber(value)
 		if !ok {
 			return "", ConfigSetError(name, "Invalid value for `ts-ignore-max-val-diff`")
 		}

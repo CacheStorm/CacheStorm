@@ -132,10 +132,10 @@ func maxTrimDelay(n int64) error {
 // to a long long and back unchanged. A double below the option's 0 or 1
 // lower bound fails as the double it is, so as the wrong type ("-1.0").
 func acLongLong(arg string, lo int64) (int64, bool) {
-	if n, ok := RedisString2ll(arg); ok {
+	if n, ok := ParseDecimal(arg); ok {
 		return n, true
 	}
-	d, ok := RedisString2d(arg)
+	d, ok := ParseNumber(arg)
 	if !ok || (lo >= 0 && d < float64(lo)) {
 		return 0, false
 	}
