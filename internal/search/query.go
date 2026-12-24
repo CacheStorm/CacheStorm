@@ -838,28 +838,22 @@ func (e *ErrSyntax) Error() string {
 	return fmt.Sprintf("Syntax error at offset %d near %s", e.Offset, e.Near)
 }
 
-// ParseQuery parses a RediSearch query against idx: in the default
-// dialect with RediSearch's own grammar, then adds the stems of its terms.
+// ParseQuery parses a query against idx, then adds what its options ask for and
+// the stems and synonyms of its terms.
 func ParseQuery(idx *Index, q string, opts QueryOptions) (Node, error) {
-	var n Node
-	var err error
 	if opts.Dialect == 0 {
 		opts.Dialect = DefaultDialect()
 	}
 	if idx.usage != nil && opts.Dialect >= 1 && opts.Dialect <= 4 {
 		idx.usage.dialects.Or(1 << (opts.Dialect - 1))
 	}
-	if opts.Dialect <= 1 {
-		n, err = parseDialect1(idx, q, opts)
-	} else {
-		n, err = parseDialect2(idx, q, opts)
-		if err == nil && n != nil && len(opts.InFields) > 0 {
-			var mask uint64
-			for _, f := range opts.InFields {
-				mask |= idx.textFieldBit(f)
-			}
-			n.applyInFields(mask)
+	n, err := parseQueryText(idx, q, opts)
+	if err == nil && n != nil && len(opts.InFields) > 0 {
+		var mask uint64
+		for _, f := range opts.InFields {
+			mask |= idx.textFieldBit(f)
 		}
+		n.applyInFields(mask)
 	}
 	if err != nil {
 		return nil, err

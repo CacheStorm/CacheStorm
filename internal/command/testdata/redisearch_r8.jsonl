@@ -1387,7 +1387,7 @@
 {"cmd": ["ft.explain", "idx", "@loc:[$n $n 3 km] 5. +3", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "$70\r\nINTERSECT {\n  5.\n  +3\n  GEO loc:{7.000000,7.000000 --> 3.000000 km}\n}\n\r\n"}
 {"cmd": ["ft.explain", "idx", "@price != 3@price:[$n]", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "$113\r\nINTERSECT {\n  NOT{\n    NUMERIC {3.000000 <= @price <= 3.000000}\n  }\n  NUMERIC {7.000000 <= @price <= 7.000000}\n}\n\r\n"}
 {"cmd": ["ft.explain", "idx", "runsas+3*", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "$94\r\nINTERSECT {\n  UNION {\n    runsas\n    +runsa(expanded)\n    runsa(expanded)\n  }\n  PREFIX{+3*}\n}\n\r\n"}
-{"cmd": ["ft.explain", "idx", "a\\ b w'$p' runs 1e3 ismissing(@title) }", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX 'ismissing' requires defining the field with 'INDEXMISSING' at offset 30\r\n"}
+{"cmd": ["ft.explain", "idx", "a\\ b w'$p' runs 1e3 ismissing(@title) }", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX 'ismissing' requires defining the field with 'INDEXMISSING' at offset 30 near title\r\n"}
 {"cmd": ["ft.explain", "idx", "\\-world{inf", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Syntax error at offset 7 near \\-world\r\n"}
 {"cmd": ["ft.explain", "idx", "~ \"hello world\"", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "$46\r\nOPTIONAL{\n  EXACT {\n    hello\n    world\n  }\n}\n\r\n"}
 {"cmd": ["ft.explain", "idx", "*$p (", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Syntax error at offset 4 near p\r\n"}
@@ -1444,7 +1444,7 @@
 {"cmd": ["ft.explain", "idx", "-@title|nofield:|@price:[$n 10]", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Unknown field at offset 8 near nofield\r\n"}
 {"cmd": ["ft.explain", "idx", ") $n running", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Syntax error at offset 0 near \r\n"}
 {"cmd": ["ft.explain", "idx", "+3 hello", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "$64\r\nINTERSECT {\n  +3\n  UNION {\n    hello\n    +hello(expanded)\n  }\n}\n\r\n"}
-{"cmd": ["ft.explain", "idx", "w'$p' @nofield: @tag:{$p} 1e3", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Unknown field at offset 6\r\n"}
+{"cmd": ["ft.explain", "idx", "w'$p' @nofield: @tag:{$p} 1e3", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Unknown field at offset 6 near nofield\r\n"}
 {"cmd": ["ft.explain", "idx", "inf 12 foo* } [ 3.5", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Syntax error at offset 12 near foo\r\n"}
 {"cmd": ["ft.explain", "idx", "$p**orl*3.5*$p-$n@price:[($n +inf]", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "$151\r\nINTERSECT {\n  PREFIX{3.5*}\n  UNION {\n    pv\n    +pv(expanded)\n  }\n  INFIX{*orl*}\n  PREFIX{pv*}\n  NOT{\n    7\n  }\n  NUMERIC {7.000000 < @price <= inf}\n}\n\r\n"}
 {"cmd": ["ft.explain", "idx", "@nofield:", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Unknown field at offset 0 near nofield\r\n"}
@@ -1454,7 +1454,7 @@
 {"cmd": ["ft.explain", "idx", "@title|body: *orl* w'$p' @title: @tag:{$p}", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Syntax error at offset 33 near tag\r\n"}
 {"cmd": ["ft.explain", "idx", "* ''", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Syntax error at offset 2 near \r\n"}
 {"cmd": ["ft.explain", "idx", "@price==-$n", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "$43\r\nNUMERIC {-7.000000 <= @price <= -7.000000}\n\r\n"}
-{"cmd": ["ft.explain", "idx", "hel *$p +3 3.5 ismissing(@title)", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX 'ismissing' requires defining the field with 'INDEXMISSING' at offset 25\r\n"}
+{"cmd": ["ft.explain", "idx", "hel *$p +3 3.5 ismissing(@title)", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX 'ismissing' requires defining the field with 'INDEXMISSING' at offset 25 near title\r\n"}
 {"cmd": ["ft.explain", "idx", "w'he*' %helo% @price:[$n 10] *", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Syntax error at offset 29 near 10\r\n"}
 {"cmd": ["ft.explain", "idx", "hel $n +3 @price:[1 5] ( *", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Syntax error at offset 25 near 5\r\n"}
 {"cmd": ["ft.explain", "idx", "%helo% hel x hello :", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Syntax error at offset 19 near hello\r\n"}
@@ -1467,7 +1467,7 @@
 {"cmd": ["ft.explain", "idx", "as \"hello world\"", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "$26\r\nEXACT {\n  hello\n  world\n}\n\r\n"}
 {"cmd": ["ft.explain", "idx", "@body: 5.", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "$9\r\n@body:5.\n\r\n"}
 {"cmd": ["ft.explain", "idx", ".5 running x", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "$119\r\nINTERSECT {\n  .5\n  UNION {\n    running\n    +run(expanded)\n    run(expanded)\n  }\n  UNION {\n    x\n    +x(expanded)\n  }\n}\n\r\n"}
-{"cmd": ["ft.explain", "idx", "running - w'$p' @nofield: {$weight:2} |", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Unknown field at offset 16\r\n"}
+{"cmd": ["ft.explain", "idx", "running - w'$p' @nofield: {$weight:2} |", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Unknown field at offset 16 near nofield\r\n"}
 {"cmd": ["ft.explain", "idx", "helloismissing(@title)'x y'}", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Syntax error at offset 21 near title\r\n"}
 {"cmd": ["ft.explain", "idx", "inf@title|nofield:-$nhel", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Unknown field at offset 10 near nofield\r\n"}
 {"cmd": ["ft.explain", "idx", "x => 3.5", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Syntax error at offset 5 near 3.5\r\n"}
@@ -1667,7 +1667,7 @@
 {"cmd": ["ft.explain", "idx", "@price>5@price != 3)@price==-$n%%wrld%%'x y'", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Syntax error at offset 19 near \r\n"}
 {"cmd": ["ft.explain", "idx", "inf ~ hello", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "$89\r\nINTERSECT {\n  inf\n  OPTIONAL{\n    UNION {\n      hello\n      +hello(expanded)\n    }\n  }\n}\n\r\n"}
 {"cmd": ["ft.explain", "idx", "ismissing(@title) hello @title|nofield: w'$p' -$n", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX 'ismissing' requires defining the field with 'INDEXMISSING' at offset 10 near title\r\n"}
-{"cmd": ["ft.explain", "idx", "$p* ismissing(@title) => @tag:{\"a b\"} @price:[($n +inf]", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX 'ismissing' requires defining the field with 'INDEXMISSING' at offset 14\r\n"}
+{"cmd": ["ft.explain", "idx", "$p* ismissing(@title) => @tag:{\"a b\"} @price:[($n +inf]", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX 'ismissing' requires defining the field with 'INDEXMISSING' at offset 14 near title\r\n"}
 {"cmd": ["ft.explain", "idx", "=>", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Syntax error at offset 0 near >\r\n"}
 {"cmd": ["ft.explain", "idx", "12", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "$3\r\n12\n\r\n"}
 {"cmd": ["ft.explain", "idx", "@tag:{\"a b\"}@nofield:(", "PARAMS", "4", "p", "Pv", "n", "7", "DIALECT", "2"], "want": "-SEARCH_SYNTAX Unknown field at offset 12 near nofield\r\n"}
