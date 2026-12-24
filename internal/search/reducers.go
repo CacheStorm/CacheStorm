@@ -1,737 +1,338 @@
 package search
 
 import (
-	"bytes"
 	"errors"
 	"math"
+	"math/bits"
 	"math/rand/v2"
-	"strconv"
+	"slices"
 	"strings"
-
-	"github.com/cachestorm/cachestorm/internal/store"
 )
 
-// reduced is a reducer's result and how RediSearch holds it.
-type reduced struct {
-	v     string
-	f     float64
-	num   bool
-	null  bool
-	isArr bool
-	arr   []cell
-	// keep is a value the reducer returns as it holds it (FIRST_VALUE's),
-	// a JSON value's pair and matches included.
-	keep *cell
+// tally works out a reducer's value for one group, a row at a time.
+type tally interface {
+	add(r *Row)
+	result() cell
 }
 
-func numReduced(f float64) reduced { return reduced{v: FormatNumber(f), f: f, num: true} }
-
-// cell is a row's value of a property as RediSearch's lookup holds it.
-type cell struct {
-	v       string
-	f       float64
-	present bool
-	num     bool
-	null    bool
-	ref     bool
-	lit     bool
-	isArr   bool
-	arr     []cell
-	// duo marks a dialect 3 JSON value: v is the reply's text, f the
-	// number it compares as.
-	duo bool
-	// sduo marks a JSON value replied as v and read as its first value,
-	// the string ds.
-	sduo bool
-	ds   string
-	// dnull marks a JSON value replied as v and compared as a null.
-	dnull bool
-	// jtext marks a serialized JSON array or object.
-	jtext bool
-	// js holds what a JSON value replies besides v, if anything.
-	js *cellJSON
-}
-
-// cellJSON is what a JSON value's cell replies besides its text: its
-// matches, which FORMAT EXPAND replies, and (before dialect 3) the
-// serialized matches of a pair the text holds the first value of, which
-// a list replies.
-type cellJSON struct {
-	exp []*store.JNode
-	mid string
-}
-
-// matches returns the JSON matches FORMAT EXPAND replies for c.
-func (c *cell) matches() ([]*store.JNode, bool) {
-	if c.js == nil || c.js.exp == nil {
-		return nil, false
-	}
-	return c.js.exp, true
-}
-
-// middle returns the serialized matches of a pair c replies (before
-// dialect 3) as its first value, or "".
-func (c *cell) middle() string {
-	if c.js == nil {
-		return ""
-	}
-	return c.js.mid
-}
-
-func (r *Row) cell(field string) cell {
-	name := strings.TrimPrefix(field, "@")
-	if c, ok := r.multiCell(name); ok {
-		return c
-	}
-	c := r.plainCell(name)
-	if ms, ok := r.expanded[name]; ok && c.present && !c.null {
-		c.js = &cellJSON{exp: ms}
-	}
-	if m, ok := r.middle[name]; ok && c.present {
-		if c.js == nil {
-			c.js = &cellJSON{}
-		}
-		c.js.mid = m
-	}
-	return c
-}
-
-// multiCell is the value dialect 3 reads of a JSON document's field or
-// path the row has not loaded: the pair (and with FORMAT EXPAND the
-// matches) LOAD would give it, as RediSearch loads it for the step.
-func (r *Row) multiCell(name string) (cell, bool) {
-	if !r.multi || r.doc == nil || r.doc.JSON == nil || r.masked[name] {
-		return cell{}, false
-	}
-	if _, ok := r.Value(name); ok {
-		return cell{}, false
-	}
-	if _, ok := jsonMatches(r.idx, r.doc, name); !ok {
-		return cell{}, false
-	}
-	tmp := &Row{doc: r.doc, idx: r.idx, multi: true, expand: r.expand}
-	tmp.LoadAs(name, name)
-	if _, ok := tmp.Value(name); !ok {
-		return cell{}, false
-	}
-	return tmp.cell(name), true
-}
-
-func (r *Row) plainCell(name string) cell {
-	v, ok := r.Get(name)
-	if !ok {
-		return cell{}
-	}
-	if r.duoNull[name] {
-		return cell{v: v, present: true, dnull: true}
-	}
-	if r.IsNull(name) {
-		return cell{present: true, null: true, ref: r.refs[name]}
-	}
-	if r.lists[name] {
-		return cell{v: v, present: true, isArr: true, arr: r.arrays[name], ref: r.refs[name]}
-	}
-	if s, ok := r.duoText[name]; ok {
-		return cell{v: v, present: true, sduo: true, ds: s}
-	}
-	f, num := r.Number(name)
-	return cell{v: v, f: f, present: true, num: num, lit: r.lit[name], duo: r.duo[name], jtext: r.jsonText[name]}
-}
-
-// number is RSValue_ToNumber: a number, or a string strtod reads whole.
-func (c cell) number() (float64, bool) {
-	if !c.present || c.null || c.isArr {
-		return 0, false
-	}
-	if c.num {
-		return c.f, true
-	}
-	if c.sduo {
-		return readNumber(c.ds)
-	}
-	if c.dnull {
-		return 0, false
-	}
-	return readNumber(c.v)
-}
-
-func (c cell) hash(seed uint64) uint64 {
-	if c.isArr {
-		for _, item := range c.arr {
-			seed = item.hash(seed)
-		}
-		return seed
-	}
-	if c.sduo {
-		// A pair hashes as its first value.
-		return groupHash(seed, c.ds, 0, false, false)
-	}
-	if c.dnull {
-		return groupHash(seed, "", 0, false, true)
-	}
-	return groupHash(seed, c.v, c.f, c.num, c.null)
-}
-
-// items are the numbers STDDEV and QUANTILE read: a value's, or each of a
-// list's.
-func (c cell) items() []cell {
-	// A list an APPLY copied is a reference in RediSearch, which its
-	// reducers take for one value, not a list.
-	if c.isArr && !c.ref {
-		return c.arr
-	}
-	return []cell{c}
-}
-
-func reduce(red Reducer, rows []*Row) (reduced, error) {
-	arg := func(i int) string {
-		if i < len(red.Args) {
-			return red.Args[i]
-		}
-		return ""
-	}
-	numbers := func() []float64 {
-		var out []float64
-		for _, r := range rows {
-			if f, ok := r.cell(arg(0)).number(); ok {
-				out = append(out, f)
-			}
-		}
-		return out
-	}
-	itemNumbers := func() []float64 {
-		var out []float64
-		for _, r := range rows {
-			for _, c := range r.cell(arg(0)).items() {
-				if f, ok := c.number(); ok {
-					out = append(out, f)
-				}
-			}
-		}
-		return out
+// newTally starts the reducer for a group.
+func newTally(red Reducer) (tally, error) {
+	of := ""
+	if len(red.Args) > 0 {
+		of = strings.TrimPrefix(red.Args[0], "@")
 	}
 	switch strings.ToUpper(red.Fn) {
 	case "COUNT":
-		return numReduced(float64(len(rows))), nil
-	case "COUNT_DISTINCT":
-		seen := make(map[string]bool)
-		var key []byte
-		for _, r := range rows {
-			if c := r.cell(arg(0)); c.present && (!c.null || c.ref) {
-				key = c.appendIdentity(key[:0])
-				seen[string(key)] = true
-			}
-		}
-		return numReduced(float64(len(seen))), nil
-	case "COUNT_DISTINCTISH":
-		var h hll
-		for _, r := range rows {
-			if c := r.cell(arg(0)); c.present && (!c.null || c.ref) {
-				x := c.distinctHash(0x5f61767a)
-				h.add(uint32(x) ^ uint32(x>>32))
-			}
-		}
-		return numReduced(float64(h.count())), nil
-	case "SUM", "AVG":
-		vs := numbers()
-		if len(vs) == 0 {
-			return numReduced(math.NaN()), nil
-		}
-		sum := 0.0
-		for _, v := range vs {
-			sum += v
-		}
-		if strings.EqualFold(red.Fn, "AVG") {
-			sum /= float64(len(vs))
-		}
-		return numReduced(sum), nil
+		return new(rowCount), nil
+	case "SUM":
+		return &total{of: of}, nil
+	case "AVG":
+		return &total{of: of, mean: true}, nil
 	case "MIN":
-		// RediSearch's MIN(best, v) macro: a NaN replaces the minimum,
-		// and the next number replaces the NaN.
-		best := math.Inf(1)
-		for _, v := range numbers() {
-			if !(best < v) {
-				best = v
-			}
-		}
-		return numReduced(best), nil
+		return &extreme{of: of, best: math.Inf(1), sign: -1}, nil
 	case "MAX":
-		best := math.Inf(-1)
-		for _, v := range numbers() {
-			if !(best > v) {
-				best = v
-			}
-		}
-		return numReduced(best), nil
+		return &extreme{of: of, best: math.Inf(-1), sign: 1}, nil
 	case "STDDEV":
-		// Welford's running variance, as RediSearch computes it.
-		n, m, s := 0, 0.0, 0.0
-		for _, d := range itemNumbers() {
-			n++
-			if n == 1 {
-				m, s = d, 0
-				continue
-			}
-			nm := m + (d-m)/float64(n)
-			s += (d - m) * (d - nm)
-			m = nm
-		}
-		variance := 0.0
-		if n > 1 {
-			variance = s / float64(n-1)
-		}
-		return numReduced(math.Sqrt(variance)), nil
+		return &deviation{of: of}, nil
 	case "QUANTILE":
-		q, resolution := red.Params[0], int(red.Params[1])
-		if !red.HasParams {
-			var err error
-			if q, err = strconv.ParseFloat(arg(1), 64); err != nil {
-				return numReduced(math.NaN()), nil
-			}
-			resolution = 500
-			if n, err := strconv.Atoi(arg(2)); err == nil && n > 0 {
-				resolution = n
-			}
-		}
-		qs := newQuantileStream(resolution)
-		for _, v := range itemNumbers() {
-			qs.insert(v)
-		}
-		return numReduced(qs.query(q)), nil
-	case "FIRST_VALUE":
-		return firstValue(red, rows), nil
+		return &quantile{of: of, at: red.Params[0]}, nil
+	case "COUNT_DISTINCT":
+		return &distinct{of: of, seen: make(map[string]struct{})}, nil
+	case "COUNT_DISTINCTISH":
+		return &estimate{of: of}, nil
 	case "TOLIST":
-		var d rsDict
-		for _, r := range rows {
-			if c := r.cell(arg(0)); c.present {
-				for _, item := range c.items() {
-					d.add(item)
-				}
-			}
-		}
-		return reduced{isArr: true, arr: d.order()}, nil
+		return &collection{of: of, seen: make(map[string]struct{})}, nil
 	case "RANDOM_SAMPLE":
-		size := int(red.Params[0])
-		if !red.HasParams {
-			var err error
-			if size, err = strconv.Atoi(arg(1)); err != nil {
-				size = 0
-			}
+		return &sample{of: of, size: int(red.Params[0])}, nil
+	case "FIRST_VALUE":
+		f := &firstBy{of: of}
+		if len(red.Args) > 2 {
+			f.by = strings.TrimPrefix(red.Args[2], "@")
+			f.sorted = true
+			f.desc = len(red.Args) > 3 && strings.EqualFold(red.Args[3], "DESC")
 		}
-		var sample []cell
-		seen := 0
-		for _, r := range rows {
-			c := r.cell(arg(0))
-			if !c.present {
-				continue
-			}
-			seen++
-			if len(sample) < size {
-				sample = append(sample, c)
-			} else if i := rand.IntN(seen); i < size {
-				sample[i] = c
-			}
-		}
-		return reduced{isArr: true, arr: sample}, nil
+		return f, nil
 	}
-	return reduced{}, errors.New("Bad arguments for REDUCE: unknown reducer " + red.Fn) //nolint:staticcheck // RediSearch's reply text
+	return nil, errors.New("Bad arguments for REDUCE: unknown reducer " + red.Fn)
 }
 
-// firstValue is RediSearch's FIRST_VALUE: the first row's value, or with
-// BY the value of the row whose sort property is best (lowest unless
-// DESC), rows lacking it losing to any that has it.
-func firstValue(red Reducer, rows []*Row) reduced {
-	if len(rows) == 0 {
-		return reduced{null: true}
-	}
-	field := red.Args[0]
-	by, desc := "", false
-	if len(red.Args) >= 3 && strings.EqualFold(red.Args[1], "BY") {
-		by = red.Args[2]
-		desc = len(red.Args) >= 4 && strings.EqualFold(red.Args[3], "DESC")
-	}
-	pick := rows[0]
-	if by != "" {
-		best := rows[0].cell(by)
-		for _, r := range rows[1:] {
-			c := r.cell(by)
-			switch {
-			case !c.present || c.null:
-			case !best.present || best.null:
-				best, pick = c, r
-			default:
-				rc := compareFirst(r, pick, c, best)
-				if !desc && rc < 0 || desc && rc > 0 {
-					best, pick = c, r
-				}
-			}
-		}
-	}
-	c := pick.cell(field)
-	if !c.present || c.null {
-		return reduced{null: true}
-	}
-	return reduced{v: c.v, f: c.f, num: c.num, isArr: c.isArr, arr: c.arr, keep: &c}
+// rowCount is COUNT.
+type rowCount int
+
+func (n *rowCount) add(*Row)     { *n++ }
+func (n *rowCount) result() cell { return numberCell(float64(*n)) }
+
+// total is SUM, or AVG. Without a number it is a NaN.
+type total struct {
+	of   string
+	mean bool
+	n    int
+	sum  float64
 }
 
-// compareFirst is the Rust compare FIRST_VALUE's BY runs (without a query
-// error): a JSON value's pair compares by its first value.
-func compareFirst(ra, rb *Row, a, b cell) int {
-	if va, vb, ok := jsonCells(ra, rb, a, b); ok {
-		if rc, err := CompareJSONSort(va, vb); err == nil {
-			return rc
-		}
-		return compareCells(a.first(), b.first())
+func (t *total) add(r *Row) {
+	if f, ok := r.cell(t.of).number(); ok {
+		t.n++
+		t.sum = settle(t.sum+f, t.sum, f)
 	}
-	return compareCells(a, b)
 }
 
-// pair reports whether c is a dialect 3 JSON value's pair.
-func (c cell) pair() bool { return c.sduo || c.dnull || c.num && c.duo }
-
-// first is a JSON value's pair as its first value.
-func (c cell) first() cell {
+func (t *total) result() cell {
 	switch {
-	case c.sduo:
-		return cell{v: c.ds, present: true}
-	case c.dnull:
-		return cell{present: true, null: true}
-	case c.duo:
-		return cell{v: FormatNumber(c.f), f: c.f, num: true, present: true}
+	case t.n == 0:
+		return numberCell(math.NaN())
+	case t.mean:
+		return numberCell(t.sum / float64(t.n))
 	}
-	return c
+	return numberCell(t.sum)
 }
 
-// compareCells is RSValue_Cmp without an error: a string against a number
-// compares as a number when it reads as one, otherwise as strings; a list
-// against a list by their first items.
-func compareCells(a, b cell) int {
-	// Lists compare by their first items.
-	if a.isArr && b.isArr {
-		if len(a.arr) > 0 && len(b.arr) > 0 {
-			return compareCells(a.arr[0], b.arr[0])
-		}
-		return len(a.arr) - len(b.arr)
+// extreme is MIN or MAX. A NaN takes the place of what came before it, and the
+// next number the NaN's, as in Redis.
+type extreme struct {
+	of   string
+	best float64
+	sign int
+}
+
+func (e *extreme) add(r *Row) {
+	if f, ok := r.cell(e.of).number(); ok && orderNumbers(f, e.best) != -e.sign {
+		e.best = f
 	}
-	if a.num || b.num {
-		x, okA := a.number()
-		y, okB := b.number()
-		if okA && okB {
-			switch {
-			case x > y:
-				return 1
-			case x < y:
-				return -1
-			}
-			return 0
+}
+
+func (e *extreme) result() cell { return numberCell(e.best) }
+
+// deviation is STDDEV, the sample standard deviation, by Welford's method.
+type deviation struct {
+	of            string
+	n             float64
+	mean, squares float64
+}
+
+func (d *deviation) add(r *Row) {
+	for _, c := range r.cell(d.of).items() {
+		if f, ok := c.number(); ok {
+			d.n++
+			off := f - d.mean
+			d.mean += off / d.n
+			d.squares += off * (f - d.mean)
 		}
+	}
+}
+
+func (d *deviation) result() cell {
+	if d.n < 2 {
+		return numberCell(0)
+	}
+	return numberCell(math.Sqrt(d.squares / (d.n - 1)))
+}
+
+// quantile is QUANTILE. It keeps every number, so its answer is exact.
+// NaNs do not count.
+type quantile struct {
+	of     string
+	at     float64
+	values []float64
+}
+
+func (q *quantile) add(r *Row) {
+	for _, c := range r.cell(q.of).items() {
+		if f, ok := c.number(); ok && !math.IsNaN(f) {
+			q.values = append(q.values, f)
+		}
+	}
+}
+
+func (q *quantile) result() cell {
+	n := len(q.values)
+	if n == 0 {
+		return numberCell(math.NaN())
+	}
+	slices.Sort(q.values)
+	rank := int(math.Ceil(q.at * float64(n)))
+	return numberCell(q.values[min(max(rank, 1), n)-1])
+}
+
+// distinct is COUNT_DISTINCT.
+type distinct struct {
+	of   string
+	seen map[string]struct{}
+	key  []byte
+}
+
+func (d *distinct) add(r *Row) {
+	c := r.cell(d.of)
+	if !c.present || c.null && !c.ref {
+		return
+	}
+	d.key = c.appendIdentity(d.key[:0])
+	if _, ok := d.seen[string(d.key)]; !ok {
+		d.seen[string(d.key)] = struct{}{}
+	}
+}
+
+func (d *distinct) result() cell { return numberCell(float64(len(d.seen))) }
+
+// collection is TOLIST: the distinct values, in the order they come. A JSON
+// value of several matches is none of the plain values, whose reply differs.
+type collection struct {
+	of    string
+	seen  map[string]struct{}
+	key   []byte
+	items []cell
+}
+
+func (l *collection) add(r *Row) {
+	c := r.cell(l.of)
+	if !c.present {
+		return
+	}
+	for _, item := range c.items() {
+		l.key = item.appendIdentity(l.key[:0])
+		if item.pair() {
+			l.key = append(l.key, 1)
+		}
+		if _, ok := l.seen[string(l.key)]; ok {
+			continue
+		}
+		l.seen[string(l.key)] = struct{}{}
+		l.items = append(l.items, item)
+	}
+}
+
+func (l *collection) result() cell { return listCell(l.items) }
+
+// sample is RANDOM_SAMPLE, a reservoir: each value has the same chance to be
+// in it.
+type sample struct {
+	of   string
+	size int
+	met  int
+	kept []cell
+}
+
+func (s *sample) add(r *Row) {
+	c := r.cell(s.of)
+	if !c.present {
+		return
+	}
+	s.met++
+	if len(s.kept) < s.size {
+		s.kept = append(s.kept, c)
+	} else if i := rand.IntN(s.met); i < s.size {
+		s.kept[i] = c
+	}
+}
+
+func (s *sample) result() cell { return listCell(s.kept) }
+
+// firstBy is FIRST_VALUE: the value of the first row, or with BY of the row
+// whose property is the lowest (the highest with DESC). A row without that
+// property comes after all others.
+type firstBy struct {
+	of, by       string
+	sorted, desc bool
+	met          bool
+	value, key   cell
+}
+
+func (f *firstBy) add(r *Row) {
+	if !f.sorted {
+		if !f.met {
+			f.met, f.value = true, r.cell(f.of)
+		}
+		return
+	}
+	key := r.cell(f.by)
+	if !f.met || f.better(key) {
+		f.met, f.value, f.key = true, r.cell(f.of), key
+	}
+}
+
+func (f *firstBy) better(key cell) bool {
+	absent, had := !key.present || key.null, f.key.present && !f.key.null
+	if absent || !had {
+		return !absent
+	}
+	order := compareCells(key, f.key)
+	if f.desc {
+		return order > 0
+	}
+	return order < 0
+}
+
+func (f *firstBy) result() cell {
+	if !f.value.present {
+		return cell{present: true, null: true}
+	}
+	return f.value
+}
+
+// leaf is the value c is ordered by: a list goes by its first item and a JSON
+// value by its first match. An empty list is a null.
+func (c cell) leaf() cell {
+	for c.isArr {
+		if len(c.arr) == 0 {
+			return cell{present: true, null: true}
+		}
+		c = c.arr[0]
+	}
+	return c.plain()
+}
+
+// compareCells orders two values: nulls first, and a number beside a string
+// that reads as none by its text.
+func compareCells(a, b cell) int {
+	a, b = a.leaf(), b.leaf()
+	if order, ok := relate(a, b); ok {
+		return order
 	}
 	return strings.Compare(a.v, b.v)
 }
 
-// hll is RediSearch's HyperLogLog with 8 bits of precision.
-type hll struct {
-	registers [256]uint8
+const (
+	sketchBits = 8
+	sketchSize = 1 << sketchBits
+	sketchSeed = 0x5f61767a
+)
+
+// estimate is COUNT_DISTINCTISH, a HyperLogLog (Flajolet et al., 2007) of
+// 256 registers over 32-bit hashes.
+type estimate struct {
+	of   string
+	rank [sketchSize]uint8
 }
 
-func (h *hll) add(hash uint32) {
-	index := hash >> 24
-	rank := uint8(32)
-	if hash != 0 {
-		rank = 0
-		for hash&1 == 0 {
-			hash >>= 1
-			rank++
-		}
-	}
-	rank = min(rank, 24) + 1
-	if rank > h.registers[index] {
-		h.registers[index] = rank
-	}
-}
-
-func (h *hll) count() uint64 {
-	size := float64(len(h.registers))
-	alpha := 0.7213 / (1.0 + 1.079/size) * size * size
-	sum := 0.0
-	zeros := 0
-	for _, r := range h.registers {
-		sum += 1.0 / float64(int(1)<<r)
-		if r == 0 {
-			zeros++
-		}
-	}
-	if zeros == len(h.registers) {
-		return 0
-	}
-	estimate := alpha / sum
-	if estimate <= 5.0/2.0*size {
-		if zeros > 0 {
-			estimate = size * math.Log(size/float64(zeros))
-		}
-	} else if estimate > (1.0/30.0)*4294967296.0 {
-		estimate = -4294967296.0 * math.Log(1.0-estimate/4294967296.0)
-	}
-	return uint64(estimate)
-}
-
-// quantileStream is RediSearch's QuantStream: a buffer of resolution
-// values merged into a compressed list of samples, with error 0.01.
-type quantileStream struct {
-	buffer  []float64
-	cap     int
-	samples []qsSample
-	n       float64
-}
-
-type qsSample struct {
-	v    float64
-	g, d float32
-}
-
-const quantEpsilon = 0.01
-
-func newQuantileStream(resolution int) *quantileStream {
-	return &quantileStream{cap: resolution}
-}
-
-func (qs *quantileStream) maxVal(r float64) float64 { return quantEpsilon * 2.0 * r }
-
-func (qs *quantileStream) insert(v float64) {
-	qs.buffer = append(qs.buffer, v)
-	if len(qs.buffer) == qs.cap {
-		qs.flush()
-		qs.compress()
-	}
-}
-
-func (qs *quantileStream) flush() {
-	msortDoubles(qs.buffer, make([]float64, len(qs.buffer)))
-	r := 0.0
-	pos := 0
-	for _, v := range qs.buffer {
-		s := qsSample{v: v, g: 1}
-		inserted := false
-		for pos < len(qs.samples) {
-			if qs.samples[pos].v > v {
-				s.d = float32(math.Floor(qs.maxVal(r)) - 1)
-				qs.samples = append(qs.samples, qsSample{})
-				copy(qs.samples[pos+1:], qs.samples[pos:])
-				qs.samples[pos] = s
-				pos++
-				inserted = true
-				break
-			}
-			r += float64(qs.samples[pos].g)
-			pos++
-		}
-		if !inserted {
-			qs.samples = append(qs.samples, s)
-			pos = len(qs.samples)
-		}
-		qs.n++
-	}
-	qs.buffer = qs.buffer[:0]
-}
-
-func (qs *quantileStream) compress() {
-	if len(qs.samples) < 2 {
+func (e *estimate) add(r *Row) {
+	c := r.cell(e.of)
+	if !c.present || c.null && !c.ref {
 		return
 	}
-	last := len(qs.samples) - 1
-	r := qs.n - 1 - float64(qs.samples[last].g)
-	for i := last - 1; i >= 0; i-- {
-		g := qs.samples[i].g
-		parent := &qs.samples[i+1]
-		if float64(g+parent.g+parent.d) <= qs.maxVal(r) {
-			parent.g += g
-			qs.samples = append(qs.samples[:i], qs.samples[i+1:]...)
-		}
-		r -= float64(g)
-	}
+	h := c.distinctHash(sketchSeed)
+	hash := uint32(h>>32) ^ uint32(h)
+	// The first bits choose a register, which keeps the longest run of
+	// zeros the others start with.
+	slot := hash >> (32 - sketchBits)
+	run := uint8(min(bits.LeadingZeros32(hash<<sketchBits), 32-sketchBits)) + 1
+	e.rank[slot] = max(e.rank[slot], run)
 }
 
-func (qs *quantileStream) query(q float64) float64 {
-	if len(qs.buffer) > 0 {
-		qs.flush()
-	}
-	if len(qs.samples) == 0 {
-		return math.NaN()
-	}
-	t := math.Ceil(q * qs.n)
-	t += math.Floor(qs.maxVal(t) / 2.0)
-	prev := qs.samples[0]
-	r := 0.0
-	for _, cur := range qs.samples[1:] {
-		if r+float64(cur.g)+float64(cur.d) >= t {
-			break
-		}
-		r += float64(cur.g)
-		prev = cur
-	}
-	return prev.v
-}
-
-// rsDict is the order RediSearch's dict (Redis' incrementally rehashed
-// chained table) iterates the distinct values TOLIST adds to it.
-type rsDict struct {
-	tables    [2][][]cell
-	used      [2]int
-	rehashIdx int
-	started   bool
-}
-
-func (d *rsDict) rehashing() bool { return d.started && d.rehashIdx >= 0 }
-
-func (d *rsDict) rehashStep() {
-	// One bucket moves, after at most ten empty ones.
-	if d.used[0] != 0 {
-		empty := 10
-		for len(d.tables[0][d.rehashIdx]) == 0 {
-			d.rehashIdx++
-			empty--
-			if empty == 0 {
-				return
-			}
-		}
-		mask := uint64(len(d.tables[1]) - 1)
-		for _, c := range d.tables[0][d.rehashIdx] {
-			h := c.hash(0) & mask
-			d.tables[1][h] = append([]cell{c}, d.tables[1][h]...)
-			d.used[0]--
-			d.used[1]++
-		}
-		d.tables[0][d.rehashIdx] = nil
-		d.rehashIdx++
-	}
-	if d.used[0] == 0 {
-		d.tables[0], d.used[0] = d.tables[1], d.used[1]
-		d.tables[1], d.used[1] = nil, 0
-		d.rehashIdx = -1
-	}
-}
-
-func (d *rsDict) expand(size int) {
-	real := 4
-	for real < size {
-		real *= 2
-	}
-	if !d.started {
-		d.tables[0] = make([][]cell, real)
-		d.started, d.rehashIdx = true, -1
-		return
-	}
-	if real == len(d.tables[0]) {
-		return
-	}
-	d.tables[1] = make([][]cell, real)
-	d.rehashIdx = 0
-}
-
-// add puts a value the dict lacks at the head of its bucket.
-func (d *rsDict) add(c cell) {
-	if d.rehashing() {
-		d.rehashStep()
-	}
-	if !d.started {
-		d.expand(4)
-	} else if !d.rehashing() && d.used[0] >= len(d.tables[0]) {
-		d.expand(d.used[0] * 2)
-	}
-	h := c.hash(0)
-	for t := 0; t <= 1; t++ {
-		if t == 1 && !d.rehashing() {
-			break
-		}
-		for _, e := range d.tables[t][h&uint64(len(d.tables[t])-1)] {
-			if cellsEqual(e, c) {
-				return
-			}
+func (e *estimate) result() cell {
+	const m = float64(sketchSize)
+	sum, empty := 0.0, 0
+	for _, k := range e.rank {
+		sum += math.Ldexp(1, -int(k))
+		if k == 0 {
+			empty++
 		}
 	}
-	t := 0
-	if d.rehashing() {
-		t = 1
+	n := 0.7213 / (1 + 1.079/m) * m * m / sum
+	switch {
+	case n <= 2.5*m && empty > 0:
+		n = m * math.Log(m/float64(empty))
+	case n > (1<<32)/30.0:
+		n = -(1 << 32) * math.Log(1-n/(1<<32))
 	}
-	i := h & uint64(len(d.tables[t])-1)
-	d.tables[t][i] = append([]cell{c}, d.tables[t][i]...)
-	d.used[t]++
-}
-
-func cellsEqual(a, b cell) bool {
-	if pa, pb := a.pair(), b.pair(); pa || pb {
-		// RediSearch 8.12 hashes a JSON value's pair as its first value
-		// and compares two pairs by their first values, a pair against
-		// a number by its first value read as one, and against a string
-		// as the empty string.
-		if !bytes.Equal(a.appendIdentity(nil), b.appendIdentity(nil)) {
-			return false
-		}
-		p := a
-		if pb {
-			p = b
-		}
-		switch {
-		case pa && pb:
-			return true
-		case p.dnull:
-			return false
-		case p.sduo:
-			return p.ds == ""
-		}
-		return true
-	}
-	if a.isArr || b.isArr {
-		return a.isArr && b.isArr && a.hash(0) == b.hash(0)
-	}
-	if a.null || b.null {
-		return a.null && b.null
-	}
-	if a.num != b.num {
-		return compareCells(a, b) == 0
-	}
-	if a.num {
-		// RediSearch compares numbers by < and >: a NaN equals any number.
-		return !(a.f < b.f) && !(a.f > b.f)
-	}
-	return a.v == b.v
-}
-
-func (d *rsDict) order() []cell {
-	var out []cell
-	for t := 0; t <= 1; t++ {
-		if t == 1 && !d.rehashing() {
-			break
-		}
-		for _, chain := range d.tables[t] {
-			out = append(out, chain...)
-		}
-	}
-	return out
-}
-
-// msortDoubles sorts as RediSearch's quantile stream does: glibc 2.36's
-// qsort, a merge sort (msort_with_tmp), with a comparator by < and >, to
-// which a NaN equals every number; where NaNs end up depends on the merge.
-func msortDoubles(b, tmp []float64) {
-	n := len(b)
-	if n <= 1 {
-		return
-	}
-	n1 := n / 2
-	b1, b2 := b[:n1], b[n1:]
-	msortDoubles(b1, tmp)
-	msortDoubles(b2, tmp)
-	t := tmp[:0]
-	for len(b1) > 0 && len(b2) > 0 {
-		if !(b1[0] > b2[0]) {
-			t = append(t, b1[0])
-			b1 = b1[1:]
-		} else {
-			t = append(t, b2[0])
-			b2 = b2[1:]
-		}
-	}
-	t = append(t, b1...)
-	copy(b, t)
+	return numberCell(math.Floor(n))
 }

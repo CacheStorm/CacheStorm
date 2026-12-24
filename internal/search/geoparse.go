@@ -10,6 +10,9 @@ import (
 	"unicode/utf8"
 )
 
+// cNaN is C's NAN, which Go's math.NaN() is not.
+const cNaN = 0x7ff8000000000000
+
 // parseGeoRS is RediSearch 8.10's parse_geo (its geo crate): "lon,lat" or
 // "lon lat", split at the first comma or space, each side trimmed and read
 // as Rust reads an f64; msg is the error it sets.

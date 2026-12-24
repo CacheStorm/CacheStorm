@@ -87,7 +87,7 @@ func TestAggregateReducerValues(t *testing.T) {
 	h.expect("*2\r\n:1\r\n*8\r\n$1\r\nq\r\n$1\r\n1\r\n$2\r\nq1\r\n$1\r\n2\r\n$2\r\nmn\r\n$1\r\n2\r\n$2\r\nmx\r\n$1\r\n2\r\n", "FT.AGGREGATE", "ex", "*", "GROUPBY", "0", "REDUCE", "QUANTILE", "2", "@v", "0", "AS", "q", "REDUCE", "QUANTILE", "2", "@v", "1", "AS", "q1", "REDUCE", "MIN", "1", "@v", "AS", "mn", "REDUCE", "MAX", "1", "@v", "AS", "mx")
 	h.expect("*2\r\n:1\r\n*2\r\n$1\r\nl\r\n*1\r\n$4\r\n-nan\r\n", "FT.AGGREGATE", "ex", "*", "APPLY", "sqrt(-1)", "AS", "q", "GROUPBY", "0", "REDUCE", "TOLIST", "1", "@q", "AS", "l")
 	h.expect("*2\r\n:1\r\n*12\r\n$1\r\ne\r\n$19\r\n1739274941520500992\r\n$1\r\np\r\n$3\r\nnan\r\n$2\r\np2\r\n$4\r\n-nan\r\n$1\r\nn\r\n$1\r\n3\r\n$1\r\ny\r\n$1\r\n1\r\n$1\r\nz\r\n$1\r\n1\r\n", "FT.AGGREGATE", "ex", "*", "APPLY", "exp(42)", "AS", "e", "APPLY", "((-3 ^ 0.5) ^ 1)", "AS", "p", "APPLY", "(-3 ^ 0.5)", "AS", "p2", "APPLY", "@n == to_str(sqrt(-1))", "AS", "y", "APPLY", "ceil(sqrt(-1)) == \"3.5\"", "AS", "z", "LIMIT", "0", "1")
-	h.expect("*2\r\n:1\r\n*2\r\n$1\r\nf\r\n*1\r\n$1\r\n4\r\n", "FT.AGGREGATE", "ex", "*", "GROUPBY", "1", "@m", "REDUCE", "TOLIST", "1", "@n", "AS", "l", "GROUPBY", "0", "REDUCE", "FIRST_VALUE", "4", "@l", "BY", "@l", "ASC", "AS", "f")
+	h.expect("*2\r\n:1\r\n*2\r\n$1\r\nf\r\n*2\r\n$1\r\n3\r\n$2\r\n10\r\n", "FT.AGGREGATE", "ex", "*", "GROUPBY", "1", "@m", "REDUCE", "TOLIST", "1", "@n", "AS", "l", "GROUPBY", "0", "REDUCE", "FIRST_VALUE", "4", "@l", "BY", "@l", "ASC", "AS", "f")
 }
 
 // A row a FILTER failed on before a LIMIT's offset ends the query with

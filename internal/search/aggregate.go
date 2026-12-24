@@ -1095,23 +1095,17 @@ func Group(rows []*Row, props []string, reducers []Reducer) ([]*Row, error) {
 			}
 		}
 		for _, red := range reducers {
-			v, err := reduce(red, g.rows)
+			t, err := newTally(red)
 			if err != nil {
 				return nil, err
 			}
-			name := red.Name()
-			switch {
-			case v.keep != nil:
-				row.setCell(name, *v.keep)
-			case v.isArr:
-				row.setList(name, v.arr)
-			case v.num:
-				row.SetFloat(name, v.f)
-			case v.null:
-				row.Set(name, "")
+			for _, r := range g.rows {
+				t.add(r)
+			}
+			c, name := t.result(), red.Name()
+			row.setCell(name, c)
+			if c.null {
 				row.markNull(name)
-			default:
-				row.Set(name, v.v)
 			}
 		}
 		row.grouped = true

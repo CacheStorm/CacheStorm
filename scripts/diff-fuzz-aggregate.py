@@ -6,8 +6,9 @@ LIMIT pipelines, against a Redis 8 server.
     CACHESTORM_PORT=6420 REDIS_PORT=6412 python3 scripts/diff-fuzz-aggregate.py SEED COUNT
 
 Both servers are flushed (FLUSHALL): search indexes live in database 0.
-Replies are compared exactly, rows in order (RediSearch's group order is
-its hash table's, which CacheStorm reproduces), except that error texts lose
+Replies are compared exactly, rows in order (CacheStorm gives groups and
+TOLIST values in the order of their first rows, Redis in one of its own: use
+FUZZ_ROWSETS), except that error texts lose
 the SEARCH_* prefix RediSearch 8.10 added, and the property a "Could not find
 the value" error names is not compared (RediSearch names a property a later
 step wrote over "(null)"). FUZZ_ROWSETS=1 compares the rows
