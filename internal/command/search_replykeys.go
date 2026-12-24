@@ -148,13 +148,27 @@ func aggregateRequiredKey(idx *search.Index, p *pipelineKeys) func(*search.Row, 
 	}
 }
 
+// sortKeyReader reads the key a row was sorted by, whatever a later step
+// writes to its name: a SORTABLE field's is in the sorting vector.
+func sortKeyReader(idx *search.Index, p *pipelineKeys, name string) func(*search.Row) search.ReplyKey {
+	f := p.schema[name]
+	return func(r *search.Row) search.ReplyKey {
+		if f != nil && f.Sortable {
+			if doc := r.Source(); doc != nil && search.HasSortingVector(idx, doc) {
+				return search.SortingValue(idx, doc, f)
+			}
+		}
+		return r.ReplyKey(name)
+	}
+}
+
 // requiredJSONFields are the SORTABLE fields _REQUIRED_FIELDS names that
 // a JSON document's reply, which loads only "$", sends after it:
 // RediSearch made their keys looking the names up.
 func requiredJSONFields(idx *search.Index, req *searchRequest, yields [][2]string) [][2]string {
 	var out [][2]string
 	seen := map[string]bool{"$": true, req.sortBy: true}
-	for _, name := range req.compiled.required {
+	for _, name := range req.required {
 		if seen[name] || idx.SortableField(name) == nil {
 			continue
 		}

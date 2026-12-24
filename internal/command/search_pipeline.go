@@ -2,7 +2,6 @@ package command
 
 import (
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 
@@ -64,49 +63,40 @@ func newPipelineKeys(idx *search.Index) *pipelineKeys {
 	return &pipelineKeys{idx: idx, root: true, known: make(map[string]bool), written: make(map[string]bool)}
 }
 
-// aggregateProperties are the properties an FT.AGGREGATE's steps name, false
-// when it loads whole documents.
-func aggregateProperties(ctx *Context, comp *compiledArgs) ([]string, bool) {
+// stepProperties are the properties the steps name, false when they load
+// whole documents.
+func (r *searchRequest) stepProperties() ([]string, bool) {
 	var names []string
 	add := func(name string) {
 		if name = strings.TrimPrefix(name, "@"); !slices.Contains(names, name) {
 			names = append(names, name)
 		}
 	}
-	for i := 2; i < ctx.ArgCount(); i++ {
-		last, ok := comp.spans[i]
-		if !ok {
-			continue
+	for k := range r.steps {
+		s := &r.steps[k]
+		if s.all {
+			return nil, false
 		}
-		switch strings.ToUpper(ctx.ArgString(i)) {
-		case "LOAD":
-			if i+1 < ctx.ArgCount() && ctx.ArgString(i+1) == "*" {
-				return nil, false
-			}
-			fields, _, err := countedArgs(ctx, i)
-			if err != nil {
-				return nil, false
-			}
-			for j := 0; j < len(fields); j++ {
-				add(fields[j])
-				if j+2 < len(fields) && strings.EqualFold(fields[j+1], "AS") {
-					j += 2
+		for _, l := range s.loads {
+			add(l[0])
+		}
+		if s.kind == applyStep || s.kind == filterStep {
+			if expr, err := search.ParseExpr(s.expr); err == nil {
+				for _, name := range expr.Properties() {
+					add(name)
 				}
 			}
-		case "APPLY", "FILTER":
-			if i+1 < ctx.ArgCount() {
-				if expr, err := search.ParseExpr(ctx.ArgString(i + 1)); err == nil {
-					for _, name := range expr.Properties() {
-						add(name)
-					}
-				}
-			}
-		case "GROUPBY", "SORTBY":
-			// The reducers are part of GROUPBY's span.
-			for j := i + 1; j <= last; j++ {
-				if arg := ctx.ArgString(j); strings.HasPrefix(arg, "@") {
-					add(arg)
-				}
+		}
+		for _, k := range s.arrange.keys {
+			add(k.Field)
+		}
+		for _, name := range s.props {
+			add(name)
+		}
+		for _, red := range s.reducers {
+			// A reducer takes a property with or without '@'.
+			for _, arg := range red.Args {
+				add(cString(arg))
 			}
 		}
 	}
@@ -140,11 +130,10 @@ func (p *pipelineKeys) write(name string) {
 	delete(p.schema, name)
 }
 
-// prepareLoadAll readies a LOAD * at args[i]: the query's keys are made
-// before a row loads, so it leaves those a later APPLY of the segment
-// writes too.
-func (p *pipelineKeys) prepareLoadAll(ctx *Context, i int) {
-	for _, name := range segmentApplyNames(ctx, i) {
+// prepareLoadAll readies a LOAD * that the APPLYs of names follow: the
+// query's keys are made before a row loads, so it leaves theirs.
+func (p *pipelineKeys) prepareLoadAll(names []string) {
+	for _, name := range names {
 		p.written[name] = true
 	}
 	p.all = p.root
@@ -320,152 +309,6 @@ func (p *pipelineKeys) sortBy(rows []*search.Row, keys []search.SortKey) error {
 		}
 	}
 	return nil
-}
-
-// aggregateArrange is a GROUPBY segment's arrange step: RediSearch merges
-// the SORTBY and LIMIT of a segment into one step that runs where the
-// first of them stands. A sorter keeps offset+limit rows, or 10 without a
-// LIMIT or MAX; a LIMIT pages the rows there, so a FILTER after it filters
-// the page.
-type aggregateArrange struct {
-	keys          []search.SortKey
-	offset, limit int
-	sorted        bool
-	limited       bool
-	filterAfter   bool
-	last          bool
-}
-
-// scanArrange reads the arrange step of the segment that starts at args[i]
-// (a SORTBY or LIMIT) and runs to the next GROUPBY.
-func scanArrange(ctx *Context, i int) (*aggregateArrange, error) {
-	a := &aggregateArrange{last: true}
-	seenSort := false
-	for n := ctx.ArgCount(); i < n; i++ {
-		switch strings.ToUpper(ctx.ArgString(i)) {
-		case "GROUPBY":
-			a.last = false
-			return a, nil
-		case "FILTER":
-			a.filterAfter = true
-			i++
-		case "SORTBY":
-			if seenSort {
-				return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Multiple SORTBY steps are not allowed. Sort multiple fields in a single step")
-			}
-			seenSort = true
-			props, last, err := countedArgs(ctx, i)
-			if err != nil {
-				return nil, err
-			}
-			i = last
-			a.keys = nil
-			for _, p := range props {
-				switch {
-				case strings.HasPrefix(p, "@"):
-					a.keys = append(a.keys, search.SortKey{Field: p[1:]})
-				case strings.EqualFold(p, "ASC"), strings.EqualFold(p, "DESC"):
-					if len(a.keys) > 0 {
-						a.keys[len(a.keys)-1].Desc = strings.EqualFold(p, "DESC")
-					}
-				default:
-					return nil, search.CodedError("SEARCH_PARSE_ARGS ", "MISSING ASC or DESC after sort field ("+p+")")
-				}
-			}
-			a.sorted = len(a.keys) > 0
-			if i+1 < n && strings.EqualFold(ctx.ArgString(i+1), "MAX") {
-				if i+2 >= n {
-					return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for MAX: Expected an argument, but none provided")
-				}
-				c := search.NewArguments([]string{ctx.ArgString(i + 2)})
-				m, rc := c.Count()
-				if rc != "" {
-					return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for MAX: Could not convert argument to expected type")
-				}
-				a.limit = int(min(m, math.MaxInt32))
-				i += 2
-			}
-		case "LIMIT":
-			off, num, err := parseLimit(ctx, i)
-			if err != nil {
-				return nil, err
-			}
-			a.offset, a.limit, a.limited = off, num, true
-			i += 2
-		default:
-			i = aggregateStepEnd(ctx, i)
-		}
-	}
-	return a, nil
-}
-
-// aggregateStepEnd returns the index of the last argument of the step at
-// args[i].
-func aggregateStepEnd(ctx *Context, i int) int {
-	if ctx.searchArgs != nil {
-		if last, ok := ctx.searchArgs.spans[i]; ok {
-			return last
-		}
-		return i
-	}
-	n := ctx.ArgCount()
-	switch strings.ToUpper(ctx.ArgString(i)) {
-	case "LOAD":
-		if i+1 < n && ctx.ArgString(i+1) == "*" {
-			return i + 1
-		}
-		if _, last, err := countedArgs(ctx, i); err == nil {
-			return last
-		}
-	case "PARAMS":
-		if _, last, err := countedArgs(ctx, i); err == nil {
-			return last
-		}
-	case "APPLY":
-		if i+3 < n && strings.EqualFold(ctx.ArgString(i+2), "AS") {
-			return i + 3
-		}
-		return i + 1
-	case "TIMEOUT", "DIALECT", "FILTER":
-		return i + 1
-	case "WITHCURSOR":
-		for i+2 < n && (strings.EqualFold(ctx.ArgString(i+1), "COUNT") || strings.EqualFold(ctx.ArgString(i+1), "MAXIDLE")) {
-			i += 2
-		}
-	}
-	return i
-}
-
-// segmentApplyNames are the names the APPLY steps after args[i] write, up
-// to the next GROUPBY.
-func segmentApplyNames(ctx *Context, i int) []string {
-	var names []string
-	n := ctx.ArgCount()
-	for i = aggregateStepEnd(ctx, i) + 1; i < n; i = aggregateStepEnd(ctx, i) + 1 {
-		switch strings.ToUpper(ctx.ArgString(i)) {
-		case "GROUPBY":
-			return names
-		case "APPLY":
-			if i+1 < n {
-				name := ctx.ArgString(i + 1)
-				if i+3 < n && strings.EqualFold(ctx.ArgString(i+2), "AS") {
-					name = ctx.ArgString(i + 3)
-				}
-				names = append(names, name)
-			}
-		case "SORTBY", "PARAMS":
-			if _, last, err := countedArgs(ctx, i); err == nil {
-				i = last
-				if i+2 < n && strings.EqualFold(ctx.ArgString(i+1), "MAX") {
-					i += 2
-				}
-			}
-			i = max(i, aggregateStepEnd(ctx, i))
-		case "LIMIT":
-			i += 2
-		}
-	}
-	return names
 }
 
 // rsReducers are RediSearch's reducers (RDCR_GetFactory).

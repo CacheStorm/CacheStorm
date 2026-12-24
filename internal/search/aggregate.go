@@ -681,9 +681,6 @@ type Reducer struct {
 	As   string
 	// AsSet is set when AS gave the name, empty as it may be.
 	AsSet bool
-	// Tail holds the command's arguments after the reducer's own, which
-	// RediSearch's double reader reads on into.
-	Tail []string
 	// Params are QUANTILE's percentile and resolution, or RANDOM_SAMPLE's
 	// size, as the reducer's factory read them.
 	Params    [2]float64

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -76,16 +77,13 @@ func cmdFTPROFILE(ctx *Context) error {
 		return ctx.WriteValue(results)
 	}
 	parsed := time.Since(start)
-	opts := search.QueryOptions{Params: map[string]string{}}
-	var req *searchRequest
-	if kind == "SEARCH" {
-		if req, err = parseSearchRequest(inner); err == nil {
-			req.placeFilters(idx)
-			opts = req.opts
-		}
-	} else {
-		opts = aggregateQueryOptions(inner)
-		inner.searchArgs.withLanguage(&opts)
+	command := searchCommand
+	if kind == "AGGREGATE" {
+		command = aggregateCommand
+	}
+	req, err := searchRequestFor(inner, idx, command)
+	if err != nil {
+		return ctx.WriteError(err)
 	}
 	// An aggregation's processors pull rows one at a time, so a pager or
 	// an error can stop the query's iterators before their end.
@@ -94,9 +92,10 @@ func cmdFTPROFILE(ctx *Context) error {
 	var counts, loads []int
 	// With search-workers on, RediSearch 8.12's loaders are safe loaders.
 	safeLoader := searchWorkers() > 0
+	query, err := search.ParseQuery(idx, inner.ArgString(1), req.opts)
 	if kind == "AGGREGATE" {
-		steps = aggregateProfileSteps(inner, idx)
-		if inner.searchArgs != nil && inner.searchArgs.addScores {
+		steps = aggregateProfileSteps(req, idx, query)
+		if req.addScores || req.withScores {
 			steps = append([]profileStep{{name: "Scorer"}}, steps...)
 		}
 		var indexRows int
@@ -109,8 +108,8 @@ func cmdFTPROFILE(ctx *Context) error {
 	// A query whose vector nodes yield distances has them applied to its
 	// results right after the index reads them.
 	metrics := false
-	if query, err := search.ParseQuery(idx, inner.ArgString(1), opts); err == nil {
-		iters = idx.Profile(ctx.Store, query, opts, readLimit)
+	if err == nil {
+		iters = idx.Profile(ctx.Store, query, req.opts, readLimit)
 		metrics = search.YieldsMetrics(query)
 	} else {
 		iters = &search.IterProfile{Type: "EMPTY", Estimate: -1}
@@ -126,7 +125,7 @@ func cmdFTPROFILE(ctx *Context) error {
 	loader := func(n int, fields []string, loaded int) {
 		rps = append(rps, loaderProfile(resp3, safeLoader, n, fields, loaded))
 	}
-	if kind == "SEARCH" && req != nil {
+	if kind == "SEARCH" {
 		// RediSearch scores unless sorting by a field without WITHSCORES,
 		// loads a sort field that is not SORTABLE before sorting, keeps the
 		// top offset+num results and pages them when there is an offset.
@@ -297,51 +296,13 @@ func countReplyRows(v *resp.Value, resp3 bool, req *searchRequest) int {
 		return 0
 	}
 	n := len(v.Array) - 1
-	if req == nil {
-		return n
-	}
-	width := 1
-	for _, on := range []bool{req.withScores, req.withPayloads, req.withSortKeys, !req.noContent} {
+	width := max(0, len(req.required)-requiredFrom(req.withSortKeys))
+	for _, on := range []bool{req.searching, req.withScores, req.withPayloads, req.withSortKeys, !req.noContent} {
 		if on {
 			width++
 		}
 	}
-	return n / width
-}
-
-// aggregateQueryOptions reads the query options of an FT.AGGREGATE.
-func aggregateQueryOptions(ctx *Context) search.QueryOptions {
-	opts := search.QueryOptions{Params: map[string]string{}}
-	for i := 2; i < ctx.ArgCount(); i++ {
-		if comp := ctx.searchArgs; comp != nil {
-			// Only the request's own options, not a step's words.
-			if _, ok := comp.spans[i]; !ok || comp.steps[i] {
-				continue
-			}
-		}
-		switch strings.ToUpper(ctx.ArgString(i)) {
-		case "VERBATIM":
-			opts.Verbatim = true
-		case "SLOP":
-			if i+1 < ctx.ArgCount() {
-				slopOption(ctx, i, &opts)
-			}
-		case "INORDER":
-			opts.InOrder = true
-		case "DIALECT":
-			if i+1 < ctx.ArgCount() {
-				opts.Dialect = parseDialect(ctx.ArgString(i + 1))
-			}
-		case "PARAMS":
-			if params, last, err := countedArgs(ctx, i); err == nil {
-				for j := 0; j+1 < len(params); j += 2 {
-					opts.Params[params[j]] = params[j+1]
-				}
-				i = last
-			}
-		}
-	}
-	return opts
+	return n / max(width, 1)
 }
 
 // aggregateProfileSteps names the result processors of an FT.AGGREGATE's
@@ -496,7 +457,7 @@ func simulateProcessors(steps []profileStep, tr *aggregateTrace, safe bool) ([]i
 				s.remaining--
 			}
 			return rc
-		case st.name == "Sorter" || st.name == "Grouper":
+		case st.name == "Sorter" || st.name == "Grouper" || st.name == "Depleter":
 			if !s.drained {
 				saved := limit
 				limit = unlimited
@@ -514,6 +475,9 @@ func simulateProcessors(steps []profileStep, tr *aggregateTrace, safe bool) ([]i
 				}
 				limit = saved
 				s.drained = true
+				if st.name == "Depleter" {
+					s.ready = n
+				}
 				if st.name == "Sorter" {
 					keep := st.offset + st.limit
 					if keep == 0 {
@@ -571,6 +535,18 @@ func simulateProcessors(steps []profileStep, tr *aggregateTrace, safe bool) ([]i
 	for k, c := range calls {
 		out[k] = max(c-1, 0)
 	}
+	// Past a counter there are no rows: only the last processor gives any,
+	// one for each counter.
+	if first := slices.IndexFunc(steps, func(s profileStep) bool { return s.name == "Counter" }); first >= 0 {
+		counters := 0
+		for k := first; k < len(steps); k++ {
+			if steps[k].name == "Counter" {
+				counters++
+			}
+			out[k+1], loads[k] = 0, 0
+		}
+		out[len(steps)] = counters
+	}
 	return out, indexRows, loads
 }
 
@@ -591,26 +567,23 @@ func processed(n int, stoppedEarly bool) int {
 	return n
 }
 
-func aggregateProfileSteps(ctx *Context, idx *search.Index) []profileStep {
+func aggregateProfileSteps(req *searchRequest, idx *search.Index, query search.Node) []profileStep {
+	deplete := -1
 	var out []profileStep
-	arranged, first, all := false, true, false
-	loaded := map[string]bool{}
+	first, all := true, false
+	loaded := map[string]bool{"__score": req.addScores}
 	// A GROUPBY or SORTBY on the documents' own fields loads those neither
 	// loaded nor sortable first.
-	implicitLoad := func(fields []string) {
+	implicitLoad := func(names []string) {
 		if !first || all {
 			return
 		}
 		var need []string
-		for _, f := range fields {
-			if !strings.HasPrefix(f, "@") {
-				continue
-			}
-			name := f[1:]
+		for _, name := range names {
 			if loaded[name] {
 				continue
 			}
-			if sf := idx.Field(name); sf != nil && sf.Sortable {
+			if f := idx.Field(name); f != nil && f.Sortable {
 				continue
 			}
 			loaded[name] = true
@@ -620,113 +593,77 @@ func aggregateProfileSteps(ctx *Context, idx *search.Index) []profileStep {
 			out = append(out, profileStep{name: "Loader", fields: need})
 		}
 	}
-	for i := 2; i < ctx.ArgCount(); i++ {
-		word := strings.ToUpper(ctx.ArgString(i))
-		switch word {
-		case "LOAD":
-			if i+1 < ctx.ArgCount() && ctx.ArgString(i+1) == "*" {
+	for k := range req.steps {
+		s := &req.steps[k]
+		switch s.kind {
+		case loadStep:
+			if s.all {
 				out = append(out, profileStep{name: "Loader"})
 				all = true
-				break
+				continue
 			}
-			if fields, _, err := countedArgs(ctx, i); err == nil {
-				var step []string
-				for j := 0; j < len(fields); j++ {
-					name := strings.TrimPrefix(fields[j], "@")
-					as := name
-					if j+2 < len(fields) && strings.EqualFold(fields[j+1], "AS") {
-						as = fields[j+2]
-						j += 2
-					}
-					if loaded[as] {
-						continue
-					}
-					loaded[as] = true
-					f := idx.Field(name)
-					if f == nil || !f.Sortable || !f.UNF && f.Type != search.FieldNumeric {
-						step = append(step, as)
-					}
+			var fields []string
+			for _, l := range s.loads {
+				if loaded[l[1]] {
+					continue
 				}
-				if step != nil {
-					out = append(out, profileStep{name: "Loader", fields: step})
+				loaded[l[1]] = true
+				if f := idx.Field(l[0]); f == nil || !f.Sortable || !f.UNF && f.Type != search.FieldNumeric {
+					fields = append(fields, l[0])
 				}
 			}
-		case "GROUPBY":
-			if props, _, err := countedArgs(ctx, i); err == nil {
-				implicitLoad(props)
+			if fields != nil || all {
+				out = append(out, profileStep{name: "Loader", fields: fields})
 			}
+		case groupStep:
+			names := make([]string, len(s.props))
+			for i, p := range s.props {
+				names[i] = strings.TrimPrefix(p, "@")
+			}
+			implicitLoad(names)
 			out = append(out, profileStep{name: "Grouper"})
-			arranged, first = false, false
-		case "SORTBY", "LIMIT":
-			if arranged {
-				break
+			first = false
+		case arrangeStep:
+			arr := s.arrange
+			if arr.limited && arr.limit == 0 {
+				out = append(out, profileStep{name: "Counter"})
+				continue
 			}
-			arranged = true
-			if arr, err := scanArrange(ctx, i); err == nil {
-				paged := arr.offset > 0 || arr.limit > 0 && !arr.sorted
-				if arr.sorted {
-					if word == "SORTBY" {
-						if keys, _, err := countedArgs(ctx, i); err == nil {
-							implicitLoad(keys)
-						}
-					}
-					out = append(out, profileStep{name: "Sorter", offset: arr.offset, limit: arr.limit})
+			if arr.sorted() {
+				names := make([]string, len(arr.keys))
+				for i, k := range arr.keys {
+					names[i] = k.Field
 				}
-				if paged {
-					out = append(out, profileStep{name: "Pager/Limiter", offset: arr.offset, limit: arr.limit})
-				}
+				implicitLoad(names)
 			}
-		case "APPLY", "FILTER":
+			sorted := arr.sorted() || arr.limit > 0 && req.ranksPage(query)
+			if sorted {
+				out = append(out, profileStep{name: "Sorter", offset: arr.offset, limit: arr.limit})
+			}
+			if arr.offset > 0 || arr.limit > 0 && !sorted {
+				if deplete < 0 {
+					deplete = len(out)
+				}
+				out = append(out, profileStep{name: "Pager/Limiter", offset: arr.offset, limit: arr.limit})
+			}
+		case applyStep, filterStep:
 			name := "Projector"
-			if word == "FILTER" {
+			if s.kind == filterStep {
 				name = "Filter"
-			} else if i+3 < ctx.ArgCount() {
-				loaded[ctx.ArgString(i+3)] = true
+			} else {
+				loaded[s.name] = true
 			}
-			if i+1 < ctx.ArgCount() {
-				if e, err := search.ParseExpr(ctx.ArgString(i + 1)); err == nil {
-					name += " - " + search.ProfileExprType(e)
-				}
+			if e, err := search.ParseExpr(s.expr); err == nil {
+				name += " - " + search.ProfileExprType(e)
 			}
 			out = append(out, profileStep{name: name})
 		}
-		i = profileStepEnd(ctx, i)
+	}
+	if deplete < 0 {
+		deplete = len(out)
+	}
+	if req.depletes() && !slices.ContainsFunc(out, func(s profileStep) bool { return s.name == "Counter" }) {
+		out = slices.Insert(out, deplete, profileStep{name: "Depleter"})
 	}
 	return out
-}
-
-// profileStepEnd is aggregateStepEnd for every FT.AGGREGATE step.
-func profileStepEnd(ctx *Context, i int) int {
-	n := ctx.ArgCount()
-	switch strings.ToUpper(ctx.ArgString(i)) {
-	case "SORTBY":
-		if _, last, err := countedArgs(ctx, i); err == nil {
-			i = last
-			if i+2 < n && strings.EqualFold(ctx.ArgString(i+1), "MAX") {
-				i += 2
-			}
-		}
-		return i
-	case "LIMIT":
-		return i + 2
-	case "FILTER":
-		return i + 1
-	case "GROUPBY":
-		_, last, err := countedArgs(ctx, i)
-		if err != nil {
-			return i
-		}
-		i = last
-		for i+2 < n && strings.EqualFold(ctx.ArgString(i+1), "REDUCE") {
-			if _, last, err = countedArgs(ctx, i+2); err != nil {
-				return i
-			}
-			i = last
-			if i+2 < n && strings.EqualFold(ctx.ArgString(i+1), "AS") {
-				i += 2
-			}
-		}
-		return i
-	}
-	return aggregateStepEnd(ctx, i)
 }

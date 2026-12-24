@@ -188,7 +188,7 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 			}
 		}
 		if idx.HasLanguageField {
-			if val, ok := v.Get(idx.LanguageField); ok && rsLanguageNames[strings.ToLower(string(val))] {
+			if val, ok := v.Get(idx.LanguageField); ok && languageNames[strings.ToLower(string(val))] {
 				language = strings.ToLower(string(val))
 			}
 		}
@@ -259,7 +259,7 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 			}
 		}
 		if n := first(idx.LanguageField); idx.HasLanguageField && n != nil && n.Kind == store.JString {
-			if l := strings.ToLower(n.Str); rsLanguageNames[l] {
+			if l := strings.ToLower(n.Str); languageNames[l] {
 				language = l
 			}
 		}
@@ -778,6 +778,8 @@ func EmptyNode() Node {
 
 // QueryExtras are QueryOptions few queries use.
 type QueryExtras struct {
+	// Expander is EXPANDER's name, nil without one.
+	Expander *string
 	// Payload is the query's PAYLOAD, for the HAMMING scorer; nil without
 	// one.
 	Payload *string
@@ -823,6 +825,13 @@ func ParseQuery(idx *Index, q string, opts QueryOptions) (Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	if opts.Extra != nil {
+		for _, f := range opts.Extra.Filters {
+			if err := idx.validate(f, false); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if err := idx.validate(n, opts.HasSlop && opts.Slop >= 0 || opts.InOrder); err != nil {
 		return nil, err
 	}
@@ -838,11 +847,7 @@ func ParseQuery(idx *Index, q string, opts QueryOptions) (Node, error) {
 		applySlop(n, opts)
 	}
 	if !opts.Verbatim {
-		lang := idx.Language
-		if opts.Extra != nil && opts.Extra.Language != "" {
-			lang = opts.Extra.Language
-		}
-		idx.expand(&n, lang)
+		idx.expand(&n, idx.expansion(opts.Extra))
 	}
 	return n, nil
 }
@@ -1127,8 +1132,10 @@ func (idx *Index) passesFilter(key string, get func(path string) (value string, 
 	return ok && keep
 }
 
-// rsLanguageNames are the languages RediSearch knows (RSLanguage_Find).
-var rsLanguageNames = map[string]bool{
+// KnownLanguage reports whether LANGUAGE takes the name.
+func KnownLanguage(name string) bool { return languageNames[strings.ToLower(name)] }
+
+var languageNames = map[string]bool{
 	"arabic": true, "armenian": true, "basque": true, "catalan": true, "danish": true, "dutch": true,
 	"english": true, "finnish": true, "french": true, "german": true, "greek": true, "hindi": true,
 	"hungarian": true, "indonesian": true, "irish": true, "italian": true, "lithuanian": true,
@@ -1144,6 +1151,9 @@ func (s *Stats) docScore(d *Document) float64 {
 	}
 	return s.score
 }
+
+// IsNumericRange reports whether a query is one numeric range.
+func IsNumericRange(n Node) bool { return n != nil && n.typ == qNumeric }
 
 // QueryNeedsScore is the scorer check of RediSearch's query optimizer
 // (checkQueryTypes): a text term, prefix, fuzzy term or pattern anywhere a

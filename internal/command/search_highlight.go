@@ -77,25 +77,15 @@ func (l *fieldList) active() bool {
 	return false
 }
 
-// parseSummarize reads the clause whose arguments start at args[i], after
-// the word HIGHLIGHT or SUMMARIZE, and returns the index after them.
-func (l *fieldList) parseSummarize(ctx *Context, i int, highlight bool) (int, error) {
-	c := searchArgCursor(ctx)
-	c.Seek(i)
-	names, spec, ok := readSummaryClause(c, highlight)
-	if !ok {
-		word := "SUMMARIZE"
-		if highlight {
-			word = "HIGHLIGHT"
-		}
-		return i, search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for "+word)
+// readClause reads what follows the word HIGHLIGHT or SUMMARIZE.
+func (l *fieldList) readClause(args *search.Arguments, highlight bool) error {
+	names, spec, ok := readSummaryClause(args, highlight)
+	ask, word := func(w *summaryWish) { w.synopsis = spec }, "SUMMARIZE"
+	if highlight {
+		ask, word = func(w *summaryWish) { w.highlight = spec }, "HIGHLIGHT"
 	}
-	ask := func(w *summaryWish) {
-		if highlight {
-			w.highlight = spec
-		} else {
-			w.synopsis = spec
-		}
+	if !ok {
+		return argsError("Bad arguments for " + word)
 	}
 	if len(names) == 0 {
 		ask(&l.all)
@@ -103,7 +93,7 @@ func (l *fieldList) parseSummarize(ctx *Context, i int, highlight bool) (int, er
 	for _, name := range names {
 		ask(&l.named(name, name).wish)
 	}
-	return c.At(), nil
+	return nil
 }
 
 // readSummaryClause reads [FIELDS n name ...] and then the clause's own

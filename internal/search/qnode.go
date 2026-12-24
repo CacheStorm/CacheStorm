@@ -180,9 +180,36 @@ func (idx *Index) textFieldBit(name string) uint64 {
 	return fieldBit(f.pos)
 }
 
-// expand adds stems to the terms of n, as RediSearch's stemming query
-// expander does: a term becomes a union of itself, "+stem" and the stem.
-func (idx *Index) expand(pn **qnode, lang string) {
+// expansion is what a query's terms are joined with.
+type expansion struct {
+	language                string
+	synonyms, sounds, stems bool
+	// everySound looks for a word's sound in fields not PHONETIC too.
+	everySound bool
+}
+
+// expansion is the one EXPANDER names, each word's synonyms, sound and stem
+// without it, and nothing for a name there is not.
+func (idx *Index) expansion(extra *QueryExtras) expansion {
+	e := expansion{language: idx.Language}
+	name := "DEFAULT"
+	if extra != nil {
+		if extra.Language != "" {
+			e.language = extra.Language
+		}
+		if extra.Expander != nil {
+			name = *extra.Expander
+		}
+	}
+	all := name == "DEFAULT"
+	e.synonyms, e.sounds, e.stems = all || name == "SYNONYM", all || name == "PHONETIC", all || name == "SBSTEM"
+	e.everySound = e.sounds && !all
+	return e
+}
+
+// expand makes each term of n a union of itself and what it is expanded
+// with.
+func (idx *Index) expand(pn **qnode, by expansion) {
 	n := *pn
 	if n == nil || n.verbatim || n.typ == qPhrase && n.exact || n.typ == qTag {
 		return
@@ -198,7 +225,7 @@ func (idx *Index) expand(pn **qnode, lang string) {
 	}
 	if n.typ != qToken {
 		for i := range n.children {
-			idx.expand(&n.children[i], lang)
+			idx.expand(&n.children[i], by)
 		}
 		return
 	}
@@ -214,15 +241,18 @@ func (idx *Index) expand(pn **qnode, lang string) {
 			*pn = u
 		}
 	}
-	for _, g := range idx.synonymGroups(n.str) {
+	var groups []string
+	if by.synonyms {
+		groups = idx.synonymGroups(n.str)
+	}
+	for _, g := range groups {
 		union()
 		syn := tokenNode(g)
 		syn.expanded, syn.mask = true, n.mask
 		u.add(syn)
 	}
-	// RediSearch's default expander: synonyms, then the sound of the
-	// word where a field of the query matches by sound, then stems.
-	if n.phonetic == 1 || n.phonetic == 0 && idx.phoneticIn(scope) {
+	// Its sound, where a field of the query matches by sound.
+	if by.sounds && (n.phonetic == 1 || n.phonetic == 0 && (by.everySound || idx.phoneticIn(scope))) {
 		if code := phoneticCode(n.str); code != "" {
 			union()
 			ph := tokenNode(code)
@@ -230,8 +260,8 @@ func (idx *Index) expand(pn **qnode, lang string) {
 			u.add(ph)
 		}
 	}
-	st, ok := snowball.Stem(lang, n.str)
-	if !ok {
+	st, ok := snowball.Stem(by.language, n.str)
+	if !ok || !by.stems {
 		return
 	}
 	union()

@@ -113,17 +113,6 @@ const (
 	stepArrange
 )
 
-// hasSteps reports whether a search has an APPLY, LOAD or FILTER step.
-func (r *searchRequest) hasSteps(ctx *Context) bool {
-	for i := range r.compiled.steps {
-		switch strings.ToUpper(ctx.ArgString(i)) {
-		case "APPLY", "LOAD", "FILTER":
-			return true
-		}
-	}
-	return false
-}
-
 // searchStepPlan is a search's steps built: their keys checked, before a
 // row runs through them.
 type searchStepPlan struct {
@@ -140,14 +129,16 @@ type searchStepPlan struct {
 	// drops are the rows a FILTER dropped: RediSearch 8.12's total counts
 	// the documents it read less those.
 	drops int
+	// unranked leaves the rows in index order: a page whose query scores
+	// nothing is its first rows.
+	unranked bool
 }
 
 // buildSearchSteps builds a search's steps over hits, given in index order,
 // as RediSearch's AREQ_BuildPipeline does: an APPLY or FILTER reads only
 // keys loaded, written or SORTABLE, and the sorter's key is loaded if it is
 // a field of the schema.
-func buildSearchSteps(ctx *Context, idx *search.Index, req *searchRequest, query search.Node, hits []stepHit) (*searchStepPlan, error) {
-	comp := req.compiled
+func buildSearchSteps(idx *search.Index, req *searchRequest, query search.Node, hits []stepHit) (*searchStepPlan, error) {
 	plan := &searchStepPlan{pipeline: newPipelineKeys(idx), hits: hits, byRow: make(map[*search.Row]int, len(hits)), takenOver: make(map[string]bool)}
 	// svRead are the keys a step read from the sorting vector, read all
 	// the keys a step read.
@@ -173,8 +164,8 @@ func buildSearchSteps(ctx *Context, idx *search.Index, req *searchRequest, query
 	}
 	for i, h := range hits {
 		r := idx.NewRow(h.doc)
-		if comp.multiValues() {
-			r.SetMulti(comp.expand)
+		if req.multi {
+			r.SetMulti(req.expand)
 		}
 		r.SetDocID(int64(i + 1))
 		r.SetScore(h.score)
@@ -184,6 +175,7 @@ func buildSearchSteps(ctx *Context, idx *search.Index, req *searchRequest, query
 		plan.rows = append(plan.rows, r)
 		plan.byRow[r] = i
 	}
+	plan.unranked = req.pageTotal && !search.QueryNeedsScore(query) && !search.NearestFirst(query)
 	pipeline := plan.pipeline
 	if query != nil {
 		for _, y := range search.Yields(query) {
@@ -212,27 +204,15 @@ func buildSearchSteps(ctx *Context, idx *search.Index, req *searchRequest, query
 		plan.steps = append(plan.steps, searchStep{kind: stepArrange})
 		return nil
 	}
-	n := ctx.ArgCount()
-	for i := 2; i < n; i++ {
-		last, ok := comp.spans[i]
-		if !ok {
-			continue
-		}
-		word := strings.ToUpper(ctx.ArgString(i))
-		switch {
-		case word == "SORTBY" || word == "LIMIT":
-			if !arranged {
-				if err := arrange(); err != nil {
-					return nil, err
-				}
+	for i := range req.steps {
+		s := &req.steps[i]
+		switch s.kind {
+		case arrangeStep:
+			if err := arrange(); err != nil {
+				return nil, err
 			}
-		case !comp.steps[i]:
-		case word == "APPLY" || word == "FILTER":
-			text, name := ctx.ArgString(i+1), ctx.ArgString(i+1)
-			if word == "APPLY" && last >= i+3 {
-				name = ctx.ArgString(i + 3)
-			}
-			expr, err := search.ParseExpr(text)
+		case applyStep, filterStep:
+			expr, err := search.ParseExpr(s.expr)
 			if err != nil {
 				return nil, err
 			}
@@ -262,48 +242,38 @@ func buildSearchSteps(ctx *Context, idx *search.Index, req *searchRequest, query
 					allRead[name] = append(readers, len(plan.steps))
 				}
 			}
-			step := searchStep{kind: stepEval, expr: expr, filter: word == "FILTER"}
+			step := searchStep{kind: stepEval, expr: expr, filter: s.kind == filterStep}
 			if !step.filter {
-				step.name = name
-				pipeline.write(name)
+				step.name = s.name
+				pipeline.write(s.name)
 			}
 			plan.steps = append(plan.steps, step)
 			if !step.filter {
-				if read[name] {
+				if read[s.name] {
 					// APPLY writes a key of its own over the one a step read.
-					plan.takenOver[name] = true
+					plan.takenOver[s.name] = true
 				}
-				takeOver(name)
+				takeOver(s.name)
 			}
-		case word == "LOAD":
-			if err := checkLoadStep(ctx, i, false); err != nil {
+		case loadStep:
+			if err := s.checkLoads(false); err != nil {
 				return nil, err
 			}
-			step := searchStep{kind: stepLoad}
-			if i+1 < n && ctx.ArgString(i+1) == "*" {
-				pipeline.prepareLoadAll(ctx, i)
-				step.all = true
-			} else {
-				fields := spanArgs(ctx, i, last)
-				for j := 0; j < len(fields); j++ {
-					name := strings.TrimPrefix(fields[j], "@")
-					as := name
-					if j+2 < len(fields) && strings.EqualFold(fields[j+1], "AS") {
-						as = fields[j+2]
-						j += 2
-					}
-					if _, ok := allRead[as]; ok || svRead[as] && normalized(as) {
-						// The load makes a key of its own.
-						plan.takenOver[as] = true
-					}
-					if pipeline.loadKey(name, as) {
-						step.loads = append(step.loads, [2]string{name, as})
-					}
+			step := searchStep{kind: stepLoad, all: s.all}
+			if s.all {
+				pipeline.prepareLoadAll(req.stepNames(i))
+			}
+			for _, l := range s.loads {
+				if _, ok := allRead[l[1]]; ok || svRead[l[1]] && normalized(l[1]) {
+					// The load makes a key of its own.
+					plan.takenOver[l[1]] = true
+				}
+				if pipeline.loadKey(l[0], l[1]) {
+					step.loads = append(step.loads, l)
 				}
 			}
 			plan.steps = append(plan.steps, step)
 		}
-		i = last
 	}
 	if !arranged {
 		// Without a SORTBY or LIMIT the sorter by score ends the steps.
@@ -439,13 +409,13 @@ func (plan *searchStepPlan) run(req *searchRequest) ([]int, *searchPipe, error) 
 		}
 		return nil, pipe, nil
 	}
-	var sorted []*search.Row
+	sorted := rows
 	if plan.keys != nil {
 		var err error
 		if sorted, err = search.SortRowsTopErr(rows, plan.keys, len(rows)); err != nil {
 			return nil, nil, err
 		}
-	} else {
+	} else if !plan.unranked {
 		sorted = search.SortRowsTopByScore(rows, len(rows))
 	}
 	// The pager passes the page on to the steps after the sorter.

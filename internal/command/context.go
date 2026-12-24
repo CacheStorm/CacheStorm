@@ -34,9 +34,6 @@ type Context struct {
 	// aggTrace, when FT.PROFILE sets it, collects what FT.AGGREGATE's
 	// steps did.
 	aggTrace *aggregateTrace
-	// searchArgs is what compileSearchArgs read from an FT.SEARCH's or
-	// FT.AGGREGATE's arguments.
-	searchArgs *compiledArgs
 
 	Command       string
 	Args          [][]byte

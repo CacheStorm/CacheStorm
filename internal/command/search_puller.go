@@ -1,6 +1,10 @@
 package command
 
-import "github.com/cachestorm/cachestorm/internal/search"
+import (
+	"math"
+
+	"github.com/cachestorm/cachestorm/internal/search"
+)
 
 // rpCode is what a result processor gives the one after it.
 type rpCode int
@@ -34,9 +38,11 @@ type pullStep struct {
 	// each row it read), or what a page does to a row it passes on.
 	run           func(r *search.Row) rpCode
 	offset, limit int
-	pos           int
-	buf           []*search.Row
-	at            int
+	// all makes a buffer read every row there is.
+	all bool
+	pos int
+	buf []*search.Row
+	at  int
 }
 
 // rowPuller runs rows through steps as RediSearch 8.12's result processors
@@ -64,6 +70,9 @@ func (p *rowPuller) pull(k int) (*search.Row, rpCode) {
 			return st.buf[st.at-1], rpOK
 		}
 		buf, saved := st.buf[:0], p.limit
+		if st.all {
+			p.limit = math.MaxInt
+		}
 		var failed *search.Row
 		for p.limit > 0 {
 			r, code := p.pull(k - 1)
