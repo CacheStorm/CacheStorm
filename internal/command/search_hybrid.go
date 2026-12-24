@@ -19,11 +19,10 @@ import (
 // times the text score plus beta times the normalized vector score). The
 // fused rows then go through FT.AGGREGATE-like steps.
 //
-// It follows RediSearch 8.10's src/hybrid: the text subquery keeps the
-// WINDOW best by score, the vector one yields as RediSearch's vector
-// iterators do, the merger yields documents in its hash table's order,
-// and the tail's lookup table decides which fields a row has and in which
-// order they are sent.
+// The text subquery keeps the WINDOW best by score. The merged documents are
+// the text subquery's, then those only the vector one found, and the tail's
+// lookup table decides which fields a row has and in which order they are
+// sent.
 
 const (
 	hybridDefaultWindow   = 20
@@ -979,7 +978,7 @@ func (h *hybridRequest) prepare(ctx *Context, idx *search.Index) (*hybridRun, er
 			return nil, hybridError(hcQueryBad, fmt.Sprintf("Error parsing vector similarity query: query vector blob size (%d) does not match index's expected size (%d).", len(blob), f.Vector.BlobSize()))
 		}
 		vq.Vector = qv
-		if err := h.vectorOptions(f, &vq); err != nil {
+		if err := h.checkVectorOptions(f); err != nil {
 			return nil, err
 		}
 	}
@@ -1078,10 +1077,9 @@ type loaderStep struct {
 	all    bool
 }
 
-// vectorOptions resolves the vector iterator's options as the vector
-// library does: a FILTER makes a KNN a hybrid search, which alone takes a
+// checkVectorOptions checks the vector clause's options: a FILTER makes a KNN a hybrid search, which alone takes a
 // policy and a batch size.
-func (h *hybridRequest) vectorOptions(f *search.Field, vq *search.HybridVectorQuery) error {
+func (h *hybridRequest) checkVectorOptions(f *search.Field) error {
 	qt := search.VecKNN
 	switch {
 	case h.isRange:
@@ -1091,13 +1089,8 @@ func (h *hybridRequest) vectorOptions(f *search.Field, vq *search.HybridVectorQu
 		// a child: the search is a hybrid one.
 		qt = search.VecHybrid
 	}
-	p, err := search.ResolveVectorParams(f.Vector, h.vecSimParams(), qt)
-	if err != nil {
-		return err
-	}
-	vq.Batches = !p.Adhoc() && (p.Batches() || p.BatchSize > 0)
-	vq.BatchSize = int(min(p.BatchSize, math.MaxInt32))
-	return nil
+	_, err := search.ResolveVectorParams(f.Vector, h.vecSimParams(), qt)
+	return err
 }
 
 // vecSimParams are the vector clause's parameters as the vector library
@@ -1442,7 +1435,6 @@ func (run *hybridRun) execute(ctx *Context, start time.Time) error {
 			}
 		}
 	}
-	order = search.HybridOrder(order, 2*window)
 	rows := make([]*hrow, 0, len(order))
 	for _, key := range order {
 		m := merged[key]

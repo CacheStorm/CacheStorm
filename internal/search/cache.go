@@ -713,11 +713,6 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 		c.stats.vectors, c.stats.noTagScore = qs, opts.NoTagScore
 		hits = newScoreEngine(idx, c, c.stats).hits(root, opts)
 		c.stats.vectors, c.stats.noTagScore = nil, false
-		if len(qs) > 0 {
-			for i := range hits {
-				hits[i].Yields = idx.rangeYields(root, hits[i].Doc, qs, nil)
-			}
-		}
 	}
 	if knn != nil {
 		if knn.byScore {
@@ -747,6 +742,9 @@ func (e *scoreEngine) hits(root *qnode, opts QueryOptions) []Hit {
 		h := Hit{Doc: d, Score: s.score, Explain: s.explain}
 		if opts.MatchedTerms {
 			h.Terms = found.terms(nil)
+		}
+		if len(e.stats.vectors) > 0 {
+			h.Yields = e.rangeYields(found, d, nil)
 		}
 		hits = append(hits, h)
 	}

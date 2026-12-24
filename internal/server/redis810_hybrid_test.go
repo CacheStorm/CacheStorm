@@ -144,8 +144,9 @@ var hybridCases = []struct {
 		"[+total_results :6 +results [[$__key $hyb_t:1 $__score $1.19314718056] [$__key $hyb_t:5 $__score $1.02648051389] [$__key $hyb_t:2 $__score $0.94314718056] [$__key $hyb_t:3 $__score $0.25] [$__key $hyb_t:6 $__score $0.25] [$__key $hyb_t:4 $__score $0.00980392156863]] +warnings [] +execution_time <t>]"},
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "LINEAR", "0", "YIELD_SCORE_AS", "lin", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"[+total_results :6 +results [[$__key $hyb_t:1 $lin $1.11588830834] [$__key $hyb_t:5 $lin $0.882554975003] [$__key $hyb_t:2 $lin $0.765888308336] [$__key $hyb_t:3 $lin $0.35] [$__key $hyb_t:6 $lin $0.35] [$__key $hyb_t:4 $lin $0.0137254901961]] +warnings [] +execution_time <t>]"},
+	// NOSORT gives the text subquery's documents, then the vector one's.
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "NOSORT", "PARAMS", "2", "q", hybridVec(0, 0)},
-		"[+total_results :6 +results [[$__key $hyb_t:3 $__score $0.015625] [$__key $hyb_t:4 $__score $0.0151515151515] [$__key $hyb_t:6 $__score $0.0153846153846] [$__key $hyb_t:5 $__score $0.0320020481311] [$__key $hyb_t:1 $__score $0.0327868852459] [$__key $hyb_t:2 $__score $0.0320020481311]] +warnings [] +execution_time <t>]"},
+		"[+total_results :6 +results [[$__key $hyb_t:1 $__score $0.0327868852459] [$__key $hyb_t:2 $__score $0.0320020481311] [$__key $hyb_t:5 $__score $0.0320020481311] [$__key $hyb_t:3 $__score $0.015625] [$__key $hyb_t:6 $__score $0.0153846153846] [$__key $hyb_t:4 $__score $0.0151515151515]] +warnings [] +execution_time <t>]"},
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LIMIT", "1", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"[+total_results :6 +results [[$__key $hyb_t:2 $__score $0.0320020481311] [$__key $hyb_t:5 $__score $0.0320020481311]] +warnings [] +execution_time <t>]"},
 	{2, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LIMIT", "0", "0", "PARAMS", "2", "q", hybridVec(0, 0)},
@@ -303,8 +304,9 @@ var hybridCases = []struct {
 		"{+total_results::6 +results:[{$__key:$hyb_t:1 $__score:$1.19314718056} {$__key:$hyb_t:5 $__score:$1.02648051389} {$__key:$hyb_t:2 $__score:$0.94314718056} {$__key:$hyb_t:3 $__score:$0.25} {$__key:$hyb_t:6 $__score:$0.25} {$__key:$hyb_t:4 $__score:$0.00980392156863}] +warnings:[] +execution_time:<t>}"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "COMBINE", "LINEAR", "0", "YIELD_SCORE_AS", "lin", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"{+total_results::6 +results:[{$__key:$hyb_t:1 $lin:$1.11588830834} {$__key:$hyb_t:5 $lin:$0.882554975003} {$__key:$hyb_t:2 $lin:$0.765888308336} {$__key:$hyb_t:3 $lin:$0.35} {$__key:$hyb_t:6 $lin:$0.35} {$__key:$hyb_t:4 $lin:$0.0137254901961}] +warnings:[] +execution_time:<t>}"},
+	// NOSORT gives the text subquery's documents, then the vector one's.
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "NOSORT", "PARAMS", "2", "q", hybridVec(0, 0)},
-		"{+total_results::6 +results:[{$__key:$hyb_t:3 $__score:$0.015625} {$__key:$hyb_t:4 $__score:$0.0151515151515} {$__key:$hyb_t:6 $__score:$0.0153846153846} {$__key:$hyb_t:5 $__score:$0.0320020481311} {$__key:$hyb_t:1 $__score:$0.0327868852459} {$__key:$hyb_t:2 $__score:$0.0320020481311}] +warnings:[] +execution_time:<t>}"},
+		"{+total_results::6 +results:[{$__key:$hyb_t:1 $__score:$0.0327868852459} {$__key:$hyb_t:2 $__score:$0.0320020481311} {$__key:$hyb_t:5 $__score:$0.0320020481311} {$__key:$hyb_t:3 $__score:$0.015625} {$__key:$hyb_t:6 $__score:$0.0153846153846} {$__key:$hyb_t:4 $__score:$0.0151515151515}] +warnings:[] +execution_time:<t>}"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LIMIT", "1", "2", "PARAMS", "2", "q", hybridVec(0, 0)},
 		"{+total_results::6 +results:[{$__key:$hyb_t:2 $__score:$0.0320020481311} {$__key:$hyb_t:5 $__score:$0.0320020481311}] +warnings:[] +execution_time:<t>}"},
 	{3, []string{"FT.HYBRID", "hyb_t", "SEARCH", "apple", "VSIM", "@v", "$q", "LIMIT", "0", "0", "PARAMS", "2", "q", hybridVec(0, 0)},

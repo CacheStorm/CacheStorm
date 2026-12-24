@@ -243,6 +243,9 @@ func (e *scoreEngine) intersection(n *qnode, fields uint64) walker {
 // for, each of which is tried.
 func (e *scoreEngine) tested(n *qnode) walker {
 	l := &listed{label: map[qtype]string{qMissing: "MISSING", qVector: "ID-LIST-SORTED"}[n.typ], found: match{kind: matchValue, weight: 1}}
+	if n.typ == qVector {
+		l.found.vector = n
+	}
 	f := e.idx.Field(n.field)
 	for _, d := range e.c.all {
 		if e.holds(n, f, d) {

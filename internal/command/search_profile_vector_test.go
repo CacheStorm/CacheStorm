@@ -104,7 +104,7 @@ func TestFTProfileVectorIterators(t *testing.T) {
 		{"hi", "*=>[KNN 3 @v $b]", "VECTOR Number of reading operations=3 Vector search mode=STANDARD_KNN\nRP Index:3 | Metrics Applier:3 | Scorer:3 | Sorter:3"},
 		{"hi", "hello=>[KNN 3 @v $b]", "VECTOR Number of reading operations=3 Vector search mode=HYBRID_ADHOC_BF\n  TEXT Term=hello Number of reading operations=7 Estimated number of matches=7\nRP Index:3 | Metrics Applier:3 | Scorer:3 | Sorter:3"},
 		{"fi", "hello=>[KNN 3 @v $b HYBRID_POLICY BATCHES]", "VECTOR Number of reading operations=3 Vector search mode=HYBRID_BATCHES Batches number=1 Largest batch size=6 Largest batch iteration (zero based)=0\n  TEXT Term=hello Number of reading operations=3 Estimated number of matches=7\nRP Index:3 | Metrics Applier:3 | Scorer:3 | Sorter:3"},
-		{"hi", "hello=>[KNN 2 @v $b HYBRID_POLICY BATCHES BATCH_SIZE 1]", "VECTOR Number of reading operations=2 Vector search mode=HYBRID_BATCHES Batches number=4 Largest batch size=1 Largest batch iteration (zero based)=0\n  TEXT Term=hello Number of reading operations=6 Estimated number of matches=7\nRP Index:2 | Metrics Applier:2 | Scorer:2 | Sorter:2"},
+		{"hi", "hello=>[KNN 2 @v $b HYBRID_POLICY BATCHES BATCH_SIZE 1]", "VECTOR Number of reading operations=2 Vector search mode=HYBRID_BATCHES Batches number=4 Largest batch size=1 Largest batch iteration (zero based)=0\n  TEXT Term=hello Number of reading operations=4 Estimated number of matches=7\nRP Index:2 | Metrics Applier:2 | Scorer:2 | Sorter:2"},
 		{"hi", "nosuch=>[KNN 3 @v $b]", "EMPTY Number of reading operations=0\nRP Index:0 | Metrics Applier:0 | Scorer:0 | Sorter:0"},
 		{"hi", "@v:[VECTOR_RANGE 2 $b] hello", "INTERSECT Number of reading operations=1\n  TEXT Term=hello Number of reading operations=2 Estimated number of matches=7\n  ID-LIST-SORTED Number of reading operations=1\nRP Index:1 | Scorer:1 | Sorter:1"},
 		{"hi", "(@v:[VECTOR_RANGE 2 $b] | world)", "UNION Query type=UNION Number of reading operations=7\n  ID-LIST-SORTED Number of reading operations=3\n  TEXT Term=world Number of reading operations=6 Estimated number of matches=6\nRP Index:7 | Scorer:7 | Sorter:7"},
@@ -122,10 +122,10 @@ func TestFTProfileVectorIterators(t *testing.T) {
 	}
 }
 
-// Past 5500 vectors the vector library's heuristic decides between the
-// ad hoc and the batches search, and a batches search that finds too few
-// matches turns to the ad hoc one (RediSearch 8.12, 6000 vectors).
-func TestFTProfileVectorSearchModeHeuristic(t *testing.T) {
+// A KNN with a filter compares the documents the filter finds, however many
+// vectors there are, unless the query asks for batches. (Redis chooses by the
+// sizes of the index and the filter.)
+func TestFTProfileVectorSearchModes(t *testing.T) {
 	h := newSearchHarness(t)
 	h.expect("+OK\r\n", "FT.CREATE", "hi", "SCHEMA", "v", "VECTOR", "HNSW", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2", "t", "TEXT", "g", "TAG")
 	h.expect("+OK\r\n", "FT.CREATE", "fi", "SCHEMA", "v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2", "t", "TEXT", "g", "TAG")
@@ -147,15 +147,15 @@ func TestFTProfileVectorSearchModeHeuristic(t *testing.T) {
 	}
 	blob := float32Pair(50, 50)
 	for _, c := range []struct{ index, query, want string }{
-		{"hi", "aa=>[KNN 10 @v $b]", "VECTOR Number of reading operations=10 Vector search mode=HYBRID_BATCHES Batches number=2 Largest batch size=21 Largest batch iteration (zero based)=0\n  TEXT Term=aa Number of reading operations=39 Estimated number of matches=3000"},
+		{"hi", "aa=>[KNN 10 @v $b]", "VECTOR Number of reading operations=10 Vector search mode=HYBRID_ADHOC_BF\n  TEXT Term=aa Number of reading operations=3000 Estimated number of matches=3000"},
 		{"hi", "bb=>[KNN 10 @v $b]", "VECTOR Number of reading operations=10 Vector search mode=HYBRID_ADHOC_BF\n  TEXT Term=bb Number of reading operations=600 Estimated number of matches=600"},
 		{"hi", "dd=>[KNN 20 @v $b]", "VECTOR Number of reading operations=20 Vector search mode=HYBRID_ADHOC_BF\n  TEXT Term=dd Number of reading operations=2000 Estimated number of matches=2000"},
-		{"fi", "dd=>[KNN 20 @v $b]", "VECTOR Number of reading operations=20 Vector search mode=HYBRID_BATCHES Batches number=1 Largest batch size=61 Largest batch iteration (zero based)=0\n  TEXT Term=dd Number of reading operations=74 Estimated number of matches=2000"},
-		{"hi", "zz=>[KNN 10 @v $b]", "VECTOR Number of reading operations=10 Vector search mode=HYBRID_BATCHES_TO_ADHOC_BF Batches number=2 Largest batch size=31 Largest batch iteration (zero based)=0\n  TEXT Term=zz Number of reading operations=2046 Estimated number of matches=2000"},
-		{"fi", "zz=>[KNN 10 @v $b]", "VECTOR Number of reading operations=10 Vector search mode=HYBRID_BATCHES Batches number=3 Largest batch size=31 Largest batch iteration (zero based)=0\n  TEXT Term=zz Number of reading operations=56 Estimated number of matches=2000"},
-		{"hi", "(aa -cc)=>[KNN 10 @v $b]", "VECTOR Number of reading operations=10 Vector search mode=HYBRID_BATCHES Batches number=3 Largest batch size=21 Largest batch iteration (zero based)=0\n  INTERSECT Number of reading operations=51\n    TEXT Term=aa Number of reading operations=84 Estimated number of matches=3000\n    NOT Number of reading operations=84\n      TEXT Term=cc Number of reading operations=73 Estimated number of matches=1500"},
-		{"hi", "@g:{x1|x2}=>[KNN 5 @v $b]", "VECTOR Number of reading operations=5 Vector search mode=HYBRID_BATCHES Batches number=1 Largest batch size=13 Largest batch iteration (zero based)=0\n  UNION Query type=TAG Number of reading operations=21\n    TAG Term=x1 Number of reading operations=17 Estimated number of matches=1200\n    TAG Term=x2 Number of reading operations=18 Estimated number of matches=1200"},
-		{"hi", "bb=>[KNN 100 @v $b HYBRID_POLICY BATCHES]", "VECTOR Number of reading operations=100 Vector search mode=HYBRID_BATCHES Batches number=2 Largest batch size=1001 Largest batch iteration (zero based)=0\n  TEXT Term=bb Number of reading operations=366 Estimated number of matches=600"},
+		{"fi", "dd=>[KNN 20 @v $b]", "VECTOR Number of reading operations=20 Vector search mode=HYBRID_ADHOC_BF\n  TEXT Term=dd Number of reading operations=2000 Estimated number of matches=2000"},
+		{"hi", "zz=>[KNN 10 @v $b]", "VECTOR Number of reading operations=10 Vector search mode=HYBRID_ADHOC_BF\n  TEXT Term=zz Number of reading operations=2000 Estimated number of matches=2000"},
+		{"fi", "zz=>[KNN 10 @v $b]", "VECTOR Number of reading operations=10 Vector search mode=HYBRID_ADHOC_BF\n  TEXT Term=zz Number of reading operations=2000 Estimated number of matches=2000"},
+		{"hi", "(aa -cc)=>[KNN 10 @v $b]", "VECTOR Number of reading operations=10 Vector search mode=HYBRID_ADHOC_BF\n  INTERSECT Number of reading operations=1500\n    TEXT Term=aa Number of reading operations=3000 Estimated number of matches=3000\n    NOT Number of reading operations=3000\n      TEXT Term=cc Number of reading operations=1500 Estimated number of matches=1500"},
+		{"hi", "@g:{x1|x2}=>[KNN 5 @v $b]", "VECTOR Number of reading operations=5 Vector search mode=HYBRID_ADHOC_BF\n  UNION Query type=TAG Number of reading operations=2400\n    TAG Term=x1 Number of reading operations=1200 Estimated number of matches=1200\n    TAG Term=x2 Number of reading operations=1200 Estimated number of matches=1200"},
+		{"hi", "bb=>[KNN 100 @v $b HYBRID_POLICY BATCHES]", "VECTOR Number of reading operations=100 Vector search mode=HYBRID_BATCHES Batches number=2 Largest batch size=1001 Largest batch iteration (zero based)=0\n  TEXT Term=bb Number of reading operations=336 Estimated number of matches=600"},
 	} {
 		raw := h.do("FT.PROFILE", c.index, "SEARCH", "QUERY", c.query, "PARAMS", "2", "b", blob, "DIALECT", "2", "NOCONTENT")
 		got := profileOutline(t, raw)
@@ -268,4 +268,30 @@ func TestTermReaderKeepsDeletedDocumentsFields(t *testing.T) {
 			t.Errorf("%q:\n got %s\nwant %s", c.query, got, c.want)
 		}
 	}
+}
+
+// A document that matches a union by another branch than its vector range has
+// no distance, and the field comes first in every document that has one.
+func TestVectorRangeYieldsWhereItMatched(t *testing.T) {
+	h := newSearchHarness(t)
+	h.expect("+OK\r\n", "FT.CREATE", "i", "SCHEMA", "v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "L2", "t", "TEXT")
+	h.do("HSET", "a", "t", "aa", "v", float32Pair(1, 1))
+	h.do("HSET", "b", "t", "bb", "v", float32Pair(1, 2))
+	h.do("HSET", "c", "t", "bb", "v", float32Pair(9, 9))
+	h.expect("*5\r\n:2\r\n$1\r\na\r\n*4\r\n$1\r\nt\r\n$2\r\naa\r\n$1\r\nv\r\n$8\r\n"+float32Pair(1, 1)+"\r\n"+
+		"$1\r\nb\r\n*6\r\n$1\r\nd\r\n$1\r\n1\r\n$1\r\nt\r\n$2\r\nbb\r\n$1\r\nv\r\n$8\r\n"+float32Pair(1, 2)+"\r\n",
+		"FT.SEARCH", "i", "aa | (bb @v:[VECTOR_RANGE 2 $b]=>{$YIELD_DISTANCE_AS: d})", "PARAMS", "2", "b", float32Pair(1, 1), "DIALECT", "2", "SCORER", "DOCSCORE")
+}
+
+// A zero vector has no cosine distance: a KNN with a filter leaves it out,
+// one without a filter does not.
+func TestKNNOfVectorsWithoutDistance(t *testing.T) {
+	h := newSearchHarness(t)
+	h.expect("+OK\r\n", "FT.CREATE", "i", "SCHEMA", "v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "2", "DISTANCE_METRIC", "COSINE", "t", "TEXT")
+	h.do("HSET", "zero", "t", "aa", "v", float32Pair(0, 0))
+	h.do("HSET", "far", "t", "aa", "v", float32Pair(-1, 0))
+	h.do("HSET", "near", "t", "aa", "v", float32Pair(1, 0))
+	params := []string{"PARAMS", "2", "b", float32Pair(1, 0), "DIALECT", "2", "NOCONTENT"}
+	h.expect("*3\r\n:2\r\n$3\r\nfar\r\n$4\r\nnear\r\n", append([]string{"FT.SEARCH", "i", "aa=>[KNN 3 @v $b]"}, params...)...)
+	h.expect("*4\r\n:3\r\n$4\r\nzero\r\n$3\r\nfar\r\n$4\r\nnear\r\n", append([]string{"FT.SEARCH", "i", "*=>[KNN 3 @v $b]"}, params...)...)
 }

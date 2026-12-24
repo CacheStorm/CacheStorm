@@ -1,11 +1,6 @@
 package search
 
 import (
-	"encoding/binary"
-	"math"
-	"math/bits"
-	"sort"
-
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
@@ -56,9 +51,8 @@ func SortRowsTopStrict(rows []*Row, keys []SortKey, keep int) ([]*Row, bool) {
 	return out, failed
 }
 
-// SortRowsTopByScore orders rows as RediSearch's sorter by score does:
-// the keep best in its min-max heap, higher scores first, ties going to
-// the lower document id.
+// SortRowsTopByScore returns the keep rows of the highest scores, the highest
+// first, ties going to the lower document id.
 func SortRowsTopByScore(rows []*Row, keep int) []*Row {
 	return sortRowsTop(rows, keep, cmpByScore)
 }
@@ -157,23 +151,6 @@ func (idx *Index) HybridWildcardFilter(st *store.Store, n Node, opts QueryOption
 	return false
 }
 
-// HybridVectorQuery is FT.HYBRID's VSIM clause.
-type HybridVectorQuery struct {
-	Field  string
-	Vector []float64
-	// Range is a RANGE query (Radius) rather than KNN (K).
-	Range  bool
-	K      int
-	Radius float64
-	// Filter is the FILTER clause's query; Filtered is false without one
-	// (or for a lone wildcard), when the vector index is searched alone.
-	Filter   Node
-	Filtered bool
-	// Batches is POLICY BATCHES, with BatchSize (0 for RediSearch's own).
-	Batches   bool
-	BatchSize int
-}
-
 // VectorSpecOf returns a VECTOR field's definition, or nil.
 func (idx *Index) VectorSpecOf(name string) *VectorSpec {
 	if f := idx.Field(name); f != nil {
@@ -190,88 +167,6 @@ func (v *VectorSpec) DecodeVector(blob []byte) ([]float64, bool) {
 
 // BlobSize is the size a query vector's blob must have.
 func (v *VectorSpec) BlobSize() int { return v.blobSize() }
-
-// HybridVector runs the vector subquery and returns its hits in the order
-// RediSearch's iterator yields them, each with its distance: a KNN alone
-// nearest first, ties by document id; a filtered KNN from its top-k heap,
-// as nearest; a range alone nearest first, and a filtered range in
-// document id order.
-func (idx *Index) HybridVector(st *store.Store, q HybridVectorQuery, opts QueryOptions) ([]Hit, error) {
-	if q.Vector == nil {
-		return nil, nil
-	}
-	f := idx.Field(q.Field)
-	var cands []Hit
-	if q.Filter != nil {
-		hits, err := idx.Search(st, q.Filter, opts)
-		if err != nil {
-			return nil, err
-		}
-		cands = hits
-	}
-	sort.Slice(cands, func(i, j int) bool { return cands[i].Doc.id < cands[j].Doc.id })
-	var out []Hit
-	for _, h := range cands {
-		vec := h.Doc.field(f.pos).vec
-		if vec == nil {
-			continue
-		}
-		out = append(out, Hit{Doc: h.Doc, Distance: f.Vector.distance(vec, q.Vector)})
-	}
-	nearest := func(hs []Hit) {
-		sort.SliceStable(hs, func(i, j int) bool {
-			a, b := hs[i].Distance, hs[j].Distance
-			if a != b && !(math.IsNaN(a) && math.IsNaN(b)) {
-				return a < b || math.IsNaN(b)
-			}
-			return hs[i].Doc.id < hs[j].Doc.id
-		})
-	}
-	if q.Range {
-		kept := out[:0]
-		for _, h := range out {
-			if h.Distance <= q.Radius {
-				kept = append(kept, h)
-			}
-		}
-		if !q.Filtered {
-			nearest(kept)
-		}
-		return kept, nil
-	}
-	if q.K <= 0 {
-		return nil, nil
-	}
-	if !q.Filtered {
-		nearest(out)
-		if len(out) > q.K {
-			out = out[:q.K]
-		}
-		return out, nil
-	}
-	if q.Batches {
-		all, err := idx.Search(st, newNode(qWildcard), opts)
-		if err != nil {
-			return nil, err
-		}
-		var vecs []Hit
-		for _, h := range all {
-			if vec := h.Doc.field(f.pos).vec; vec != nil {
-				vecs = append(vecs, Hit{Doc: h.Doc, Distance: f.Vector.distance(vec, q.Vector)})
-			}
-		}
-		return hybridBatches(vecs, out, q), nil
-	}
-	// The ad hoc search looks each match's distance up, and a NaN is a
-	// vector it cannot find.
-	v := newTopKHeap(q.K)
-	for _, h := range out {
-		if !math.IsNaN(h.Distance) {
-			v.push(h)
-		}
-	}
-	return v.drain(), nil
-}
 
 // VectorCount is how many documents hold a vector in a field.
 func (idx *Index) VectorCount(st *store.Store, field string) int {
@@ -295,175 +190,4 @@ func (idx *Index) vectorCount(st *store.Store, f *Field) int {
 		}
 	}
 	return n
-}
-
-// topKHeap is RediSearch 8.12's TopKHeap of vector distances: it keeps
-// the k best by distance, in Rust's total order (a NaN by its sign), then
-// the lower document id, and yields them best first.
-type topKHeap struct {
-	k    int
-	hits []Hit
-}
-
-func newTopKHeap(k int) *topKHeap { return &topKHeap{k: k} }
-
-func (t *topKHeap) push(h Hit) { t.hits = append(t.hits, h) }
-
-// count is how many results the heap holds.
-func (t *topKHeap) count() int { return min(len(t.hits), t.k) }
-
-func (t *topKHeap) drain() []Hit {
-	sort.Slice(t.hits, func(i, j int) bool {
-		a, b := totalOrderKey(t.hits[i].Distance), totalOrderKey(t.hits[j].Distance)
-		if a != b {
-			return a < b
-		}
-		return t.hits[i].Doc.id < t.hits[j].Doc.id
-	})
-	if len(t.hits) > t.k {
-		t.hits = t.hits[:t.k]
-	}
-	return t.hits
-}
-
-// totalOrderKey orders floats as Rust's f64::total_cmp: negative NaNs
-// first, then the numbers, -0 before +0, then positive NaNs.
-func totalOrderKey(f float64) int64 {
-	b := int64(math.Float64bits(f))
-	return b ^ int64(uint64(b>>63)>>1)
-}
-
-// topK keeps the k nearest of the hits as RediSearch 8.10's top-k heap
-// does (by distance, then document id; a distance that is not a number
-// is not scored) and returns them nearest first.
-func topK(hits []Hit, k int) []Hit {
-	out := make([]Hit, 0, len(hits))
-	for _, h := range hits {
-		if !math.IsNaN(h.Distance) {
-			out = append(out, h)
-		}
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Distance != out[j].Distance {
-			return out[i].Distance < out[j].Distance
-		}
-		return out[i].Doc.id < out[j].Doc.id
-	})
-	if len(out) > k {
-		out = out[:k]
-	}
-	return out
-}
-
-// hybridBatches is the forced batches search: the vector index yields
-// batches of its nearest vectors, and those the filter matches go to the
-// heap until it holds k, a batch at a time.
-func hybridBatches(vecs, cands []Hit, q HybridVectorQuery) []Hit {
-	indexSize := len(vecs)
-	match := make(map[*Document]bool, len(cands))
-	for _, h := range cands {
-		match[h.Doc] = true
-	}
-	all := topK(vecs, len(vecs))
-	v := newTopKHeap(q.K)
-	left := q.K
-	estimate := max(min(len(cands), indexSize), 1)
-	for len(all) > 0 {
-		size := q.BatchSize
-		if size == 0 {
-			size = left*indexSize/estimate + 1
-		}
-		batch := append([]Hit(nil), all[:min(size, len(all))]...)
-		all = all[len(batch):]
-		sort.Slice(batch, func(i, j int) bool { return batch[i].Doc.id < batch[j].Doc.id })
-		before := left
-		for _, h := range batch {
-			if match[h.Doc] {
-				v.push(h)
-			}
-		}
-		held := v.count()
-		left = q.K - held
-		if held >= q.K {
-			break
-		}
-		if q.BatchSize == 0 {
-			found := held - (q.K - before)
-			cur := int(float64(found) / float64(before) * float64(indexSize))
-			estimate = min((estimate+cur)/2, estimate)
-		}
-	}
-	return v.drain()
-}
-
-// HybridOrder returns keys in the order RediSearch's hybrid merger yields
-// them: its hash table's, a dict sized for size entries hashing the keys
-// with SipHash-1-2 under a zero seed, each bucket's newest key first.
-func HybridOrder(keys []string, size int) []string {
-	n := uint64(4)
-	for n < uint64(size) {
-		n *= 2
-	}
-	type entry struct {
-		key    string
-		bucket uint64
-		seq    int
-	}
-	es := make([]entry, len(keys))
-	for i, k := range keys {
-		es[i] = entry{k, sipHash12([]byte(CString(k))) & (n - 1), i}
-	}
-	sort.Slice(es, func(i, j int) bool {
-		if es[i].bucket != es[j].bucket {
-			return es[i].bucket < es[j].bucket
-		}
-		return es[i].seq > es[j].seq
-	})
-	out := make([]string, len(es))
-	for i, e := range es {
-		out[i] = e.key
-	}
-	return out
-}
-
-func sipHash12(data []byte) uint64 {
-	v0 := uint64(0x736f6d6570736575)
-	v1 := uint64(0x646f72616e646f6d)
-	v2 := uint64(0x6c7967656e657261)
-	v3 := uint64(0x7465646279746573)
-	round := func() {
-		v0 += v1
-		v1 = bits.RotateLeft64(v1, 13)
-		v1 ^= v0
-		v0 = bits.RotateLeft64(v0, 32)
-		v2 += v3
-		v3 = bits.RotateLeft64(v3, 16)
-		v3 ^= v2
-		v0 += v3
-		v3 = bits.RotateLeft64(v3, 21)
-		v3 ^= v0
-		v2 += v1
-		v1 = bits.RotateLeft64(v1, 17)
-		v1 ^= v2
-		v2 = bits.RotateLeft64(v2, 32)
-	}
-	n := len(data)
-	end := n - n%8
-	for i := 0; i < end; i += 8 {
-		m := binary.LittleEndian.Uint64(data[i:])
-		v3 ^= m
-		round()
-		v0 ^= m
-	}
-	b := uint64(n) << 56
-	for i := n - 1; i >= end; i-- {
-		b |= uint64(data[i]) << (8 * uint(i-end))
-	}
-	v3 ^= b
-	round()
-	v0 ^= b
-	v2 ^= 0xff
-	round()
-	round()
-	return v0 ^ v1 ^ v2 ^ v3
 }

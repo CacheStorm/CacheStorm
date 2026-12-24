@@ -49,6 +49,8 @@ type match struct {
 	idf      float64
 	// holders is how many documents have the term or tag.
 	holders int
+	// vector is the vector range that matched.
+	vector *qnode
 }
 
 func (m *match) group() bool { return m.kind == matchOne || m.kind == matchAll }

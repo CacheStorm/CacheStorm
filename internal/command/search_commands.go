@@ -1027,6 +1027,9 @@ func cmdFTSEARCH(ctx *Context) error {
 	resp3 := ctx.Writer.IsRESP3()
 	var entries [][]*resp.Value
 	order := &fieldOrder{}
+	for _, name := range search.Yields(query) {
+		order.add(name)
+	}
 	if req.pipe != nil {
 		// The keys the steps made come before those the documents load.
 		for _, name := range req.pipe.order {

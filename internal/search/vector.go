@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -427,10 +426,9 @@ func FormatDistance(d float64) string {
 	return FormatNumber(d)
 }
 
-// vectorQuery checks a vector node as RediSearch 8.12's NewVectorIterator
-// does, in order: the query vector's size, a range's radius, then the
-// query parameters, resolved for the kind of search; it returns the query
-// vector and the resolved parameters.
+// vectorQuery checks a vector node: the query vector's size, a range's radius,
+// then the query parameters for the kind of search. It returns the field's
+// definition and the query vector.
 func (idx *Index) vectorQuery(n *qnode, qt VecQueryType) (*VectorSpec, []float64, error) {
 	f := idx.Field(n.field)
 	if f == nil || f.Vector == nil {
@@ -493,47 +491,29 @@ func (idx *Index) CheckVectors(st *store.Store, n Node, opts QueryOptions) error
 // knn picks the k documents among hits whose field vectors are nearest to
 // q, nearest first; each gets its distance as the node's yield.
 func (idx *Index) knn(n *qnode, q []float64, hits []Hit) []Hit {
-	f := idx.Field(n.field)
-	var out []Hit
-	for _, h := range hits {
-		vec := h.Doc.field(f.pos).vec
-		if vec == nil {
-			continue
-		}
-		h.Distance = f.Vector.distance(vec, q)
-		out = append(out, h)
+	near := idx.Field(n.field).distances(q, hits)
+	if !n.byScore {
+		near = numbered(near)
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := out[i].Distance, out[j].Distance
-		if a != b && !(math.IsNaN(a) && math.IsNaN(b)) {
-			return a < b || math.IsNaN(b)
-		}
-		return out[i].Doc.id < out[j].Doc.id
-	})
-	if len(out) > n.k {
-		out = out[:n.k]
-	}
+	out := nearest(near, n.k)
 	for i := range out {
 		out[i].Yields = append(out[i].Yields, [2]string{n.yield, FormatDistance(out[i].Distance)})
 	}
 	return out
 }
 
-// rangeYields adds the distances that vector ranges in n yield for doc.
-func (idx *Index) rangeYields(n *qnode, doc *Document, qs map[*qnode][]float64, out [][2]string) [][2]string {
-	if n == nil || n.typ == qNot {
+// rangeYields adds the distances of the vector ranges that matched d.
+func (e *scoreEngine) rangeYields(m *match, d *Document, out [][2]string) [][2]string {
+	if m == nil {
 		return out
 	}
-	if n.typ == qVector && !n.knn && n.yield != "" {
-		f := idx.Field(n.field)
-		if vec := doc.field(f.pos).vec; vec != nil {
-			if d := f.Vector.distance(vec, qs[n]); d <= n.radius {
-				out = append(out, [2]string{n.yield, FormatDistance(d)})
-			}
-		}
+	if n := m.vector; n != nil && n.yield != "" {
+		f := e.idx.Field(n.field)
+		distance := f.Vector.distance(d.field(f.pos).vec, e.stats.vectors[n])
+		out = append(out, [2]string{n.yield, FormatDistance(distance)})
 	}
-	for _, c := range n.children {
-		out = idx.rangeYields(c, doc, qs, out)
+	for _, c := range m.children {
+		out = e.rangeYields(c, d, out)
 	}
 	return out
 }
