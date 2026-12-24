@@ -31,9 +31,8 @@ type Context struct {
 	// script all see, as Redis' commandTimeSnapshot: set when the first of
 	// them runs.
 	timeSnapshot int64
-	// aggTrace, when FT.PROFILE sets it, collects what FT.AGGREGATE's
-	// steps did.
-	aggTrace *aggregateTrace
+	// profiled, when FT.PROFILE sets it, is given FT.AGGREGATE's flow.
+	profiled *profiledFlow
 
 	Command       string
 	Args          [][]byte

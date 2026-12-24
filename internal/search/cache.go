@@ -67,10 +67,8 @@ type docCache struct {
 	termMasks map[string]uint64
 	// values are the NUMERIC and GEO fields' numbers, by schema position.
 	values map[int]*valueIndex
-	// termBlocks and tagBlocks are the terms' and the TAG fields' values'
-	// inverted index blocks, which FT.INFO counts.
-	termBlocks map[string]ivBlocks
-	tagBlocks  map[int]map[string]ivBlocks
+	// blocks are those of the terms and the TAG values, for FT.INFO.
+	blocks blockCount
 	// suffix holds the terms RediSearch's suffix trie does: every term a
 	// document has had in a TEXT field WITHSUFFIXTRIE, but stems.
 	suffix *suffixIndex
@@ -85,8 +83,7 @@ func (c *docCache) reset() {
 	c.all = nil
 	c.termMasks = make(map[string]uint64)
 	c.values = make(map[int]*valueIndex)
-	c.termBlocks = make(map[string]ivBlocks)
-	c.tagBlocks = make(map[int]map[string]ivBlocks)
+	c.blocks = make(blockCount)
 	c.tags = make(map[int]map[string]postings)
 	c.suffix = newSuffixIndex()
 	c.stats = &Stats{}
@@ -505,7 +502,7 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 		slices.SortFunc(all, func(a, b *Document) int { return cmp.Compare(a.id, b.id) })
 		for _, d := range all {
 			c.index(idx, d, true)
-			c.blocksAdd(idx, d)
+			c.blocks.add(idx, d)
 		}
 		c.minID = int64(-len(rest))
 		c.generation = gen
@@ -614,7 +611,7 @@ func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string, seq in
 	if !ok {
 		c.skipped++
 		if had {
-			c.blocksGC(idx, old)
+			c.blocks.remove(idx, old)
 		}
 		return nil
 	}
@@ -622,9 +619,9 @@ func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string, seq in
 	c.index(idx, doc, true)
 	// The new values go in before the garbage collector, run after the
 	// write, takes the old ones out.
-	c.blocksAdd(idx, doc)
+	c.blocks.add(idx, doc)
 	if had {
-		c.blocksGC(idx, old)
+		c.blocks.remove(idx, old)
 	}
 	return doc
 }
@@ -837,18 +834,11 @@ func (idx *Index) Info(st *store.Store) IndexInfo {
 	for _, list := range c.terms {
 		in.TextRecords += len(list)
 	}
-	for _, b := range c.termBlocks {
-		in.Blocks += len(b)
-	}
+	in.Blocks = c.blocks.total()
 	for _, vals := range c.tags {
 		in.TagValues += len(vals)
 		for _, list := range vals {
 			in.TagRecords += len(list)
-		}
-	}
-	for _, vals := range c.tagBlocks {
-		for _, b := range vals {
-			in.Blocks += len(b)
 		}
 	}
 	numeric := make(map[int]int)
@@ -945,7 +935,8 @@ func (idx *Index) Current(st *store.Store, docs []*Document) []bool {
 	c.syncLocked(idx, st)
 	out := make([]bool, len(docs))
 	for i, d := range docs {
-		out[i] = c.docs[d.Key] == d
+		now := c.docs[d.Key]
+		out[i] = now != nil && now.id == d.id
 	}
 	return out
 }

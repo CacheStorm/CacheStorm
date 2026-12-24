@@ -50,7 +50,7 @@ type searchRequest struct {
 	// pipe is what the search's APPLY, LOAD and FILTER steps left, and
 	// stepKeys the keys they made.
 	pipe     *searchPipe
-	stepKeys *pipelineKeys
+	stepKeys *rowKeys
 	// sortKeyField is the schema field of the sorter's key, when the
 	// steps' sorter found one (sortKeySet).
 	sortKeyField *search.Field

@@ -170,7 +170,7 @@ func (l *fieldList) specFor(name string) (search.SummarizeSpec, bool) {
 // not have at all.
 func (l *fieldList) checkSummarized(idx *search.Index, req *searchRequest, sortName string) error {
 	for _, f := range l.fields {
-		made := req.stepKeys != nil && req.stepKeys.written[f.name]
+		made := req.stepKeys != nil && req.stepKeys.owns(f.name)
 		switch {
 		case f.wish.orElse(l.all).empty():
 		case made, req.returnSet && idx.Field(f.path) == nil:

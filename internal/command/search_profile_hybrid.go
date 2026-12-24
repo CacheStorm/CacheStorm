@@ -70,42 +70,14 @@ func (run *hybridRun) profile(ctx *Context, resp3 bool, start time.Time) *resp.V
 	vecRPs = subLoader(run.vecLoaders, v, vecRPs)
 	vecRPs = append(vecRPs, rp(depleter, depleted(v)))
 	vec := shard(run.idx.Profile(ctx.Store, run.vecNode, run.vecOpts, -1), vecRPs)
-	// The coordinator's tail, replayed over what its steps did.
-	var steps []profileStep
-	for _, ts := range run.steps {
-		if len(ts.loadKeys) > 0 {
-			fields := make([]string, len(ts.loadKeys))
-			for i, k := range ts.loadKeys {
-				fields[i] = k.name
-			}
-			steps = append(steps, profileStep{name: "Loader", fields: fields})
-		}
-		switch ts.kind {
-		case hsApply:
-			steps = append(steps, profileStep{name: "Projector - " + search.ProfileExprType(ts.expr)})
-		case hsFilter:
-			steps = append(steps, profileStep{name: "Filter - " + search.ProfileExprType(ts.expr)})
-		case hsGroup:
-			steps = append(steps, profileStep{name: "Grouper"})
-		case hsArrange:
-			if h.noRows {
-				steps = append(steps, profileStep{name: "Counter"})
-				break
-			}
-			steps = append(steps, profileStep{name: "Sorter", offset: int(ts.offset), limit: int(ts.limit)})
-			if ts.offset > 0 {
-				steps = append(steps, profileStep{name: "Pager/Limiter", offset: int(ts.offset), limit: int(ts.limit)})
-			}
-		}
-	}
-	counts, _, loaded := simulateProcessors(steps, &run.trace, false)
-	coordRPs := []*resp.Value{rp("Hybrid Merger", counts[0])}
-	for k, st := range steps {
-		if st.name == "Loader" {
-			coordRPs = append(coordRPs, loaderProfile(resp3, false, counts[k+1], st.fields, loaded[k]))
+	var coordRPs []*resp.Value
+	given := givenRows(run.tailStages)
+	for i, st := range run.tailStages {
+		if st.name == loaderStage {
+			coordRPs = append(coordRPs, loaderProfile(resp3, false, given[i], st.fields, st.loaded))
 			continue
 		}
-		coordRPs = append(coordRPs, rp(st.name, counts[k+1]))
+		coordRPs = append(coordRPs, rp(st.name, given[i]))
 	}
 	coord := profileMap(resp3, profileHeader(resp3, elapsed(), profileTime(resp3, 0), safe,
 		"Result processors profile", resp.ArrayValue(coordRPs))...)

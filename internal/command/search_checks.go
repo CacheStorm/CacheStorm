@@ -1,9 +1,11 @@
 package command
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/cachestorm/cachestorm/internal/search"
+	"github.com/cachestorm/cachestorm/internal/store"
 )
 
 // searchRequestFor reads a command's request and checks it against the
@@ -165,6 +167,24 @@ func (r *searchRequest) hasSteps() bool {
 	return false
 }
 
+// checkSteps checks what the steps read and write, without rows.
+func (r *searchRequest) checkSteps(st *store.Store, idx *search.Index, query search.Node) error {
+	if !r.searching {
+		_, err := newAggregation(st, idx, r, query, nil)
+		return err
+	}
+	var err error
+	if r.hasSteps() {
+		_, err = newStepSearch(idx, r, query, nil)
+	} else {
+		err = r.checkSortKey(idx, query)
+	}
+	if err != nil {
+		return err
+	}
+	return r.checkReply(idx)
+}
+
 // stepNames are the names the steps from i on write with APPLY, up to the
 // next GROUPBY.
 func (r *searchRequest) stepNames(i int) []string {
@@ -175,4 +195,44 @@ func (r *searchRequest) stepNames(i int) []string {
 		}
 	}
 	return names
+}
+
+// stepProperties are the properties the steps name, false when they load
+// whole documents.
+func (r *searchRequest) stepProperties() ([]string, bool) {
+	var names []string
+	add := func(name string) {
+		if name = strings.TrimPrefix(name, "@"); !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	for k := range r.steps {
+		s := &r.steps[k]
+		if s.all {
+			return nil, false
+		}
+		for _, l := range s.loads {
+			add(l[0])
+		}
+		if s.kind == applyStep || s.kind == filterStep {
+			if expr, err := search.ParseExpr(s.expr); err == nil {
+				for _, name := range expr.Properties() {
+					add(name)
+				}
+			}
+		}
+		for _, k := range s.arrange.keys {
+			add(k.Field)
+		}
+		for _, name := range s.props {
+			add(name)
+		}
+		for _, red := range s.reducers {
+			// A reducer takes a property with or without '@'.
+			for _, arg := range red.Args {
+				add(cString(arg))
+			}
+		}
+	}
+	return names, true
 }

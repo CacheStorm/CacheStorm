@@ -1,25 +1,21 @@
 package command
 
 import (
-	"errors"
 	"math"
 	"strings"
 
 	"github.com/cachestorm/cachestorm/internal/search"
 )
 
-// FT.SEARCH runs the APPLY, LOAD and FILTER steps an FT.AGGREGATE would,
-// as RediSearch builds one pipeline for both: the steps run in the order
-// given, with the sorter and pager (SORTBY and LIMIT, or a sort by score
-// at the end) where the first of them stands. The values the steps write
-// come in the reply before the document's fields, in the order RediSearch
-// made their keys; a SORTABLE field a step read from the sorting vector
-// replies with the document's own value, as RediSearch's output loader
-// loads it again.
+// An FT.SEARCH with APPLY, LOAD or FILTER steps runs them over its results
+// as an FT.AGGREGATE does, its sort and page standing where the first
+// SORTBY or LIMIT does, or last. What the steps write is replied before the
+// document's fields, in the order they came to write it. A SORTABLE field
+// that a step read from the index replies as the document has it.
 
 // searchPipe is what a search's steps left for its reply.
 type searchPipe struct {
-	// order is the keys the steps made, in the order RediSearch made them.
+	// order is the keys the steps made, in the order they made them.
 	order []string
 	// owned are the keys whose value the steps wrote (APPLY, LOAD), which
 	// win over the document's fields of their name.
@@ -79,386 +75,271 @@ type stepHit struct {
 	yields [][2]string
 }
 
-// searchStep is a step of a search, in the order given.
-type searchStep struct {
-	kind   int
-	expr   *search.Expr
+// stepSearch is a search with steps, laid out as a flow.
+type stepSearch struct {
+	flow
+	req  *searchRequest
+	idx  *search.Index
+	keys *rowKeys
+	hits []stepHit
+	next int
+	// exprs are the APPLY and FILTER steps, in order.
+	exprs []*searchExpr
+	// loadsAll is set by a LOAD *.
+	loadsAll bool
+	// indexed are the names a step read from the index's own values, and
+	// used those an expression reads at all.
+	indexed, used map[string]bool
+	// loose are names an expression read of a document that LOAD * had
+	// read whole, with the steps that did. An APPLY that writes the name
+	// later takes it from them: LOAD * leaves it unread, and they find
+	// nothing there.
+	loose map[string][]*searchExpr
+	// renamed are the names whose value a step read before another step
+	// put its own under them. An error over the first cannot name it.
+	renamed map[string]bool
+}
+
+// searchExpr is an APPLY, or a FILTER when it writes no name.
+type searchExpr struct {
+	*search.Expr
 	name   string
-	loads  [][2]string
-	all    bool
 	filter bool
-	// dead are keys the expression reads that no load fills: RediSearch
-	// made them reading a field after LOAD *, then another key took their
-	// name over.
-	dead []string
+	// lost are the names it reads that nothing fills.
+	lost []string
 }
 
-// readsDocuments reports whether a LOAD step puts a loader in the
-// pipeline: LOAD *, or a field RediSearch reads from the document.
-func (st *searchStep) readsDocuments(idx *search.Index) bool {
-	if st.all {
-		return true
-	}
-	for _, l := range st.loads {
-		if loadReadsDocument(idx, l[0]) {
-			return true
-		}
-	}
-	return false
-}
-
-const (
-	stepEval = iota
-	stepLoad
-	stepArrange
-)
-
-// searchStepPlan is a search's steps built: their keys checked, before a
-// row runs through them.
-type searchStepPlan struct {
-	steps    []searchStep
-	pipeline *pipelineKeys
-	// takenOver are the keys a step read from the sorting vector that a
-	// later key of their name replaced: RediSearch's evaluator names the
-	// old key "(null)".
-	takenOver map[string]bool
-	rows      []*search.Row
-	hits      []stepHit
-	byRow     map[*search.Row]int
-	keys      []search.SortKey
-	// drops are the rows a FILTER dropped: RediSearch 8.12's total counts
-	// the documents it read less those.
-	drops int
-	// unranked leaves the rows in index order: a page whose query scores
-	// nothing is its first rows.
-	unranked bool
-}
-
-// buildSearchSteps builds a search's steps over hits, given in index order,
-// as RediSearch's AREQ_BuildPipeline does: an APPLY or FILTER reads only
-// keys loaded, written or SORTABLE, and the sorter's key is loaded if it is
-// a field of the schema.
-func buildSearchSteps(idx *search.Index, req *searchRequest, query search.Node, hits []stepHit) (*searchStepPlan, error) {
-	plan := &searchStepPlan{pipeline: newPipelineKeys(idx), hits: hits, byRow: make(map[*search.Row]int, len(hits)), takenOver: make(map[string]bool)}
-	// svRead are the keys a step read from the sorting vector, read all
-	// the keys a step read.
-	svRead := make(map[string]bool)
-	read := make(map[string]bool)
-	// allRead are names whose key a step made reading a field after LOAD
-	// *, with the steps that read that key: an APPLY of their name makes
-	// another key, which LOAD * then fills instead.
-	allRead := make(map[string][]int)
-	takeOver := func(name string) {
-		if readers, ok := allRead[name]; ok {
-			for _, s := range readers {
-				plan.steps[s].dead = append(plan.steps[s].dead, name)
-			}
-			delete(allRead, name)
-		}
-	}
-	// normalized reports whether a field's sorting vector value differs
-	// from its document's (TEXT or TAG not UNF), which a load replaces.
-	normalized := func(name string) bool {
-		f := idx.Field(name)
-		return f != nil && f.Sortable && !f.UNF && (f.Type == search.FieldText || f.Type == search.FieldTag)
-	}
-	for i, h := range hits {
-		r := idx.NewRow(h.doc)
-		if req.multi {
-			r.SetMulti(req.expand)
-		}
-		r.SetDocID(int64(i + 1))
-		r.SetScore(h.score)
-		for _, y := range h.yields {
-			r.Set(y[0], y[1])
-		}
-		plan.rows = append(plan.rows, r)
-		plan.byRow[r] = i
-	}
-	plan.unranked = req.pageTotal && !search.QueryNeedsScore(query) && !search.NearestFirst(query)
-	pipeline := plan.pipeline
-	if query != nil {
-		for _, y := range search.Yields(query) {
-			pipeline.write(y)
-		}
+// newStepSearch lays out a search's steps over hits, given in the index's
+// order, or fails on a step that cannot be.
+func newStepSearch(idx *search.Index, req *searchRequest, query search.Node, hits []stepHit) (*stepSearch, error) {
+	s := &stepSearch{req: req, idx: idx, keys: newRowKeys(idx), hits: hits, indexed: make(map[string]bool), used: make(map[string]bool),
+		loose: make(map[string][]*searchExpr), renamed: make(map[string]bool)}
+	s.from("Index", s.nextHit)
+	for _, name := range search.Yields(query) {
+		s.keys.write(name)
 	}
 	arranged := false
 	arrange := func() error {
 		arranged = true
-		// With LIMIT 0 0 a counter stands for the sorter: its key is
-		// not looked up.
-		if req.sortBy != "" && req.limit != 0 {
-			fresh := !pipeline.known[req.sortBy]
-			plan.keys = []search.SortKey{{Field: req.sortBy, Desc: req.sortDesc}}
-			if err := pipeline.sortBy(plan.rows, plan.keys); err != nil {
-				return err
-			}
-			// The sorter holds the key it found, whatever later steps
-			// write to the name.
-			req.sortKeyField, req.sortKeySet = pipeline.schema[req.sortBy], true
-			if f := idx.Field(req.sortBy); fresh && f != nil && f.Sortable {
-				// The sorter reads its key from the sorting vector.
-				svRead[req.sortBy] = true
-			}
-		}
-		plan.steps = append(plan.steps, searchStep{kind: stepArrange})
-		return nil
+		// A page whose query scores nothing is of the first results.
+		return s.arrange(!req.pageTotal || search.QueryNeedsScore(query) || search.NearestFirst(query))
 	}
 	for i := range req.steps {
-		s := &req.steps[i]
-		switch s.kind {
+		var err error
+		switch step := &req.steps[i]; step.kind {
 		case arrangeStep:
-			if err := arrange(); err != nil {
-				return nil, err
-			}
+			err = arrange()
 		case applyStep, filterStep:
-			expr, err := search.ParseExpr(s.expr)
-			if err != nil {
-				return nil, err
-			}
-			var fresh, reads []string
-			if err := expr.Lookup(func(name string) error {
-				if !pipeline.known[name] {
-					fresh = append(fresh, name)
-				}
-				reads = append(reads, name)
-				return nil
-			}); err != nil {
-				return nil, err
-			}
-			loadAll := pipeline.all
-			if err := pipeline.readExpr(plan.rows, expr); err != nil {
-				return nil, err
-			}
-			for _, name := range fresh {
-				svRead[name] = true
-				if f := idx.Field(name); loadAll && (f == nil || !f.Sortable) {
-					allRead[name] = nil
-				}
-			}
-			for _, name := range reads {
-				read[name] = true
-				if readers, ok := allRead[name]; ok {
-					allRead[name] = append(readers, len(plan.steps))
-				}
-			}
-			step := searchStep{kind: stepEval, expr: expr, filter: s.kind == filterStep}
-			if !step.filter {
-				step.name = s.name
-				pipeline.write(s.name)
-			}
-			plan.steps = append(plan.steps, step)
-			if !step.filter {
-				if read[s.name] {
-					// APPLY writes a key of its own over the one a step read.
-					plan.takenOver[s.name] = true
-				}
-				takeOver(s.name)
-			}
+			err = s.addExpr(step)
 		case loadStep:
-			if err := s.checkLoads(false); err != nil {
-				return nil, err
-			}
-			step := searchStep{kind: stepLoad, all: s.all}
-			if s.all {
-				pipeline.prepareLoadAll(req.stepNames(i))
-			}
-			for _, l := range s.loads {
-				if _, ok := allRead[l[1]]; ok || svRead[l[1]] && normalized(l[1]) {
-					// The load makes a key of its own.
-					plan.takenOver[l[1]] = true
-				}
-				if pipeline.loadKey(l[0], l[1]) {
-					step.loads = append(step.loads, l)
-				}
-			}
-			plan.steps = append(plan.steps, step)
+			err = s.addLoad(step, req.stepNames(i))
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
 	if !arranged {
-		// Without a SORTBY or LIMIT the sorter by score ends the steps.
 		if err := arrange(); err != nil {
 			return nil, err
 		}
 	}
-	// RETURN's loader makes its keys after the steps; NOCONTENT has none.
-	for _, r := range req.returns {
-		if req.noContent {
-			break
-		}
-		if _, ok := allRead[r[1]]; ok || svRead[r[1]] && normalized(r[1]) {
-			plan.takenOver[r[1]] = true
+	if !req.noContent {
+		for _, r := range req.returns {
+			s.reload(r[1])
 		}
 	}
-	req.stepKeys = pipeline
-	return plan, nil
+	req.stepKeys = s.keys
+	return s, nil
 }
 
-// run runs the rows through the steps as RediSearch's result processors
-// pull them: every row through the steps before the sorter (which reads
-// them all), then the page's rows through the steps after it, one by one.
-// A step that fails to evaluate stops the rows; a missing value only sets
-// the query's error, which RediSearch replies with if it is set once the
-// first row comes out (or, with LIMIT 0 0, once the rows are counted).
-// It returns the results in the order the sorter left them.
-func (plan *searchStepPlan) run(req *searchRequest) ([]int, *searchPipe, error) {
-	pipeline := plan.pipeline
-	state := &search.EvalState{}
-	failed := func() error {
-		if err := queryError(plan, state); err != nil {
+func (s *stepSearch) nextHit() (*search.Row, error) {
+	if s.next == len(s.hits) {
+		return nil, nil
+	}
+	h := &s.hits[s.next]
+	s.next++
+	s.total++
+	r := s.idx.NewRow(h.doc)
+	if s.req.multi {
+		r.SetMulti(s.req.expand)
+	}
+	r.SetDocID(int64(s.next))
+	r.SetScore(h.score)
+	for _, y := range h.yields {
+		r.Set(y[0], y[1])
+	}
+	return r, nil
+}
+
+// arrange adds the search's sort, by score without a SORTBY if it ranks,
+// and its page.
+func (s *stepSearch) arrange(ranks bool) error {
+	req := s.req
+	if req.limit == 0 {
+		s.count()
+		return nil
+	}
+	if req.sortBy != "" {
+		keys := []search.SortKey{{Field: req.sortBy, Desc: req.sortDesc}}
+		if f := s.idx.Field(req.sortBy); f != nil && f.Sortable && !s.keys.has(req.sortBy) {
+			s.indexed[req.sortBy] = true
+		}
+		n := &rowReads{keys: s.keys}
+		if err := n.sortBy(keys); err != nil {
 			return err
 		}
-		return errors.New("Generic error evaluating expression") //nolint:staticcheck // RediSearch's reply text
+		s.prepare(n.run)
+		// What a later step writes to the name does not change the key.
+		req.sortKeyField, _ = s.keys.field(req.sortBy)
+		req.sortKeySet = true
+		s.gather("Sorter", func(rows []*search.Row) ([]*search.Row, error) {
+			return search.SortRowsTopErr(rows, keys, len(rows))
+		})
+	} else if ranks {
+		s.gather("Sorter", func(rows []*search.Row) ([]*search.Row, error) {
+			return search.SortRowsTopByScore(rows, len(rows)), nil
+		})
+	} else {
+		s.gather("Sorter", func(rows []*search.Row) ([]*search.Row, error) { return rows, nil })
 	}
-	// through runs rows through steps as RediSearch's result processors
-	// pull them: a LOAD that reads documents with search-workers on reads
-	// every row before it (the sorter after it, or the reply, sets no
-	// limit), so the steps before it run on all of them first. It returns
-	// the rows that passed, or false when a step failed.
-	through := func(rows []*search.Row, steps []searchStep) ([]*search.Row, bool) {
-		at := 0
-		src := func() (*search.Row, rpCode) {
-			if at == len(rows) {
-				return nil, rpEOF
-			}
-			at++
-			return rows[at-1], rpOK
-		}
-		p := &rowPuller{src: src, fail: func(*search.Row, *search.Row) {}}
-		for _, st := range steps {
-			switch st.kind {
-			case stepLoad:
-				step := pullStep{run: func(r *search.Row) rpCode {
-					if st.all {
-						pipeline.loadRow(r)
-						return rpOK
-					}
-					for _, l := range st.loads {
-						r.LoadAs(l[0], l[1])
-					}
-					return rpOK
-				}}
-				if searchWorkers() > 0 && st.readsDocuments(pipeline.idx) {
-					step.kind = rpBuffer
-				}
-				p.steps = append(p.steps, step)
-			case stepEval:
-				p.steps = append(p.steps, pullStep{run: func(r *search.Row) rpCode {
-					for _, name := range st.dead {
-						r.Forget(name)
-					}
-					if !st.filter {
-						if !st.expr.Apply(r, st.name, state) {
-							return rpErr
-						}
-						return rpOK
-					}
-					keep, ok := st.expr.Keep(r, state)
-					switch {
-					case !ok:
-						return rpErr
-					case !keep:
-						plan.drops++
-						return rpGone
-					}
-					return rpOK
-				}})
+	s.page(req.offset, req.limit)
+	return nil
+}
+
+func (s *stepSearch) addExpr(step *requestStep) error {
+	parsed, err := search.ParseExpr(step.expr)
+	if err != nil {
+		return err
+	}
+	e := &searchExpr{Expr: parsed, name: step.name, filter: step.kind == filterStep}
+	var reads []string
+	fresh := make(map[string]bool)
+	if err := e.Lookup(func(name string) error {
+		reads = append(reads, name)
+		fresh[name] = !s.keys.has(name)
+		return nil
+	}); err != nil {
+		return err
+	}
+	n := &rowReads{keys: s.keys}
+	if err := n.readBy(parsed); err != nil {
+		return err
+	}
+	s.prepare(n.run)
+	for _, name := range reads {
+		s.used[name] = true
+		if fresh[name] {
+			s.indexed[name] = true
+			if f := s.idx.Field(name); s.keys.everything && (f == nil || !f.Sortable) {
+				s.loose[name] = nil
 			}
 		}
-		var out []*search.Row
-		if p.drain(math.MaxInt, true, func(r *search.Row) { out = append(out, r) }) != nil {
-			return nil, false
+		if readers, ok := s.loose[name]; ok {
+			s.loose[name] = append(readers, e)
 		}
-		return out, true
 	}
-	at := 0
-	for at < len(plan.steps) && plan.steps[at].kind != stepArrange {
-		at++
+	s.exprs = append(s.exprs, e)
+	s.each("", func(r *search.Row) error {
+		for _, name := range e.lost {
+			r.Forget(name)
+		}
+		return nil
+	})
+	if e.filter {
+		s.filter(parsed)
+		return nil
 	}
-	before, after := plan.steps[:at], plan.steps[at+1:]
-	rows, ok := through(plan.rows, before)
-	if !ok {
-		return nil, nil, failed()
+	s.apply(parsed, e.name)
+	s.keys.write(e.name)
+	if s.used[e.name] {
+		s.renamed[e.name] = true
 	}
-	pipe := &searchPipe{order: pipeline.order, owned: make(map[string]bool), loaded: make(map[string]bool),
-		made: make(map[string]bool), rows: make(map[string]*search.Row), copyOf: make(map[string]string)}
-	for name := range pipeline.written {
+	for _, reader := range s.loose[e.name] {
+		reader.lost = append(reader.lost, e.name)
+	}
+	delete(s.loose, e.name)
+	return nil
+}
+
+func (s *stepSearch) addLoad(step *requestStep, later []string) error {
+	if err := step.checkLoads(false); err != nil {
+		return err
+	}
+	if step.all {
+		s.loadsAll = true
+		s.load(nil, searchWorkers() > 0, s.keys.loadAll(later))
+		return nil
+	}
+	for _, l := range step.loads {
+		s.reload(l[1])
+	}
+	fields, run := s.keys.loads(step.loads)
+	if len(fields) > 0 {
+		s.load(fields, searchWorkers() > 0, run)
+	} else {
+		s.prepare([]func(*search.Row){run})
+	}
+	return nil
+}
+
+// reload notes that name is loaded: over a value a step read of the index,
+// which has it in another case, it is another value.
+func (s *stepSearch) reload(name string) {
+	if _, ok := s.loose[name]; ok || s.indexed[name] && folded(s.idx.Field(name)) {
+		s.renamed[name] = true
+	}
+}
+
+// run runs the results through the steps. It returns the numbers of those
+// on the page, in order, and what the steps wrote.
+func (s *stepSearch) run() ([]int, *searchPipe, error) {
+	rows, err := s.read(math.MaxInt)
+	if err == nil {
+		err = s.state.Err()
+	}
+	if err != nil {
+		return nil, nil, s.named(err)
+	}
+	keys := s.keys
+	pipe := &searchPipe{order: keys.order, loadAll: s.loadsAll, owned: make(map[string]bool), loaded: make(map[string]bool),
+		made: make(map[string]bool), rows: make(map[string]*search.Row, len(rows)), copyOf: make(map[string]string)}
+	for name := range keys.reserved {
 		pipe.owned[name] = true
 	}
-	for name := range pipeline.loadedKeys {
-		pipe.owned[name], pipe.loaded[name] = true, true
-	}
-	for _, st := range plan.steps {
-		if st.kind == stepLoad && st.all {
-			pipe.loadAll = true
+	for name, key := range keys.keys {
+		if key.written || key.loaded {
+			pipe.owned[name] = true
 		}
-		if st.kind == stepEval && !st.filter {
-			// The last APPLY of a name decides its value.
-			pipe.made[st.name] = !st.expr.Copies()
-			delete(pipe.loaded, st.name)
-			delete(pipe.copyOf, st.name)
-			if prop, ok := st.expr.CopiedProperty(); ok && prop != st.name {
-				pipe.copyOf[st.name] = prop
-			}
+		pipe.loaded[name] = key.loaded
+	}
+	for _, e := range s.exprs {
+		if e.filter {
+			continue
 		}
-	}
-	if req.limit == 0 {
-		// LIMIT 0 0 only counts the rows.
-		if err := queryError(plan, state); err != nil {
-			return nil, nil, err
-		}
-		return nil, pipe, nil
-	}
-	sorted := rows
-	if plan.keys != nil {
-		var err error
-		if sorted, err = search.SortRowsTopErr(rows, plan.keys, len(rows)); err != nil {
-			return nil, nil, err
-		}
-	} else if !plan.unranked {
-		sorted = search.SortRowsTopByScore(rows, len(rows))
-	}
-	// The pager passes the page on to the steps after the sorter.
-	// RediSearch 8.12 runs the whole page before it replies, so a step
-	// that fails, or a missing value, anywhere in it is the reply.
-	page := sorted[min(req.offset, len(sorted)):]
-	page = page[:min(req.limit, len(page))]
-	out, ok := through(page, after)
-	if !ok {
-		return nil, nil, failed()
-	}
-	if err := queryError(plan, state); err != nil {
-		return nil, nil, err
-	}
-	// LOAD * made keys for the fields of the rows it loaded, in the order
-	// it loaded them.
-	for _, name := range pipeline.loaded {
-		if !pipeline.known[name] {
-			pipe.loadedOrder = append(pipe.loadedOrder, name)
+		// The last APPLY of a name decides its value.
+		pipe.made[e.name] = !e.Copies()
+		delete(pipe.loaded, e.name)
+		delete(pipe.copyOf, e.name)
+		if prop, ok := e.CopiedProperty(); ok && prop != e.name {
+			pipe.copyOf[e.name] = prop
 		}
 	}
-	order := make([]int, 0, len(out))
-	for _, r := range out {
-		i := plan.byRow[r]
-		order = append(order, i)
-		pipe.rows[plan.hits[i].doc.Key] = r
+	pipe.loadedOrder = keys.replyOrder()[len(keys.order):]
+	order := make([]int, len(rows))
+	for i, r := range rows {
+		order[i] = int(r.DocID()) - 1
+		pipe.rows[s.hits[order[i]].doc.Key] = r
 	}
 	return order, pipe, nil
 }
 
-// missingValuePrefix starts the error RediSearch's evaluator sets for a
-// property without a value.
+// missingValuePrefix starts the error of a property a row has no value for.
 const missingValuePrefix = "Could not find the value for a parameter name, consider using EXISTS if applicable for "
 
-// queryError is the error the steps set: a missing value of a key a
-// later key of its name took over names "(null)", as RediSearch's
-// evaluator prints the name the old key no longer has.
-func queryError(plan *searchStepPlan, state *search.EvalState) error {
-	err := state.Err()
-	if err == nil {
-		return nil
-	}
-	if name, ok := strings.CutPrefix(err.Error(), missingValuePrefix); ok && plan.takenOver[name] {
+// named gives the error of a missing value the name Redis has for it, none
+// when a later step took the name over.
+func (s *stepSearch) named(err error) error {
+	if name, ok := strings.CutPrefix(err.Error(), missingValuePrefix); ok && s.renamed[name] {
 		return search.CodedError("SEARCH_VALUE_NOT_FOUND ", missingValuePrefix+"(null)")
 	}
 	return err

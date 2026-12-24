@@ -3,8 +3,6 @@ package command
 import (
 	"bytes"
 	"errors"
-	"math"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -57,8 +55,8 @@ func cmdFTPROFILE(ctx *Context) error {
 	w.SetRESP3(resp3)
 	inner := NewContext("FT."+kind, args, ctx.Store, w)
 	inner.router = ctx.router
-	trace := &aggregateTrace{}
-	inner.aggTrace = trace
+	ran := &profiledFlow{}
+	inner.profiled = ran
 	handler := cmdFTSEARCH
 	if kind == "AGGREGATE" {
 		handler = cmdFTAGGREGATE
@@ -85,24 +83,13 @@ func cmdFTPROFILE(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	// An aggregation's processors pull rows one at a time, so a pager or
-	// an error can stop the query's iterators before their end.
-	readLimit := -1
-	var steps []profileStep
-	var counts, loads []int
 	// With search-workers on, RediSearch 8.12's loaders are safe loaders.
 	safeLoader := searchWorkers() > 0
 	query, err := search.ParseQuery(idx, inner.ArgString(1), req.opts)
-	if kind == "AGGREGATE" {
-		steps = aggregateProfileSteps(req, idx, query)
-		if req.addScores || req.withScores {
-			steps = append([]profileStep{{name: "Scorer"}}, steps...)
-		}
-		var indexRows int
-		counts, indexRows, loads = simulateProcessors(steps, trace, safeLoader)
-		if counts[0] < indexRows {
-			readLimit = indexRows
-		}
+	// An aggregation may have stopped before the query's last document.
+	readLimit := -1
+	if ran.aggregation != nil && !ran.docs.done {
+		readLimit = ran.docs.at
 	}
 	var iters *search.IterProfile
 	// A query whose vector nodes yield distances has them applied to its
@@ -154,16 +141,15 @@ func cmdFTPROFILE(ctx *Context) error {
 			}
 		}
 	} else {
-		rp("Index", counts[0])
-		if metrics {
-			rp("Metrics Applier", counts[0])
-		}
-		for k, step := range steps {
-			if step.name == "Loader" {
-				loader(counts[k+1], step.fields, loads[k])
-				continue
+		given := givenRows(ran.stages)
+		for i, st := range ran.stages {
+			switch st.name {
+			case "":
+			case loaderStage:
+				loader(given[i], st.fields, st.loaded)
+			default:
+				rp(st.name, given[i])
 			}
-			rp(step.name, counts[k+1])
 		}
 	}
 	total := profileTime(resp3, float64(time.Since(start).Microseconds())/1000)
@@ -305,258 +291,6 @@ func countReplyRows(v *resp.Value, resp3 bool, req *searchRequest) int {
 	return n / max(width, 1)
 }
 
-// aggregateProfileSteps names the result processors of an FT.AGGREGATE's
-// steps, in order. A LOAD of SORTABLE fields whose values the index keeps
-// as they were needs no loader, and the SORTBY and LIMIT of a segment are
-// one sorter, paged when there is an offset.
-// aggregateTrace is what FT.AGGREGATE's steps did: the rows the query
-// gave, each FILTER's passing input positions and the row it failed on (or
-// -1), and each GROUPBY's groups.
-type aggregateTrace struct {
-	matched int
-	filters []filterTrace
-	groups  []int
-	// applies are the input positions each APPLY failed at (-1 for
-	// none), when traced.
-	applies []int
-}
-
-type filterTrace struct {
-	passed []int
-	failAt int
-}
-
-const (
-	pullOK = iota
-	pullEOF
-	pullErr
-)
-
-// simulateProcessors replays RediSearch's result processor chain, each
-// pulling from the one before it, and returns each processor's "Results
-// processed" (calls less one, as RediSearch prints them), the Index first,
-// how many rows the Index gave (it reached its end unless it reports
-// fewer) and how many rows each loader loaded. With search-workers on, a
-// loader is RediSearch 8.12's safe loader: it reads ahead as many rows as
-// the pipeline's result limit lets it, which a pager lowers to the rows it
-// still has to skip.
-func simulateProcessors(steps []profileStep, tr *aggregateTrace, safe bool) ([]int, int, []int) {
-	calls := make([]int, len(steps)+1)
-	loads := make([]int, len(steps))
-	indexRows := 0
-	const unlimited = math.MaxInt
-	limit := unlimited
-	type state struct {
-		in, out, ready int
-		pass           map[int]bool
-		failAt         int
-		drained        bool
-		skipping       bool
-		remaining      int
-		buffered       int
-		lastRC         int
-	}
-	states := make([]state, len(steps)+1)
-	fi, gi, ai := 0, 0, 0
-	for k, st := range steps {
-		s := &states[k+1]
-		s.failAt = -1
-		switch {
-		case strings.HasPrefix(st.name, "Projector"):
-			if ai < len(tr.applies) {
-				s.failAt = tr.applies[ai]
-				ai++
-			}
-		case strings.HasPrefix(st.name, "Filter"):
-			if fi < len(tr.filters) {
-				s.pass = make(map[int]bool, len(tr.filters[fi].passed))
-				for _, p := range tr.filters[fi].passed {
-					s.pass[p] = true
-				}
-				s.failAt = tr.filters[fi].failAt
-				fi++
-			}
-		case st.name == "Grouper":
-			if gi < len(tr.groups) {
-				s.ready = tr.groups[gi]
-				gi++
-			}
-		case st.name == "Pager/Limiter":
-			s.skipping, s.remaining = true, st.limit
-		}
-	}
-	var next func(k int) int
-	next = func(k int) int {
-		calls[k]++
-		if k == 0 {
-			if indexRows < tr.matched {
-				indexRows++
-				return pullOK
-			}
-			return pullEOF
-		}
-		st, s := steps[k-1], &states[k]
-		switch {
-		case strings.HasPrefix(st.name, "Filter"):
-			for {
-				if rc := next(k - 1); rc != pullOK {
-					return rc
-				}
-				pos := s.in
-				s.in++
-				if pos == s.failAt {
-					return pullErr
-				}
-				if s.pass == nil || s.pass[pos] {
-					return pullOK
-				}
-			}
-		case strings.HasPrefix(st.name, "Projector"):
-			rc := next(k - 1)
-			if rc == pullOK {
-				if s.in == s.failAt {
-					return pullErr
-				}
-				s.in++
-			}
-			return rc
-		case st.name == "Counter":
-			// It counts every row, then gives the count as one.
-			if s.drained {
-				return pullEOF
-			}
-			for {
-				if rc := next(k - 1); rc != pullOK {
-					if rc == pullErr {
-						return rc
-					}
-					break
-				}
-			}
-			s.drained = true
-			return pullOK
-		case st.name == "Pager/Limiter":
-			if s.skipping {
-				s.skipping = false
-				downstream := limit
-				limit = st.offset + min(s.remaining, limit)
-				for s.in < st.offset {
-					if rc := next(k - 1); rc != pullOK {
-						return rc
-					}
-					s.in++
-					limit--
-				}
-				limit = downstream
-			}
-			if s.remaining == 0 {
-				return pullEOF
-			}
-			rc := next(k - 1)
-			if rc == pullOK {
-				s.remaining--
-			}
-			return rc
-		case st.name == "Sorter" || st.name == "Grouper" || st.name == "Depleter":
-			if !s.drained {
-				saved := limit
-				limit = unlimited
-				n := 0
-				for {
-					rc := next(k - 1)
-					if rc == pullErr {
-						limit = saved
-						return rc
-					}
-					if rc == pullEOF {
-						break
-					}
-					n++
-				}
-				limit = saved
-				s.drained = true
-				if st.name == "Depleter" {
-					s.ready = n
-				}
-				if st.name == "Sorter" {
-					keep := st.offset + st.limit
-					if keep == 0 {
-						keep = 10
-					}
-					s.ready = min(n, keep)
-				}
-			}
-			if s.out < s.ready {
-				s.out++
-				return pullOK
-			}
-			return pullEOF
-		case st.name == "Loader" && safe:
-			for {
-				if s.buffered > 0 {
-					s.buffered--
-					return pullOK
-				}
-				if s.lastRC != pullOK {
-					return s.lastRC
-				}
-				saved := limit
-				rc := pullOK
-				for limit > 0 {
-					if rc = next(k - 1); rc != pullOK {
-						break
-					}
-					limit--
-					s.buffered++
-					loads[k-1]++
-				}
-				limit = saved
-				if rc == pullErr || s.buffered == 0 {
-					s.lastRC = rc
-					if rc == pullOK {
-						s.lastRC = pullEOF
-					}
-					return s.lastRC
-				}
-				s.lastRC = rc
-			}
-		case st.name == "Loader":
-			rc := next(k - 1)
-			if rc == pullOK {
-				loads[k-1]++
-			}
-			return rc
-		}
-		return next(k - 1)
-	}
-	for next(len(steps)) == pullOK {
-	}
-	out := make([]int, len(calls))
-	for k, c := range calls {
-		out[k] = max(c-1, 0)
-	}
-	// Past a counter there are no rows: only the last processor gives any,
-	// one for each counter.
-	if first := slices.IndexFunc(steps, func(s profileStep) bool { return s.name == "Counter" }); first >= 0 {
-		counters := 0
-		for k := first; k < len(steps); k++ {
-			if steps[k].name == "Counter" {
-				counters++
-			}
-			out[k+1], loads[k] = 0, 0
-		}
-		out[len(steps)] = counters
-	}
-	return out, indexRows, loads
-}
-
-type profileStep struct {
-	name          string
-	offset, limit int
-	// fields are the keys a loader loads, none for LOAD *.
-	fields []string
-}
-
 // processed is a result processor's "Results processed": what it yielded,
 // less one when the processor after it stopped asking before its end, as
 // RediSearch counts the calls that returned a result.
@@ -567,103 +301,5 @@ func processed(n int, stoppedEarly bool) int {
 	return n
 }
 
-func aggregateProfileSteps(req *searchRequest, idx *search.Index, query search.Node) []profileStep {
-	deplete := -1
-	var out []profileStep
-	first, all := true, false
-	loaded := map[string]bool{"__score": req.addScores}
-	// A GROUPBY or SORTBY on the documents' own fields loads those neither
-	// loaded nor sortable first.
-	implicitLoad := func(names []string) {
-		if !first || all {
-			return
-		}
-		var need []string
-		for _, name := range names {
-			if loaded[name] {
-				continue
-			}
-			if f := idx.Field(name); f != nil && f.Sortable {
-				continue
-			}
-			loaded[name] = true
-			need = append(need, name)
-		}
-		if need != nil {
-			out = append(out, profileStep{name: "Loader", fields: need})
-		}
-	}
-	for k := range req.steps {
-		s := &req.steps[k]
-		switch s.kind {
-		case loadStep:
-			if s.all {
-				out = append(out, profileStep{name: "Loader"})
-				all = true
-				continue
-			}
-			var fields []string
-			for _, l := range s.loads {
-				if loaded[l[1]] {
-					continue
-				}
-				loaded[l[1]] = true
-				if f := idx.Field(l[0]); f == nil || !f.Sortable || !f.UNF && f.Type != search.FieldNumeric {
-					fields = append(fields, l[0])
-				}
-			}
-			if fields != nil || all {
-				out = append(out, profileStep{name: "Loader", fields: fields})
-			}
-		case groupStep:
-			names := make([]string, len(s.props))
-			for i, p := range s.props {
-				names[i] = strings.TrimPrefix(p, "@")
-			}
-			implicitLoad(names)
-			out = append(out, profileStep{name: "Grouper"})
-			first = false
-		case arrangeStep:
-			arr := s.arrange
-			if arr.limited && arr.limit == 0 {
-				out = append(out, profileStep{name: "Counter"})
-				continue
-			}
-			if arr.sorted() {
-				names := make([]string, len(arr.keys))
-				for i, k := range arr.keys {
-					names[i] = k.Field
-				}
-				implicitLoad(names)
-			}
-			sorted := arr.sorted() || arr.limit > 0 && req.ranksPage(query)
-			if sorted {
-				out = append(out, profileStep{name: "Sorter", offset: arr.offset, limit: arr.limit})
-			}
-			if arr.offset > 0 || arr.limit > 0 && !sorted {
-				if deplete < 0 {
-					deplete = len(out)
-				}
-				out = append(out, profileStep{name: "Pager/Limiter", offset: arr.offset, limit: arr.limit})
-			}
-		case applyStep, filterStep:
-			name := "Projector"
-			if s.kind == filterStep {
-				name = "Filter"
-			} else {
-				loaded[s.name] = true
-			}
-			if e, err := search.ParseExpr(s.expr); err == nil {
-				name += " - " + search.ProfileExprType(e)
-			}
-			out = append(out, profileStep{name: name})
-		}
-	}
-	if deplete < 0 {
-		deplete = len(out)
-	}
-	if req.depletes() && !slices.ContainsFunc(out, func(s profileStep) bool { return s.name == "Counter" }) {
-		out = slices.Insert(out, deplete, profileStep{name: "Depleter"})
-	}
-	return out
-}
+// profiledFlow is where FT.PROFILE finds the aggregation it describes.
+type profiledFlow struct{ *aggregation }

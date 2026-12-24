@@ -39,7 +39,7 @@ func init() {
 		"exp":           on(1, 1, ofNumber(cmath.Exp)),
 		"ceil":          on(1, 1, ofNumber(math.Ceil)),
 		"floor":         on(1, 1, ofNumber(math.Floor)),
-		"abs":           on(1, 1, ofNumber(math.Abs)),
+		"abs":           on(1, 1, magnitude),
 		"sqrt":          on(1, 1, ofNumber(math.Sqrt)),
 		"geodistance":   on(2, 4, geoDistance),
 		"matched_terms": on(0, 1, matchedTerms),
@@ -318,6 +318,15 @@ func ofNumber(f func(float64) float64) func(*evaluation, []cell) (cell, answer) 
 		}
 		return numberCell(settle(f(x), x)), found
 	}
+}
+
+// magnitude is a number without its sign, which a NaN has too.
+func magnitude(_ *evaluation, args []cell) (cell, answer) {
+	x, ok := args[0].asNumber()
+	if !ok {
+		x = noNumber
+	}
+	return numberCell(math.Abs(x)), found
 }
 
 // geoDistance is how many meters lie between two points, to the centimeter. A

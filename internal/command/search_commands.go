@@ -571,7 +571,7 @@ func cmdFTSEARCH(ctx *Context) error {
 	}
 	// The sorter is built after the query's iterators, with the steps
 	// when there are some.
-	var stepPlan *searchStepPlan
+	var steps *stepSearch
 	if req.hasSteps() {
 		sort.SliceStable(hits, func(i, j int) bool { return hits[i].doc.Before(hits[j].doc) })
 		sh := make([]stepHit, 0, len(hits))
@@ -583,7 +583,7 @@ func cmdFTSEARCH(ctx *Context) error {
 			}
 			sh = append(sh, stepHit{doc: doc, score: h.score, yields: h.yields})
 		}
-		if stepPlan, err = buildSearchSteps(idx, req, query, sh); err != nil {
+		if steps, err = newStepSearch(idx, req, query, sh); err != nil {
 			return ctx.WriteError(err)
 		}
 	} else if err := req.checkSortKey(idx, query); err != nil {
@@ -597,19 +597,19 @@ func cmdFTSEARCH(ctx *Context) error {
 	total := len(hits)
 	// start is where the page begins in hits.
 	start := req.offset
-	if stepPlan != nil {
-		order, pipe, err := stepPlan.run(req)
+	if steps != nil {
+		order, pipe, err := steps.run()
 		if err != nil {
 			return ctx.WriteError(err)
 		}
-		total -= stepPlan.drops
+		total = steps.total
 		page := make([]hit, 0, len(order))
 		for _, i := range order {
 			page = append(page, hits[i])
 		}
 		hits, start, req.pipe = page, 0, pipe
 	}
-	jsonSorted := stepPlan != nil
+	jsonSorted := steps != nil
 	if req.sortBy != "" && idx.JSON && !jsonSorted {
 		// A JSON document's sort value is RediSearch's RSValue for it,
 		// compared as RSValue_Cmp compares; a missing value sorts last.
@@ -738,7 +738,7 @@ func cmdFTSEARCH(ctx *Context) error {
 	}
 	if req.pageTotal {
 		total = req.totalOfPage(total)
-		if stepPlan == nil && req.sortBy == "" && !search.QueryNeedsScore(query) && !search.NearestFirst(query) {
+		if steps == nil && req.sortBy == "" && !search.QueryNeedsScore(query) && !search.NearestFirst(query) {
 			// Without a scorer or sorter the results come as the index
 			// reads them.
 			sort.SliceStable(hits, func(i, j int) bool { return hits[i].doc.Before(hits[j].doc) })

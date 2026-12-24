@@ -51,8 +51,10 @@ func rowReplyKey(idx *search.Index, req *searchRequest, doc *search.Document, yi
 	// The key's field: one the steps made it from, or (a key the reply
 	// makes) the schema's.
 	f := idx.NamedField(name)
-	if keys := req.stepKeys; keys != nil && (keys.known[name] || keys.loadedSet[name]) {
-		f = keys.schema[name]
+	if keys := req.stepKeys; keys != nil {
+		if of, known := keys.field(name); known {
+			f = of
+		}
 	}
 	if sortKey && req.sortKeySet {
 		f = req.sortKeyField
@@ -84,10 +86,10 @@ func rowReplyKey(idx *search.Index, req *searchRequest, doc *search.Document, yi
 		}
 		return search.ReplyKey{}, false
 	}
-	if keys := req.stepKeys; p != nil && keys != nil && keys.loadedSet[name] {
+	if p != nil && !loadsAll {
 		// A field a LOAD * of the steps loaded.
-		if r := p.rows[doc.Key]; r != nil {
-			if !loadsAll {
+		if _, met := req.stepKeys.met[name]; met {
+			if r := p.rows[doc.Key]; r != nil {
 				return numeric(r.ReplyKey(name)), false
 			}
 		}
@@ -124,39 +126,44 @@ func requiredFrom(withSortKeys bool) int {
 	return 0
 }
 
-// aggregateRequiredKey reads a _REQUIRED_FIELDS value of an aggregation's
-// row: before a GROUPBY the key of a SORTABLE field reads the sorting
-// vector, and that of a NUMERIC field reads as a number.
-func aggregateRequiredKey(idx *search.Index, p *pipelineKeys) func(*search.Row, string) search.ReplyKey {
-	return func(r *search.Row, name string) search.ReplyKey {
-		if !p.known[name] && !p.loadedSet[name] {
-			// No key of the name: the row may still read the document.
-			return search.ReplyKey{}
-		}
-		f := p.schema[name]
-		if f != nil && f.Sortable {
-			// A document without a sorting vector reads the row.
-			if doc := r.Source(); doc != nil && search.HasSortingVector(idx, doc) {
-				return search.SortingValue(idx, doc, f)
-			}
-		}
-		k := r.ReplyKey(name)
-		if f != nil && f.Type == search.FieldNumeric {
-			k = k.Coerce()
-		}
-		return k
+// indexedKey is the value the index keeps of a row's SORTABLE field, false
+// for another field or a row without a document that has such values.
+func indexedKey(idx *search.Index, r *search.Row, f *search.Field) (search.ReplyKey, bool) {
+	if f == nil || !f.Sortable {
+		return search.ReplyKey{}, false
 	}
+	doc := r.Source()
+	if doc == nil || !search.HasSortingVector(idx, doc) {
+		return search.ReplyKey{}, false
+	}
+	return search.SortingValue(idx, doc, f), true
 }
 
-// sortKeyReader reads the key a row was sorted by, whatever a later step
-// writes to its name: a SORTABLE field's is in the sorting vector.
-func sortKeyReader(idx *search.Index, p *pipelineKeys, name string) func(*search.Row) search.ReplyKey {
-	f := p.schema[name]
+// requiredKey is a _REQUIRED_FIELDS value of an aggregation's row: the
+// index's for a SORTABLE field, a number for a NUMERIC one, and none for a
+// name no step knows, though the document may have it.
+func requiredKey(idx *search.Index, keys *rowKeys, r *search.Row, name string) search.ReplyKey {
+	f, known := keys.field(name)
+	if !known {
+		return search.ReplyKey{}
+	}
+	if key, ok := indexedKey(idx, r, f); ok {
+		return key
+	}
+	key := r.ReplyKey(name)
+	if f != nil && f.Type == search.FieldNumeric {
+		key = key.Coerce()
+	}
+	return key
+}
+
+// sortKeyReader reads the key a row was sorted by. Whatever a later step
+// writes to its name, a SORTABLE field's stays the index's.
+func sortKeyReader(idx *search.Index, keys *rowKeys, name string) func(*search.Row) search.ReplyKey {
+	f, _ := keys.field(name)
 	return func(r *search.Row) search.ReplyKey {
-		if f != nil && f.Sortable {
-			if doc := r.Source(); doc != nil && search.HasSortingVector(idx, doc) {
-				return search.SortingValue(idx, doc, f)
-			}
+		if key, ok := indexedKey(idx, r, f); ok {
+			return key
 		}
 		return r.ReplyKey(name)
 	}

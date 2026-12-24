@@ -1,7 +1,6 @@
 package command
 
 import (
-	"fmt"
 	"regexp"
 	"testing"
 )
@@ -33,19 +32,5 @@ func TestFTProfile(t *testing.T) {
 		if got := profileTimes.ReplaceAllString(h.do(c.args...), "${1}T\r\n"); got != c.want {
 			t.Errorf("%v:\n got %q\nwant %q", c.args, got, c.want)
 		}
-	}
-}
-
-func TestSimulateProcessors(t *testing.T) {
-	steps := []profileStep{{name: "Loader"}, {name: "Filter - Predicate >"}, {name: "Pager/Limiter", offset: 1, limit: 1}}
-	tr := &aggregateTrace{matched: 5, filters: []filterTrace{{passed: []int{1, 3, 4}, failAt: -1}}}
-	counts, rows, _ := simulateProcessors(steps, tr, false)
-	if want := []int{3, 3, 1, 1}; fmt.Sprint(counts) != fmt.Sprint(want) || rows != 4 {
-		t.Errorf("paged: got %v, %d", counts, rows)
-	}
-	tr = &aggregateTrace{matched: 5, filters: []filterTrace{{passed: []int{0}, failAt: 2}}}
-	counts, rows, _ = simulateProcessors(steps[:2], tr, false)
-	if want := []int{2, 2, 1}; fmt.Sprint(counts) != fmt.Sprint(want) || rows != 3 {
-		t.Errorf("failed: got %v, %d", counts, rows)
 	}
 }

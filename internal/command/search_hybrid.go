@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -255,14 +256,14 @@ type hybridRun struct {
 	steps      []*tailStep
 	resultKeys *hlookup
 	// What FT.PROFILE describes: the subqueries' queries and options,
-	// the text matches before the window, and the tail's trace.
+	// the text matches before the window, and the tail's stages.
 	prof        *hybridProfile
 	textNode    search.Node
 	vecNode     search.Node
 	textOpts    search.QueryOptions
 	vecOpts     search.QueryOptions
 	textMatched int
-	trace       aggregateTrace
+	tailStages  []*stage
 	textLoaders []loaderStep
 	vecLoaders  []loaderStep
 }
@@ -277,8 +278,6 @@ type tailStep struct {
 	// reads are the keys an APPLY or FILTER reads.
 	reads []*hkey
 }
-
-const missingValueMsg = "Could not find the value for a parameter name, consider using EXISTS if applicable for "
 
 func (h *hybridRequest) dialect() int {
 	return max(search.DefaultDialect(), 2)
@@ -917,198 +916,152 @@ func tailError(err error) (warning string, fatal error) {
 }
 
 // runTail runs the tail's steps over the merged rows. A step that fails
-// on a row ends the rows there; a sorter or grouper after it gets none.
-func (run *hybridRun) runTail(ctx *Context, rows []*hrow, total int) ([]*hrow, int, string, error) {
-	state := &search.EvalState{}
-	failed := false
-	warning := ""
-	fail := func(err error) error {
-		w, fatal := tailError(err)
-		if fatal != nil {
-			return fatal
+// on a row ends the rows there: those before it are replied with a warning,
+// unless a sort or a GROUPBY was still to come.
+func (run *hybridRun) runTail(ctx *Context, merged []*hrow, total int) ([]*hrow, int, string, error) {
+	tail := &flow{total: total}
+	at, from := 0, make(map[*search.Row]*hrow, len(merged))
+	tail.from("Hybrid Merger", func() (*search.Row, error) {
+		if at == len(merged) {
+			return nil, nil
 		}
-		failed, warning = true, w
-		return nil
-	}
-	tr := &run.trace
-	tr.matched = len(rows)
-	// traceOf is where a FILTER or APPLY step records its passing input
-	// positions or the one it failed at.
-	traceOf := map[*tailStep]int{}
+		hr := merged[at]
+		at++
+		from[hr.r] = hr
+		return hr.r, nil
+	})
 	for _, ts := range run.steps {
+		if len(ts.loadKeys) > 0 {
+			fields := make([]string, len(ts.loadKeys))
+			for i, k := range ts.loadKeys {
+				fields[i] = k.name
+			}
+			tail.load(fields, false, func(r *search.Row) {
+				if hr := from[r]; hr != nil {
+					run.loadRow(ctx, hr, ts.loadKeys)
+				}
+			})
+		}
 		switch ts.kind {
-		case hsFilter:
-			traceOf[ts] = len(tr.filters)
-			tr.filters = append(tr.filters, filterTrace{failAt: -1})
 		case hsApply:
-			traceOf[ts] = len(tr.applies)
-			tr.applies = append(tr.applies, -1)
-		}
-	}
-	inputs := map[*tailStep]int{}
-	for si := 0; si < len(run.steps); si++ {
-		ts := run.steps[si]
-		if failed && (ts.kind == hsGroup || ts.kind == hsArrange) {
-			return nil, total, warning, nil
-		}
-		run.loadRows(ctx, rows, ts.loadKeys)
-		switch ts.kind {
-		case hsApply, hsFilter:
-			// A run of APPLY and FILTER steps takes each row through all
-			// of them before the next row.
-			end := si
-			for end+1 < len(run.steps) && (run.steps[end+1].kind == hsApply || run.steps[end+1].kind == hsFilter) {
-				end++
-			}
-			// Every row a FILTER drops comes off the reply's total.
-			kept := rows[:0]
-		rowLoop:
-			for _, hr := range rows {
-				for _, st := range run.steps[si : end+1] {
-					pos := inputs[st]
-					inputs[st]++
-					if st.kind == hsFilter {
-						ft := &tr.filters[traceOf[st]]
-						keep, ok := st.expr.Keep(hr.r, state)
-						if !ok {
-							ft.failAt = pos
-							if err := fail(run.evalErr(state)); err != nil {
-								return nil, total, "", err
-							}
-							break rowLoop
-						}
-						if !keep {
-							total--
-							continue rowLoop
-						}
-						ft.passed = append(ft.passed, pos)
-						continue
-					}
-					if !st.expr.Apply(hr.r, st.out.name, state) {
-						tr.applies[traceOf[st]] = pos
-						if err := fail(run.evalErr(state)); err != nil {
-							return nil, total, "", err
-						}
-						break rowLoop
-					}
-				}
-				kept = append(kept, hr)
-			}
-			rows = kept
-			si = end
+			tail.apply(ts.expr, ts.out.name)
+		case hsFilter:
+			tail.filter(ts.expr)
 		case hsGroup:
-			props := make([]string, len(ts.props))
-			for i, p := range ts.props {
-				props[i] = cString(p[1:])
-			}
-			reducers := make([]search.Reducer, len(ts.reducers))
-			for i, red := range ts.reducers {
-				reducers[i] = red
-				reducers[i].Args = append([]string{}, red.Args...)
-				for _, j := range []int{0, 2} {
-					if j < len(red.Args) && (j == 0 || strings.EqualFold(red.Fn, "FIRST_VALUE")) {
-						reducers[i].Args[j] = "@" + cString(strings.TrimPrefix(red.Args[j], "@"))
-					}
+			props, reducers := ts.grouping()
+			tail.gather("Grouper", func(rows []*search.Row) ([]*search.Row, error) {
+				groups, err := search.Group(rows, props, reducers)
+				if err != nil {
+					return nil, hybridError(hcReducerNF, err.Error())
 				}
-			}
-			in := make([]*search.Row, len(rows))
-			for i, hr := range rows {
-				in[i] = hr.r
-			}
-			out, err := search.Group(in, props, reducers)
-			if err != nil {
-				return nil, total, "", hybridError(hcReducerNF, err.Error())
-			}
-			tr.groups = append(tr.groups, len(out))
-			rows = make([]*hrow, len(out))
-			for i, r := range out {
-				r.Detach()
-				rows[i] = &hrow{r: r}
-			}
-			total = len(rows)
+				for _, r := range groups {
+					r.Detach()
+				}
+				tail.total = len(groups)
+				return groups, nil
+			})
 		case hsArrange:
-			keep := int(ts.offset + ts.limit)
-			if keep == 0 {
-				keep = 10
-			}
 			if run.h.noRows {
-				rows = nil
-				continue
+				tail.count()
+				break
 			}
-			in := make([]*search.Row, len(rows))
-			ids := map[*search.Row]*hrow{}
-			for i, hr := range rows {
-				in[i] = hr.r
-				ids[hr.r] = hr
-			}
-			var sorted []*search.Row
-			if len(ts.keys) > 0 {
-				var failed bool
-				if sorted, failed = search.SortRowsTopStrict(in, ts.keys, keep); failed {
-					return nil, total, "", errors.New("Error converting string") //nolint:staticcheck // RediSearch's reply text
-				}
-			} else {
-				sorted = search.SortRowsTopByScore(in, keep)
-			}
-			rows = rows[:0]
-			for _, r := range sorted {
-				rows = append(rows, ids[r])
-			}
+			tail.gather("Sorter", ts.sorted)
 			if ts.offset > 0 {
-				from := min(int(ts.offset), len(rows))
-				rows = rows[from:]
-				if ts.limit > 0 {
-					rows = rows[:min(len(rows), int(ts.limit))]
-				}
+				tail.page(int(ts.offset), int(ts.limit))
 			}
 		}
 	}
-	if run.h.noRows {
-		rows = nil
+	run.tailStages = tail.stages
+	rows, err := tail.read(math.MaxInt)
+	warning := ""
+	if errors.Is(err, errNotEvaluated) || tail.state.Err() != nil && err == tail.state.Err() {
+		warning, err = tailError(run.evalErr(err))
 	}
-	return rows, total, warning, nil
+	if err != nil {
+		return nil, 0, "", err
+	}
+	out := make([]*hrow, len(rows))
+	for i, r := range rows {
+		if out[i] = from[r]; out[i] == nil {
+			out[i] = &hrow{r: r}
+		}
+	}
+	return out, tail.total, warning, nil
 }
 
-func (run *hybridRun) evalErr(state *search.EvalState) error {
-	if err := state.Err(); err != nil {
-		for _, ts := range run.steps {
-			for _, k := range ts.reads {
-				if k.dead && err.Error() == missingValueMsg+k.name {
-					return search.CodedError("SEARCH_VALUE_NOT_FOUND ", missingValueMsg+"(null)")
-				}
+// grouping is a GROUPBY's properties and reducers, those that take a
+// property with it named by its '@'.
+func (ts *tailStep) grouping() ([]string, []search.Reducer) {
+	props := make([]string, len(ts.props))
+	for i, p := range ts.props {
+		props[i] = cString(p[1:])
+	}
+	reducers := slices.Clone(ts.reducers)
+	for i := range reducers {
+		red := &reducers[i]
+		red.Args = slices.Clone(red.Args)
+		named := []int{0}
+		if strings.EqualFold(red.Fn, "FIRST_VALUE") {
+			named = []int{0, 2}
+		}
+		for _, j := range named {
+			if j < len(red.Args) {
+				red.Args[j] = "@" + cString(strings.TrimPrefix(red.Args[j], "@"))
 			}
 		}
-		return err
 	}
-	return errors.New("Generic error evaluating expression") //nolint:staticcheck // RediSearch's reply text
+	return props, reducers
 }
 
-// loadRows is a tail loader: it reads the keys from each row's document
-// and gives the row its sorting vector.
-func (run *hybridRun) loadRows(ctx *Context, rows []*hrow, keys []*hkey) {
-	if len(keys) == 0 {
+// sorted is the best rows by the step's keys, by score without any.
+func (ts *tailStep) sorted(rows []*search.Row) ([]*search.Row, error) {
+	keep := int(ts.offset + ts.limit)
+	if keep == 0 {
+		keep = 10
+	}
+	if len(ts.keys) == 0 {
+		return search.SortRowsTopByScore(rows, keep), nil
+	}
+	best, failed := search.SortRowsTopStrict(rows, ts.keys, keep)
+	if failed {
+		return nil, errors.New("Error converting string") //nolint:staticcheck // Redis' reply text
+	}
+	return best, nil
+}
+
+// evalErr gives the error of a missing value no name when the key an
+// expression read it under is no longer its name's.
+func (run *hybridRun) evalErr(err error) error {
+	for _, ts := range run.steps {
+		for _, k := range ts.reads {
+			if k.dead && err.Error() == missingValuePrefix+k.name {
+				return search.CodedError("SEARCH_VALUE_NOT_FOUND ", missingValuePrefix+"(null)")
+			}
+		}
+	}
+	return err
+}
+
+// loadRow is a tail loader: it reads the keys from the row's document and
+// gives the row the values the index keeps of it.
+func (run *hybridRun) loadRow(ctx *Context, hr *hrow, keys []*hkey) {
+	if hr.key == "" {
 		return
 	}
-	for _, hr := range rows {
-		if hr.key == "" {
-			continue
+	full := run.idx.Content(ctx.Store, hr.key)
+	if full == nil {
+		return
+	}
+	for _, k := range keys {
+		if k.path != "" {
+			tmp := run.idx.NewRow(full)
+			tmp.LoadAs(k.path, "\x00tmp")
+			copyValue(hr.r, k.name, tmp, "\x00tmp")
 		}
-		full := run.idx.Content(ctx.Store, hr.key)
-		if full == nil {
-			continue
-		}
-		src := run.idx.NewRow(full)
-		for _, k := range keys {
-			if k.path != "" {
-				tmp := run.idx.NewRow(full)
-				tmp.LoadAs(k.path, "\x00tmp")
-				copyValue(hr.r, k.name, tmp, "\x00tmp")
-			}
-		}
-		if !hr.sv {
-			hr.sv = true
-			run.applySortingVector(hr, src)
-		}
+	}
+	if !hr.sv {
+		hr.sv = true
+		run.applySortingVector(hr, run.idx.NewRow(full))
 	}
 }
 

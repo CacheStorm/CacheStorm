@@ -1,0 +1,38 @@
+package search
+
+import (
+	"math/rand"
+	"testing"
+)
+
+func TestBlocksKeepTheirPlaces(t *testing.T) {
+	idx := &Index{Fields: []Field{{Name: "g", Type: FieldTag}}}
+	docs := make([]*Document, 0, 2500)
+	c := make(blockCount)
+	for i := range 2500 {
+		d := &Document{id: int64(i) - 5, fields: []docField{{strs: []string{"a", "b", "a"}}}}
+		docs = append(docs, d)
+		c.add(idx, d)
+	}
+	if got := c.total(); got != 6 {
+		t.Fatalf("%d blocks of 2500 documents under two values, want 6", got)
+	}
+	for _, d := range docs[1000:1999] {
+		c.remove(idx, d)
+	}
+	if got := c.total(); got != 6 {
+		t.Errorf("%d blocks with one document left in the middle ones, want 6", got)
+	}
+	c.remove(idx, docs[1999])
+	if got := c.total(); got != 4 {
+		t.Errorf("%d blocks without the middle ones, want 4", got)
+	}
+	rest := append(append([]*Document(nil), docs[:1000]...), docs[2000:]...)
+	rand.New(rand.NewSource(1)).Shuffle(len(rest), func(i, j int) { rest[i], rest[j] = rest[j], rest[i] })
+	for _, d := range rest {
+		c.remove(idx, d)
+	}
+	if len(c) != 0 {
+		t.Errorf("%d lists left without documents", len(c))
+	}
+}
