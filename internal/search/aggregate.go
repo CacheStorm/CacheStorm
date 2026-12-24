@@ -10,119 +10,11 @@ import (
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
-// Row is one FT.AGGREGATE row: named values in order, and the document it
-// came from, whose fields steps may read without LOAD.
-type Row struct {
-	Names  []string
-	Values []string
-	doc    *Document
-	idx    *Index
-	// lists are the values a TOLIST or RANDOM_SAMPLE reducer made: their
-	// items joined by NULs, replied as arrays.
-	lists map[string]bool
-	nulls map[string]bool
-	// refs mark the nulls and lists an APPLY copied from a property:
-	// RediSearch holds them as references, which its distinct counts
-	// count, and its other reducers take for one value.
-	refs map[string]bool
-	// lit marks strings RediSearch made itself rather than read.
-	lit map[string]bool
-	// multi reads a JSON document's values as dialect 3 does
-	// (FieldValueMulti), comparing them by their first value.
-	multi bool
-	// jsonText marks serialized JSON arrays and objects LOAD read.
-	jsonText map[string]bool
-	// duo marks the dialect 3 JSON values that compare as a number
-	// other than their text.
-	duo map[string]bool
-	// duoText holds the first value of a dialect 3 JSON value whose first
-	// value is a string: the row replies the serialized matches, and
-	// compares, groups and computes with that first value.
-	duoText map[string]string
-	// duoNull marks a dialect 3 JSON value whose first value is null.
-	duoNull map[string]bool
-	// middle holds the serialized matches of a pair the row replies as
-	// its first value (before dialect 3), which a list replies.
-	middle map[string]string
-	// expand keeps the JSON values LOAD read, for FORMAT EXPAND.
-	expand   bool
-	expanded map[string][]*store.JNode
-	// masked are names a LOAD ... AS gave a field the document lacks:
-	// they no longer read the document's field of that name.
-	masked map[string]bool
-	// arrays hold the items of the lists.
-	arrays map[string][]cell
-	// numv holds, at full precision, the values that are numbers to
-	// RediSearch, which hashes and compares them as such.
-	numv map[string]float64
-	// docID orders a document's row as RediSearch's document id does.
-	docID int64
-	// grouped marks a row a GROUPBY made, which has no document id.
-	grouped bool
-	// terms are the query terms the row's document matched.
-	terms    []string
-	hasTerms bool
-	// score is what a sorter by score reads (FT.HYBRID's merged score).
-	score float64
-}
-
 // SetMatchedTerms gives the row its document's matched query terms.
 func (r *Row) SetMatchedTerms(terms []string) { r.terms, r.hasTerms = terms, true }
 
 // SetDocID gives the row its document's place in the index's order, from 1.
 func (r *Row) SetDocID(id int64) { r.docID = id }
-
-// SetNumber sets a row value RediSearch holds as a number, from its text.
-func (r *Row) SetNumber(name, value string) {
-	f, err := strconv.ParseFloat(value, 64)
-	if err != nil {
-		r.Set(name, value)
-		return
-	}
-	r.SetFloat(name, f)
-}
-
-// SetFloat sets a number, shown as RediSearch prints numbers.
-func (r *Row) SetFloat(name string, f float64) {
-	r.Set(name, FormatNumber(f))
-	if r.numv == nil {
-		r.numv = make(map[string]float64)
-	}
-	r.numv[name] = f
-}
-
-// Number returns a value the row holds, or a document field it falls back
-// to, when it is a number.
-func (r *Row) Number(name string) (float64, bool) {
-	if _, ok := r.Value(name); ok {
-		f, ok := r.numv[name]
-		return f, ok
-	}
-	if r.doc != nil && !r.masked[name] {
-		if f := r.idx.Field(name); f != nil && f.Type == FieldNumeric {
-			if nums := r.doc.field(f.pos).nums; len(nums) > 0 {
-				return nums[0], true
-			}
-		}
-	}
-	return 0, false
-}
-
-// PlainNumber returns a row value that is a number, not a JSON value's
-// pair (which FORMAT EXPAND replies as its matches).
-func (r *Row) PlainNumber(name string) (float64, bool) {
-	if r.duo[name] {
-		return 0, false
-	}
-	if _, ok := r.Value(name); !ok {
-		return 0, false
-	}
-	f, ok := r.numv[name]
-	return f, ok
-}
-
-// IsList reports whether a row value is a list.
-func (r *Row) IsList(name string) bool { return r.lists[name] }
 
 // ListItem is an item of a list value; Null items reply as null.
 type ListItem struct {
@@ -137,7 +29,12 @@ type ListItem struct {
 }
 
 // ListItems returns a list value's items.
-func (r *Row) ListItems(name string) []ListItem { return listItems(r.arrays[name]) }
+func (r *Row) ListItems(name string) []ListItem {
+	if e := r.held(name); e != nil {
+		return listItems(e.arr)
+	}
+	return nil
+}
 
 func listItems(cells []cell) []ListItem {
 	out := make([]ListItem, 0, len(cells))
@@ -146,7 +43,7 @@ func listItems(cells []cell) []ListItem {
 			out = append(out, ListItem{List: true, Items: listItems(c.arr)})
 			continue
 		}
-		v, mid := c.v, c.middle()
+		v, mid := c.text(), c.middle()
 		if mid != "" {
 			v = mid
 		}
@@ -155,61 +52,13 @@ func listItems(cells []cell) []ListItem {
 	return out
 }
 
-func (r *Row) setList(name string, items []cell) {
-	vals := make([]string, len(items))
-	for i, c := range items {
-		vals[i] = c.v
-	}
-	r.Set(name, strings.Join(vals, "\x00"))
-	if r.lists == nil {
-		r.lists = make(map[string]bool)
-	}
-	if r.arrays == nil {
-		r.arrays = make(map[string][]cell)
-	}
-	r.lists[name] = true
-	r.arrays[name] = items
-}
-
-// IsNull reports whether a row value is null: a GROUPBY key the rows lack.
-func (r *Row) IsNull(name string) bool { return r.nulls[name] }
-
-func (r *Row) markLiteral(name string) {
-	if r.lit == nil {
-		r.lit = make(map[string]bool)
-	}
-	r.lit[name] = true
-}
-
-func (r *Row) markNull(name string) {
-	if r.nulls == nil {
-		r.nulls = make(map[string]bool)
-	}
-	r.nulls[name] = true
-}
-
-func (r *Row) markNullRef(name string) {
-	r.markNull(name)
-	r.markRef(name)
-}
-
-// markRef marks a value an APPLY copied from a property.
-func (r *Row) markRef(name string) {
-	if r.refs == nil {
-		r.refs = make(map[string]bool)
-	}
-	r.refs[name] = true
-}
-
 // Get returns a row value by name (without the @), falling back to the
 // document's fields.
 func (r *Row) Get(name string) (string, bool) {
-	for i, n := range r.Names {
-		if n == name {
-			return r.Values[i], true
-		}
+	if e := r.held(name); e != nil {
+		return e.shown(), true
 	}
-	if r.doc != nil && !r.masked[name] {
+	if r.doc != nil && !r.isMasked(name) {
 		if r.multi {
 			if r.doc.JSON != nil {
 				// A SORTABLE field reads its sorting vector's value,
@@ -259,10 +108,7 @@ func (r *Row) setSortValue(name string, v JSONSortValue) {
 		if v.Kind == JSONSortDuo && v.Out != v.Mid {
 			// Before dialect 3 the row replies the first value, an
 			// array the serialized matches.
-			if r.middle == nil {
-				r.middle = make(map[string]string)
-			}
-			r.middle[name] = v.Mid
+			r.setMiddle(name, v.Mid)
 		}
 	}()
 	switch {
@@ -283,31 +129,6 @@ func (r *Row) setSortValue(name string, v JSONSortValue) {
 	}
 }
 
-// Forget drops name from the row, and has it read nothing from the
-// document: a key RediSearch made that no load fills.
-func (r *Row) Forget(name string) {
-	for i, n := range r.Names {
-		if n == name {
-			r.Set(name, "")
-			r.Names = append(r.Names[:i], r.Names[i+1:]...)
-			r.Values = append(r.Values[:i], r.Values[i+1:]...)
-			break
-		}
-	}
-	if r.masked == nil {
-		r.masked = make(map[string]bool)
-	}
-	r.masked[name] = true
-}
-
-// JSONTyped reports whether name holds a JSON value whose type a copy
-// would lose: a serialized array or object, or a pair replied as one text
-// and compared as its first value.
-func (r *Row) JSONTyped(name string) bool {
-	_, ok := r.duoText[name]
-	return ok || r.jsonText[name] || r.duo[name] || r.duoNull[name]
-}
-
 // SetMulti has the row read a JSON document's values as dialect 3 does,
 // and with expand keep them for FORMAT EXPAND.
 func (r *Row) SetMulti(expand bool) { r.multi, r.expand = true, expand }
@@ -326,119 +147,35 @@ func (r *Row) LoadMulti(name string) bool {
 	return true
 }
 
-// Expanded returns the JSON values a LOAD gave name, for FORMAT EXPAND.
-func (r *Row) Expanded(name string) ([]*store.JNode, bool) {
-	ms, ok := r.expanded[name]
-	return ms, ok
-}
-
-// Set adds or replaces a row value.
-// setDuo sets a value that replies as text and compares as a number.
-func (r *Row) setDuo(name, text string, f float64) {
-	r.Set(name, text)
-	if r.numv == nil {
-		r.numv = make(map[string]float64)
-	}
-	if r.duo == nil {
-		r.duo = make(map[string]bool)
-	}
-	r.numv[name], r.duo[name] = f, true
-}
-
-// setExpanded keeps the JSON matches FORMAT EXPAND replies for name.
-func (r *Row) setExpanded(name string, ms []*store.JNode) {
-	if r.expanded == nil {
-		r.expanded = make(map[string][]*store.JNode)
-	}
-	r.expanded[name] = ms
-}
-
-// setCell sets a value as a reducer returns what it holds: a JSON value
-// keeps its pair, its serialized form and its matches.
-func (r *Row) setCell(name string, c cell) {
-	switch {
-	case c.isArr:
-		r.setList(name, c.arr)
-	case c.num && c.duo:
-		r.setDuo(name, c.v, c.f)
-	case c.sduo:
-		r.setDuoText(name, c.v, c.ds)
-	case c.dnull:
-		r.setDuoNull(name, c.v)
-		if c.middle() != "" {
-			// Before dialect 3 the reply sends the first value.
-			r.markNull(name)
-		}
-	case c.num:
-		r.SetFloat(name, c.f)
-	default:
-		r.Set(name, c.v)
-		if c.jtext {
-			if r.jsonText == nil {
-				r.jsonText = make(map[string]bool)
-			}
-			r.jsonText[name] = true
-		}
-		if c.lit {
-			r.markLiteral(name)
-		}
-	}
-	if ms, ok := c.matches(); ok {
-		r.setExpanded(name, ms)
-	}
-	if m := c.middle(); m != "" {
-		if r.middle == nil {
-			r.middle = make(map[string]string)
-		}
-		r.middle[name] = m
-	}
-}
-
-// setDuoText sets a value that replies as text and otherwise reads as
-// its first value, a string.
-func (r *Row) setDuoText(name, text, first string) {
-	r.Set(name, text)
-	if r.duoText == nil {
-		r.duoText = make(map[string]string)
-	}
-	r.duoText[name] = first
-}
-
-// setDuoNull sets a value that replies as text and compares as a null.
-func (r *Row) setDuoNull(name, text string) {
-	r.Set(name, text)
-	if r.duoNull == nil {
-		r.duoNull = make(map[string]bool)
-	}
-	r.duoNull[name] = true
-}
-
-func (r *Row) Set(name, value string) {
-	delete(r.jsonText, name)
-	delete(r.duoText, name)
-	delete(r.duoNull, name)
-	delete(r.middle, name)
-	delete(r.masked, name)
-	delete(r.duo, name)
-	delete(r.expanded, name)
-	delete(r.nulls, name)
-	delete(r.refs, name)
-	delete(r.numv, name)
-	delete(r.lit, name)
-	delete(r.lists, name)
-	delete(r.arrays, name)
-	for i, n := range r.Names {
-		if n == name {
-			r.Values[i] = value
-			return
-		}
-	}
-	r.Names = append(r.Names, name)
-	r.Values = append(r.Values, value)
-}
-
 // NewRow starts a row for doc.
 func (idx *Index) NewRow(doc *Document) *Row { return &Row{doc: doc, idx: idx} }
+
+// RowMaker starts rows as NewRow does, for a query of about n documents.
+func (idx *Index) RowMaker(n int) func(doc *Document) *Row {
+	pool := newPool[Row](n)
+	return func(doc *Document) *Row {
+		r := pool.next()
+		r.doc, r.idx = doc, idx
+		return r
+	}
+}
+
+// pool hands out zero values allocated many at a time.
+type pool[T any] struct {
+	left   int
+	values []T
+}
+
+func newPool[T any](n int) *pool[T] { return &pool[T]{left: n} }
+
+func (p *pool[T]) next() *T {
+	if len(p.values) == 0 {
+		p.values = make([]T, max(1, min(p.left, 128)))
+	}
+	v := &p.values[0]
+	p.values, p.left = p.values[1:], p.left-1
+	return v
+}
 
 // Load copies the named fields (attributes, hash fields or JSON paths)
 // into the row; "*" loads every hash field or the JSON document.
@@ -465,10 +202,7 @@ func (r *Row) LoadAll(skip func(name string) bool) {
 			if r.multi {
 				r.Set("$", "["+jsonText(r.doc)+"]")
 				if r.expand {
-					if r.expanded == nil {
-						r.expanded = make(map[string][]*store.JNode)
-					}
-					r.expanded["$"] = []*store.JNode{r.doc.JSON}
+					r.setExpanded("$", []*store.JNode{r.doc.JSON})
 				}
 			} else {
 				r.Set("$", jsonText(r.doc))
@@ -497,10 +231,7 @@ func (r *Row) LoadAs(name, as string) {
 			first, ok := firstJSONValue(ms)
 			if !ok {
 				// No value: the name reads nothing, not the document.
-				if r.masked == nil {
-					r.masked = make(map[string]bool)
-				}
-				r.masked[as] = true
+				r.masked = append(r.masked, as)
 				return
 			}
 			out, _ := FieldValueMulti(r.idx, r.doc, name)
@@ -525,10 +256,7 @@ func (r *Row) LoadAs(name, as string) {
 				r.setDuoText(as, out, jsonOut(first))
 			}
 			if r.expand {
-				if r.expanded == nil {
-					r.expanded = make(map[string][]*store.JNode)
-				}
-				r.expanded[as] = ms
+				r.setExpanded(as, ms)
 			}
 			return
 		}
@@ -539,10 +267,7 @@ func (r *Row) LoadAs(name, as string) {
 		if v, ok := JSONSortOf(r.idx, r.doc, name, true); !ok || v.Kind == JSONSortNull {
 			r.mask(as, name)
 			if as == name {
-				if r.masked == nil {
-					r.masked = make(map[string]bool)
-				}
-				r.masked[as] = true
+				r.masked = append(r.masked, as)
 			}
 			return
 		}
@@ -565,21 +290,15 @@ func (r *Row) LoadAs(name, as string) {
 			case store.JInt, store.JUint, store.JFloat:
 				r.SetNumber(as, jsonOut(first))
 			default:
-				r.Set(as, jsonOut(first))
-				if first.Kind == store.JArray || first.Kind == store.JObject {
-					// A serialized array or object, which a sort fails to
-					// read as a number.
-					if r.jsonText == nil {
-						r.jsonText = make(map[string]bool)
-					}
-					r.jsonText[as] = true
-				}
+				// A sort fails to read a serialized array or object as a
+				// number.
+				r.set(as, cell{v: jsonOut(first), jtext: first.Kind == store.JArray || first.Kind == store.JObject})
 			}
 			return
 		}
 	}
 	if v, ok := FieldValue(r.idx, r.doc, name); ok {
-		if f := r.idx.Field(name); f != nil && f.Type == FieldNumeric {
+		if f := r.idx.Field(name); f != nil && f.Type == FieldNumeric && f.Name == name {
 			if nums := r.doc.field(f.pos).nums; len(nums) > 0 {
 				r.SetFloat(as, nums[0])
 				return
@@ -595,10 +314,7 @@ func (r *Row) LoadAs(name, as string) {
 // nothing instead of the document's own field of that name.
 func (r *Row) mask(as, name string) {
 	if as != name {
-		if r.masked == nil {
-			r.masked = make(map[string]bool)
-		}
-		r.masked[as] = true
+		r.masked = append(r.masked, as)
 	}
 }
 
@@ -622,7 +338,12 @@ func FieldValue(idx *Index, doc *Document, name string) (string, bool) {
 		}
 		return "", false
 	}
-	if f := idx.Field(name); f != nil {
+	f := idx.Field(name)
+	if f != nil && f.Name != name && (doc.full || doc.live != nil) {
+		// The hash field's own name, not its attribute's, reads the text.
+		return doc.HashField(name)
+	}
+	if f != nil {
 		// A NUMERIC field reads as the number it holds.
 		if nums := doc.field(f.pos).nums; f.Type == FieldNumeric && len(nums) > 0 {
 			return FormatNumber(nums[0]), true
@@ -984,17 +705,7 @@ func (red Reducer) Name() string {
 // item of a list value makes its own group, an empty list a null.
 func Group(rows []*Row, props []string, reducers []Reducer) ([]*Row, error) {
 	type group struct {
-		key  []string
-		null []bool
-		ref  []bool
-		num  []bool
-		f    []float64
-		duo  []bool
-		ds   []*string
-		dn   []bool
-		exp  [][]*store.JNode
-		// left marks a pair replied as its first value (before dialect 3).
-		left []bool
+		key  []cell
 		rows []*Row
 	}
 	groups := make(map[string]*group)
@@ -1014,16 +725,7 @@ func Group(rows []*Row, props []string, reducers []Reducer) ([]*Row, error) {
 				if len(groups) >= maxGroups {
 					return groupLimitError(maxGroups)
 				}
-				g = &group{key: make([]string, len(props)), null: make([]bool, len(props)), ref: make([]bool, len(props)), num: make([]bool, len(props)), f: make([]float64, len(props)), duo: make([]bool, len(props)), ds: make([]*string, len(props)), dn: make([]bool, len(props)), exp: make([][]*store.JNode, len(props)), left: make([]bool, len(props))}
-				for j, c := range cells {
-					g.key[j], g.null[j], g.ref[j], g.num[j], g.f[j], g.duo[j] = c.v, c.null || !c.present, c.ref, c.num, c.f, c.duo
-					if c.sduo {
-						g.ds[j] = &c.ds
-					}
-					g.dn[j] = c.dnull
-					g.exp[j], _ = c.matches()
-					g.left[j] = c.middle() != ""
-				}
+				g = &group{key: append([]cell(nil), cells...)}
 				groups[string(key)] = g
 				order = append(order, g)
 			}
@@ -1067,31 +769,9 @@ func Group(rows []*Row, props []string, reducers []Reducer) ([]*Row, error) {
 		row := &Row{}
 		for i, p := range props {
 			name := strings.TrimPrefix(p, "@")
-			if g.num[i] && g.duo[i] {
-				// A dialect 3 JSON value keeps its reply text.
-				row.setDuo(name, g.key[i], g.f[i])
-			} else if g.ds[i] != nil {
-				row.setDuoText(name, g.key[i], *g.ds[i])
-			} else if g.dn[i] {
-				row.setDuoNull(name, g.key[i])
-				if g.left[i] {
-					// Before dialect 3 the reply sends the first value.
-					row.markNull(name)
-				}
-			} else if g.num[i] {
-				row.SetFloat(name, g.f[i])
-			} else {
-				row.Set(name, g.key[i])
-			}
-			if g.exp[i] != nil {
-				// FORMAT EXPAND replies a JSON value's matches.
-				row.setExpanded(name, g.exp[i])
-			}
-			switch {
-			case g.ref[i]:
-				row.markNullRef(name)
-			case g.null[i]:
-				row.markNull(name)
+			row.setCell(name, g.key[i])
+			if g.key[i].ref && g.key[i].null {
+				row.markRef(name)
 			}
 		}
 		for _, red := range reducers {
@@ -1104,9 +784,6 @@ func Group(rows []*Row, props []string, reducers []Reducer) ([]*Row, error) {
 			}
 			c, name := t.result(), red.Name()
 			row.setCell(name, c)
-			if c.null {
-				row.markNull(name)
-			}
 		}
 		row.grouped = true
 		out = append(out, row)
@@ -1203,14 +880,4 @@ func Yields(n Node) []string {
 		out = append(out, Yields(c)...)
 	}
 	return out
-}
-
-// Value returns a value the row holds, without reading the document.
-func (r *Row) Value(name string) (string, bool) {
-	for i, n := range r.Names {
-		if n == name {
-			return r.Values[i], true
-		}
-	}
-	return "", false
 }

@@ -58,32 +58,30 @@ func (c *cell) middle() string {
 	return c.js.mid
 }
 
+// text is the value as it replies. A number is printed only when asked for.
+func (c *cell) text() string {
+	if c.v == "" && c.num && !c.duo {
+		return FormatNumber(c.f)
+	}
+	return c.v
+}
+
 func (r *Row) cell(field string) cell {
 	name := strings.TrimPrefix(field, "@")
+	if e := r.held(name); e != nil {
+		return e.cell
+	}
 	if c, ok := r.multiCell(name); ok {
 		return c
 	}
-	c := r.plainCell(name)
-	if ms, ok := r.expanded[name]; ok && c.present && !c.null {
-		c.js = &cellJSON{exp: ms}
-	}
-	if m, ok := r.middle[name]; ok && c.present {
-		if c.js == nil {
-			c.js = &cellJSON{}
-		}
-		c.js.mid = m
-	}
-	return c
+	return r.plainCell(name)
 }
 
 // multiCell is the value dialect 3 reads of a JSON document's field or
 // path the row has not loaded: the pair (and with FORMAT EXPAND the
 // matches) LOAD would give it, as RediSearch loads it for the step.
 func (r *Row) multiCell(name string) (cell, bool) {
-	if !r.multi || r.doc == nil || r.doc.JSON == nil || r.masked[name] {
-		return cell{}, false
-	}
-	if _, ok := r.Value(name); ok {
+	if !r.multi || r.doc == nil || r.doc.JSON == nil || r.isMasked(name) {
 		return cell{}, false
 	}
 	if _, ok := jsonMatches(r.idx, r.doc, name); !ok {
@@ -91,31 +89,26 @@ func (r *Row) multiCell(name string) (cell, bool) {
 	}
 	tmp := &Row{doc: r.doc, idx: r.idx, multi: true, expand: r.expand}
 	tmp.LoadAs(name, name)
-	if _, ok := tmp.Value(name); !ok {
-		return cell{}, false
+	if e := tmp.held(name); e != nil {
+		return e.cell, true
 	}
-	return tmp.cell(name), true
+	return cell{}, false
 }
 
 func (r *Row) plainCell(name string) cell {
+	if e := r.held(name); e != nil {
+		return e.cell
+	}
 	v, ok := r.Get(name)
 	if !ok {
 		return cell{}
 	}
-	if r.duoNull[name] {
-		return cell{v: v, present: true, dnull: true}
-	}
-	if r.IsNull(name) {
-		return cell{present: true, null: true, ref: r.refs[name]}
-	}
-	if r.lists[name] {
-		return cell{v: v, present: true, isArr: true, arr: r.arrays[name], ref: r.refs[name]}
-	}
-	if s, ok := r.duoText[name]; ok {
-		return cell{v: v, present: true, sduo: true, ds: s}
+	if e := r.held(name); e != nil {
+		// Reading the document's field set it on the row.
+		return e.cell
 	}
 	f, num := r.Number(name)
-	return cell{v: v, f: f, present: true, num: num, lit: r.lit[name], duo: r.duo[name], jtext: r.jsonText[name]}
+	return cell{v: v, f: f, present: true, num: num}
 }
 
 // number is the number c is, or that its whole text reads as.

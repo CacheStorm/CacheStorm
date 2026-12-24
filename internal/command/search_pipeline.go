@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/cachestorm/cachestorm/internal/search"
@@ -64,6 +65,55 @@ func newPipelineKeys(idx *search.Index) *pipelineKeys {
 	return &pipelineKeys{idx: idx, root: true, known: make(map[string]bool), written: make(map[string]bool)}
 }
 
+// aggregateProperties are the properties an FT.AGGREGATE's steps name, false
+// when it loads whole documents.
+func aggregateProperties(ctx *Context, comp *compiledArgs) ([]string, bool) {
+	var names []string
+	add := func(name string) {
+		if name = strings.TrimPrefix(name, "@"); !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	for i := 2; i < ctx.ArgCount(); i++ {
+		last, ok := comp.spans[i]
+		if !ok {
+			continue
+		}
+		switch strings.ToUpper(ctx.ArgString(i)) {
+		case "LOAD":
+			if i+1 < ctx.ArgCount() && ctx.ArgString(i+1) == "*" {
+				return nil, false
+			}
+			fields, _, err := countedArgs(ctx, i)
+			if err != nil {
+				return nil, false
+			}
+			for j := 0; j < len(fields); j++ {
+				add(fields[j])
+				if j+2 < len(fields) && strings.EqualFold(fields[j+1], "AS") {
+					j += 2
+				}
+			}
+		case "APPLY", "FILTER":
+			if i+1 < ctx.ArgCount() {
+				if expr, err := search.ParseExpr(ctx.ArgString(i + 1)); err == nil {
+					for _, name := range expr.Properties() {
+						add(name)
+					}
+				}
+			}
+		case "GROUPBY", "SORTBY":
+			// The reducers are part of GROUPBY's span.
+			for j := i + 1; j <= last; j++ {
+				if arg := ctx.ArgString(j); strings.HasPrefix(arg, "@") {
+					add(arg)
+				}
+			}
+		}
+	}
+	return names, true
+}
+
 // loadKey adds the key name a LOAD of the field src makes and reports
 // whether the LOAD reads it: not when a step wrote the name or a LOAD
 // already read it (RediSearch keeps the first value). The key takes the
@@ -107,7 +157,7 @@ func (p *pipelineKeys) loadRow(r *search.Row) {
 		p.loadedSet = make(map[string]bool)
 	}
 	r.LoadAll(func(name string) bool { return p.written[name] })
-	for _, name := range r.Names {
+	for name := range r.Names() {
 		if !p.known[name] && !p.loadedSet[name] {
 			p.loadedSet[name] = true
 			p.loaded = append(p.loaded, name)

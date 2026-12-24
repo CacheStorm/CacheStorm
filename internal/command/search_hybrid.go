@@ -1363,12 +1363,13 @@ func (run *hybridRun) loadAllRow(ctx *Context, l *hlookup, r *search.Row, doc *s
 	}
 	src := run.idx.NewRow(full)
 	src.Load([]string{"*"})
-	for i, name := range src.Names {
+	for name := range src.Names() {
 		if l.find(name) == nil {
 			l.keys = append(l.keys, &hkey{name: name})
 		}
 		if _, ok := r.Value(name); !ok {
-			r.Set(name, src.Values[i])
+			v, _ := src.Value(name)
+			r.Set(name, v)
 		}
 	}
 }
@@ -1467,7 +1468,7 @@ func (run *hybridRun) execute(ctx *Context, start time.Time) error {
 				continue
 			}
 			src := m.rows[s]
-			for _, name := range src.Names {
+			for name := range src.Names() {
 				if tailKeys.find(name) != nil {
 					copyValue(r, name, src, name)
 				}

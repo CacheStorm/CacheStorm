@@ -288,7 +288,7 @@ func compareCells(a, b cell) int {
 	if order, ok := relate(a, b); ok {
 		return order
 	}
-	return strings.Compare(a.v, b.v)
+	return strings.Compare(a.text(), b.text())
 }
 
 const (

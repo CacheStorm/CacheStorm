@@ -127,7 +127,7 @@ func requiredFrom(withSortKeys bool) int {
 // aggregateRequiredKey reads a _REQUIRED_FIELDS value of an aggregation's
 // row: before a GROUPBY the key of a SORTABLE field reads the sorting
 // vector, and that of a NUMERIC field reads as a number.
-func aggregateRequiredKey(idx *search.Index, p *pipelineKeys, docs map[*search.Row]*search.Document) func(*search.Row, string) search.ReplyKey {
+func aggregateRequiredKey(idx *search.Index, p *pipelineKeys) func(*search.Row, string) search.ReplyKey {
 	return func(r *search.Row, name string) search.ReplyKey {
 		if !p.known[name] && !p.loadedSet[name] {
 			// No key of the name: the row may still read the document.
@@ -136,7 +136,7 @@ func aggregateRequiredKey(idx *search.Index, p *pipelineKeys, docs map[*search.R
 		f := p.schema[name]
 		if f != nil && f.Sortable {
 			// A document without a sorting vector reads the row.
-			if doc := docs[r]; doc != nil && search.HasSortingVector(idx, doc) {
+			if doc := r.Source(); doc != nil && search.HasSortingVector(idx, doc) {
 				return search.SortingValue(idx, doc, f)
 			}
 		}

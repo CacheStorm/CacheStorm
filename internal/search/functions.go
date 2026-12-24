@@ -133,7 +133,7 @@ func changeBytes(first, last byte) func(*evaluation, []cell) (cell, answer) {
 		if !c.isText() {
 			return nullCell, found
 		}
-		b := []byte(c.v)
+		b := []byte(c.text())
 		for i := range b {
 			if b[i] >= first && b[i] <= last {
 				b[i] ^= 0x20
@@ -165,7 +165,7 @@ func substring(ev *evaluation, args []cell) (cell, answer) {
 	if !c.isText() {
 		return ev.fail("SEARCH_PARSE_ARGS ", "Invalid type for substr. Expected string")
 	}
-	size := len(c.v)
+	size := len(c.text())
 	from, count := whole(args[1].f), whole(args[2].f)
 	if from < 0 {
 		from += size
@@ -177,7 +177,7 @@ func substring(ev *evaluation, args []cell) (cell, answer) {
 	if count < 0 {
 		end = size + count
 	}
-	return textCell(c.v[from:max(from, min(end, size))]), found
+	return textCell(c.text()[from:max(from, min(end, size))]), found
 }
 
 func toNumber(ev *evaluation, args []cell) (cell, answer) {
@@ -186,7 +186,7 @@ func toNumber(ev *evaluation, args []cell) (cell, answer) {
 	}
 	text := "(null)"
 	if c := args[0].plain(); c.isText() {
-		text = CString(c.v)
+		text = CString(c.text())
 	}
 	return ev.fail("SEARCH_PARSE_ARGS ", "to_number: cannot convert string '"+text+"'")
 }
@@ -197,7 +197,7 @@ func toText(_ *evaluation, args []cell) (cell, answer) {
 		return textCell(""), found
 	}
 	if c.num {
-		return textCell(c.v), found
+		return textCell(c.text()), found
 	}
 	return c, found
 }
@@ -207,7 +207,7 @@ func format(ev *evaluation, args []cell) (cell, answer) {
 	if c, a := ev.texts("format", args[:1], 0); a != found {
 		return c, a
 	}
-	text, args := args[0].v, args[1:]
+	text, args := args[0].text(), args[1:]
 	var out strings.Builder
 	for {
 		before, after, more := strings.Cut(text, "%")
@@ -228,7 +228,7 @@ func format(ev *evaluation, args []cell) (cell, answer) {
 			case c.null:
 				out.WriteString("(null)")
 			case !c.isArr:
-				out.WriteString(c.v)
+				out.WriteString(c.text())
 			}
 			args = args[1:]
 		}
@@ -245,17 +245,17 @@ func split(ev *evaluation, args []cell) (cell, answer) {
 	}
 	at, trim := ",", " "
 	if len(args) > 1 {
-		at = CString(args[1].v)
+		at = CString(args[1].text())
 	}
 	if len(args) > 2 {
-		trim = CString(args[2].v)
+		trim = CString(args[2].text())
 	}
 	in := func(set string) func(byte) bool {
 		return func(b byte) bool { return strings.IndexByte(set, b) >= 0 }
 	}
 	cuts, trims := in(at), in(trim)
 	items := []cell{}
-	text := args[0].v
+	text := args[0].text()
 	for from, i := 0, 0; i <= len(text); i++ {
 		if i < len(text) && !cuts(text[i]) {
 			continue
@@ -279,7 +279,7 @@ func hasPrefix(ev *evaluation, args []cell) (cell, answer) {
 	if c, a := ev.texts("startswith", args, 0); a != found {
 		return c, a
 	}
-	return boolCell(strings.HasPrefix(CString(args[0].v), CString(args[1].v))), found
+	return boolCell(strings.HasPrefix(CString(args[0].text()), CString(args[1].text()))), found
 }
 
 // contains counts the places the second text is found in the first, which may
@@ -288,7 +288,7 @@ func contains(ev *evaluation, args []cell) (cell, answer) {
 	if c, a := ev.texts("contains", args, 0); a != found {
 		return c, a
 	}
-	text, part := CString(args[0].v), CString(args[1].v)
+	text, part := CString(args[0].text()), CString(args[1].text())
 	n := 0
 	for i := range len(text) + 1 {
 		if strings.HasPrefix(text[i:], part) {
@@ -302,7 +302,7 @@ func textLength(ev *evaluation, args []cell) (cell, answer) {
 	if c, a := ev.texts("strlen", args, 0); a != found {
 		return c, a
 	}
-	return numberCell(float64(len(args[0].v))), found
+	return numberCell(float64(len(args[0].text()))), found
 }
 
 // noNumber is the NaN C calls NAN; Go's has other bits, which grouping would
@@ -339,7 +339,7 @@ func geoDistance(ev *evaluation, args []cell) (cell, answer) {
 		}
 		switch c := args[0]; {
 		case c.isText():
-			lon, lat, msg := parseGeoRS(c.v)
+			lon, lat, msg := parseGeoRS(c.text())
 			if msg != "" {
 				// Redis goes on, so an exists() can still forgive it.
 				ev.fail("SEARCH_PARSE_ARGS ", msg)

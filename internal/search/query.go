@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -53,6 +54,10 @@ type Document struct {
 	scoreSet   bool
 	payload    string
 	hasPayload bool
+	// live is the hash of a document a Projection made, whose known fields
+	// were read, or are absent.
+	live  *store.HashValue
+	known []string
 }
 
 // Payload returns the document's payload (PAYLOAD_FIELD), if it has one.
@@ -688,12 +693,18 @@ func jsonFieldValues(t FieldType, ms []store.JSONMatch) ([]string, string) {
 	return out, ""
 }
 
-// HashField returns a hash field of a full document.
+// HashField returns a hash field of a full document, or of a Projection's.
 func (d *Document) HashField(name string) (string, bool) {
 	for _, kv := range d.Fields {
 		if kv[0] == name {
 			return kv[1], true
 		}
+	}
+	if d.live != nil && !slices.Contains(d.known, name) {
+		d.live.RLock()
+		defer d.live.RUnlock()
+		v, ok := d.live.Get(name)
+		return string(v), ok
 	}
 	return "", false
 }

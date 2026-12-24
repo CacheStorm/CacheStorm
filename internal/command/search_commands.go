@@ -1540,15 +1540,23 @@ func cmdFTAGGREGATE(ctx *Context) error {
 	run := func(found []search.Hit, trace *aggregateTrace, syntax bool) (*aggregation, error) {
 		addScores := comp.addScores
 		var rows []*search.Row
-		// read is how many documents the query had read when a row came from
-		// each: RediSearch's total counts the documents read before the first
-		// row it sends, unless a GROUPBY or SORTBY read them all first.
-		read := make(map[*search.Row]int)
-		docs := make(map[*search.Row]*search.Document)
+		// A row's DocID is how many documents the query had read when it came:
+		// RediSearch's total counts the documents read before the first row it
+		// sends, unless a GROUPBY or SORTBY read them all first.
+		content := func(doc *search.Document) *search.Document { return idx.Content(ctx.Store, doc.Key) }
+		if names, ok := aggregateProperties(ctx, comp); ok && !idx.JSON {
+			projection := idx.NewProjection(names, len(found))
+			content = func(doc *search.Document) *search.Document { return projection.Document(ctx.Store, doc) }
+		}
+		if !syntax {
+			rows = make([]*search.Row, 0, len(found))
+		}
+		multi := comp.multiValues()
+		newRow := idx.RowMaker(len(found))
 		for i, h := range found {
-			if d := idx.Content(ctx.Store, h.Doc.Key); d != nil {
-				r := idx.NewRow(d)
-				if comp.multiValues() {
+			if d := content(h.Doc); d != nil {
+				r := newRow(d)
+				if multi {
 					r.SetMulti(comp.expand)
 				}
 				r.SetDocID(int64(i + 1))
@@ -1563,8 +1571,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 					r.SetFloat("__score", h.Score)
 				}
 				rows = append(rows, r)
-				read[r] = i + 1
-				docs[r] = h.Doc
+				r.SetSource(h.Doc)
 			}
 		}
 		if trace != nil {
@@ -1846,7 +1853,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 					// A full page stops the query: RediSearch reads no
 					// document after the page's last row.
 					if !grouped && to > from && to-from == arr.limit {
-						if at, ok := read[rows[to-1]]; ok && (readCap < 0 || at < readCap) {
+						if at := int(rows[to-1].DocID()); at > 0 && (readCap < 0 || at < readCap) {
 							readCap = at
 						}
 					}
@@ -2129,11 +2136,11 @@ func cmdFTAGGREGATE(ctx *Context) error {
 				}
 			}
 		}
-		agg := &aggregation{idx: idx, hits: hits, order: pipeline.replyOrder(), rows: rows, read: read, docs: docs, failed: failed, failedAfter: failedAfter, dropped: dropped, statusAt: statusAt, rowErr: rowErr, finalStatus: state.Err(), found: len(found), next: offset, end: len(rows), limitEnd: -1, withScores: comp.withScores, expand: comp.expand}
+		agg := &aggregation{idx: idx, hits: hits, order: pipeline.replyOrder(), rows: rows, failed: failed, failedAfter: failedAfter, dropped: dropped, statusAt: statusAt, rowErr: rowErr, finalStatus: state.Err(), found: len(found), next: offset, end: len(rows), limitEnd: -1, withScores: comp.withScores, expand: comp.expand}
 		agg.dropsAt, agg.arrangeDrops = dropsAt, arrangeDrops
 		if len(comp.required) > 0 {
 			agg.required = comp.required
-			agg.requiredKey = aggregateRequiredKey(idx, pipeline, docs)
+			agg.requiredKey = aggregateRequiredKey(idx, pipeline)
 		}
 		if limit >= 0 {
 			agg.end, agg.limitEnd = min(len(rows), offset+limit), offset+limit
@@ -2158,12 +2165,12 @@ func cmdFTAGGREGATE(ctx *Context) error {
 					after[r] = true
 				}
 			}
-			agg.fixedTotal = newLoaderReads(len(found), pager.offset, pager.limit, pager.rows, read, after).next(math.MaxInt)
-			agg.loader = newLoaderReads(len(found), pager.offset, pager.limit, pager.rows, read, after)
+			agg.fixedTotal = newLoaderReads(len(found), pager.offset, pager.limit, pager.rows, after).next(math.MaxInt)
+			agg.loader = newLoaderReads(len(found), pager.offset, pager.limit, pager.rows, after)
 		} else {
-			agg.fixedTotal = aggregateTotal812(len(found), groups, drops, readCap, grouped, sorted, buffered, offset, limit, rows, read, pageDropped)
+			agg.fixedTotal = aggregateTotal812(len(found), groups, drops, readCap, grouped, sorted, buffered, offset, limit, rows, pageDropped)
 			if buffered && !grouped && !sorted && readCap < 0 {
-				agg.loader = newLoaderReads(len(found), offset, limit, rows, read, pageDropped)
+				agg.loader = newLoaderReads(len(found), offset, limit, rows, pageDropped)
 			}
 		}
 		return agg, nil
@@ -2222,9 +2229,7 @@ type aggregation struct {
 	idx    *search.Index
 	order  []string
 	rows   []*search.Row
-	docs   map[*search.Row]*search.Document
 	hits   []*search.Document
-	read   map[*search.Row]int
 	failed map[*search.Row]error
 	// failedAfter are the failed rows a step after a GROUPBY or SORTBY
 	// failed on.
@@ -2298,7 +2303,7 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 	pos := a.pos
 	switch {
 	case to > from && (full || to == a.limitEnd):
-		a.pos = a.read[a.rows[to-1]]
+		a.pos = int(a.rows[to-1].DocID())
 	case to == from && !first && from >= a.limitEnd && a.limitEnd >= 0:
 	default:
 		a.pos = a.found
@@ -2324,7 +2329,7 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 			if a.ranked && a.failedAfter[r] {
 				continue
 			}
-			if at, ok := a.read[r]; ok && at > lo && at <= hi && (failAt == nil || at < a.read[failAt]) {
+			if at := int(r.DocID()); at > lo && at <= hi && (failAt == nil || at < int(failAt.DocID())) {
 				failAt = r
 			}
 		}
@@ -2339,7 +2344,7 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 			onPage[r] = i
 		}
 		for r, st := range a.rowErr {
-			if at, ok := a.read[r]; ok && at > lo && at <= hi && (!a.ranked || !st.afterArrange) {
+			if at := int(r.DocID()); at > lo && at <= hi && (!a.ranked || !st.afterArrange) {
 				inRead = append(inRead, r)
 			} else if _, ok := onPage[r]; ok && st.afterArrange {
 				inRead = append(inRead, r)
@@ -2349,7 +2354,7 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 			if i, ok := onPage[r]; ok && a.rowErr[r].afterArrange {
 				return math.MaxInt32 + i
 			}
-			return a.read[r]
+			return int(r.DocID())
 		}
 		sort.Slice(inRead, func(i, j int) bool { return key(inRead[i]) < key(inRead[j]) })
 		var status error
@@ -2386,12 +2391,12 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 			// RediSearch 8.12 counts a cursor read's documents read less
 			// those a FILTER dropped.
 			for r := range a.dropped {
-				if at, ok := a.read[r]; ok && at > pos && at <= a.pos {
+				if at := int(r.DocID()); at > pos && at <= a.pos {
 					total--
 				}
 			}
 		} else if !resp3 && to > from {
-			total = read(pos, a.read[a.rows[from]])
+			total = read(pos, int(a.rows[from].DocID()))
 		}
 	}
 	if a.ranked && first {
@@ -2450,7 +2455,7 @@ func (a *aggregation) dropStale(st *store.Store, n int) {
 		window := a.rows[from:min(len(a.rows), from+min(n-kept, len(a.rows)))]
 		docs := make([]*search.Document, len(window))
 		for i, r := range window {
-			docs[i] = a.docs[r]
+			docs[i] = r.Source()
 		}
 		live := a.idx.Current(st, docs)
 		j := from
@@ -2491,8 +2496,8 @@ func listReply(items []search.ListItem, expand bool) *resp.Value {
 // aggregateRowReply sends a row's fields in the order of the pipeline's
 // lookup keys, then the fields LOAD * read.
 func aggregateRowReply(r *search.Row, resp3, expand bool, order []string) *resp.Value {
-	fields := make([]*resp.Value, 0, 2*len(r.Names))
-	names := make([]string, 0, len(r.Names))
+	fields := make([]*resp.Value, 0, 2*r.Len())
+	names := make([]string, 0, r.Len())
 	listed := make(map[string]bool, len(order))
 	for _, name := range order {
 		if _, ok := r.Value(name); ok {
@@ -2500,7 +2505,7 @@ func aggregateRowReply(r *search.Row, resp3, expand bool, order []string) *resp.
 			listed[name] = true
 		}
 	}
-	for _, name := range r.Names {
+	for name := range r.Names() {
 		if !listed[name] {
 			names = append(names, name)
 		}
@@ -3342,7 +3347,7 @@ func slopOption(ctx *Context, i int, opts *search.QueryOptions) {
 // SORTBY reads every document; a buffering loader (LOAD with search
 // workers) reads them all too, or as many as a page with an offset asks
 // for; else the index stops where the last page filled.
-func aggregateTotal812(found, groups, drops, readCap int, grouped, sorted, buffered bool, offset, limit int, rows []*search.Row, read map[*search.Row]int, pageDropped map[*search.Row]bool) int {
+func aggregateTotal812(found, groups, drops, readCap int, grouped, sorted, buffered bool, offset, limit int, rows []*search.Row, pageDropped map[*search.Row]bool) int {
 	switch {
 	case grouped:
 		return groups - drops
@@ -3354,12 +3359,12 @@ func aggregateTotal812(found, groups, drops, readCap int, grouped, sorted, buffe
 	case buffered:
 		// LIMIT 0 0 only counts: the query reads every document.
 		if limit > 0 {
-			return newLoaderReads(found, offset, limit, rows, read, pageDropped).next(math.MaxInt)
+			return newLoaderReads(found, offset, limit, rows, pageDropped).next(math.MaxInt)
 		}
 	case readCap >= 0:
 		n = readCap
 	case limit >= 0 && offset+limit <= len(rows) && offset+limit > 0:
-		n = read[rows[offset+limit-1]]
+		n = int(rows[offset+limit-1].DocID())
 	}
 	return n - drops
 }
@@ -3403,10 +3408,10 @@ type loaderReads struct {
 	started       bool
 }
 
-func newLoaderReads(found, offset, limit int, rows []*search.Row, read map[*search.Row]int, pageDropped map[*search.Row]bool) *loaderReads {
+func newLoaderReads(found, offset, limit int, rows []*search.Row, pageDropped map[*search.Row]bool) *loaderReads {
 	s := &loaderReads{kept: make(map[int]bool, len(rows)), paged: make(map[int]bool, len(pageDropped)), found: found, offset: offset, limit: limit}
 	for _, r := range rows {
-		if at, ok := read[r]; ok {
+		if at := int(r.DocID()); at > 0 {
 			s.kept[at] = true
 			if pageDropped[r] {
 				s.paged[at] = true

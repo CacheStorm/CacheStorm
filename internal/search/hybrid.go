@@ -30,18 +30,6 @@ func (r *Row) Score() float64 { return r.score }
 // only the values set on it.
 func (r *Row) Detach() { r.doc = nil }
 
-// Remove drops a row value.
-func (r *Row) Remove(name string) {
-	for i, n := range r.Names {
-		if n == name {
-			r.Names = append(r.Names[:i], r.Names[i+1:]...)
-			r.Values = append(r.Values[:i], r.Values[i+1:]...)
-			delete(r.numv, name)
-			return
-		}
-	}
-}
-
 // SortRowsTopStrict is SortRowsTop that reports, as RediSearch 8.10's
 // sorter does with an error, whether it compared a number with a string
 // that is not one.

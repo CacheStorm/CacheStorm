@@ -59,7 +59,7 @@ func (l literal) title() string {
 	if l.held.null {
 		return "Literal NULL"
 	}
-	return "Literal " + l.held.v
+	return "Literal " + l.held.text()
 }
 func (p property) title() string { return "Property " + p.name }
 func (b *operation) title() string {
@@ -651,7 +651,7 @@ func (ev *evaluation) fail(code, msg string) (cell, answer) {
 }
 
 func numberCell(f float64) cell {
-	return cell{v: FormatNumber(f), f: f, num: true, present: true}
+	return cell{f: f, num: true, present: true}
 }
 
 func boolCell(b bool) cell {
@@ -868,12 +868,7 @@ func (e *Expr) Apply(r *Row, name string, s *EvalState) bool {
 		c.v = text
 		c.js = &cellJSON{exp: c.js.exp}
 	}
-	if c.null {
-		r.Set(name, "")
-		r.markNull(name)
-	} else {
-		r.setCell(name, c)
-	}
+	r.setCell(name, c)
 	if c.ref {
 		r.markRef(name)
 	}

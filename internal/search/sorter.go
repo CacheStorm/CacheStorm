@@ -243,7 +243,7 @@ func cellSortValue(c cell) JSONSortValue {
 	case c.null:
 		return JSONSortValue{Kind: JSONSortNull}
 	case c.num:
-		return JSONSortValue{Kind: JSONSortNum, Num: c.f, Out: c.v}
+		return JSONSortValue{Kind: JSONSortNum, Num: c.f, Out: c.text()}
 	}
 	return JSONSortValue{Kind: JSONSortStr, Str: c.v, Out: c.v}
 }
