@@ -101,11 +101,11 @@ type Index struct {
 
 //nolint:staticcheck // RediSearch's reply texts
 var (
-	ErrIndexExists   = errors.New("Index already exists")
+	ErrIndexExists   = CodedError("SEARCH_INDEX_EXISTS ", "Index already exists")
 	ErrUnknownIndex  = errors.New("Unknown index name")
-	ErrAliasExists   = errors.New("Alias already exists")
+	ErrAliasExists   = CodedError("SEARCH_INDEX_EXISTS ", "Alias already exists")
 	ErrAliasMissing  = errors.New("Alias does not exist")
-	ErrSchemaMissing = errors.New("Fields arguments are missing")
+	ErrSchemaMissing = CodedError("SEARCH_PARSE_ARGS ", "Fields arguments are missing")
 )
 
 // DefaultStopwords are RediSearch's English stop words.
@@ -121,281 +121,12 @@ func stopwordSet(words []string) map[string]bool {
 	return m
 }
 
-// ParseIndex reads an FT.CREATE definition: the arguments after the index
-// name.
-func ParseIndex(name string, args []string) (*Index, error) {
-	idx := &Index{Name: name, Score: 1, Language: "english", Stopwords: stopwordSet(DefaultStopwords), Args: append([]string(nil), args...), cacheSet: &cacheSet{}, syn: &synonyms{}, usage: &indexUsage{}, errs: &indexErrors{}}
-	i := 0
-	for ; i < len(args); i++ {
-		switch strings.ToUpper(args[i]) {
-		case "ON":
-			if i+1 >= len(args) {
-				return nil, errors.New("ERR Invalid ON argument")
-			}
-			i++
-			// The last ON counts, as in RediSearch.
-			switch strings.ToUpper(args[i]) {
-			case "HASH":
-				idx.JSON = false
-			case "JSON":
-				idx.JSON = true
-			}
-		case "PREFIX":
-			if i+1 >= len(args) {
-				return nil, errors.New("ERR Bad arguments for PREFIX: Expected an argument, but none provided")
-			}
-			n64, ok := RArgInt(args[i+1])
-			n := int(min(max(n64, -1), int64(len(args))))
-			if !ok || n < 0 || i+2+n > len(args) {
-				return nil, errors.New("ERR Bad arguments for PREFIX: Expected an argument, but none provided")
-			}
-			// A later PREFIX replaces an earlier one, as in RediSearch.
-			idx.Prefixes = append([]string(nil), args[i+2:i+2+n]...)
-			i += 1 + n
-		case "STOPWORDS":
-			if i+1 >= len(args) {
-				return nil, errors.New("ERR Bad arguments for STOPWORDS: Expected an argument, but none provided")
-			}
-			n64, ok := RArgInt(args[i+1])
-			n := int(min(max(n64, -1), int64(len(args))))
-			if !ok || n < 0 || i+2+n > len(args) {
-				return nil, errors.New("ERR Bad arguments for STOPWORDS: Expected an argument, but none provided")
-			}
-			idx.Stopwords = stopwordSet(args[i+2 : i+2+n])
-			i += 1 + n
-		case "LANGUAGE":
-			if i+1 < len(args) {
-				i++
-				idx.Language = strings.ToLower(args[i])
-			}
-		case "SCORE":
-			if i+1 < len(args) {
-				i++
-				if s, ok := FastFloatPrefix(args[i]); ok {
-					idx.Score = s
-				}
-			}
-		case "FILTER", "LANGUAGE_FIELD", "SCORE_FIELD", "PAYLOAD_FIELD", "INDEXALL":
-			if i+1 < len(args) {
-				v := args[i+1]
-				switch strings.ToUpper(args[i]) {
-				case "FILTER":
-					idx.Filter, idx.HasFilter = v, true
-				case "LANGUAGE_FIELD":
-					idx.LanguageField, idx.HasLanguageField = v, true
-				case "SCORE_FIELD":
-					idx.ScoreField, idx.HasScoreField = v, true
-				case "PAYLOAD_FIELD":
-					idx.PayloadField, idx.HasPayloadField = v, true
-				case "INDEXALL":
-					idx.IndexAll = strings.EqualFold(v, "enable")
-				}
-			}
-			i++
-		case "TEMPORARY":
-			i++
-		case "SKIPINITIALSCAN":
-			idx.SkipInitialScan = true
-		case "NOOFFSETS":
-			idx.NoOffsets = true
-		case "NOHL":
-			idx.NoHighlight = true
-		case "MAXTEXTFIELDS":
-			idx.MaxTextFields = true
-		case "NOFIELDS":
-			idx.NoFields = true
-		case "NOFREQS":
-			idx.NoFreqs = true
-		case "SCHEMA":
-			fields, err := parseSchema(args[i+1:], idx.JSON)
-			if err != nil {
-				return nil, err
-			}
-			idx.markOrder(fields, false)
-			idx.Fields = fields
-			i = len(args)
-		}
-	}
-	if len(idx.Fields) == 0 {
-		return nil, ErrSchemaMissing
-	}
-	if len(idx.Prefixes) == 0 {
-		idx.Prefixes = []string{""}
-	}
-	if idx.HasFilter {
-		// FT.CREATE has refused a FILTER that does not parse.
-		if expr, err := ParseExpr(idx.Filter); err == nil {
-			idx.filterParsed = expr
-		}
-	}
-	return idx, nil
-}
-
-func parseSchema(args []string, json bool) ([]Field, error) {
-	// The words are RediSearch's (parseFieldSpec): each type takes its own
-	// options in any order, then SORTABLE [UNF] and NOINDEX; a word that
-	// is neither starts the next field.
-	is := func(i int, word string) bool { return i < len(args) && strings.EqualFold(CString(args[i]), word) }
-	var fields []Field
-	for i := 0; i < len(args); {
-		f := Field{Identifier: args[i], Name: args[i], Weight: 1, Separator: ','}
-		if json {
-			// A JSON tag is one value unless SEPARATOR splits it.
-			f.Separator = 0
-		}
-		i++
-		if is(i, "AS") {
-			if i+1 >= len(args) {
-				return nil, errors.New("AS requires an argument") //nolint:staticcheck // RediSearch's reply text
-			}
-			f.Name, f.alias = args[i+1], true
-			i += 2
-		}
-		if i >= len(args) {
-			return nil, errors.New("Field `" + f.Name + "` does not have a type") //nolint:staticcheck // RediSearch's reply text
-		}
-		vector := false
-		switch {
-		case is(i, "TEXT"):
-			f.Type = FieldText
-			for i++; i < len(args); {
-				switch {
-				case is(i, "NOSTEM"):
-					f.NoStem = true
-				case is(i, "WEIGHT"):
-					if i+1 < len(args) {
-						if w, ok := RedisString2d(args[i+1]); ok {
-							f.Weight = w
-						}
-					}
-					i++
-				case is(i, "PHONETIC"):
-					if i+1 >= len(args) {
-						return nil, CodedError("SEARCH_PARSE_ARGS ", "PHONETIC requires an argument")
-					}
-					switch CString(args[i+1]) {
-					case "dm:en", "dm:fr", "dm:pt", "dm:es":
-					default:
-						return nil, errors.New("Matcher Format: <2 chars algorithm>:<2 chars language>. Support algorithms: double metaphone (dm). Supported languages: English (en), French (fr), Portuguese (pt) and Spanish (es)") //nolint:staticcheck // RediSearch's reply text
-					}
-					f.Phonetic = true
-					i++
-				case is(i, "WITHSUFFIXTRIE"):
-					f.WithSuffixTrie = true
-				case is(i, "INDEXEMPTY"):
-					f.IndexEmpty = true
-				case is(i, "INDEXMISSING"):
-					f.IndexMissing = true
-				default:
-					goto options
-				}
-				i++
-			}
-		case is(i, "TAG"):
-			f.Type = FieldTag
-			for i++; i < len(args); {
-				switch {
-				case is(i, "SEPARATOR"):
-					if i+1 < len(args) && args[i+1] != "" {
-						f.Separator = args[i+1][0]
-					}
-					i++
-				case is(i, "CASESENSITIVE"):
-					f.CaseSensitive = true
-				case is(i, "WITHSUFFIXTRIE"):
-					f.WithSuffixTrie = true
-				case is(i, "INDEXEMPTY"):
-					f.IndexEmpty = true
-				case is(i, "INDEXMISSING"):
-					f.IndexMissing = true
-				default:
-					goto options
-				}
-				i++
-			}
-		case is(i, "GEOSHAPE"):
-			f.Type = FieldGeoShape
-			f.CoordSystem = "SPHERICAL"
-			i++
-			if is(i, "FLAT") || is(i, "SPHERICAL") {
-				f.CoordSystem = strings.ToUpper(args[i])
-				i++
-			}
-			if is(i, "INDEXMISSING") {
-				f.IndexMissing = true
-				i++
-			}
-		case is(i, "VECTOR"):
-			f.Type = FieldVector
-			spec, next, err := parseVectorSpec(args, i+1)
-			if err != nil {
-				return nil, err
-			}
-			f.Vector = spec
-			i = next
-			if is(i, "INDEXMISSING") {
-				f.IndexMissing = true
-				i++
-			}
-			// A vector field takes no SORTABLE or NOINDEX.
-			vector = true
-		case is(i, "NUMERIC"), is(i, "GEO"):
-			f.Type = FieldNumeric
-			if is(i, "GEO") {
-				f.Type = FieldGeo
-			}
-			i++
-			if is(i, "INDEXMISSING") {
-				f.IndexMissing = true
-				i++
-			}
-		default:
-			return nil, errors.New("Invalid field type for field `" + f.Name + "`") //nolint:staticcheck // RediSearch's reply text
-		}
-	options:
-		for !vector && i < len(args) {
-			switch {
-			case is(i, "SORTABLE"):
-				f.Sortable = true
-				if is(i+1, "UNF") {
-					f.UNF = true
-					i++
-				}
-			case is(i, "NOINDEX"):
-				f.NoIndex = true
-			default:
-				break options
-			}
-			i++
-		}
-		if f.Sortable && json {
-			// A SORTABLE JSON field is always UNF.
-			f.UNF = true
-		}
-		for _, g := range fields {
-			if g.Name == f.Name {
-				return nil, errors.New("Duplicate field in schema - " + f.Name) //nolint:staticcheck // RediSearch's reply text
-			}
-		}
-		f.pos = len(fields)
-		if json {
-			p, err := store.ParseJSONPath(f.Identifier)
-			if err != nil {
-				return nil, errors.New("ERR Invalid JSONPath `" + f.Identifier + "`")
-			}
-			f.path = p
-		}
-		fields = append(fields, f)
-	}
-	return fields, nil
-}
-
 // Alter returns idx with the fields of an FT.ALTER ... SCHEMA ADD, which
 // replaces it: queries that hold the old definition keep it. Unless skip,
 // the documents are indexed again; with SKIPINITIALSCAN those indexed
 // before keep their old fields until their keys are written.
 func (idx *Index) Alter(args []string, skip bool) (*Index, error) {
-	added, err := parseSchema(args, idx.JSON)
+	added, err := idx.parseFields(&definition{args: args}, true)
 	if err != nil {
 		return nil, err
 	}
@@ -405,16 +136,7 @@ func (idx *Index) Alter(args []string, skip bool) (*Index, error) {
 		aliased = aliased || idx.Fields[k].alias
 	}
 	out.markOrder(added, aliased)
-	out.Fields = append([]Field(nil), idx.Fields...)
-	for _, f := range added {
-		for _, g := range out.Fields {
-			if g.Name == f.Name || g.Identifier == f.Identifier {
-				return nil, errors.New("Duplicate field in schema - " + f.Name) //nolint:staticcheck // RediSearch's reply text
-			}
-		}
-		f.pos = len(out.Fields)
-		out.Fields = append(out.Fields, f)
-	}
+	out.Fields = append(append([]Field(nil), idx.Fields...), added...)
 	out.Args = append(append([]string(nil), idx.Args...), args...)
 	if !hasSchema(idx.Args) {
 		out.Args = append(append(append([]string(nil), idx.Args...), "SCHEMA"), args...)

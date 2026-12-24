@@ -585,7 +585,7 @@ func CompareJSONSort(a, b JSONSortValue) (int, error) {
 		case JSONSortNum:
 			return v.Num, true
 		case JSONSortStr:
-			f, msg := rustParseFloat(v.Str)
+			f, msg := readFloat(v.Str)
 			return f, msg == ""
 		}
 		return 0, false

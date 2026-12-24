@@ -849,26 +849,6 @@ type tailStep struct {
 
 const missingValueMsg = "Could not find the value for a parameter name, consider using EXISTS if applicable for "
 
-// hybridQueryError gives a query error RediSearch 8.10's code and words.
-func hybridQueryError(err error) error {
-	var coded interface{ SearchCode() string }
-	if errors.As(err, &coded) {
-		return err
-	}
-	msg := err.Error()
-	switch {
-	case strings.HasPrefix(msg, "No such parameter "):
-		return hybridError(hcParamNF, "Parameter not found "+strings.TrimPrefix(msg, "No such parameter "))
-	case strings.HasPrefix(msg, "Syntax error"), strings.HasPrefix(msg, "Unknown field"):
-		return hybridError(hcSyntax, msg)
-	case strings.HasPrefix(msg, "Error parsing vector similarity"):
-		return hybridError(hcQueryBad, msg)
-	case strings.HasPrefix(msg, "Invalid numeric value"):
-		return hybridError("SEARCH_NUMERIC_VALUE_INVALID", msg)
-	}
-	return hybridError(hcSyntax, msg)
-}
-
 func (h *hybridRequest) dialect() int {
 	return max(search.DefaultDialect(), 2)
 }
@@ -893,13 +873,13 @@ func (h *hybridRequest) prepare(ctx *Context, idx *search.Index) (*hybridRun, er
 	}
 	text, err := search.ParseQuery(idx, h.query, opts)
 	if err != nil {
-		return nil, hybridQueryError(err)
+		return nil, err
 	}
 	if v, _ := search.HybridCheck(text); v {
 		return nil, hybridError("SEARCH_VECTOR_NOT_ALLOWED", "Vector expressions are not allowed in FT.HYBRID SEARCH")
 	}
 	if err := idx.CheckEmptyTags(text); err != nil {
-		return nil, hybridQueryError(err)
+		return nil, err
 	}
 	// The vector subquery.
 	fopts := search.QueryOptions{Dialect: h.dialect(), Params: params}
@@ -911,7 +891,7 @@ func (h *hybridRequest) prepare(ctx *Context, idx *search.Index) (*hybridRun, er
 	{
 		filter, err = search.ParseQuery(idx, filterText, fopts)
 		if err != nil && !strings.HasPrefix(err.Error(), "Parameter not found") {
-			return nil, hybridQueryError(err)
+			return nil, err
 		}
 	}
 	// The filter's parameters are evaluated after the vector clause's.
@@ -926,14 +906,14 @@ func (h *hybridRequest) prepare(ctx *Context, idx *search.Index) (*hybridRun, er
 	// A KNN evaluates its own parameter before its filter's; a range,
 	// which follows its filter, after.
 	if h.isRange && filterErr != nil {
-		return nil, hybridQueryError(filterErr)
+		return nil, filterErr
 	}
 	blob, ok := params[cString(h.vecParam)]
 	if !ok {
 		return nil, hybridError(hcParamNF, "Parameter not found `"+cString(h.vecParam)+"`")
 	}
 	if filterErr != nil {
-		return nil, hybridQueryError(filterErr)
+		return nil, filterErr
 	}
 	if filter != nil {
 		v, w := search.HybridCheck(filter)
@@ -944,7 +924,7 @@ func (h *hybridRequest) prepare(ctx *Context, idx *search.Index) (*hybridRun, er
 			return nil, hybridError("SEARCH_VECTOR_NOT_ALLOWED", "Vector expressions are not allowed in FT.HYBRID VSIM FILTER")
 		}
 		if err := idx.CheckEmptyTags(filter); err != nil {
-			return nil, hybridQueryError(err)
+			return nil, err
 		}
 	}
 	// The subqueries' pipelines: their LOAD steps, then the vector
@@ -1003,7 +983,7 @@ func (h *hybridRequest) prepare(ctx *Context, idx *search.Index) (*hybridRun, er
 	vq.K = int(h.k)
 	hits, err := idx.Search(ctx.Store, text, opts)
 	if err != nil {
-		return nil, hybridQueryError(err)
+		return nil, err
 	}
 	run.textNode, run.textOpts, run.vecOpts, run.textMatched = text, opts, fopts, len(hits)
 	var vecFilter search.Node
@@ -1026,7 +1006,7 @@ func (h *hybridRequest) prepare(ctx *Context, idx *search.Index) (*hybridRun, er
 	}
 	vhits, err := idx.HybridVector(ctx.Store, vq, fopts)
 	if err != nil {
-		return nil, hybridQueryError(err)
+		return nil, err
 	}
 	run.vecHits = vhits
 	return run, nil
@@ -1664,7 +1644,7 @@ func (run *hybridRun) evalErr(state *search.EvalState) error {
 		for _, ts := range run.steps {
 			for _, k := range ts.reads {
 				if k.dead && err.Error() == missingValueMsg+k.name {
-					return errors.New(missingValueMsg + "(null)") //nolint:staticcheck // RediSearch's reply text
+					return search.CodedError("SEARCH_VALUE_NOT_FOUND ", missingValueMsg+"(null)")
 				}
 			}
 		}

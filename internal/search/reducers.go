@@ -1,7 +1,6 @@
 package search
 
 import (
-	"errors"
 	"math"
 	"math/bits"
 	"math/rand/v2"
@@ -53,7 +52,7 @@ func newTally(red Reducer) (tally, error) {
 		}
 		return f, nil
 	}
-	return nil, errors.New("Bad arguments for REDUCE: unknown reducer " + red.Fn)
+	return nil, CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for REDUCE: unknown reducer "+red.Fn)
 }
 
 // rowCount is COUNT.

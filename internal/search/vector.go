@@ -2,11 +2,9 @@ package search
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
 
 	"golang.org/x/sys/cpu"
 
@@ -24,87 +22,6 @@ type VectorSpec struct {
 }
 
 var vectorTypeSizes = map[string]int{"FLOAT32": 4, "FLOAT64": 8, "FLOAT16": 2, "BFLOAT16": 2, "INT8": 1, "UINT8": 1}
-
-var vectorAlgorithmParams = map[string]map[string]bool{
-	"FLAT": {"TYPE": true, "DIM": true, "DISTANCE_METRIC": true, "INITIAL_CAP": true, "BLOCK_SIZE": true},
-	"HNSW": {"TYPE": true, "DIM": true, "DISTANCE_METRIC": true, "INITIAL_CAP": true, "M": true, "EF_CONSTRUCTION": true, "EF_RUNTIME": true, "EPSILON": true},
-}
-
-// parseVectorSpec reads "algorithm count name value ..." of a VECTOR field
-// at args[i]; it returns the index after them.
-func parseVectorSpec(args []string, i int) (*VectorSpec, int, error) {
-	if i >= len(args) {
-		return nil, i, errors.New("Bad arguments for vector similarity algorithm: Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
-	}
-	algo := strings.ToUpper(args[i])
-	if algo != "FLAT" && algo != "HNSW" && algo != "SVS-VAMANA" {
-		return nil, i, errors.New("Bad arguments for vector similarity algorithm: Unknown argument") //nolint:staticcheck // RediSearch's reply text
-	}
-	if i+1 >= len(args) {
-		return nil, i, errors.New("Bad arguments for vector similarity number of parameters: Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
-	}
-	n64, ok := RArgInt(args[i+1])
-	// A count past the arguments fails below; cut, it keeps its parity.
-	limit := int64(len(args) + 2)
-	if limit%2 != n64%2 {
-		limit++
-	}
-	n := int(min(max(n64, -1), limit))
-	if !ok || n < 0 {
-		return nil, i, errors.New("Bad arguments for vector similarity number of parameters: Could not convert argument to expected type") //nolint:staticcheck // RediSearch's reply text
-	}
-	if n%2 != 0 {
-		return nil, i, fmt.Errorf("Bad number of arguments for vector similarity index: got %d but expected even number as algorithm parameters (should be submitted as named arguments)", n) //nolint:staticcheck // RediSearch's reply text
-	}
-	if i+2+n > len(args) {
-		return nil, i, fmt.Errorf("Expected %d parameters but got %d", n, len(args)-i-2) //nolint:staticcheck // RediSearch's reply text
-	}
-	spec := &VectorSpec{Algorithm: algo}
-	allowed := vectorAlgorithmParams[algo]
-	for j := i + 2; j < i+2+n; j += 2 {
-		name, value := strings.ToUpper(args[j]), args[j+1]
-		bad := func(what string) error {
-			return fmt.Errorf("Bad arguments for vector similarity %s index `%s`: %s", algo, name, what) //nolint:staticcheck // RediSearch's reply text
-		}
-		switch name {
-		case "TYPE":
-			t := strings.ToUpper(value)
-			if _, ok := vectorTypeSizes[t]; !ok {
-				return nil, i, bad("Unknown argument")
-			}
-			spec.Type = t
-		case "DIM":
-			d, ok := RArgInt(value)
-			if !ok {
-				return nil, i, bad("Could not convert argument to expected type")
-			}
-			if d <= 0 || d > math.MaxInt32 {
-				return nil, i, bad("Value is outside acceptable bounds")
-			}
-			spec.Dim = int(d)
-		case "DISTANCE_METRIC":
-			m := strings.ToUpper(value)
-			if m != "L2" && m != "IP" && m != "COSINE" {
-				return nil, i, bad("Unknown argument")
-			}
-			spec.Metric = m
-		default:
-			if allowed != nil && !allowed[name] {
-				return nil, i, fmt.Errorf("Bad arguments for algorithm %s: %s", algo, args[j]) //nolint:staticcheck // RediSearch's reply text
-			}
-			spec.Params = append(spec.Params, [2]string{name, value})
-		}
-	}
-	for _, m := range []struct {
-		name string
-		ok   bool
-	}{{"TYPE", spec.Type != ""}, {"DIM", spec.Dim > 0}, {"DISTANCE_METRIC", spec.Metric != ""}} {
-		if !m.ok {
-			return nil, i, fmt.Errorf("Missing mandatory parameter: cannot create %s index without specifying %s argument", algo, m.name) //nolint:staticcheck // RediSearch's reply text
-		}
-	}
-	return spec, i + 2 + n, nil
-}
 
 // blobSize is the size of a vector blob of the field.
 func (v *VectorSpec) blobSize() int { return v.Dim * vectorTypeSizes[v.Type] }
@@ -158,38 +75,37 @@ func (v *VectorSpec) decode(b []byte) ([]float64, bool) {
 	return out, true
 }
 
-// jsonVector reads a JSON array of numbers as a vector.
-// jsonVectorErr is jsonVector with RediSearch's error text for a value it
-// fails the document on.
-func (v *VectorSpec) jsonVectorErr(n *store.JNode) ([]float64, string) {
+// jsonVectorErr is jsonVector with the error of a value that is no vector.
+func (v *VectorSpec) jsonVectorErr(n *store.JNode) ([]float64, error) {
 	if n.Kind != store.JArray {
-		if msg := jsonTypeError(FieldVector, n); msg != "" {
-			return nil, msg
+		if err := jsonTypeError(FieldVector, n); err != nil {
+			return nil, err
 		}
-		return nil, jsonErrString
+		return nil, errJSONString
 	}
 	if len(n.Arr) == 0 {
-		return nil, "Empty array for vector field on JSON document"
+		return nil, CodedError("SEARCH_VALUE_BAD ", "Empty array for vector field on JSON document")
 	}
 	if n.Arr[0].Kind == store.JArray {
 		// RediSearch's reply for an array of arrays.
-		return nil, "Success (not an error)"
+		return nil, CodedError("", "Success (not an error)")
 	}
 	if len(n.Arr) != v.Dim {
-		return nil, "Invalid vector length. Expected " + strconv.Itoa(v.Dim) + ", got " + strconv.Itoa(len(n.Arr))
+		return nil, CodedError("SEARCH_VECTOR_LEN_BAD ", "Invalid vector length. Expected "+strconv.Itoa(v.Dim)+", got "+strconv.Itoa(len(n.Arr)))
 	}
 	for i, e := range n.Arr {
 		if e.Kind != store.JInt && e.Kind != store.JUint && e.Kind != store.JFloat {
-			return nil, "Invalid vector element at index " + strconv.Itoa(i)
+			return nil, CodedError("SEARCH_GENERIC ", "Invalid vector element at index "+strconv.Itoa(i))
 		}
 	}
 	vec, ok := v.jsonVector(n)
 	if !ok {
-		return nil, "Invalid vector element at index 0"
+		return nil, CodedError("SEARCH_GENERIC ", "Invalid vector element at index 0")
 	}
-	return vec, ""
+	return vec, nil
 }
 
+// jsonVector reads a JSON array of numbers as a vector.
 func (v *VectorSpec) jsonVector(n *store.JNode) ([]float64, bool) {
 	if n.Kind != store.JArray || len(n.Arr) != v.Dim {
 		return nil, false
@@ -432,12 +348,12 @@ func FormatDistance(d float64) string {
 func (idx *Index) vectorQuery(n *qnode, qt VecQueryType) (*VectorSpec, []float64, error) {
 	f := idx.Field(n.field)
 	if f == nil || f.Vector == nil {
-		return nil, nil, errors.New("Error parsing vector similarity query: field is not a vector field") //nolint:staticcheck // RediSearch's reply text
+		return nil, nil, CodedError("SEARCH_QUERY_BAD ", "Error parsing vector similarity query: field is not a vector field")
 	}
 	spec := f.Vector
 	q, ok := spec.decode([]byte(n.blob))
 	if !ok {
-		return nil, nil, fmt.Errorf("Error parsing vector similarity query: query vector blob size (%d) does not match index's expected size (%d).", len(n.blob), spec.blobSize()) //nolint:staticcheck // RediSearch's reply text
+		return nil, nil, CodedError("SEARCH_QUERY_BAD ", fmt.Sprintf("Error parsing vector similarity query: query vector blob size (%d) does not match index's expected size (%d).", len(n.blob), spec.blobSize()))
 	}
 	if !n.knn && n.radius < 0 {
 		return nil, nil, CodedError("SEARCH_QUERY_BAD ", "Error parsing vector similarity query: negative radius ("+FormatCG(n.radius)+") given in a range query")

@@ -1,7 +1,6 @@
 package command
 
 import (
-	"errors"
 	"math"
 
 	"github.com/cachestorm/cachestorm/internal/search"
@@ -89,7 +88,7 @@ func (l *fieldList) parseSummarize(ctx *Context, i int, highlight bool) (int, er
 		if highlight {
 			word = "HIGHLIGHT"
 		}
-		return i, errors.New("Bad arguments for " + word) //nolint:staticcheck // Redis' reply text
+		return i, search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for "+word)
 	}
 	ask := func(w *summaryWish) {
 		if highlight {
@@ -185,9 +184,9 @@ func (l *fieldList) checkSummarized(idx *search.Index, req *searchRequest, sortN
 		switch {
 		case f.wish.orElse(l.all).empty():
 		case made, req.returnSet && idx.Field(f.path) == nil:
-			return errors.New("Property `" + f.name + "` is not in schema") //nolint:staticcheck // Redis' reply text
+			return search.CodedError("SEARCH_QUERY_BAD ", "Property `"+f.name+"` is not in schema")
 		case !req.returnSet && f.name != sortName && idx.Field(f.name) == nil:
-			return errors.New("No such property `" + f.name + "`") //nolint:staticcheck // Redis' reply text
+			return search.CodedError("SEARCH_PROP_NOT_FOUND ", "No such property `"+f.name+"`")
 		}
 	}
 	return nil
@@ -198,7 +197,7 @@ func (l *fieldList) checkSummarized(idx *search.Index, req *searchRequest, sortN
 // several values.
 func (l fieldList) checkJSON(idx *search.Index, returns [][2]string) error {
 	if len(returns) == 0 {
-		return errors.New("HIGHLIGHT/SUMMARIZE on JSON indexes requires RETURN with explicit field names") //nolint:staticcheck // Redis' reply text
+		return search.CodedError("SEARCH_QUERY_BAD ", "HIGHLIGHT/SUMMARIZE on JSON indexes requires RETURN with explicit field names")
 	}
 	l.restrictReturn(returns)
 	for _, f := range l.fields {
@@ -210,7 +209,7 @@ func (l fieldList) checkJSON(idx *search.Index, returns [][2]string) error {
 			from = f.path
 		}
 		if idx.MultiValued(from) {
-			return errors.New("HIGHLIGHT/SUMMARIZE is not supported for JSON fields with multi-value JSONPath") //nolint:staticcheck // Redis' reply text
+			return search.CodedError("SEARCH_QUERY_BAD ", "HIGHLIGHT/SUMMARIZE is not supported for JSON fields with multi-value JSONPath")
 		}
 	}
 	return nil

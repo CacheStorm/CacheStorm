@@ -1,6 +1,9 @@
 package command
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // Found by comparing FT.CREATE and FT.ALTER with Redis 8.2 (a scratch
 // fuzzer of index definitions); the replies are Redis 8.2's but for
@@ -73,4 +76,80 @@ func TestCreateRuleFields(t *testing.T) {
 	h.expect(":0\r\n", "HSET", "sc:3", "n", "3")
 	h.expect("*5\r\n:4\r\n$4\r\nsc:2\r\n$5\r\nsc:x4\r\n$4\r\nsc:3\r\n$4\r\nsc:1\r\n", "FT.SEARCH", "sc", "hello", "NOCONTENT")
 	h.expect("*5\r\n:4\r\n*2\r\n$7\r\n__score\r\n$3\r\n0.5\r\n*2\r\n$7\r\n__score\r\n$1\r\n1\r\n*2\r\n$7\r\n__score\r\n$1\r\n1\r\n*2\r\n$7\r\n__score\r\n$1\r\n2\r\n", "FT.AGGREGATE", "sc", "hello", "ADDSCORES", "SCORER", "DOCSCORE", "SORTBY", "1", "@__score")
+}
+
+// Replies of Redis 8.12.
+func TestCreateDefinitionRules(t *testing.T) {
+	h := newSearchHarness(t)
+	vector := strings.Fields("TYPE FLOAT32 DIM 2 DISTANCE_METRIC L2")
+	for _, c := range []struct{ args, reply string }{
+		// Which of several errors is given.
+		{"NOFIELDS MAXTEXTFIELDS ON x SCHEMA t TEXT", "-SEARCH_QUERY_BAD MAXTEXTFIELDS cannot be used with NOFIELDS"},
+		{"SCORE 5 ON x SCHEMA t TEXT", "-SEARCH_ADD_ARGS Invalid rule type: x"},
+		{"LANGUAGE x SCORE 5 SCHEMA t TEXT", "-SEARCH_ADD_ARGS Invalid score"},
+		{"FILTER @a> LANGUAGE x SCHEMA t TEXT", "-SEARCH_ADD_ARGS Invalid language"},
+		{"INDEXALL x FILTER @a> SCHEMA t TEXT", "-SEARCH_EXPR Syntax error at offset 2 near 'a'"},
+		{"INDEXALL ENABLE FILTER @a> FOO", "-SEARCH_EXPR Syntax error at offset 2 near 'a'"},
+		{"SCHEMA t TEXT t FOO", "-SEARCH_QUERY_BAD Duplicate field in schema - t"},
+		{"SCHEMA t TEXT u AS", "-SEARCH_PARSE_ARGS AS requires an argument"},
+		{"SCHEMA t\x00z TEXT", "-SEARCH_QUERY_BAD Field name cannot contain null bytes"},
+		{"LANGUAGE chinese SCHEMA\x00z t TEXT", "+OK"},
+		{"LANGUAGE polish SCHEMA t TEXT", "-SEARCH_ADD_ARGS Invalid language"},
+		// Only TEXT fields among aliases, and vectors, need a JSONPath.
+		{"ON JSON SCHEMA .x TEXT", "+OK"},
+		{"ON JSON SCHEMA .x AS u TEXT", "-SEARCH_PATH_BAD Invalid JSONPath '.x' in attribute 'u' in index 'i'"},
+		{"ON JSON SCHEMA $.a AS u TAG .x TEXT", "-SEARCH_PATH_BAD Invalid JSONPath '.x' in attribute '.x' in index 'i'"},
+		{"ON JSON SCHEMA .x AS u TEXT NOINDEX", "+OK"},
+		{"ON JSON NOOFFSETS SCHEMA .x AS u TEXT", "+OK"},
+		{"ON JSON SCHEMA .x AS u TEXT WEIGHT x", "-SEARCH_PARSE_ARGS Bad arguments for weight: Could not convert argument to expected type"},
+		{"ON JSON SCHEMA .v VECTOR FOO", "-SEARCH_PATH_BAD Invalid JSONPath '.v' in attribute '.v' in index 'i'"},
+		{"SCHEMA v VECTOR FLAT 8 V INITIAL_CAP", "-SEARCH_PARSE_ARGS Bad arguments for vector similarity FLAT index `INITIAL_CAP`: Expected an argument, but none provided"},
+		{"SCHEMA v VECTOR FLAT 8 DIM 2 TYPE FLOAT32", "-SEARCH_PARSE_ARGS Expected 8 parameters but got 4"},
+		{"SCHEMA v VECTOR HNSW 8 DIM 2 TYPE FLOAT32", "-SEARCH_PARSE_ARGS Bad arguments for vector similarity: not enough arguments"},
+		{"SCHEMA v VECTOR HNSW 8 V RERANK TRUE", "-SEARCH_QUERY_BAD RERANK is only supported for disk-based vector indexes"},
+		{"SCHEMA v VECTOR FLAT 8 V RERANK TRUE", "-SEARCH_PARSE_ARGS Bad arguments for algorithm FLAT: RERANK"},
+		{"SCHEMA v VECTOR HNSW 8 V EPSILON -1", "-SEARCH_PARSE_ARGS Bad arguments for vector similarity HNSW index `EPSILON`: Value is outside acceptable bounds"},
+		{"SCHEMA v VECTOR SVS-VAMANA 10 TYPE FLOAT64 DIM x DISTANCE_METRIC L2 COMPRESSION x", "-SEARCH_PARSE_ARGS Not supported data type is given. Expected: FLOAT16, FLOAT32"},
+		{"SCHEMA v VECTOR SVS-VAMANA 10 V TRAINING_THRESHOLD 5 COMPRESSION x", "-SEARCH_PARSE_ARGS Invalid TRAINING_THRESHOLD: cannot be lower than DEFAULT_BLOCK_SIZE (1024)"},
+		{"SCHEMA v VECTOR SVS-VAMANA 8 V TRAINING_THRESHOLD 5000", "-SEARCH_PARSE_ARGS TRAINING_THRESHOLD is irrelevant when compression was not requested"},
+		{"SCHEMA v VECTOR SVS-VAMANA 10 V COMPRESSION lvq8 REDUCE 1", "-SEARCH_PARSE_ARGS REDUCE is irrelevant when compression is not of type LeanVec"},
+		{"SCHEMA v VECTOR SVS-VAMANA 10 V COMPRESSION LeanVec4x8 REDUCE 1", "+OK"},
+	} {
+		args := []string{"FT.CREATE", "i"}
+		for _, a := range strings.Split(c.args, " ") {
+			if a == "V" {
+				args = append(args, vector...)
+			} else {
+				args = append(args, a)
+			}
+		}
+		h.expect(c.reply+"\r\n", args...)
+		if c.reply == "+OK" {
+			h.expect("+OK\r\n", "FT.DROPINDEX", "i")
+		}
+	}
+	// No parameter can lack its value and be read beyond the end.
+	h.expect("-SEARCH_PARSE_ARGS Expected 12 parameters but got 6\r\n", append(strings.Fields("FT.CREATE i SCHEMA v VECTOR SVS-VAMANA 12"), vector...)...)
+}
+
+// An attribute can be added again under another name, and a field whose
+// path is wrong is in no document.
+func TestAlterNamesAndWrongPaths(t *testing.T) {
+	h := newSearchHarness(t)
+	RegisterJSONCommands(h.router)
+	h.expect("+OK\r\n", "FT.CREATE", "a", "PREFIX", "1", "a:", "SCHEMA", "n", "AS", "z", "NUMERIC")
+	h.expect("+OK\r\n", "FT.ALTER", "a", "SCHEMA", "ADD", "n", "TAG", "n", "AS", "q", "TEXT")
+	h.expect("-SEARCH_QUERY_BAD Duplicate field in schema - z\r\n", "FT.ALTER", "a", "SCHEMA", "ADD", "z", "TAG")
+	h.expect(":1\r\n", "HSET", "a:1", "n", "5")
+	for _, q := range []string{"@z:[5 5]", "@n:{5}", "@q:5"} {
+		h.expect("*2\r\n:1\r\n$3\r\na:1\r\n", "FT.SEARCH", "a", q, "NOCONTENT")
+	}
+	for _, typ := range []string{"TAG", "NUMERIC SORTABLE", "TEXT", "GEO", "GEOSHAPE"} {
+		h.expect("+OK\r\n", append(append(strings.Fields("FT.CREATE j ON JSON PREFIX 1 j: SCHEMA $.["), strings.Fields(typ)...), "$.b", "AS", "b", "NUMERIC")...)
+		h.expect("+OK\r\n", "JSON.SET", "j:1", "$", `{"b":1}`)
+		h.expect("*2\r\n:1\r\n$3\r\nj:1\r\n", "FT.SEARCH", "j", "@b:[1 1]", "NOCONTENT")
+		h.expect("*3\r\n:1\r\n$3\r\nj:1\r\n*0\r\n", "FT.SEARCH", "j", "*", "RETURN", "1", "$.[")
+		h.expect("*2\r\n:1\r\n*0\r\n", "FT.AGGREGATE", "j", "*", "LOAD", "1", "@$.[")
+		h.expect("+OK\r\n", "FT.DROPINDEX", "j")
+	}
 }

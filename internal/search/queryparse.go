@@ -16,6 +16,16 @@ func (e *codedErr) Error() string { return e.msg }
 // SearchCode is the prefix of the reply.
 func (e *codedErr) SearchCode() string { return e.code }
 
+// ReplyText is the text an error is replied with: its code, if it has one, and
+// its message.
+func ReplyText(err error) string {
+	var coded interface{ SearchCode() string }
+	if errors.As(err, &coded) {
+		return coded.SearchCode() + err.Error()
+	}
+	return err.Error()
+}
+
 // CodedError makes an error that is replied after a code prefix
 // ("SEARCH_SYNTAX ", ...).
 func CodedError(code, msg string) error { return &codedErr{code, msg} }
@@ -585,7 +595,7 @@ func (p *queryParser) param(name string) string {
 
 func (p *queryParser) badParam(name, value string) {
 	if p.paramErr == nil {
-		p.paramErr = fmt.Errorf("Invalid numeric value (%s) for parameter `%s`", value, name) //nolint:staticcheck // Redis' reply text
+		p.paramErr = CodedError("SEARCH_NUMERIC_VALUE_INVALID ", "Invalid numeric value ("+value+") for parameter `"+name+"`")
 	}
 }
 

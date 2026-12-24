@@ -84,7 +84,7 @@ func (m *IndexManager) ReserveCursor(idx *Index, maxIdle time.Duration, state an
 	if limit := IndexCursorLimit(); cl.active(idx.cacheSet) >= limit {
 		cl.collect(now, false)
 		if cl.active(idx.cacheSet) >= limit {
-			return nil, fmt.Errorf("INDEX_CURSOR_LIMIT of %d has been reached for an index", limit)
+			return nil, CodedError("SEARCH_LIMIT_OVER ", fmt.Sprintf("INDEX_CURSOR_LIMIT of %d has been reached for an index", limit))
 		}
 	}
 	id := uint64(rand.Uint32()&0x7fffffff|1) + 1

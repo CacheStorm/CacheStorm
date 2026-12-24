@@ -1,7 +1,6 @@
 package search
 
 import (
-	"errors"
 	"math"
 	"strconv"
 	"strings"
@@ -421,7 +420,7 @@ func ParseExpr(s string) (*Expr, error) {
 		if side == "" {
 			return nil, exprError(p.flaw)
 		}
-		e.gap = errors.New("Missing (or badly formatted) value for expr->" + side) //nolint:staticcheck // RediSearch's reply text
+		e.gap = CodedError("SEARCH_EXPR ", "Missing (or badly formatted) value for expr->"+side)
 	}
 	return e, nil
 }
@@ -703,7 +702,7 @@ func (c cell) asNumber() (float64, bool) {
 	case c.num:
 		return c.f, true
 	case c.isText():
-		f, err := rustParseFloat(c.v)
+		f, err := readFloat(c.v)
 		return f, err == ""
 	}
 	return 0, false

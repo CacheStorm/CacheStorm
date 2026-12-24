@@ -190,9 +190,9 @@ func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
 		case c.advanceIfC("SORTBY"):
 			if arrange.sorted {
 				if isSearch {
-					return true, errors.New("Multiple SORTBY steps are not allowed") //nolint:staticcheck // RediSearch's reply text
+					return true, search.CodedError("SEARCH_PARSE_ARGS ", "Multiple SORTBY steps are not allowed")
 				}
-				return true, errors.New("Multiple SORTBY steps are not allowed. Sort multiple fields in a single step") //nolint:staticcheck // RediSearch's reply text
+				return true, search.CodedError("SEARCH_PARSE_ARGS ", "Multiple SORTBY steps are not allowed. Sort multiple fields in a single step")
 			}
 			keys, hasMax, err := parseSortbyArgs(c, isSearch)
 			if err != nil {
@@ -203,10 +203,10 @@ func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
 			}
 		case c.advanceIfC("TIMEOUT"):
 			if c.remaining() < 1 {
-				return true, errors.New("Need argument for TIMEOUT") //nolint:staticcheck // RediSearch's reply text
+				return true, search.CodedError("SEARCH_PARSE_ARGS ", "Need argument for TIMEOUT")
 			}
 			if _, rc := c.longLong(true, false, false); rc != acOK {
-				return true, errors.New("TIMEOUT requires a non negative integer") //nolint:staticcheck // RediSearch's reply text
+				return true, search.CodedError("SEARCH_PARSE_ARGS ", "TIMEOUT requires a non negative integer")
 			}
 		case c.advanceIfC("WITHCURSOR"):
 			if err := checkCursorSettings(c); err != nil {
@@ -219,16 +219,16 @@ func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
 				return true, badArgs("PARAMS", rc)
 			}
 			if paramsSet {
-				return true, errors.New("Multiple PARAMS are not allowed. Parameters can be defined only once") //nolint:staticcheck // RediSearch's reply text
+				return true, search.CodedError("SEARCH_ADD_ARGS ", "Multiple PARAMS are not allowed. Parameters can be defined only once")
 			}
 			if len(params) == 0 || len(params)%2 != 0 {
-				return true, errors.New("Parameters must be specified in PARAM VALUE pairs") //nolint:staticcheck // RediSearch's reply text
+				return true, search.CodedError("SEARCH_ADD_ARGS ", "Parameters must be specified in PARAM VALUE pairs")
 			}
 			seen := make(map[string]bool, len(params)/2)
 			for j := 0; j < len(params); j += 2 {
 				name := cString(params[j])
 				if seen[name] {
-					return true, errors.New("Duplicate parameter `" + name + "`") //nolint:staticcheck // RediSearch's reply text
+					return true, search.CodedError("SEARCH_ADD_ARGS ", "Duplicate parameter `"+name+"`")
 				}
 				seen[name] = true
 			}
@@ -244,21 +244,21 @@ func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
 			}
 		case c.advanceIfC("DIALECT"):
 			if c.remaining() < 1 {
-				return true, errors.New("Need an argument for DIALECT") //nolint:staticcheck // RediSearch's reply text
+				return true, search.CodedError("SEARCH_PARSE_ARGS ", "Need an argument for DIALECT")
 			}
 			d, rc := c.unsigned(true)
 			if rc != acOK || d > 4 {
-				return true, errors.New("DIALECT requires a non negative integer >=1 and <= 4") //nolint:staticcheck // RediSearch's reply text
+				return true, search.CodedError("SEARCH_PARSE_ARGS ", "DIALECT requires a non negative integer >=1 and <= 4")
 			}
 			out.dialect = int(d)
 			// RediSearch checks this only when DIALECT comes after FORMAT.
 			if out.expand && d < 3 {
-				return true, errors.New("EXPAND format requires dialect 3 or greater") //nolint:staticcheck // RediSearch's reply text
+				return true, search.CodedError("SEARCH_LIMIT_OVER ", "EXPAND format requires dialect 3 or greater")
 			}
 		case c.advanceIfC("FORMAT"):
 			format, rc := c.str()
 			if rc != acOK {
-				return true, errors.New("Need an argument for FORMAT") //nolint:staticcheck // RediSearch's reply text
+				return true, search.CodedError("SEARCH_VALUE_BAD ", "Need an argument for FORMAT")
 			}
 			switch strings.ToUpper(cString(format)) {
 			case "EXPAND":
@@ -266,13 +266,13 @@ func compileSearchArgs(ctx *Context, mode int) (*compiledArgs, error) {
 			case "STRING":
 				out.expand = false
 			default:
-				return true, errors.New("FORMAT " + cString(format) + " is not supported") //nolint:staticcheck // RediSearch's reply text
+				return true, search.CodedError("SEARCH_PARSE_ARGS ", "FORMAT "+cString(format)+" is not supported")
 			}
 		case c.advanceIfC("_INDEX_PREFIXES"):
 			c.varArgs()
 		case c.advanceIfC("BM25STD_TANH_FACTOR"):
 			if c.remaining() < 1 {
-				return true, errors.New("Need an argument for BM25STD_TANH_FACTOR") //nolint:staticcheck // RediSearch's reply text
+				return true, search.CodedError("SEARCH_PARSE_ARGS ", "Need an argument for BM25STD_TANH_FACTOR")
 			}
 			if _, rc := c.bounded(0, math.MaxInt64, true, true); rc != acOK {
 				return true, search.CodedError("SEARCH_PARSE_ARGS ", "BM25STD_TANH_FACTOR must be between 1 and 10000 inclusive")
@@ -341,7 +341,7 @@ query:
 		case c.advanceIfC("SUMMARIZE"), c.advanceIfC("HIGHLIGHT"):
 			word := strings.ToUpper(cString(c.args[c.pos-1]))
 			if isAggregate {
-				return nil, errors.New(word + " is not supported on FT.AGGREGATE") //nolint:staticcheck // RediSearch's reply text
+				return nil, search.CodedError("SEARCH_PARSE_ARGS ", word+" is not supported on FT.AGGREGATE")
 			}
 			isSearch = true
 			last, err := out.summaries.parseSummarize(ctx, c.pos, word == "HIGHLIGHT")
@@ -352,7 +352,7 @@ query:
 			out.highlight = true
 		case isSearch && c.advanceIfC("FILTER"):
 			if c.remaining() < 3 {
-				return nil, errors.New("FILTER requires 3 arguments") //nolint:staticcheck // RediSearch's reply text
+				return nil, search.CodedError("SEARCH_PARSE_ARGS ", "FILTER requires 3 arguments")
 			}
 			c.pos++
 			for k, bound := range []string{"Bad lower range", "Bad upper range"} {
@@ -367,7 +367,7 @@ query:
 			}
 		case isSearch && c.advanceIfC("GEOFILTER"):
 			if c.remaining() < 5 {
-				return nil, errors.New("GEOFILTER requires 5 arguments") //nolint:staticcheck // RediSearch's reply text
+				return nil, search.CodedError("SEARCH_PARSE_ARGS ", "GEOFILTER requires 5 arguments")
 			}
 			c.pos++
 			for _, name := range []string{"<lon>", "<lat>", "<radius>"} {
@@ -384,7 +384,7 @@ query:
 			switch strings.ToLower(cString(unit)) {
 			case "m", "km", "mi", "ft":
 			default:
-				return nil, errors.New("Unknown distance unit " + cString(unit)) //nolint:staticcheck // RediSearch's reply text
+				return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Unknown distance unit "+cString(unit))
 			}
 		case c.advanceIfC("WITHCOUNT"):
 			out.optimize, out.optimizeSet = false, true
@@ -406,31 +406,31 @@ query:
 		dialect = search.DefaultDialect()
 	}
 	if dialect >= 2 && emptyFilterValue {
-		return nil, errors.New("Numeric/Geo filter value/s cannot be empty") //nolint:staticcheck // RediSearch's reply text
+		return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Numeric/Geo filter value/s cannot be empty")
 	}
 	out.withScores, out.addScores = withScores, addScores
 	if !out.optimizeSet && dialect >= 4 {
 		out.optimize = true
 	}
 	if explainScore && !withScores {
-		return nil, errors.New("EXPLAINSCORE must be accompanied with WITHSCORES") //nolint:staticcheck // RediSearch's reply text
+		return nil, search.CodedError("SEARCH_PARSE_ARGS ", "EXPLAINSCORE must be accompanied with WITHSCORES")
 	}
 	if isSearch && addScores {
-		return nil, errors.New("ADDSCORES is not supported on FT.SEARCH") //nolint:staticcheck // RediSearch's reply text
+		return nil, search.CodedError("SEARCH_PARSE_ARGS ", "ADDSCORES is not supported on FT.SEARCH")
 	}
 	if returnSet {
 		if isAggregate {
-			return nil, errors.New("RETURN is not supported on FT.AGGREGATE") //nolint:staticcheck // RediSearch's reply text
+			return nil, search.CodedError("SEARCH_PARSE_ARGS ", "RETURN is not supported on FT.AGGREGATE")
 		}
 		isSearch = true
 		for j := 0; j < len(returns); j++ {
 			field := [2]string{returns[j], returns[j]}
 			if j+1 < len(returns) && strings.EqualFold(cString(returns[j+1]), "AS") {
 				if j+2 >= len(returns) {
-					return nil, errors.New("RETURN path AS name - must be accompanied with NAME") //nolint:staticcheck // RediSearch's reply text
+					return nil, search.CodedError("SEARCH_PARSE_ARGS ", "RETURN path AS name - must be accompanied with NAME")
 				}
 				if field[1] = returns[j+2]; strings.EqualFold(cString(field[1]), "AS") {
-					return nil, errors.New("Alias for RETURN cannot be `AS`") //nolint:staticcheck // RediSearch's reply text
+					return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Alias for RETURN cannot be `AS`")
 				}
 				j += 2
 			}
@@ -452,7 +452,7 @@ query:
 		switch {
 		case c.advanceIfC("GROUPBY"):
 			if isSearch {
-				return nil, errors.New("option `GROUPBY` is mutually exclusive with simple (i.e. search) options") //nolint:staticcheck // RediSearch's reply text
+				return nil, search.CodedError("SEARCH_QUERY_BAD ", "option `GROUPBY` is mutually exclusive with simple (i.e. search) options")
 			}
 			props, rc := c.varArgs()
 			if rc != acOK {
@@ -461,7 +461,7 @@ query:
 			for _, p := range props {
 				if !strings.HasPrefix(p, "@") {
 					p = cString(p)
-					return nil, errors.New("Bad arguments for GROUPBY: Unknown property `" + p + "`. Did you mean `@" + p + "`?") //nolint:staticcheck // RediSearch's reply text
+					return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for GROUPBY: Unknown property `"+p+"`. Did you mean `@"+p+"`?")
 				}
 			}
 			arrange = arrangeState{}
@@ -487,7 +487,7 @@ query:
 			}
 			if apply && c.advanceIfC("AS") {
 				if _, rc := c.str(); rc != acOK {
-					return nil, errors.New("AS needs argument") //nolint:staticcheck // RediSearch's reply text
+					return nil, search.CodedError("SEARCH_PARSE_ARGS ", "AS needs argument")
 				}
 			}
 		case c.advanceIfC("LOAD"):
@@ -498,13 +498,13 @@ query:
 					return nil, badArgs("LOAD", rc)
 				}
 				if cString(s) != "*" {
-					return nil, errors.New("Bad arguments for LOAD: Expected number of fields or `*`") //nolint:staticcheck // RediSearch's reply text
+					return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for LOAD: Expected number of fields or `*`")
 				}
 			} else if rc != acOK {
 				return nil, badArgs("LOAD", rc)
 			}
 		default:
-			return nil, fmt.Errorf("Unknown argument `%s` at position %d for <main>", cString(c.peek()), c.pos+2) //nolint:staticcheck // RediSearch's reply text
+			return nil, search.CodedError("SEARCH_ARG_UNRECOGNIZED ", fmt.Sprint("Unknown argument `", cString(c.peek()), "` at position ", c.pos+2, " for <main>"))
 		}
 	}
 	mark()
@@ -526,11 +526,11 @@ func checkLimit(off, num uint64, isSearch bool) error {
 		return errLimitOffset
 	case num == 0:
 	case isSearch && num > maxSearch:
-		return fmt.Errorf("LIMIT exceeds maximum of %d", maxSearch)
+		return search.CodedError("SEARCH_LIMIT_OVER ", fmt.Sprintf("LIMIT exceeds maximum of %d", maxSearch))
 	case !isSearch && num > maxAggregate:
-		return fmt.Errorf("LIMIT exceeds maximum of %d", maxAggregate)
+		return search.CodedError("SEARCH_LIMIT_OVER ", fmt.Sprintf("LIMIT exceeds maximum of %d", maxAggregate))
 	case off > maxSearch:
-		return fmt.Errorf("OFFSET exceeds maximum of %d", maxSearch)
+		return search.CodedError("SEARCH_LIMIT_OVER ", fmt.Sprintf("OFFSET exceeds maximum of %d", maxSearch))
 	}
 	return nil
 }
@@ -539,7 +539,7 @@ func checkLimit(off, num uint64, isSearch bool) error {
 // ASC or DESC, or FT.AGGREGATE's counted keys and an optional MAX. It
 // returns how many keys it read and whether MAX came.
 func parseSortbyArgs(c *hcur, legacy bool) (int, bool, error) {
-	errBad := errors.New("Bad SORTBY arguments") //nolint:staticcheck // RediSearch's reply text
+	errBad := search.CodedError("SEARCH_PARSE_ARGS ", "Bad SORTBY arguments")
 	if legacy {
 		if c.atEnd() {
 			return 0, false, errBad
@@ -549,7 +549,7 @@ func parseSortbyArgs(c *hcur, legacy bool) (int, bool, error) {
 			c.advanceIfC("ASC")
 		}
 		if c.advanceIfC("MAX") {
-			return 0, false, errors.New("SORTBY MAX is not supported by FT.SEARCH") //nolint:staticcheck // RediSearch's reply text
+			return 0, false, search.CodedError("SEARCH_PARSE_ARGS ", "SORTBY MAX is not supported by FT.SEARCH")
 		}
 		return 1, false, nil
 	}
@@ -562,13 +562,13 @@ func parseSortbyArgs(c *hcur, legacy bool) (int, bool, error) {
 		s = cString(s)
 		if strings.HasPrefix(s, "@") {
 			if n >= 8 {
-				return 0, false, errors.New("Cannot sort by more than 8 fields") //nolint:staticcheck // RediSearch's reply text
+				return 0, false, search.CodedError("SEARCH_LIMIT_OVER ", "Cannot sort by more than 8 fields")
 			}
 			n++
 			continue
 		}
 		if !strings.EqualFold(s, "ASC") && !strings.EqualFold(s, "DESC") {
-			return 0, false, errors.New("MISSING ASC or DESC after sort field (" + s + ")") //nolint:staticcheck // RediSearch's reply text
+			return 0, false, search.CodedError("SEARCH_PARSE_ARGS ", "MISSING ASC or DESC after sort field ("+s+")")
 		}
 	}
 	if c.advanceIfC("MAX") {
@@ -627,10 +627,10 @@ func (c *compiledArgs) applyContext(idx *search.Index, resp3 bool) error {
 		}
 	}
 	if c.highlight && (idx.NoOffsets || idx.NoHighlight) {
-		return errors.New("Cannot use HIGHLIGHT/SUMMARIZE because NOOFSETS was specified at index level") //nolint:staticcheck // RediSearch's reply text, typo included
+		return search.CodedError("SEARCH_QUERY_BAD ", "Cannot use HIGHLIGHT/SUMMARIZE because NOOFSETS was specified at index level")
 	}
 	if c.languageSet && !rsLanguages[strings.ToLower(c.language)] {
-		return errors.New("No such language") //nolint:staticcheck // RediSearch's reply text
+		return search.CodedError("SEARCH_QUERY_BAD ", "No such language")
 	}
 	if c.scorer != "" {
 		if _, err := search.ParseScorer(c.scorer); err != nil {
@@ -639,10 +639,10 @@ func (c *compiledArgs) applyContext(idx *search.Index, resp3 bool) error {
 	}
 	if c.expand {
 		if !resp3 {
-			return errors.New("EXPAND format is only supported with RESP3") //nolint:staticcheck // RediSearch's reply text
+			return search.CodedError("SEARCH_VALUE_BAD ", "EXPAND format is only supported with RESP3")
 		}
 		if !idx.JSON {
-			return errors.New("EXPAND format is only supported with JSON") //nolint:staticcheck // RediSearch's reply text
+			return search.CodedError("SEARCH_VALUE_BAD ", "EXPAND format is only supported with JSON")
 		}
 	}
 	return nil
@@ -681,9 +681,9 @@ func (r *searchRequest) checkLegacyFilters(idx *search.Index) error {
 			fs := lookup(f.name)
 			switch {
 			case !geo && fs == nil:
-				return errors.New("Unknown Field '" + f.name + "'") //nolint:staticcheck // RediSearch's reply text
+				return search.CodedError("SEARCH_QUERY_BAD ", "Unknown Field '"+f.name+"'")
 			case !geo && fs.Type != search.FieldNumeric:
-				return errors.New("Field is not a numeric field, field: " + f.name) //nolint:staticcheck // RediSearch's reply text
+				return search.CodedError("SEARCH_QUERY_BAD ", "Field is not a numeric field, field: "+f.name)
 			case geo && fs == nil:
 				return errors.New("Unknown Field, field: " + f.name) //nolint:staticcheck // RediSearch's reply text
 			case geo && fs.Type != search.FieldGeo:
@@ -750,14 +750,14 @@ func (r *searchRequest) checkSortKey(ctx *Context, idx *search.Index, query sear
 			}
 		}
 	}
-	return errors.New("Property `" + r.sortBy + "` not loaded nor in schema") //nolint:staticcheck // RediSearch's reply text
+	return search.CodedError("SEARCH_PROP_NOT_FOUND ", "Property `"+r.sortBy+"` not loaded nor in schema")
 }
 
 // checkLoadStep is the checks RediSearch makes building the LOAD at
 // args[i]: none after a GROUPBY, and each AS with a name other than AS.
 func checkLoadStep(ctx *Context, i int, grouped bool) error {
 	if grouped {
-		return errors.New("LOAD cannot be applied after projectors or reducers") //nolint:staticcheck // RediSearch's reply text
+		return search.CodedError("SEARCH_QUERY_BAD ", "LOAD cannot be applied after projectors or reducers")
 	}
 	if i+1 < ctx.ArgCount() && cString(ctx.ArgString(i+1)) == "*" {
 		return nil
@@ -772,10 +772,10 @@ func checkLoadStep(ctx *Context, i int, grouped bool) error {
 		if c.advanceIfC("AS") {
 			name, rc := c.str()
 			if rc != acOK {
-				return errors.New("LOAD path AS name - must be accompanied with NAME") //nolint:staticcheck // RediSearch's reply text
+				return search.CodedError("SEARCH_PARSE_ARGS ", "LOAD path AS name - must be accompanied with NAME")
 			}
 			if strings.EqualFold(cString(name), "AS") {
-				return errors.New("Alias for LOAD cannot be `AS`") //nolint:staticcheck // RediSearch's reply text
+				return search.CodedError("SEARCH_PARSE_ARGS ", "Alias for LOAD cannot be `AS`")
 			}
 		}
 	}

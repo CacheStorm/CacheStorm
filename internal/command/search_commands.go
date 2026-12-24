@@ -81,9 +81,6 @@ func cmdFTCREATE(ctx *Context) error {
 	if searchIndexesFor(ctx).Exists(ctx.ArgString(0)) {
 		return ctx.WriteError(search.ErrIndexExists)
 	}
-	if _, err := checkCreateArgs(ctx.ArgString(0), args); err != nil {
-		return ctx.WriteError(err)
-	}
 	idx, err := search.ParseIndex(ctx.ArgString(0), args)
 	if err != nil {
 		return ctx.WriteError(err)
@@ -140,9 +137,6 @@ func cmdFTALTER(ctx *Context) error {
 	args := make([]string, 0, ctx.ArgCount()-i-2)
 	for j := i + 2; j < ctx.ArgCount(); j++ {
 		args = append(args, ctx.ArgString(j))
-	}
-	if err := alterSchemaCheck(idx).fields(&hcur{args: args, end: len(args), rstr: true}); err != nil {
-		return ctx.WriteError(err)
 	}
 	altered, err := idx.Alter(args, skip)
 	if err != nil {
@@ -463,8 +457,7 @@ func cmdFTINFO(ctx *Context) error {
 	indexErrors := func(es search.IndexErrorStats, withStatus bool) *resp.Value {
 		last, lastKey := "N/A", "N/A"
 		if es.Count > 0 {
-			// RediSearch 8.12 keeps an indexing error with its code.
-			last, lastKey = searchErrorText(es.Last), es.LastKey
+			last, lastKey = es.Last, es.LastKey
 		}
 		e := []*resp.Value{ss("indexing failures"), resp.IntegerValue(es.Count), ss("last indexing error"), ss(last),
 			ss("last indexing error key"), resp.BulkString(lastKey)}
@@ -547,9 +540,9 @@ func countedArgs(ctx *Context, i int) ([]string, int, error) {
 
 //nolint:staticcheck // RediSearch's reply texts
 var (
-	errLimitArity  = errors.New("LIMIT requires two arguments")
-	errLimitNumber = errors.New("LIMIT needs two numeric arguments")
-	errLimitOffset = errors.New("The `offset` of the LIMIT must be 0 when `num` is 0")
+	errLimitArity  = search.CodedError("SEARCH_PARSE_ARGS ", "LIMIT requires two arguments")
+	errLimitNumber = search.CodedError("SEARCH_PARSE_ARGS ", "LIMIT needs two numeric arguments")
+	errLimitOffset = search.CodedError("SEARCH_LIMIT_OVER ", "The `offset` of the LIMIT must be 0 when `num` is 0")
 )
 
 // parseDialect reads a DIALECT argument; anything but a number is the
@@ -651,7 +644,7 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 		case "FILTER":
 			// compileSearchArgs has checked the bounds.
 			if i+3 >= n {
-				return nil, errors.New("FILTER requires 3 arguments") //nolint:staticcheck // RediSearch's reply text
+				return nil, search.CodedError("SEARCH_PARSE_ARGS ", "FILTER requires 3 arguments")
 			}
 			lo, loIncl, _ := parseLegacyRange(cString(ctx.ArgString(i+2)), true)
 			hi, hiIncl, _ := parseLegacyRange(cString(ctx.ArgString(i+3)), false)
@@ -659,7 +652,7 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			r.filterFields = append(r.filterFields, legacyFilterField{name: cString(ctx.ArgString(i + 1))})
 		case "GEOFILTER":
 			if i+5 >= n {
-				return nil, errors.New("GEOFILTER requires 5 arguments") //nolint:staticcheck // RediSearch's reply text
+				return nil, search.CodedError("SEARCH_PARSE_ARGS ", "GEOFILTER requires 5 arguments")
 			}
 			var v [3]float64
 			for k := range v {
@@ -689,7 +682,7 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 			}
 		case "SORTBY":
 			if i+1 >= n {
-				return nil, errors.New("Bad arguments for SORTBY: Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
+				return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for SORTBY: Expected an argument, but none provided")
 			}
 			// FT.SEARCH's SORTBY names a property as it is, '@' included.
 			r.sortBy = ctx.ArgString(i + 1)
@@ -731,7 +724,7 @@ func parseSearchRequest(ctx *Context) (*searchRequest, error) {
 		i = last
 	}
 	if r.opts.ExplainScore && !r.withScores {
-		return nil, errors.New("EXPLAINSCORE must be accompanied with WITHSCORES") //nolint:staticcheck // RediSearch's reply text
+		return nil, search.CodedError("SEARCH_PARSE_ARGS ", "EXPLAINSCORE must be accompanied with WITHSCORES")
 	}
 	if noRows {
 		r.limit = 0
@@ -1740,14 +1733,14 @@ func cmdFTAGGREGATE(ctx *Context) error {
 				}
 				for _, prop := range props {
 					if !strings.HasPrefix(prop, "@") {
-						return nil, errors.New("Bad arguments for GROUPBY: Unknown property `" + prop + "`. Did you mean `@" + prop + "`?") //nolint:staticcheck // RediSearch's reply text
+						return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for GROUPBY: Unknown property `"+prop+"`. Did you mean `@"+prop+"`?")
 					}
 				}
 				i = last
 				var reducers []search.Reducer
 				for i+1 < n && strings.EqualFold(ctx.ArgString(i+1), "REDUCE") {
 					if i+2 >= n {
-						return nil, errors.New("Bad arguments for REDUCE: Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
+						return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for REDUCE: Expected an argument, but none provided")
 					}
 					fn := ctx.ArgString(i + 2)
 					args, last, err := countedArgs(ctx, i+2)
@@ -1889,14 +1882,14 @@ func cmdFTAGGREGATE(ctx *Context) error {
 					switch w {
 					case "APPLY", "FILTER":
 						if j+1 >= n {
-							return nil, errors.New("Bad arguments for APPLY/FILTER: Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
+							return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for APPLY/FILTER: Expected an argument, but none provided")
 						}
 						// An APPLY without AS names its value after the
 						// expression.
 						text, name, next := ctx.ArgString(j+1), ctx.ArgString(j+1), j+2
 						if w == "APPLY" && next < n && strings.EqualFold(ctx.ArgString(next), "AS") {
 							if next+1 >= n {
-								return nil, errors.New("AS needs argument")
+								return nil, search.CodedError("SEARCH_PARSE_ARGS ", "AS needs argument")
 							}
 							name, next = ctx.ArgString(next+1), next+2
 						}
@@ -2647,7 +2640,7 @@ func cmdFTCURSOR(ctx *Context) error {
 		}
 		if !manager.CursorIndexAlive(c) {
 			manager.FreeCursor(c)
-			return ctx.WriteError(errors.New("The index was dropped while the cursor was idle")) //nolint:staticcheck // RediSearch's reply text
+			return ctx.WriteError(search.CodedError("SEARCH_INDEX_DROPPED_BG ", "The index was dropped while the cursor was idle"))
 		}
 		manager.CountCursorQuery(c)
 		return readCursor(ctx, manager, c, count)
@@ -2785,11 +2778,11 @@ func cmdFTSPELLCHECK(ctx *Context) error {
 	if p := argIndex(ctx, "DIALECT", 3); p > 0 {
 		c := &hcur{args: rargs, pos: p, end: len(rargs), rstr: true}
 		if c.atEnd() {
-			return ctx.WriteError(errors.New("Need an argument for DIALECT")) //nolint:staticcheck // RediSearch's reply text
+			return ctx.WriteError(search.CodedError("SEARCH_PARSE_ARGS ", "Need an argument for DIALECT"))
 		}
 		d, rc := c.unsigned(true)
 		if rc != acOK || d > 4 {
-			return ctx.WriteError(errors.New("DIALECT requires a non negative integer >=1 and <= 4")) //nolint:staticcheck // RediSearch's reply text
+			return ctx.WriteError(search.CodedError("SEARCH_PARSE_ARGS ", "DIALECT requires a non negative integer >=1 and <= 4"))
 		}
 		opts.Dialect = int(d)
 	}
@@ -2800,12 +2793,12 @@ func cmdFTSPELLCHECK(ctx *Context) error {
 			return ctx.WriteError(badArgs("PARAMS", rc))
 		}
 		if len(params) == 0 || len(params)%2 != 0 {
-			return ctx.WriteError(errors.New("Parameters must be specified in PARAM VALUE pairs")) //nolint:staticcheck // RediSearch's reply text
+			return ctx.WriteError(search.CodedError("SEARCH_ADD_ARGS ", "Parameters must be specified in PARAM VALUE pairs"))
 		}
 		for j := 0; j < len(params); j += 2 {
 			name := cString(params[j])
 			if _, dup := opts.Params[name]; dup {
-				return ctx.WriteError(errors.New("Duplicate parameter `" + name + "`")) //nolint:staticcheck // RediSearch's reply text
+				return ctx.WriteError(search.CodedError("SEARCH_ADD_ARGS ", "Duplicate parameter `"+name+"`"))
 			}
 			opts.Params[name] = params[j+1]
 		}

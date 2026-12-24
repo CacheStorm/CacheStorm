@@ -28,14 +28,14 @@ func (e *indexErrors) add(key string, f *loadFailure) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.total.Count++
-	e.total.Last, e.total.LastKey = f.msg, key
+	e.total.Last, e.total.LastKey = ReplyText(f.err), key
 	if f.field >= 0 {
 		for len(e.fields) <= f.field {
 			e.fields = append(e.fields, IndexErrorStats{})
 		}
 		fs := &e.fields[f.field]
 		fs.Count++
-		fs.Last, fs.LastKey = f.msg, key
+		fs.Last, fs.LastKey = ReplyText(f.err), key
 	}
 }
 

@@ -1,7 +1,6 @@
 package search
 
 import (
-	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -193,13 +192,13 @@ func (o *configOption) parse(arg string) (string, error) {
 		case "return", "fail", "ignore":
 			return strings.ToLower(arg), nil
 		}
-		return "", errors.New("Invalid ON_OOM value") //nolint:staticcheck // RediSearch's reply text
+		return "", CodedError("SEARCH_VALUE_BAD ", "Invalid ON_OOM value")
 	case configOntimeout:
 		switch strings.ToLower(arg) {
 		case "return", "fail", "return-strict":
 			return strings.ToLower(arg), nil
 		}
-		return "", errors.New("Invalid ON_TIMEOUT value") //nolint:staticcheck // RediSearch's reply text
+		return "", CodedError("SEARCH_VALUE_BAD ", "Invalid ON_TIMEOUT value")
 	case configScorer:
 		// A scorer is named exactly as it is registered.
 		if !slices.Contains(scorerNames, arg) {
@@ -209,13 +208,13 @@ func (o *configOption) parse(arg string) (string, error) {
 	case configDialect:
 		n, err := strconv.ParseUint(arg, 10, 32)
 		if err != nil || n < 1 || n > 4 {
-			return "", errors.New("Default dialect version cannot be higher than 4") //nolint:staticcheck // RediSearch's reply text
+			return "", CodedError("SEARCH_VALUE_BAD ", "Default dialect version cannot be higher than 4")
 		}
 		return arg, nil
 	case configRangeparents:
 		n, err := strconv.ParseUint(arg, 10, 64)
 		if err != nil || n > 2 {
-			return "", errors.New("Max depth for range cannot be higher than max depth for balance") //nolint:staticcheck // RediSearch's reply text
+			return "", CodedError("SEARCH_PARSE_ARGS ", "Max depth for range cannot be higher than max depth for balance")
 		}
 		return strconv.FormatUint(n, 10), nil
 	}

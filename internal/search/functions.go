@@ -339,10 +339,10 @@ func geoDistance(ev *evaluation, args []cell) (cell, answer) {
 		}
 		switch c := args[0]; {
 		case c.isText():
-			lon, lat, msg := parseGeoRS(c.text())
-			if msg != "" {
+			lon, lat, err := readPoint(c.text())
+			if err != nil {
 				// Redis goes on, so an exists() can still forgive it.
-				ev.fail("SEARCH_PARSE_ARGS ", msg)
+				ev.fail("SEARCH_PARSE_ARGS ", err.Error())
 				return unknown, found
 			}
 			points[i] = store.GeoPoint{Lon: lon, Lat: lat}
@@ -381,6 +381,6 @@ func matchedTerms(ev *evaluation, args []cell) (cell, answer) {
 
 // readNumber reads a whole string as a number.
 func readNumber(s string) (float64, bool) {
-	f, err := rustParseFloat(s)
+	f, err := readFloat(s)
 	return f, err == ""
 }

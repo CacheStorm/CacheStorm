@@ -1,7 +1,6 @@
 package search
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -975,7 +974,7 @@ func applySlopAttribute(n *qnode, name, v string) error {
 	if name == "slop" {
 		s, err := strconv.Atoi(v)
 		if err != nil || s < -1 {
-			return errors.New("Invalid value (" + v + ") for `slop`") //nolint:staticcheck // RediSearch's reply text
+			return CodedError("SEARCH_SYNTAX ", "Invalid value ("+v+") for `slop`")
 		}
 		if s >= 0 {
 			n.slop, n.hasSlop, n.slopAttr = s, true, true
@@ -990,7 +989,7 @@ func applySlopAttribute(n *qnode, name, v string) error {
 	case "false", "0":
 		n.inOrder, n.inOrderSet, n.attrInOrder = false, true, false
 	default:
-		return errors.New("Invalid value (" + v + ") for `inorder`") //nolint:staticcheck // RediSearch's reply text
+		return CodedError("SEARCH_SYNTAX ", "Invalid value ("+v+") for `inorder`")
 	}
 	return nil
 }

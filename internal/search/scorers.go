@@ -1,7 +1,6 @@
 package search
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"math/bits"
@@ -30,7 +29,7 @@ var scorerNames = []string{
 // ParseScorer checks a SCORER argument.
 func ParseScorer(name string) (string, error) {
 	if !slices.Contains(scorerNames, name) {
-		return "", errors.New("No such scorer " + name) //nolint:staticcheck // Redis' reply text
+		return "", CodedError("SEARCH_QUERY_BAD ", "No such scorer "+name)
 	}
 	return name, nil
 }

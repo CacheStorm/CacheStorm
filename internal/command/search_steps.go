@@ -489,7 +489,7 @@ func queryError(plan *searchStepPlan, state *search.EvalState) error {
 		return nil
 	}
 	if name, ok := strings.CutPrefix(err.Error(), missingValuePrefix); ok && plan.takenOver[name] {
-		return errors.New(missingValuePrefix + "(null)") //nolint:staticcheck // RediSearch's reply text
+		return search.CodedError("SEARCH_VALUE_NOT_FOUND ", missingValuePrefix+"(null)")
 	}
 	return err
 }

@@ -1,7 +1,6 @@
 package command
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -280,7 +279,7 @@ func (p *pipelineKeys) group(rows []*search.Row, props []string, reducers []sear
 	known, order := make(map[string]bool), []string(nil)
 	write := func(name string) error {
 		if known[name] {
-			return errors.New("Property `" + name + "` specified more than once") //nolint:staticcheck // RediSearch's reply text
+			return search.CodedError("SEARCH_FIELD_DUP ", "Property `"+name+"` specified more than once")
 		}
 		known[name] = true
 		order = append(order, name)
@@ -289,7 +288,7 @@ func (p *pipelineKeys) group(rows []*search.Row, props []string, reducers []sear
 	for _, prop := range props {
 		name := strings.TrimPrefix(prop, "@")
 		if !p.read(rows, name, true) {
-			return errors.New("No such property `" + name + "`") //nolint:staticcheck // RediSearch's reply text
+			return search.CodedError("SEARCH_PROP_NOT_FOUND ", "No such property `"+name+"`")
 		}
 		if err := write(name); err != nil {
 			return err
@@ -317,7 +316,7 @@ func (p *pipelineKeys) group(rows []*search.Row, props []string, reducers []sear
 func (p *pipelineKeys) sortBy(rows []*search.Row, keys []search.SortKey) error {
 	for _, k := range keys {
 		if !p.read(rows, k.Field, true) {
-			return errors.New("Property `" + k.Field + "` not loaded nor in schema") //nolint:staticcheck // RediSearch's reply text
+			return search.CodedError("SEARCH_PROP_NOT_FOUND ", "Property `"+k.Field+"` not loaded nor in schema")
 		}
 	}
 	return nil
@@ -352,7 +351,7 @@ func scanArrange(ctx *Context, i int) (*aggregateArrange, error) {
 			i++
 		case "SORTBY":
 			if seenSort {
-				return nil, errors.New("Multiple SORTBY steps are not allowed. Sort multiple fields in a single step") //nolint:staticcheck // RediSearch's reply text
+				return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Multiple SORTBY steps are not allowed. Sort multiple fields in a single step")
 			}
 			seenSort = true
 			props, last, err := countedArgs(ctx, i)
@@ -370,18 +369,18 @@ func scanArrange(ctx *Context, i int) (*aggregateArrange, error) {
 						a.keys[len(a.keys)-1].Desc = strings.EqualFold(p, "DESC")
 					}
 				default:
-					return nil, errors.New("MISSING ASC or DESC after sort field (" + p + ")")
+					return nil, search.CodedError("SEARCH_PARSE_ARGS ", "MISSING ASC or DESC after sort field ("+p+")")
 				}
 			}
 			a.sorted = len(a.keys) > 0
 			if i+1 < n && strings.EqualFold(ctx.ArgString(i+1), "MAX") {
 				if i+2 >= n {
-					return nil, errors.New("Bad arguments for MAX: Expected an argument, but none provided") //nolint:staticcheck // RediSearch's reply text
+					return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for MAX: Expected an argument, but none provided")
 				}
 				c := &hcur{args: []string{ctx.ArgString(i + 2)}, end: 1, rstr: true}
 				m, rc := c.unsigned(false)
 				if rc != acOK {
-					return nil, errors.New("Bad arguments for MAX: Could not convert argument to expected type") //nolint:staticcheck // RediSearch's reply text
+					return nil, search.CodedError("SEARCH_PARSE_ARGS ", "Bad arguments for MAX: Could not convert argument to expected type")
 				}
 				a.limit = int(min(m, math.MaxInt32))
 				i += 2
@@ -486,11 +485,11 @@ func buildReducer(red *search.Reducer, read func(string) bool) error {
 	name := cString(red.Fn)
 	fn := strings.ToUpper(name)
 	if !rsReducers[fn] {
-		return errors.New("No such reducer: " + name) //nolint:staticcheck // RediSearch's reply text
+		return search.CodedError("SEARCH_REDUCER_NOT_FOUND ", "No such reducer: "+name)
 	}
 	if fn == "COUNT" {
 		if len(red.Args) != 0 {
-			return errors.New("Count accepts 0 values only") //nolint:staticcheck // RediSearch's reply text
+			return search.CodedError("SEARCH_ATTR_BAD ", "Count accepts 0 values only")
 		}
 		return nil
 	}
@@ -498,7 +497,7 @@ func buildReducer(red *search.Reducer, read func(string) bool) error {
 	key := func() error {
 		s, rc := c.str()
 		if rc != acOK {
-			return errors.New("Missing arguments for " + name) //nolint:staticcheck // RediSearch's reply text
+			return search.CodedError("SEARCH_PARSE_ARGS ", "Missing arguments for "+name)
 		}
 		s = strings.TrimPrefix(cString(s), "@")
 		if !read(s) {
@@ -508,7 +507,7 @@ func buildReducer(red *search.Reducer, read func(string) bool) error {
 	}
 	consumed := func() error {
 		if !c.atEnd() {
-			return fmt.Errorf("Unknown argument `%s` at position %d for %s", cString(c.peek()), c.pos, name) //nolint:staticcheck // RediSearch's reply text
+			return search.CodedError("SEARCH_ARG_UNRECOGNIZED ", fmt.Sprint("Unknown argument `", cString(c.peek()), "` at position ", c.pos, " for ", name))
 		}
 		return nil
 	}
@@ -532,7 +531,7 @@ func buildReducer(red *search.Reducer, read func(string) bool) error {
 			return badArgs(name, rc)
 		}
 		if !(pct >= 0 && pct <= 1) {
-			return errors.New("Percentage must be between 0.0 and 1.0") //nolint:staticcheck // RediSearch's reply text
+			return search.CodedError("SEARCH_PARSE_ARGS ", "Percentage must be between 0.0 and 1.0")
 		}
 		red.Params, red.HasParams = [2]float64{pct, 500}, true
 		if !c.atEnd() {
@@ -541,7 +540,7 @@ func buildReducer(red *search.Reducer, read func(string) bool) error {
 				return badArgs("<resolution>", rc)
 			}
 			if res < 1 || res > rsMaxSampleSize {
-				return errors.New("Invalid resolution") //nolint:staticcheck // RediSearch's reply text
+				return search.CodedError("SEARCH_PARSE_ARGS ", "Invalid resolution")
 			}
 			red.Params[1] = float64(res)
 		}
@@ -552,7 +551,7 @@ func buildReducer(red *search.Reducer, read func(string) bool) error {
 			return badArgs("<sample size>", rc)
 		}
 		if size > rsMaxSampleSize {
-			return errors.New("Sample size too large") //nolint:staticcheck // RediSearch's reply text
+			return search.CodedError("SEARCH_PARSE_ARGS ", "Sample size too large")
 		}
 		red.Params, red.HasParams = [2]float64{float64(size)}, true
 	}
