@@ -111,10 +111,10 @@ func appendRedisTimeSeries(w *moduleWriter, key string, v *store.TimeSeriesValue
 			w.uint(tsAggType(r.Aggregation))
 			start := uint64(math.MaxUint64)
 			if r.Started {
-				start = r.Start
+				start = uint64(r.Start)
 			}
 			w.uint(start)
-			appendTSContext(w, r.Aggregation, &r.Ctx)
+			appendTSOpenBucket(w, r)
 		}
 	}
 	appendTSChunks(w, v)
@@ -127,42 +127,61 @@ func tsBool(b bool) uint64 {
 	return 0
 }
 
-// appendTSContext writes a rule's context as its aggregation's
-// writeContext does.
-func appendTSContext(w *moduleWriter, agg string, ctx *store.TSAggContext) {
-	c := ctx
-	if !c.Ready {
-		c = &store.TSAggContext{}
-		c.Init()
-	}
-	switch agg {
+// appendTSOpenBucket writes the aggregate of a rule's open bucket, in the
+// fields Redis keeps for its aggregation.
+func appendTSOpenBucket(w *moduleWriter, r *store.TSRule) {
+	t := &r.Open
+	switch r.Aggregation {
 	case "min", "max", "range":
-		w.double(c.Max)
-		w.double(c.Min)
-	case "sum", "count", "last", "countnan", "countall":
-		w.double(c.Value)
+		// Each keeps the one it is after; the other stays as it began.
+		low, high := t.Extremes()
+		switch r.Aggregation {
+		case "min":
+			high = -math.MaxFloat64
+		case "max":
+			low = math.MaxFloat64
+		}
+		w.double(high)
+		w.double(low)
+	case "sum":
+		w.double(t.Sum)
+	case "count", "countnan", "countall":
+		w.double(float64(t.Count))
+	case "last":
+		if !r.Started {
+			w.double(math.NaN())
+			break
+		}
+		w.double(t.Value)
 	case "first":
-		w.double(c.Value)
-		w.uint(tsBool(c.Reset))
+		w.double(t.Value)
+		w.uint(tsBool(t.Count == 0))
 	case "avg":
-		w.double(c.Value)
-		w.double(c.Count)
-		w.uint(tsBool(c.Overflow))
+		w.double(t.Sum)
+		w.double(float64(t.Count))
+		w.uint(tsBool(t.Averaged))
 	case "std.p", "std.s", "var.p", "var.s":
-		w.double(c.Sum)
-		w.double(c.Sum2)
-		w.uint(c.N)
+		w.double(t.Sum)
+		w.double(t.Squares)
+		w.uint(t.Count)
 	case "twa":
-		w.double(c.Res)
-		w.uint(c.PrevTS)
-		w.double(c.PrevValue)
-		w.uint(c.BucketStart)
-		w.uint(c.BucketEnd)
-		w.uint(c.FirstTS)
-		w.uint(c.LastTS)
-		w.uint(tsBool(c.FirstBucket))
-		w.uint(uint64(c.Iteration))
-		w.uint(tsBool(c.Reverse))
+		var start, end, from, to int64
+		if r.Started {
+			start, end = r.Start, r.OpenEnd()
+		}
+		if t.Count > 0 {
+			from, to = t.Line.From, t.Line.To
+		}
+		w.double(t.Line.Area)
+		w.uint(uint64(t.Line.At))
+		w.double(t.Line.Value)
+		w.uint(uint64(start))
+		w.uint(uint64(end))
+		w.uint(uint64(from))
+		w.uint(uint64(to))
+		w.uint(tsBool(!t.Line.Follows))
+		w.uint(t.Count)
+		w.uint(0) // samples come in the order of time
 	}
 }
 
@@ -332,17 +351,17 @@ func (d *dumpDecoder) timeSeries(encver uint64) store.Value {
 		start := d.moduleUint()
 		// Before version 9 a rule had no such flag: an open bucket was
 		// always written, as with the flag set.
-		r.Valid = true
+		filled := true
 		if encver >= tsEncNaN {
-			r.Valid = d.moduleUint() != 0
+			filled = d.moduleUint() != 0
 		}
 		if d.err != nil || bucket == 0 || bucket > math.MaxInt64 || agg == 0 || agg >= uint64(len(tsAggTypes)) {
 			d.err = ErrDumpFormat
 			return nil
 		}
 		r.Bucket, r.Align, r.Aggregation = int64(bucket), int64(align), tsAggTypes[agg]
-		r.Started, r.Start = start != math.MaxUint64, start
-		r.Ctx = d.tsContext(r.Aggregation, encver)
+		r.Started, r.Start = start <= math.MaxInt64, int64(start)
+		r.Open = d.tsOpenBucket(r.Aggregation, encver, filled && r.Started)
 		v.Rules = append([]store.TSRule{r}, v.Rules...)
 	}
 	if d.err != nil {
@@ -467,45 +486,70 @@ func (d *dumpDecoder) tsCompressedChunk(out []store.TimeSeriesSample) ([]store.T
 	return append(out, samples...), c
 }
 
-// tsContext reads a rule's context as its aggregation's readContext does
-// at encoding version encver.
-func (d *dumpDecoder) tsContext(agg string, encver uint64) store.TSAggContext {
-	var c store.TSAggContext
-	c.Init()
+// tsOpenBucket reads the aggregate of a rule's open bucket. Most say nothing
+// of the number of samples: filled tells whether there were any.
+func (d *dumpDecoder) tsOpenBucket(agg string, encver uint64, filled bool) store.TSTally {
+	var t store.TSTally
+	if filled {
+		t.Count = 1
+	}
 	switch agg {
 	case "min", "max", "range":
-		c.Max, c.Min = d.moduleDouble(), d.moduleDouble()
+		t.High, t.Low = d.moduleDouble(), d.moduleDouble()
 		if encver < tsEncAlignment {
 			d.moduleBuffer()
 		}
+		if t.High == -math.MaxFloat64 && t.Low == math.MaxFloat64 {
+			t = store.TSTally{}
+		}
 	case "sum", "count", "last", "countnan", "countall":
-		c.Value = d.moduleDouble()
+		v := d.moduleDouble()
+		switch agg {
+		case "sum":
+			t.Sum = v
+		case "last":
+			t.Value = v
+		default:
+			t.Count = tsCount(v)
+		}
 		if encver >= tsEncResetDupPol && encver < tsEncLastAggEmpty {
 			d.moduleUint()
 		}
 	case "first":
-		c.Value = d.moduleDouble()
-		if encver >= tsEncResetDupPol {
-			c.Reset = d.moduleUint() != 0
+		t.Value = d.moduleDouble()
+		if encver >= tsEncResetDupPol && d.moduleUint() != 0 {
+			t.Count = 0
 		}
 	case "avg":
-		c.Value, c.Count = d.moduleDouble(), d.moduleDouble()
+		t.Sum, t.Count = d.moduleDouble(), tsCount(d.moduleDouble())
 		if encver >= tsEncOverflow {
-			c.Overflow = d.moduleUint() != 0
+			t.Averaged = d.moduleUint() != 0
 		}
 	case "std.p", "std.s", "var.p", "var.s":
-		c.Sum, c.Sum2, c.N = d.moduleDouble(), d.moduleDouble(), d.moduleUint()
+		t.Sum, t.Squares, t.Count = d.moduleDouble(), d.moduleDouble(), d.moduleUint()
 	case "twa":
-		c.Res = d.moduleDouble()
-		c.PrevTS = d.moduleUint()
-		c.PrevValue = d.moduleDouble()
-		c.BucketStart, c.BucketEnd = d.moduleUint(), d.moduleUint()
-		c.FirstTS, c.LastTS = d.moduleUint(), d.moduleUint()
-		c.FirstBucket = d.moduleUint() != 0
-		c.Iteration = int64(d.moduleUint())
-		c.Reverse = d.moduleUint() != 0
+		t.Line.Area = d.moduleDouble()
+		t.Line.At = int64(d.moduleUint())
+		t.Line.Value = d.moduleDouble()
+		start := int64(d.moduleUint())
+		d.moduleUint() // its end
+		t.Line.From, t.Line.To = int64(d.moduleUint()), int64(d.moduleUint())
+		t.Line.Follows = d.moduleUint() == 0
+		t.Count = d.moduleUint()
+		d.moduleUint() // the direction
+		if t.Count == 0 && t.Line.Follows {
+			t.Line.From, t.Line.To = start, start
+		}
 	}
-	return c
+	return t
+}
+
+// tsCount is a number of samples saved as a double.
+func tsCount(f float64) uint64 {
+	if !(f >= 0 && f < 1<<63) {
+		return 0
+	}
+	return uint64(f)
 }
 
 // appendTimeSeriesValue appends a series as Redis 8 saves a TSDB-TYPE
@@ -550,8 +594,7 @@ type legacyTimeSeries struct {
 	SourceKey string
 }
 
-// value converts the series, aggregating each rule's open samples into the
-// context RedisTimeSeries would hold for them.
+// value converts the series, aggregating each rule's open samples.
 func (l *legacyTimeSeries) value() *store.TimeSeriesValue {
 	v := store.NewTimeSeriesValue(l.Retention)
 	v.Samples = l.Samples
@@ -565,20 +608,13 @@ func (l *legacyTimeSeries) value() *store.TimeSeriesValue {
 	v.DuplicatePolicy, v.ChunkSize, v.Uncompressed = l.DuplicatePolicy, l.ChunkSize, l.Uncompressed
 	v.IgnoreMaxTimeDiff, v.IgnoreMaxValDiff, v.SourceKey = l.IgnoreMaxTimeDiff, l.IgnoreMaxValDiff, l.SourceKey
 	for _, lr := range l.Rules {
-		r := store.TSRule{Dest: lr.Dest, Aggregation: lr.Aggregation, Bucket: lr.Bucket, Align: lr.Align, Valid: true}
-		r.Ctx.Init()
+		r := store.TSRule{Dest: lr.Dest, Aggregation: lr.Aggregation, Bucket: lr.Bucket, Align: lr.Align}
 		if len(lr.Open) > 0 && r.Bucket > 0 {
-			first := uint64(lr.Open[0].Timestamp)
-			cur := store.TSCalcBucketStart(first, uint64(r.Bucket), uint64(r.Align))
-			r.Started, r.Start = true, store.TSNormalizeBucket(cur)
-			if r.Aggregation == "twa" {
-				r.Ctx.TwaBucket(r.Start, cur+uint64(r.Bucket))
-				if lr.Prev != nil {
-					r.Ctx.TwaPrev(lr.Prev.Value, uint64(lr.Prev.Timestamp))
-				}
+			if lr.Prev != nil {
+				r.Feed(lr.Prev.Timestamp, lr.Prev.Value)
 			}
 			for _, s := range lr.Open {
-				r.Ctx.Add(r.Aggregation, s.Value, uint64(s.Timestamp))
+				r.Feed(s.Timestamp, s.Value)
 			}
 		}
 		v.Rules = append(v.Rules, r)

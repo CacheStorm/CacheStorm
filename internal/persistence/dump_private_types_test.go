@@ -100,7 +100,7 @@ func TestTimeSeriesSettingsSurviveDumpAndAOF(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = back.(*store.TimeSeriesValue)
-	if got.SourceKey != "src" || len(got.Rules) != 1 || !got.Rules[0].Started || got.Rules[0].Ctx.Count != 1 || got.Rules[0].Ctx.Value != 2 {
+	if got.SourceKey != "src" || len(got.Rules) != 1 || !got.Rules[0].Started || got.Rules[0].Open.Count != 1 || got.Rules[0].Open.Sum != 2 {
 		t.Fatalf("restored series = %+v", got)
 	}
 }

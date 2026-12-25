@@ -53,12 +53,11 @@ type TSRule struct {
 	Aggregation string
 	Bucket      int64
 	Align       int64
-	Started     bool
-	Start       uint64
-	Ctx         TSAggContext
-	// Valid is validSamplesInBucket: whether the open bucket has had a
-	// sample the aggregation takes, so closing it writes a value.
-	Valid bool
+	// Started is set once a bucket is open. It starts at Start, and Open
+	// has its samples.
+	Started bool
+	Start   int64
+	Open    TSTally
 }
 
 // TSDefaultChunkSize is a series' default CHUNK_SIZE.
@@ -379,34 +378,6 @@ func (v *TimeSeriesValue) UpsertSample(ts int64, value float64) {
 	}
 }
 
-// DeleteSampleBefore is RedisTimeSeries' delete_sample_before: it deletes
-// the last sample of the chunk with the greatest key below ts and returns
-// that sample's timestamp. A chunk is keyed by its first timestamp, but a
-// new series' first chunk by 0 until its first timestamp changes. The
-// caller holds the lock.
-func (v *TimeSeriesValue) DeleteSampleBefore(ts int64) (int64, bool) {
-	v.layoutLocked()
-	l := &v.layout
-	end, idx, found := -1, 0, false
-	var best uint64
-	for c, n := range l.counts {
-		if k := l.keys[c]; k < uint64(ts) && (!found || k > best) {
-			best, found = k, true
-			end = idx + int(n) - 1
-			if n <= 0 {
-				end = -1
-			}
-		}
-		idx += int(n)
-	}
-	if end < 0 || end >= len(v.Samples) {
-		return 0, false
-	}
-	at := v.Samples[end].Timestamp
-	v.DeleteRange(at, at)
-	return at, true
-}
-
 // retentionFloor is the oldest timestamp the retention period covers,
 // counted back from the newest sample; ok is false when it covers the
 // whole series.
@@ -609,38 +580,18 @@ func ParseTSAggregation(s string) (string, bool) {
 
 // TSAggregate reduces the samples of one bucket.
 func TSAggregate(agg string, samples []TimeSeriesSample) float64 {
-	n := float64(len(samples))
-	if n == 0 {
+	if len(samples) == 0 {
 		switch agg {
 		case "count", "sum", "countnan", "countall":
 			return 0
 		}
 		return math.NaN()
 	}
-	if agg != "twa" {
-		var c TSAggContext
-		for _, s := range samples {
-			c.Add(agg, s.Value, uint64(s.Timestamp))
-		}
-		v, _ := c.Finalize(agg)
-		return v
+	var t TSTally
+	for _, s := range samples {
+		t.Add(agg, s.Value, s.Timestamp)
 	}
-	if len(samples) == 1 {
-		return samples[0].Value
-	}
-	sum, area := 0.0, 0.0
-	for i, s := range samples {
-		sum += s.Value
-		if i > 0 {
-			dt := float64(s.Timestamp - samples[i-1].Timestamp)
-			area += (s.Value + samples[i-1].Value) / 2 * dt
-		}
-	}
-	span := float64(samples[len(samples)-1].Timestamp - samples[0].Timestamp)
-	if span == 0 {
-		return sum / n
-	}
-	return area / span
+	return t.Result(agg)
 }
 
 // TSBucketStart is the start of the bucket ts falls in.

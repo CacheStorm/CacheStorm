@@ -123,9 +123,29 @@ func TestTSRuleFeedTwaMatchesRange(t *testing.T) {
 		}
 	}
 	for _, c := range closed {
-		want, _ := v.RuleValue("twa", uint64(c.Timestamp), uint64(TSBucketStart(c.Timestamp, 10, 3)+9))
+		want, _ := v.ClosedValue(&r, c.Timestamp)
 		if c.Timestamp > 0 && math.Float64bits(c.Value) != math.Float64bits(want) {
 			t.Fatalf("bucket %d: fed %v, recomputed %v", c.Timestamp, c.Value, want)
+		}
+	}
+}
+
+// The variances Redis 8.12 gives, to the last bit.
+func TestTSVarianceMatchesRedis(t *testing.T) {
+	for _, c := range []struct {
+		values []float64
+		want   float64
+	}{
+		{[]float64{772910.5599358932, -0.13033584567379297, 3.1}, 132752986307.925},
+		{[]float64{0.22095603274491682, 7.3, -0.11654254618785503}, 11.692430235614092},
+		{[]float64{851523.759584596, 2.7, -0.25861573448985864, 1, 687618.9346910947}, 144823669421.55252},
+	} {
+		var tally TSTally
+		for i, v := range c.values {
+			tally.Add("var.p", v, int64(i))
+		}
+		if got := tally.Result("var.p"); got != c.want {
+			t.Errorf("var.p of %v = %v, want %v", c.values, got, c.want)
 		}
 	}
 }

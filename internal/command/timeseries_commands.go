@@ -61,7 +61,7 @@ var (
 	errTSSameKey          = errors.New("ERR TSDB: the source key and destination key should be different")
 	errTSDestHasSource    = errors.New("ERR TSDB: the destination key already has a src rule")
 	errTSRuleMissing      = errors.New("ERR TSDB: compaction rule does not exist")
-	errTSGroupByReducer   = errors.New("ERR TSDB: failed parsing reducer")
+	errTSGroupByReducer   = errors.New("ERR TSDB: Invalid reducer type")
 	errTSSelectedWithBoth = errors.New("ERR TSDB: cannot accept WITHLABELS and SELECT_LABELS together")
 	errTSSrcHasSource     = errors.New("ERR TSDB: the source key already has a source rule")
 	errTSDestHasDest      = errors.New("ERR TSDB: the destination key already has a dst rule")
@@ -388,11 +388,12 @@ func addSample(ctx *Context, key string, ts *store.TimeSeriesValue, at int64, va
 	last, had := ts.Last()
 	ignored := ts.Ignores(at, value, policy)
 	reply, err := ts.Upsert(at, value, policy)
-	var closed, recomputed []tsClosedBucket
+	var closed []tsClosedBucket
+	var recomputed []tsRuleChange
 	switch {
 	case err != nil || ignored:
 	case had && at <= last.Timestamp:
-		recomputed = upsertRules(ts, at, last.Timestamp)
+		recomputed = recomputeRules(ts, at, at, last.Timestamp)
 	default:
 		closed = feedRules(ts, at, value)
 	}
@@ -412,9 +413,7 @@ func addSample(ctx *Context, key string, ts *store.TimeSeriesValue, at int64, va
 		addSample(ctx, c.dest, dest, c.start, c.value, "LAST") //nolint:errcheck // a compaction is best effort, as in RedisTimeSeries
 		ctx.notify(store.NotifyModule, "ts.add:dest", c.dest)
 	}
-	for _, c := range recomputed {
-		upsertCompacted(ctx, c)
-	}
+	applyRuleChanges(ctx, recomputed, 0)
 	return reply, nil
 }
 
@@ -425,7 +424,7 @@ type tsClosedBucket struct {
 }
 
 // upsertCompacted overwrites a recomputed bucket in a rule's destination,
-// without feeding the destination's own rules, as RedisTimeSeries does.
+// without feeding the destination's own rules, as in Redis.
 func upsertCompacted(ctx *Context, c tsClosedBucket) {
 	dest, err := getTimeSeries(ctx, c.dest, errTSNotTSDB)
 	if err != nil || dest == nil {
@@ -438,88 +437,75 @@ func upsertCompacted(ctx *Context, c tsClosedBucket) {
 	ctx.Store.KeyNotifier().NotifyKey(c.dest)
 }
 
-// ruleBucketValue aggregates the series' samples in the rule's bucket at
-// start; ok is false when the bucket has none.
-func ruleBucketValue(ts *store.TimeSeriesValue, r *store.TSRule, start int64) (float64, bool) {
-	return ts.RuleValue(r.Aggregation, uint64(max(start, 0)), uint64(start+r.Bucket-1))
+// tsRuleChange is what a change of a series' samples does to the
+// destination of one of its rules.
+type tsRuleChange struct {
+	dest    string
+	drops   [][2]int64
+	buckets []tsClosedBucket
 }
 
-// openRuleBucket makes the series' samples from start to end the rule's
-// open bucket and reports whether there were none.
-func openRuleBucket(ts *store.TimeSeriesValue, r *store.TSRule, start int64, end uint64) bool {
-	var empty bool
-	r.Ctx, empty = ts.RuleRange(r.Aggregation, uint64(max(start, 0)), end)
-	return empty
-}
-
-// upsertRules recomputes the compaction a sample at or before the newest one
-// changed: the open bucket, or an already closed bucket in the destination.
-func upsertRules(ts *store.TimeSeriesValue, at, last int64) []tsClosedBucket {
-	var out []tsClosedBucket
+// recomputeRules brings the rules of a series up to date after samples from
+// from to to were added, changed or deleted. The newest sample was at last,
+// so the buckets before that one's are closed: those at the ends of the range
+// are computed again, or dropped when nothing is left in them, as are all in
+// between. The open bucket is the one of the newest sample there is now.
+func recomputeRules(ts *store.TimeSeriesValue, from, to, last int64) []tsRuleChange {
+	samples := ts.ValidSamples()
+	changes := make([]tsRuleChange, 0, len(ts.Rules))
 	for i := range ts.Rules {
 		r := &ts.Rules[i]
-		cur := store.TSBucketStart(last, r.Bucket, r.Align)
-		if at >= max(cur, 0) {
-			openRuleBucket(ts, r, cur, uint64(cur+r.Bucket-1))
-			continue
+		c := tsRuleChange{dest: r.Dest}
+		open := r.BucketOf(last)
+		if r.Started && r.BucketOf(to) >= open {
+			if len(samples) == 0 {
+				r.Started, r.Open = false, store.TSTally{}
+			} else if ts.Reopen(r, samples[len(samples)-1].Timestamp); r.Start < open {
+				c.drops = append(c.drops, [2]int64{r.Start, open - 1})
+				open = r.Start
+			}
 		}
-		start := store.TSBucketStart(at, r.Bucket, r.Align)
-		if v, ok := ruleBucketValue(ts, r, start); ok {
-			out = append(out, tsClosedBucket{r.Dest, max(start, 0), v})
+		recompute := func(at int64) {
+			if start := r.BucketOf(at); start >= open {
+				return
+			} else if v, ok := ts.ClosedValue(r, at); ok {
+				c.buckets = append(c.buckets, tsClosedBucket{r.Dest, start, v})
+			} else {
+				c.drops = append(c.drops, [2]int64{start, start})
+			}
+		}
+		first, end := r.BucketOf(from), min(r.BucketOf(to), open)
+		recompute(from)
+		if end > first {
+			if second := store.TSBucketStart(from, r.Bucket, r.Align) + r.Bucket; second < end {
+				c.drops = append(c.drops, [2]int64{second, end - 1})
+			}
+			recompute(to)
+		}
+		changes = append(changes, c)
+	}
+	return changes
+}
+
+// applyRuleChanges writes the changes to the rules' destinations. Dropped
+// buckets are deleted from a destination's own compactions, too.
+func applyRuleChanges(ctx *Context, changes []tsRuleChange, depth int) {
+	for _, c := range changes {
+		if depth < 8 && len(c.drops) > 0 {
+			if dest, err := getTimeSeries(ctx, c.dest, errTSNotTSDB); err == nil && dest != nil {
+				for _, d := range c.drops {
+					deleteSamples(ctx, c.dest, dest, d[0], d[1], depth+1)
+				}
+			}
+		}
+		for _, b := range c.buckets {
+			upsertCompacted(ctx, b)
 		}
 	}
-	return out
 }
 
-// tsRuleDeletion is what TS.DEL changes in a rule's destination: buckets to
-// recompute, a range of buckets to delete, and whether the open bucket lost
-// all its samples, so the destination's last bucket reopens.
-type tsRuleDeletion struct {
-	rule         int
-	upserts      []tsClosedBucket
-	from, to     int64
-	reopenLatest bool
-}
-
-// deleteRules recomputes the compaction after the samples from..to were
-// deleted from a series whose newest sample was at last.
-func deleteRules(ts *store.TimeSeriesValue, from, to, last int64) []tsRuleDeletion {
-	var out []tsRuleDeletion
-	for i := range ts.Rules {
-		r := &ts.Rules[i]
-		d := tsRuleDeletion{rule: i, from: 1, to: 0}
-		cur := store.TSBucketStart(last, r.Bucket, r.Align)
-		curNorm := max(cur, 0)
-		if from >= curNorm {
-			d.reopenLatest = openRuleBucket(ts, r, cur, uint64(cur+r.Bucket-1))
-			out = append(out, d)
-			continue
-		}
-		start := store.TSBucketStart(from, r.Bucket, r.Align)
-		end := store.TSBucketStart(to, r.Bucket, r.Align)
-		if v, ok := ruleBucketValue(ts, r, start); ok {
-			d.from = start + r.Bucket
-			d.upserts = append(d.upserts, tsClosedBucket{r.Dest, max(start, 0), v})
-		} else {
-			d.from = max(start, 0)
-		}
-		switch v, ok := ruleBucketValue(ts, r, end); {
-		case to >= curNorm:
-			d.reopenLatest = openRuleBucket(ts, r, cur, math.MaxUint64)
-			d.to = max(end-r.Bucket, 0)
-		case ok:
-			d.to = max(end-r.Bucket, 0)
-			d.upserts = append(d.upserts, tsClosedBucket{r.Dest, max(end, 0), v})
-		default:
-			d.to = max(end, 0)
-		}
-		out = append(out, d)
-	}
-	return out
-}
-
-// deleteSamples is TS.DEL on a series, recomputing its compaction rules;
-// deleting buckets from a destination cascades to that series' own rules.
+// deleteSamples deletes the samples from from to to of a series, and brings
+// its compactions up to date.
 func deleteSamples(ctx *Context, key string, ts *store.TimeSeriesValue, from, to int64, depth int) int {
 	ts.RLock()
 	hasRules := len(ts.Rules) > 0
@@ -530,46 +516,15 @@ func deleteSamples(ctx *Context, key string, ts *store.TimeSeriesValue, from, to
 	ts.Lock()
 	last, had := ts.Last()
 	deleted := ts.DeleteRange(from, to)
-	var changes []tsRuleDeletion
-	if had {
-		changes = deleteRules(ts, from, to, last.Timestamp)
+	var changes []tsRuleChange
+	if had && from <= to {
+		changes = recomputeRules(ts, from, to, last.Timestamp)
 	}
-	rules := append([]store.TSRule(nil), ts.Rules...)
 	ts.Unlock()
 	if deleted > 0 {
 		valueWritten(ctx, key)
 	}
-	for _, d := range changes {
-		r := rules[d.rule]
-		for _, c := range d.upserts {
-			upsertCompacted(ctx, c)
-		}
-		dest, err := getTimeSeries(ctx, r.Dest, errTSNotTSDB)
-		if err != nil || dest == nil {
-			continue
-		}
-		if d.to >= d.from && depth < 8 {
-			deleteSamples(ctx, r.Dest, dest, d.from, d.to, depth+1)
-		}
-		if !d.reopenLatest {
-			continue
-		}
-		reopened := int64(0)
-		dest.Lock()
-		if t, ok := dest.DeleteSampleBefore(last.Timestamp); ok {
-			reopened = t
-		}
-		dest.Unlock()
-		valueWritten(ctx, r.Dest)
-		ts.Lock()
-		if d.rule < len(ts.Rules) && ts.Rules[d.rule].Dest == r.Dest {
-			start := max(store.TSBucketStart(reopened, r.Bucket, r.Align), 0)
-			rule := &ts.Rules[d.rule]
-			rule.Started = !openRuleBucket(ts, rule, start, uint64(start+r.Bucket-1))
-			rule.Start = uint64(start)
-		}
-		ts.Unlock()
-	}
+	applyRuleChanges(ctx, changes, depth)
 	return deleted
 }
 
@@ -769,25 +724,17 @@ func cmdTSDEL(ctx *Context) error {
 	return ctx.WriteInteger(int64(n))
 }
 
-// tsDeletePossible is RedisTimeSeries' check that TS.DEL from from on a
-// series with compaction rules and a retention period deletes neither
-// samples nor buckets the retention period no longer covers.
+// tsDeletePossible reports whether TS.DEL may delete samples from from on. A
+// compacted series refuses it if a bucket it would have to compute again
+// starts before the retention period.
 func tsDeletePossible(ts *store.TimeSeriesValue, from int64) bool {
-	retention := uint64(ts.Retention.Milliseconds())
-	if len(ts.Rules) == 0 || retention == 0 {
+	last, _ := ts.Last()
+	floor := last.Timestamp - ts.Retention.Milliseconds()
+	if ts.Retention == 0 || floor <= 0 {
 		return true
 	}
-	var last uint64
-	if l, ok := ts.Last(); ok {
-		last = uint64(l.Timestamp)
-	}
-	obsolete := func(t uint64) bool { return last > retention && t < last-retention }
-	if obsolete(uint64(from)) {
-		return false
-	}
 	for i := range ts.Rules {
-		r := &ts.Rules[i]
-		if obsolete(store.TSNormalizeBucket(store.TSCalcBucketStart(uint64(from), uint64(r.Bucket), uint64(r.Align)))) {
+		if from < floor || ts.Rules[i].BucketOf(from) < floor {
 			return false
 		}
 	}
@@ -892,7 +839,7 @@ func tsGetReply(ctx *Context, key string, ts *store.TimeSeriesValue, latest bool
 
 // latestSample is RedisTimeSeries' calculate_latest_sample, what LATEST
 // adds for a compaction (a series a rule fills): the rule's open bucket, its
-// aggregation context finalized as it stands. ok is false for a series that
+// aggregate as it stands. ok is false for a series that
 // is not a compaction, whose source is empty, or whose rule has no open
 // bucket.
 func latestSample(ctx *Context, key string, ts *store.TimeSeriesValue) (store.TimeSeriesSample, bool) {
@@ -919,9 +866,7 @@ func latestSample(ctx *Context, key string, ts *store.TimeSeriesValue) (store.Ti
 		if !r.Started {
 			return store.TimeSeriesSample{}, false
 		}
-		c := r.Ctx
-		v, _ := c.Finalize(r.Aggregation)
-		return store.TimeSeriesSample{Timestamp: int64(r.Start), Value: v}, true
+		return store.TimeSeriesSample{Timestamp: r.Start, Value: r.Open.Result(r.Aggregation)}, true
 	}
 	return store.TimeSeriesSample{}, false
 }

@@ -121,7 +121,7 @@ func TestTDigestRefusesWeightsItCannotCount(t *testing.T) {
 }
 
 func TestTDigestCountsRoundedWeights(t *testing.T) {
-	const weight = 1<<53 + 2
+	const weight = int64(1<<53 + 2)
 	v, err := loadRedisTDigest(store.TDigestState{
 		Compression: 100, Min: 1, Max: 2, Cap: 610, MergedNodes: 2, MergedWeight: 2*weight + 4,
 		Means: []float64{1, 2}, Weights: []int64{weight, weight},

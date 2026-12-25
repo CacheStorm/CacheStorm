@@ -123,24 +123,22 @@ func (b *tsBuckets) row(bucket int64, lo, hi int) (tsRow, bool) {
 	found := b.q.empty
 	values := make([]float64, len(b.aggs))
 	for i, agg := range b.aggs {
-		var c store.TSAggContext
-		taken := false
+		var t store.TSTally
 		for j := lo; j < hi; j++ {
 			s := b.samples[j]
 			if b.rev {
 				s = b.samples[lo+hi-1-j]
 			}
 			if store.TSValueValid(agg, s.Value) {
-				taken = true
-				c.Add(agg, s.Value, uint64(s.Timestamp))
+				t.Add(agg, s.Value, s.Timestamp)
 			}
 		}
-		found = found || taken
+		found = found || t.Count > 0
 		switch {
 		case agg == "twa":
 			values[i] = b.timeWeighted(bucket, lo, hi)
-		case taken:
-			values[i], _ = c.Finalize(agg)
+		case t.Count > 0:
+			values[i] = t.Result(agg)
 		case agg == "last":
 			values[i] = math.NaN()
 			if s := b.older(lo, true); s != nil && s != b.before {
@@ -213,14 +211,14 @@ func (b *tsBuckets) timeWeighted(bucket int64, lo, hi int) float64 {
 		if left == nil || right == nil {
 			return math.NaN()
 		}
-		return (tsAt(*left, *right, from) + tsAt(*left, *right, to)) / 2
+		return (store.TSLineAt(*left, *right, from) + store.TSLineAt(*left, *right, to)) / 2
 	}
 	start, end := line[0], line[len(line)-1]
 	if s := b.older(lo, false); s != nil && from < start.Timestamp {
-		line = append([]store.TimeSeriesSample{{Timestamp: from, Value: tsAt(*s, start, from)}}, line...)
+		line = append([]store.TimeSeriesSample{{Timestamp: from, Value: store.TSLineAt(*s, start, from)}}, line...)
 	}
 	if s := b.younger(hi, false); s != nil && to > end.Timestamp {
-		line = append(line, store.TimeSeriesSample{Timestamp: to, Value: tsAt(end, *s, to)})
+		line = append(line, store.TimeSeriesSample{Timestamp: to, Value: store.TSLineAt(end, *s, to)})
 	}
 	if len(line) == 1 {
 		return line[0].Value
@@ -233,9 +231,4 @@ func (b *tsBuckets) timeWeighted(bucket int64, lo, hi int) float64 {
 		area += (line[i-1].Value + line[i].Value) / 2 * math.Abs(float64(line[i].Timestamp-line[i-1].Timestamp))
 	}
 	return area / math.Abs(float64(line[len(line)-1].Timestamp-line[0].Timestamp))
-}
-
-// tsAt returns the value at ts of the line through two samples.
-func tsAt(a, b store.TimeSeriesSample, ts int64) float64 {
-	return a.Value + (b.Value-a.Value)*float64(ts-a.Timestamp)/float64(b.Timestamp-a.Timestamp)
 }

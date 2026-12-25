@@ -369,7 +369,7 @@ func TestRedisTimeSeriesOlderEncodings(t *testing.T) {
 			if fmt.Sprint(ts.Samples) != "[{10 1 map[]} {20 2.5 map[]} {35 -4 map[]}]" || ts.Labels["a"] != "b" || len(ts.Rules) != 3 {
 				t.Fatalf("encver %d: %+v", encver, ts)
 			}
-			if ts.Rules[0].Aggregation != "avg" || ts.Rules[0].Ctx.Count != 1 || ts.Rules[2].Ctx.Max != -4 {
+			if ts.Rules[0].Aggregation != "avg" || ts.Rules[0].Open.Count != 1 || ts.Rules[2].Open.High != -4 {
 				t.Fatalf("encver %d: rules %+v", encver, ts.Rules)
 			}
 			if encver == 0 && !ts.Uncompressed || encver >= tsEncUncompressed && ts.Uncompressed != uncompressed {
