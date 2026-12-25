@@ -277,6 +277,7 @@ func (c *Cluster) AddSlots(ranges []SlotRange) error {
 // DelSlots unassigns the slots of ranges (DELSLOTS, DELSLOTSRANGE).
 func (c *Cluster) DelSlots(ranges []SlotRange) error {
 	return c.changeSlots(ranges, true, func(slot int) {
+		c.migrating[slot] = nil
 		c.importing[slot] = nil
 		c.delSlotLocked(slot)
 	})
@@ -306,6 +307,7 @@ func (c *Cluster) FlushSlots() {
 	c.mu.Lock()
 	defer c.release()
 	c.flushSlotsLocked(c.myself)
+	c.migrating, c.importing = [Slots]*Node{}, [Slots]*Node{}
 	c.updateStateLocked()
 	c.after.save = true
 }
@@ -425,8 +427,12 @@ func (c *Cluster) Reset(hard bool) {
 	}
 	c.flushSlotsLocked(me)
 	c.migrating, c.importing = [Slots]*Node{}, [Slots]*Node{}
+	c.blacklist = nil
+	c.minorityTime = 0
+	c.writableAt = 0
 	if hard {
 		c.currentEpoch, c.lastVoteEpoch, me.ConfigEpoch = 0, 0, 0
+		me.ShardID = NewID()
 		c.renameNodeLocked(me, NewID())
 	}
 	c.updateStateLocked()

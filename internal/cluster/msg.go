@@ -267,6 +267,20 @@ func decodeMessage(frame []byte) (*message, error) {
 	if !ValidID(m.sender) {
 		return nil, errors.New("cluster bus: invalid sender ID")
 	}
+	if m.shardID != "" && !ValidID(m.shardID) {
+		return nil, errors.New("cluster bus: invalid shard ID")
+	}
+	if m.masterID != "" && !ValidID(m.masterID) {
+		return nil, errors.New("cluster bus: invalid master ID")
+	}
+	if m.about != "" && !ValidID(m.about) {
+		return nil, errors.New("cluster bus: invalid target node ID")
+	}
+	for i := range m.gossip {
+		if !ValidID(m.gossip[i].id) {
+			return nil, errors.New("cluster bus: invalid gossip node ID")
+		}
+	}
 	return m, nil
 }
 
