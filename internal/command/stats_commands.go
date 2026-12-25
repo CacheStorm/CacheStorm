@@ -69,9 +69,7 @@ var (
 
 const tdigestDefaultCompression = 100
 
-// tdigestDouble is a double as RedisBloom replies with it, formatted by
-// Redis' fpconv (Grisu2), which is not always the shortest form.
-// tdigestDouble is RedisModule_ReplyWithDouble: Redis' addReplyDouble.
+// tdigestDouble is a double as the t-digest commands reply with it.
 func tdigestDouble(ctx *Context, v float64) *resp.Value {
 	if ctx.Writer.IsRESP3() {
 		return resp.DoubleValue(fpconv.D2string(v))
@@ -226,17 +224,10 @@ func cmdTDIGESTQUANTILE(ctx *Context) error {
 		qs = append(qs, q)
 	}
 	return withTDigest(ctx, func(td *tdigestSketch) *resp.Value {
-		vals := make([]float64, len(qs))
-		for i := 0; i < len(qs); i++ {
-			start := i
-			for i < len(qs)-1 && qs[i] <= qs[i+1] {
-				i++
-			}
-			td.quantilesLocked(qs[start:i+1], vals[start:i+1])
-		}
+		find := td.quantiles()
 		out := make([]*resp.Value, len(qs))
-		for i, v := range vals {
-			out[i] = tdigestDouble(ctx, v)
+		for i, q := range qs {
+			out[i] = tdigestDouble(ctx, find.at(q))
 		}
 		return resp.ArrayValue(out)
 	})
@@ -394,12 +385,12 @@ func cmdTDIGESTINFO(ctx *Context) error {
 		return resp.PairsValue([]*resp.Value{
 			label("Compression"), resp.IntegerValue(td.compression),
 			label("Capacity"), resp.IntegerValue(capacity),
-			label("Merged nodes"), resp.IntegerValue(int64(td.mergedNodes)),
+			label("Merged nodes"), resp.IntegerValue(int64(td.merged)),
 			label("Unmerged nodes"), resp.IntegerValue(int64(td.unmergedNodes())),
 			label("Merged weight"), resp.IntegerValue(td.mergedWeight),
 			label("Unmerged weight"), resp.IntegerValue(td.unmergedWeight),
 			label("Observations"), resp.IntegerValue(td.total()),
-			label("Total compressions"), resp.IntegerValue(td.totalCompressions),
+			label("Total compressions"), resp.IntegerValue(td.compressions),
 			// RedisBloom 8.10 and 8.12 report 72 bytes more than 8.2.
 			label("Memory usage"), resp.IntegerValue(80 + 16*capacity),
 		})

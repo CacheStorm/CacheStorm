@@ -1562,7 +1562,7 @@ VECTOR.STATS name                    # name, dimensions, vectors, normalize
 
 ## T-Digest Commands
 
-Streaming quantile sketches using RedisBloom syntax, replies and error texts (doubles as bulk strings, or RESP3 doubles), computed as RedisBloom's t-digest computes them. A missing key is an error. A t-digest is a key of type `TDIS-TYPE`, saved, replicated and expired like the other probabilistic structures.
+Streaming quantile sketches using RedisBloom syntax, replies and error texts (doubles as bulk strings, or RESP3 doubles), with RedisBloom's estimates to the digit where samples do not repeat, and within the same error where they do. A missing key is an error. A t-digest is a key of type `TDIS-TYPE`, saved, replicated and expired like the other probabilistic structures.
 
 ```
 TDIGEST.CREATE key [COMPRESSION compression]   # default 100; error if key exists; OK

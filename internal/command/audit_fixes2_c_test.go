@@ -366,8 +366,8 @@ func TestAuditFix2CTDigestAccuracy(t *testing.T) {
 	if c := td.cdfLocked(50000); c < 0.49 || c > 0.51 {
 		t.Fatalf("cdf(50000) = %v", c)
 	}
-	if len(td.means) > td.capacity() {
-		t.Fatalf("digest not compressed: %d centroids", len(td.means))
+	if len(td.centroids) > td.capacity() {
+		t.Fatalf("digest not compressed: %d centroids", len(td.centroids))
 	}
 	if td.min != 1 || td.max != 100000 {
 		t.Fatalf("min/max must be exact: %v %v", td.min, td.max)
