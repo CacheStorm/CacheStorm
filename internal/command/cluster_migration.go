@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 
 	"github.com/cachestorm/cachestorm/internal/cluster"
-	"github.com/cachestorm/cachestorm/internal/hashslot"
 	"github.com/cachestorm/cachestorm/internal/resp"
 )
 
@@ -154,25 +153,6 @@ func SlotRangesString(ranges []cluster.SlotRange) string {
 		parts[i] = strconv.Itoa(r.Start) + "-" + strconv.Itoa(r.End)
 	}
 	return strings.Join(parts, " ")
-}
-
-// CommandSlot is the slot of the keys cmd names in args: -1 when it names
-// none, -2 when they are in different slots.
-func CommandSlot(cmd string, args [][]byte) int {
-	cmd = CanonicalName(cmd)
-	if !clusterHasKeys(cmd) {
-		return -1
-	}
-	slot := -1
-	for _, k := range clusterKeys(cmd, args) {
-		s := hashslot.Key(k)
-		if slot == -1 {
-			slot = s
-		} else if s != slot {
-			return -2
-		}
-	}
-	return slot
 }
 
 // clusterMigration is CLUSTER MIGRATION IMPORT | CANCEL | STATUS.

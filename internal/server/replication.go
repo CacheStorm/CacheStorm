@@ -418,6 +418,9 @@ func replicaRefuses(cmd string, args [][]byte) bool {
 	case "BATCH.EXEC", "PIPELINE.EXEC":
 		return command.BatchWrites(args)
 	}
+	if writes, container := command.IsContainerWrite(cmd, args); container {
+		return writes
+	}
 	return persistedCommand(cmd, args) || command.IsWriteCommand(cmd)
 }
 
@@ -607,7 +610,7 @@ func (s *Server) refuseOnReplica(ctx *command.Context) bool {
 		return false
 	}
 	ctx.ReplicaReadOnly = true
-	if !replicaRefuses(ctx.Command, ctx.Args) {
+	if !replicaRefuses(ctx.Command, ctx.Args) && !command.ScriptMayWrite(ctx) {
 		return false
 	}
 	if s.router.ClusterRedirects(ctx) {

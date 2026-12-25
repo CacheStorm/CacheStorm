@@ -817,12 +817,10 @@ func (r *Router) Execute(ctx *Context) error {
 	ctx.router = r
 	ctx.followSwap()
 	ctx.Command = CanonicalName(ctx.Command)
-	asking := false
 	if r.cluster != nil {
-		asking = ctx.takeAsking()
+		// A command refused before routing counts towards no slot.
 		if ctx.ClusterConn != nil {
-			// A command refused before routing counts towards no slot.
-			ctx.ClusterConn.slot, ctx.ClusterConn.extraOut = 0, 0
+			ctx.ClusterConn.beginRouting()
 		}
 	}
 	cmd := ctx.admitted
@@ -838,7 +836,7 @@ func (r *Router) Execute(ctx *Context) error {
 
 	// Cluster mode: a command whose keys this node does not serve is
 	// answered with a redirection instead of running or being queued.
-	if r.cluster != nil && r.clusterRedirect(ctx, asking) {
+	if r.cluster != nil && r.refusedByRouting(ctx) {
 		recordRejected(ctx.Command, ctx.Args)
 		return nil
 	}
@@ -993,7 +991,7 @@ func (r *Router) ExecuteHTTP(ctx *Context) (interface{}, error) {
 	if enforceACL(ctx, upperCmd) {
 		return nil, acl.ErrPermissionDenied
 	}
-	if r.cluster != nil && r.clusterRedirect(ctx, false) {
+	if r.cluster != nil && r.refusedByRouting(ctx) {
 		return nil, errors.New("cluster redirection")
 	}
 

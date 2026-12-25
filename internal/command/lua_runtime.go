@@ -93,6 +93,8 @@ func newScriptRun(ctx *Context, e *ScriptEngine, name, chunk string, readOnly bo
 	}
 }
 
+const errWriterAsReadOnly = replyError("ERR Can not execute a script with write flag using *_ro command.")
+
 const errNoClusterScript = "ERR Can not run script on cluster, 'no-cluster' flag is set."
 
 // replyError is an error whose text is sent to the client verbatim; Redis'
@@ -240,7 +242,7 @@ func (r *scriptRun) call(L *lua.LState) (lua.LValue, bool) {
 	if scriptForbidden(name) {
 		return r.rejectCall(L, name, argv[1:], "ERR This Redis command is not allowed from script"), true
 	}
-	if r.readOnly && commandHasFlag(name, "write") {
+	if r.readOnly && (commandHasFlag(name, "write") || replicatedReads[name]) {
 		return r.rejectCall(L, name, argv[1:], "ERR Write commands are not allowed from read-only scripts."), true
 	}
 
@@ -252,13 +254,13 @@ func (r *scriptRun) call(L *lua.LState) (lua.LValue, bool) {
 	for i, a := range argv[1:] {
 		args[i] = []byte(a)
 	}
-	if msg := r.clusterScriptCheck(name, args); msg != "" {
-		return r.rejectCall(L, name, argv[1:], msg), true
-	}
-	r.compatCheck(name, args)
 	if r.ctx.ReplicaReadOnly && name != "PFCOUNT" && (commandHasFlag(name, "write") || r.router.Persisted(name, args)) {
 		return r.rejectCall(L, name, argv[1:], "READONLY You can't write against a read only replica."), true
 	}
+	if msg := r.routingError(name, args); msg != "" {
+		return r.rejectCall(L, name, argv[1:], msg), true
+	}
+	r.compatCheck(name, args)
 	if commandHasFlag(name, "write") {
 		r.dirty.Store(true)
 	}
@@ -275,6 +277,10 @@ func (r *scriptRun) call(L *lua.LState) (lua.LValue, bool) {
 	}
 	return respToLua(L, reply, r.ctx.scriptRESP3), false
 }
+
+// replicatedReads are the commands that write nothing a client sees but can
+// reach the replicas, so a read-only script may not call them.
+var replicatedReads = map[string]bool{"PFCOUNT": true, "PUBLISH": true, "SPUBLISH": true}
 
 // rejectCall refuses a redis.call before the command runs: the error is
 // counted now, and the command's rejected calls, as Redis' scriptCall does.
@@ -718,6 +724,9 @@ func (e *ScriptEngine) runScript(ctx *Context, script string, keys, args []strin
 	}
 	if sb.noCluster && ctx.clusterState() != nil {
 		return resp.ErrorValue(errNoClusterScript)
+	}
+	if readOnly && strings.HasPrefix(script, "#!") && !sb.noWrites {
+		return resp.ErrorValue(errWriterAsReadOnly.Error())
 	}
 	if sb.noCluster {
 		noteClusterIncompatible()

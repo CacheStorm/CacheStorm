@@ -1160,17 +1160,17 @@ func fcall(ctx *Context, readOnly bool) error {
 	if ctx.ArgCount() < 1 {
 		return ctx.WriteError(ErrWrongArgCount)
 	}
-	keys, args, err := fcallKeysAndArgs(ctx)
-	if err != nil {
-		return ctx.WriteError(err)
-	}
 	registry := functionRegistryFor(ctx)
 	lib, fn, ok := registry.resolveFunction(ctx.ArgString(0))
 	if !ok {
 		return ctx.WriteError(errors.New("ERR Function not found"))
 	}
+	keys, args, err := fcallKeysAndArgs(ctx)
+	if err != nil {
+		return ctx.WriteError(err)
+	}
 	if readOnly && !hasFlag(fn.Flags, "no-writes") {
-		return ctx.WriteError(replyError("ERR Can not execute a script with write flag using *_ro command."))
+		return ctx.WriteError(errWriterAsReadOnly)
 	}
 	return ctx.WriteValue(runFunction(ctx, lib, fn, keys, args, false))
 }

@@ -704,7 +704,7 @@ func cmdMIGRATE(ctx *Context) error {
 	timeout := time.Duration(timeoutMS) * time.Millisecond
 	var migrateTLS *tls.Config
 	if r := ctx.dispatcher(); r != nil {
-		migrateTLS = r.migrateTLSConfig()
+		migrateTLS = r.MigrateTLSConfig()
 	}
 	restore := []byte("RESTORE")
 	if ctx.ClusterEnabled() {

@@ -254,7 +254,7 @@ func cmdDebugObject(ctx *Context) error {
 	key := ctx.ArgString(1)
 	entry, exists := ctx.Store.Get(key)
 	if !exists {
-		return ctx.WriteError(store.ErrKeyNotFound)
+		return ctx.WriteError(errStreamNoSuchKey)
 	}
 
 	var sb strings.Builder
