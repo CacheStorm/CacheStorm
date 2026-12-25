@@ -300,6 +300,32 @@ func parseTSTimestamp(s string) (int64, error) {
 	return v, nil
 }
 
+// propagateSamples records the command with the times its samples got, so that
+// a replica and a replay of the AOF give them the same ones and not the time
+// they run it at. at has them by the argument they are for.
+func propagateSamples(ctx *Context, at map[int]int64) {
+	args := slices.Clone(ctx.Args)
+	for i, ts := range at {
+		args[i] = strconv.AppendInt(nil, ts, 10)
+	}
+	ctx.PropagateAs(ExecutedCommand{Name: ctx.Command, Args: args, DB: ctx.DB})
+}
+
+// sampleTimeNow is the time for a sample at the current time, now. Versions up
+// to 0.5.1 recorded such a sample without its time: read back from their AOF
+// or master, where many come in one millisecond, it goes after the last one.
+func sampleTimeNow(ctx *Context, ts *store.TimeSeriesValue, now int64) int64 {
+	if !ctx.Replaying && !ctx.LegacyReplay && !ctx.FromMaster {
+		return now
+	}
+	ts.RLock()
+	defer ts.RUnlock()
+	if last, ok := ts.Last(); ok {
+		return max(now, last.Timestamp+1)
+	}
+	return now
+}
+
 // parseTSValue reads a sample value: a finite number, or "nan", "+nan" or
 // "-nan" in any case (as RedisTimeSeries 8.10 does), which is a NaN
 // sample.
@@ -559,9 +585,16 @@ func cmdTSADD(ctx *Context) error {
 		}
 		applyCompactionPolicy(ctx, key, ts)
 	}
+	now := ctx.ArgString(1) == "*"
+	if now {
+		at = sampleTimeNow(ctx, ts, at)
+	}
 	reply, err := addSample(ctx, key, ts, at, value, o.onDuplicate)
 	if err != nil {
 		return ctx.WriteError(err)
+	}
+	if now {
+		propagateSamples(ctx, map[int]int64{1: at})
 	}
 	return ctx.WriteInteger(reply)
 }
@@ -571,6 +604,7 @@ func cmdTSMADD(ctx *Context) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	replies := make([]*resp.Value, 0, ctx.ArgCount()/3)
+	now := map[int]int64{}
 	for i := 0; i < ctx.ArgCount(); i += 3 {
 		key := ctx.ArgString(i)
 		at, err := parseTSTimestamp(ctx.ArgString(i + 1))
@@ -588,6 +622,10 @@ func cmdTSMADD(ctx *Context) error {
 			err = errTSNotTSDB
 		}
 		if err == nil {
+			if ctx.ArgString(i+1) == "*" {
+				at = sampleTimeNow(ctx, ts, at)
+				now[i+1] = at
+			}
 			var reply int64
 			if reply, err = addSample(ctx, key, ts, at, value, ""); err == nil {
 				replies = append(replies, resp.IntegerValue(reply))
@@ -595,6 +633,9 @@ func cmdTSMADD(ctx *Context) error {
 			}
 		}
 		replies = append(replies, resp.ErrorValue(err.Error()))
+	}
+	if len(now) > 0 {
+		propagateSamples(ctx, now)
 	}
 	// One ts.add per sample, whether it went in or not, as RedisTimeSeries.
 	for i := 0; i < ctx.ArgCount(); i += 3 {
@@ -612,9 +653,10 @@ func tsIncrBy(ctx *Context, sign float64) error {
 	if !ok {
 		return ctx.WriteError(errTSIncrValue)
 	}
-	at := time.Now().UnixMilli()
+	at, atArg := time.Now().UnixMilli(), 0
 	for i := 2; i+1 < ctx.ArgCount(); i++ {
 		if strings.EqualFold(ctx.ArgString(i), "TIMESTAMP") {
+			atArg = i + 1
 			var err error
 			if at, err = parseTSTimestamp(ctx.ArgString(i + 1)); err != nil {
 				return ctx.WriteError(err)
@@ -636,6 +678,10 @@ func tsIncrBy(ctx *Context, sign float64) error {
 		}
 		applyCompactionPolicy(ctx, key, ts)
 	}
+	now := atArg == 0 || ctx.ArgString(atArg) == "*"
+	if now {
+		at = sampleTimeNow(ctx, ts, at)
+	}
 	ts.RLock()
 	last, hasLast := ts.Last()
 	ts.RUnlock()
@@ -652,6 +698,13 @@ func tsIncrBy(ctx *Context, sign float64) error {
 	reply, err := addSample(ctx, key, ts, at, value, "LAST")
 	if err != nil {
 		return ctx.WriteError(err)
+	}
+	switch {
+	case atArg == 0:
+		args := slices.Insert(slices.Clone(ctx.Args), 2, []byte("TIMESTAMP"), strconv.AppendInt(nil, at, 10))
+		ctx.PropagateAs(ExecutedCommand{Name: ctx.Command, Args: args, DB: ctx.DB})
+	case now:
+		propagateSamples(ctx, map[int]int64{atArg: at})
 	}
 	// In the generic class, as RedisTimeSeries sends it.
 	event := "ts.incrby"
