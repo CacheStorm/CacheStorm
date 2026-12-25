@@ -33,9 +33,9 @@ func (c *Cluster) NodeAddr(id string) (addr Addr, master, ok bool) {
 	return n.addr(), !n.replica(), true
 }
 
-// TakeOverSlots makes the slots of ranges this node's, bumps its config
-// epoch without asking the other masters and tells every node, as Redis'
-// atomic slot migration does once the destination has caught up.
+// TakeOverSlots makes the slots of ranges this node's, takes a new
+// config epoch without asking the other masters and tells every node, once
+// the destination of an atomic slot migration has caught up.
 func (c *Cluster) TakeOverSlots(ranges []SlotRange) {
 	c.mu.Lock()
 	for _, r := range ranges {
@@ -45,9 +45,8 @@ func (c *Cluster) TakeOverSlots(ranges []SlotRange) {
 		}
 	}
 	c.bumpEpochLocked()
-	c.todoSave = true
+	c.after.save, c.after.announce = true, true
 	logger.Info().Uint64("epoch", c.myself.ConfigEpoch).Msg("cluster: took over the slots of a slot migration")
-	c.broadcastPongLocked(false)
 	c.updateStateLocked()
-	c.unlockAndSave()
+	c.release()
 }

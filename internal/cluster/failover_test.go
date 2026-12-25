@@ -37,56 +37,56 @@ func TestFailoverVoteRules(t *testing.T) {
 		return m
 	}
 	votes := func() int {
-		n := len(c.pendingAcks)
-		c.pendingAcks = nil
+		n := len(c.after.votes)
+		c.after.votes = nil
 		return n
 	}
 	now := nowMs()
 
 	c.currentEpoch = 5
-	c.sendFailoverAuthIfNeededLocked(r1, request(5, 1, false, 1), now)
+	c.voteLocked(r1, request(5, 1, false, 1), now)
 	if votes() != 1 || c.lastVoteEpoch != 5 || failed.votedTime != now {
 		t.Fatalf("first vote: lastVoteEpoch %d", c.lastVoteEpoch)
 	}
-	c.sendFailoverAuthIfNeededLocked(r2, request(5, 1, false, 1), now)
+	c.voteLocked(r2, request(5, 1, false, 1), now)
 	if votes() != 0 {
 		t.Fatal("voted twice in one epoch")
 	}
 	c.currentEpoch = 6
-	c.sendFailoverAuthIfNeededLocked(r2, request(6, 1, false, 1), now+1999)
+	c.voteLocked(r2, request(6, 1, false, 1), now+1999)
 	if votes() != 0 {
 		t.Fatal("voted for the same master within two node timeouts")
 	}
-	c.sendFailoverAuthIfNeededLocked(r2, request(6, 1, false, 1), now+2001)
+	c.voteLocked(r2, request(6, 1, false, 1), now+2001)
 	if votes() != 1 || c.lastVoteEpoch != 6 {
 		t.Fatal("no vote once two node timeouts passed")
 	}
 
 	c.currentEpoch = 7
-	c.sendFailoverAuthIfNeededLocked(r3, request(6, 2, true, 2), now+5000)
+	c.voteLocked(r3, request(6, 2, true, 2), now+5000)
 	if votes() != 0 {
 		t.Fatal("voted for a request with an old epoch")
 	}
-	c.sendFailoverAuthIfNeededLocked(r3, request(7, 2, false, 2), now+5000)
+	c.voteLocked(r3, request(7, 2, false, 2), now+5000)
 	if votes() != 0 {
 		t.Fatal("voted for a replica whose master is up")
 	}
-	c.sendFailoverAuthIfNeededLocked(up, request(7, 2, true, 2), now+5000)
+	c.voteLocked(up, request(7, 2, true, 2), now+5000)
 	if votes() != 0 {
 		t.Fatal("voted for a master")
 	}
-	c.sendFailoverAuthIfNeededLocked(r1, request(7, 1, false, 1, 3), now+9000)
+	c.voteLocked(r1, request(7, 1, false, 1, 3), now+9000)
 	if votes() != 0 {
 		t.Fatal("voted for a replica claiming a slot with a newer config epoch")
 	}
-	c.sendFailoverAuthIfNeededLocked(r3, request(7, 2, true, 2), now+5000)
+	c.voteLocked(r3, request(7, 2, true, 2), now+5000)
 	if votes() != 1 || c.lastVoteEpoch != 7 {
 		t.Fatal("no vote for a manual failover (FORCEACK)")
 	}
 
 	me.Flags = me.Flags&^FlagMaster | FlagSlave
 	c.currentEpoch = 8
-	c.sendFailoverAuthIfNeededLocked(r1, request(8, 1, false, 1), now+20000)
+	c.voteLocked(r1, request(8, 1, false, 1), now+20000)
 	if votes() != 0 {
 		t.Fatal("a replica voted")
 	}
@@ -106,17 +106,17 @@ func TestReplicaRankAndSlots(t *testing.T) {
 	master := &Node{ID: strings.Repeat("1", 40), Flags: FlagMaster}
 	c.addNodeLocked(master)
 	c.addSlotLocked(master, 5)
-	c.setMyMasterLocked(master)
+	c.followLocked(master)
 	c.myOffset.Store(100)
 	for i, off := range []int64{50, 150, 200} {
 		n := &Node{ID: strings.Repeat(string(rune('2'+i)), 40), Flags: FlagSlave, MasterID: master.ID, replOffset: off}
 		c.nodes[n.ID] = n
 	}
-	if r := c.replicaRankLocked(); r != 2 {
+	if r := c.rankLocked(); r != 2 {
 		t.Fatalf("rank %d", r)
 	}
-	if !c.myself.replica() || c.myself.ShardID != master.ShardID || !c.roleDirty {
-		t.Fatal("setMyMaster did not make this node a replica of the master's shard")
+	if !c.myself.replica() || c.myself.ShardID != master.ShardID || !c.after.role {
+		t.Fatal("followLocked did not make this node a replica of the master's shard")
 	}
 	c.mu.Unlock()
 	if st := c.Slot(5); !st.OwnerIsMyMaster || st.Mine {
@@ -153,12 +153,12 @@ func TestReplicaMigration(t *testing.T) {
 	now := nowMs()
 
 	c, me, orphan := setup(Options{AllowReplicaMigration: true, MigrationBarrier: 1}, "1")
-	c.handleReplicaMigrationLocked(now)
+	c.placementTickLocked(now)
 	if me.MasterID == orphan.ID || orphan.orphanedTime != now {
 		t.Fatalf("migrated before the delay, orphaned at %d", orphan.orphanedTime)
 	}
-	c.handleReplicaMigrationLocked(now + replicaMigrationDelay + 1)
-	if me.MasterID != orphan.ID || !c.roleDirty {
+	c.placementTickLocked(now + orphanDelay + 1)
+	if me.MasterID != orphan.ID || !c.after.role {
 		t.Fatal("the replica with the smallest ID did not migrate to the orphaned master")
 	}
 	c.mu.Unlock()
@@ -173,8 +173,8 @@ func TestReplicaMigration(t *testing.T) {
 		{"not the smallest ID", Options{AllowReplicaMigration: true, MigrationBarrier: 1}, "9"},
 	} {
 		c, me, orphan := setup(tc.opts, tc.id)
-		c.handleReplicaMigrationLocked(now)
-		c.handleReplicaMigrationLocked(now + replicaMigrationDelay + 1)
+		c.placementTickLocked(now)
+		c.placementTickLocked(now + orphanDelay + 1)
 		if me.MasterID == orphan.ID {
 			t.Fatalf("%s: the replica migrated", tc.name)
 		}

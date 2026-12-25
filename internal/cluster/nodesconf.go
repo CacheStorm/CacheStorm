@@ -261,6 +261,11 @@ func Parse(text string) (*Cluster, error) {
 		if m := c.nodes[n.MasterID]; n.replica() && m != nil {
 			n.ShardID = m.ShardID
 		}
+		if n.replica() && n != c.myself {
+			// The line of a replica shows its master's epoch. Taken for its
+			// own, it would hold off other claims once it is a master.
+			n.ConfigEpoch = 0
+		}
 	}
 	return c, nil
 }

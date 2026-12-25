@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -84,7 +86,7 @@ func TestGossipBlacklistAndFailureReports(t *testing.T) {
 		t.Fatal("FORGET of an unknown node succeeded")
 	}
 	c.blacklist = map[string]int64{third: nowMs() + 60000}
-	c.processPacket(b, in, m)
+	c.receive(b, in, m)
 	if len(c.nodes) != 2 {
 		t.Fatalf("a blacklisted node was added: %d nodes", len(c.nodes))
 	}
@@ -92,7 +94,7 @@ func TestGossipBlacklistAndFailureReports(t *testing.T) {
 		t.Fatalf("FORGET of a blacklisted node: %v", err)
 	}
 	c.blacklist[third] = nowMs() - 1
-	c.processPacket(b, in, m)
+	c.receive(b, in, m)
 	if c.nodes[third] == nil {
 		t.Fatal("gossip did not add the node once the blacklist entry expired")
 	}
@@ -106,7 +108,7 @@ func TestGossipBlacklistAndFailureReports(t *testing.T) {
 	c.updateStateLocked()
 	c.mu.Unlock()
 	m.gossip[0].flags |= FlagPFail
-	c.processPacket(b, in, m)
+	c.receive(b, in, m)
 	if n, _ := c.CountFailureReports(third); n != 1 {
 		t.Fatalf("failure reports: %d", n)
 	}
@@ -119,7 +121,7 @@ func TestGossipBlacklistAndFailureReports(t *testing.T) {
 	}
 }
 
-func TestUpdateSlotsConfigByEpoch(t *testing.T) {
+func TestClaimByEpoch(t *testing.T) {
 	c := New("", Options{})
 	testBus(c)
 	peer := &Node{ID: otherID, Flags: FlagMaster, ConfigEpoch: 2}
@@ -130,17 +132,17 @@ func TestUpdateSlotsConfigByEpoch(t *testing.T) {
 	var claim [Slots / 8]byte
 	setBit(claim[:], 10)
 	setBit(claim[:], 11)
-	c.updateSlotsConfigWithLocked(peer, 2, &claim)
+	c.claimLocked(peer, 2, &claim)
 	if c.owner[10] != c.myself || c.owner[11] != peer {
 		t.Fatalf("lower epoch: owners %v %v", c.owner[10], c.owner[11])
 	}
-	c.updateSlotsConfigWithLocked(peer, 4, &claim)
+	c.claimLocked(peer, 4, &claim)
 	if c.owner[10] != peer {
 		t.Fatal("a higher config epoch did not win the slot")
 	}
 	var none [Slots / 8]byte
-	c.updateSlotsConfigWithLocked(peer, 4, &none)
-	if c.owner[10] != peer || !c.unclaimedLocked(10) {
+	c.claimLocked(peer, 4, &none)
+	if c.owner[10] != peer || !testBit(c.notClaiming[:], 10) {
 		t.Fatal("a slot its owner stopped claiming must stay bound but unclaimed")
 	}
 	c.mu.Unlock()
@@ -245,5 +247,99 @@ func TestMessageTagDigest(t *testing.T) {
 	got, err = decodeMessage(m.encode())
 	if err != nil || got.secret != m.secret || got.hasTagDigest {
 		t.Fatalf("without digest: %v %+v", err, got)
+	}
+}
+
+// A slot its master let go of, and that nobody has claimed yet, is not passed
+// on as that master's: with its new epoch it would be taken from the owner.
+func TestReleasedSlotsAreNotPassedOn(t *testing.T) {
+	c := New("", Options{})
+	testBus(c)
+	c.mu.Lock()
+	master := &Node{ID: otherID, Flags: FlagMaster}
+	third := &Node{ID: strings.Repeat("3", 40), Flags: FlagMaster}
+	c.addNodeLocked(master)
+	c.addNodeLocked(third)
+	var before, after [Slots / 8]byte
+	setBit(before[:], 10)
+	setBit(before[:], 11)
+	setBit(after[:], 10)
+	c.claimLocked(master, 2, &before)
+	c.claimLocked(master, 5, &after)
+	c.followLocked(master)
+	if m := c.headerLocked(msgPing); m.slots != after || m.configEpoch != 5 {
+		t.Error("a replica passes on a slot its master let go of")
+	}
+	c.election.won = true
+	c.promoteLocked()
+	if c.owner[10] != c.myself || c.owner[11] == c.myself {
+		t.Error("a promoted replica takes a slot its master had let go of")
+	}
+
+	// A master that became a replica gives away its own slots only.
+	var thirds, told [Slots / 8]byte
+	setBit(thirds[:], 20)
+	c.claimLocked(third, 3, &thirds)
+	setBit(told[:], 10)
+	setBit(told[:], 20)
+	c.isReplicaLocked(master, &message{sender: master.ID, masterID: third.ID, configEpoch: 9, slots: told})
+	if c.owner[10] != c.myself || c.owner[20] != third {
+		t.Error("a slot went to another node on the word of neither")
+	}
+	c.mu.Unlock()
+	if again, err := Parse(c.Config()); err != nil || again.owner[11] != nil {
+		t.Errorf("nodes.conf binds a slot nobody claims: %v", err)
+	}
+}
+
+// nodes.conf is written again only when something that lasts has changed.
+func TestSaveSkipsWhatIsSaved(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nodes.conf")
+	c := New(path, Options{})
+	other := &Node{ID: otherID, Flags: FlagMaster}
+	c.mu.Lock()
+	c.addNodeLocked(other)
+	c.after.save = true
+	c.release()
+	first, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change := func(f func()) string {
+		c.mu.Lock()
+		f()
+		c.after.save = true
+		c.release()
+		now, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(now)
+	}
+	if got := change(func() { other.PongRecv, other.PingSent = 12345, 678 }); got != string(first) {
+		t.Error("written again for a pong")
+	}
+	last := string(first)
+	for i, f := range []func(){
+		func() { c.addSlotLocked(other, 7) },
+		func() { c.importing[8] = other },
+		func() { other.ConfigEpoch = 3 },
+		func() { c.lastVoteEpoch = 9 },
+		func() { other.Flags |= FlagFail },
+	} {
+		got := change(f)
+		if got == last {
+			t.Errorf("change %d was not saved", i)
+		}
+		last = got
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if now, err := os.ReadFile(path); err != nil || lastingConfig(string(now)) != lastingConfig(last) {
+		t.Errorf("SAVECONFIG did not write the file: %v", err)
 	}
 }

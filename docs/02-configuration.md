@@ -235,7 +235,7 @@ operator guide is [Running a cluster](./09-cluster.md).
   master's slots; writes are always redirected.
 - **Automatic failover.** When a master is `fail`, its replicas wait 500 ms
   plus up to 500 ms plus 1 s per better-placed replica (by replication
-  offset), then ask the masters for their vote in a new epoch. A master
+  offset, then node ID), then ask the masters for their vote in a new epoch. A master
   votes once per epoch and once per failed master in 2 × `node_timeout`. The
   replica that gets the votes of a majority of the slot-owning masters stops
   replicating, keeps its data, takes the slots with the election epoch and

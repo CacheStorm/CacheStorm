@@ -27,14 +27,15 @@ const (
 	minHandshakeTime = time.Second
 	// minRejoinDelay and maxRejoinDelay bound how long a master that was in
 	// the minority waits, once it sees a majority again, before it serves
-	// writes (CLUSTER_MIN/MAX_REJOIN_DELAY); writableDelay is how long a
-	// master restarted from nodes.conf waits (CLUSTER_WRITABLE_DELAY).
+	// writes; writableDelay is how long a master restarted from nodes.conf
+	// waits.
 	minRejoinDelay = 500
 	maxRejoinDelay = 5000
 	writableDelay  = 2000
 )
 
-func nowMs() int64 { return time.Now().UnixMilli() }
+// nowMs is the clock of the bus; the simulator replaces it.
+var nowMs = func() int64 { return time.Now().UnixMilli() }
 
 // BusOptions configure the cluster bus of a node.
 type BusOptions struct {
@@ -72,18 +73,17 @@ type BusOptions struct {
 }
 
 type bus struct {
-	opts      BusOptions
-	timeout   int64
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	stopped   bool
-	inbound   map[*link]struct{}
-	iteration int
-	delSlots  []int
-	lostSlots [][]int
-	published []*message
-	roleWake  chan struct{}
+	opts     BusOptions
+	timeout  int64
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+	stopped  bool
+	inbound  map[*link]struct{}
+	ticks    int
+	roleWake chan struct{}
+	// open connects l to addr; the simulator replaces it.
+	open func(l *link, addr string)
 }
 
 type msgStats struct {
@@ -238,7 +238,7 @@ func (c *Cluster) StartBus(opts BusOptions) error {
 		n.ctime = now
 	}
 	c.bus = b
-	c.roleSet = false
+	c.role = role{}
 	b.roleWake <- struct{}{}
 	b.wg.Add(3)
 	go c.acceptLoop(b)
@@ -359,7 +359,7 @@ func (c *Cluster) readLoop(b *bus, l *link) {
 			logger.Warn().Err(err).Str("peer", l.conn.RemoteAddr().String()).Msg("cluster bus: closing a link after a bad frame")
 			return
 		}
-		c.processPacket(b, l, m)
+		c.receive(b, l, m)
 	}
 }
 
@@ -388,6 +388,10 @@ func (c *Cluster) connectLocked(b *bus, n *Node) {
 	l := newLink(n, false)
 	n.link = l
 	addr := net.JoinHostPort(n.IP, strconv.Itoa(n.CPort))
+	if b.open != nil {
+		b.open(l, addr)
+		return
+	}
 	b.wg.Add(1)
 	go c.dial(b, l, addr)
 }
@@ -403,47 +407,46 @@ func (c *Cluster) dial(b *bus, l *link, addr string) {
 	} else {
 		conn, err = d.DialContext(b.ctx, "tcp", addr)
 	}
-	c.mu.Lock()
-	n := l.node
-	if err != nil {
-		if !l.closed {
-			c.closeLinkLocked(l)
-			now := nowMs()
-			if n.PingSent == 0 {
-				n.PingSent = now
-			}
-			if n.dialBackoff < minDialBackoff {
-				n.dialBackoff = minDialBackoff
-			}
-			n.nextDial = now + n.dialBackoff.Milliseconds()
-			if n.dialBackoff *= 2; n.dialBackoff > b.maxBackoff() {
-				n.dialBackoff = b.maxBackoff()
-			}
-		}
-		c.mu.Unlock()
+	if !c.opened(b, l, conn, err) {
 		return
 	}
+	go c.readLoop(b, l)
+	c.writeLoop(b, l)
+}
+
+// opened puts the connection of the outbound link l to use, or plans the next
+// attempt when there is none; it reports whether the link is up.
+func (c *Cluster) opened(b *bus, l *link, conn net.Conn, err error) bool {
+	c.mu.Lock()
+	defer c.release()
 	if l.closed || b.stopped {
-		c.mu.Unlock()
-		_ = conn.Close()
-		return
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return false
+	}
+	n := l.node
+	if err != nil {
+		c.closeLinkLocked(l)
+		now := nowMs()
+		if n.PingSent == 0 {
+			n.PingSent = now
+		}
+		n.dialBackoff = max(n.dialBackoff, minDialBackoff)
+		n.nextDial = now + n.dialBackoff.Milliseconds()
+		n.dialBackoff = min(2*n.dialBackoff, b.maxBackoff())
+		return false
 	}
 	l.conn, l.connected = conn, true
 	n.dialBackoff = 0
-	oldPing := n.PingSent
 	typ := msgPing
 	if n.meet {
 		typ = msgMeet
 	}
 	c.sendPingLocked(l, typ)
-	if oldPing != 0 {
-		n.PingSent = oldPing
-	}
 	n.meet = false
 	b.wg.Add(1)
-	c.mu.Unlock()
-	go c.readLoop(b, l)
-	c.writeLoop(b, l)
+	return true
 }
 
 func (c *Cluster) cronLoop(b *bus) {
@@ -455,7 +458,7 @@ func (c *Cluster) cronLoop(b *bus) {
 		case <-b.ctx.Done():
 			return
 		case <-t.C:
-			c.cron(b)
+			c.tick(b)
 		}
 	}
 }

@@ -381,7 +381,9 @@ func TestClusterBusEpochCollision(t *testing.T) {
 	}
 	key := keyInSlot(t, "k", 7)
 	high.c.str("SET", key, "stale")
-	formMesh(t, nodes)
+	// No wait for a mesh of masters: the collision may be over before both
+	// are seen as one.
+	nodes[1].meet(nodes[0])
 	eventually(t, 10*time.Second, "the collision to be resolved", func() bool {
 		if !converged(nodes) {
 			return false

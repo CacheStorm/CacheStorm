@@ -66,7 +66,7 @@ Each phase ends with every test suite passing and a commit. Tests stay bounded i
 - A TCP bus on the bus port, carrying ping/pong gossip of node state and slot ownership, with config epochs.
 - `CLUSTER MEET`/`FORGET`, and a forget blacklist.
 - Conflict resolution by config epoch, and a collision-handling bump.
-- Failure detection, as in Redis:
+- Failure detection:
   - a node that misses its pong for longer than `node_timeout` is marked PFAIL;
   - once a majority of masters report PFAIL, it becomes FAIL, and the FAIL message is broadcast.
 - Cluster state ok/fail from slot coverage and reachable masters.
@@ -75,7 +75,21 @@ Each phase ends with every test suite passing and a commit. Tests stay bounded i
 
 #### Bus protocol (version 1)
 
-The bus lives in `internal/cluster` (`msg.go`, `bus.go`, `gossip.go`) and follows the model of Redis's `cluster_legacy.c`.
+The bus lives in `internal/cluster`. It keeps the model of the [Redis Cluster specification](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/) (gossip, config epochs, elections), and the protocol and the code are CacheStorm's own:
+
+| File | What it does |
+| --- | --- |
+| `msg.go`, `bus.go` | frames, links and their goroutines |
+| `talk.go` | what a node tells about itself and others, and what it takes in |
+| `members.go` | MEET, handshakes, FORGET, addresses |
+| `health.go` | pings, PFAIL and FAIL, the cluster state |
+| `slots.go` | who serves which slot, config epochs, the slot commands |
+| `election.go` | automatic failover and votes |
+| `handover.go` | manual failover, the replication role |
+| `placement.go` | replica migration |
+| `effects.go` | what follows a change once the lock is released: saving, telling, deleting keys |
+
+`sim_test.go` runs whole clusters on a clock and a network of its own, through crashes, partitions and failovers. It checks that they settle, that no two masters share an epoch or keep serving the same slot, and that a manual failover loses no write.
 
 - **Frames.** Each frame starts with the magic `CSCB`, its total length (uint32, at most 16 MiB), the protocol version (uint16, 1), the message type (uint16, numbered as Redis numbers its types) and message flags (uint16, reserved). Integers are big endian. A frame of another version or with a bad magic closes the link.
 - **Header.** Every message carries the sender's state:
@@ -98,15 +112,15 @@ The bus lives in `internal/cluster` (`msg.go`, `bus.go`, `gossip.go`) and follow
   - pings every node whose pong is older than `node_timeout`/2;
   - recycles a link that has waited more than `node_timeout`/2 for a pong;
   - flags PFAIL a node whose ping has been pending for more than `node_timeout`.
-- **Packet processing** follows `clusterProcessPacket`:
+- **Messages received:**
   - **Epochs.** The current and config epochs only grow.
   - **MEET.** A MEET from an unknown node adds it in handshake. The handshake node is renamed to the ID in its first PONG.
-  - **Slots.** A master claiming slots is applied with `clusterUpdateSlotsConfigWith`: the greater config epoch wins, unassigned slots are taken, and importing slots are left alone. A node that loses a slot it holds keys for deletes them, and the deletions go to the AOF and the replicas. A sender with a stale claim gets an UPDATE.
-  - **Epoch collisions.** Two masters with the same config epoch are resolved by `clusterHandleConfigEpochCollision`: the node with the smaller ID takes a new epoch.
+  - **Slots.** The greater config epoch wins, unassigned slots are taken, and importing slots are left alone. A slot its master no longer names stays bound to it for redirections until someone claims it, but no node passes it on as that master's or takes it over from it. A node that loses a slot it holds keys for deletes them, and the deletions go to the AOF and the replicas. A sender with a stale claim gets an UPDATE about each node that has its slots.
+  - **Epoch collisions.** Of two masters with the same config epoch, the one with the smaller ID takes a new epoch.
   - **Gossip.** The gossip section adds nodes, unless they are blacklisted by `CLUSTER FORGET` for 60 s. It also carries failure reports from masters, which are valid for 2 × `node_timeout`.
   - **FAIL.** A PFAIL node reported by a majority of the slot-owning masters (this node counted) becomes FAIL, and a FAIL message is broadcast. A FAIL master that answers again is cleared after 2 × `node_timeout`; a replica, or a master with no slots, is cleared at once.
   - **PUBLISH.** A PUBLISH from a known node is delivered to the local subscribers only, so it is never forwarded again.
-- **Cluster state.** The state is computed at every change: slot coverage (when `require_full_coverage` is set) and a majority of reachable slot-owning masters. A master restarted from `nodes.conf` waits 2 s, and one that was on the minority side of a partition waits the node timeout (0.5–5 s), before serving writes, as Redis does.
+- **Cluster state.** The state is computed at every change: slot coverage (when `require_full_coverage` is set) and a majority of reachable slot-owning masters. A master restarted from `nodes.conf` waits 2 s, and one that was on the minority side of a partition waits the node timeout (0.5–5 s), before serving writes.
 - **nodes.conf.** The file is saved after every config change: a node added, renamed or removed, an epoch change, a slot change, a FAIL set or cleared, or an address change.
 - **Tests.** The tests in `internal/server/cluster_bus_test.go` start in-process clusters with a 400 ms `node_timeout`. `scripts/cluster-smoke.sh` runs `redis-cli --cluster create`/`check` (Redis 7.4) against three processes.
 
@@ -124,19 +138,19 @@ The bus lives in `internal/cluster` (`msg.go`, `bus.go`, `gossip.go`) and follow
 
 #### How it works
 
-The failover code is in `internal/cluster/failover.go` and follows `cluster_legacy.c`.
+The failover code is in `internal/cluster/election.go` and `handover.go`.
 
-- **Replicas.** `CLUSTER REPLICATE` is `clusterSetMaster`. A master needs no slots and an empty database 0 ("To set a master the node must be empty and without assigned slots."); the master can't be the node itself or a replica. The node takes its master's shard ID and closes its open slots. Its PINGs carry the replica flag, its master's ID, its master's slot bitmap and config epoch, and its replication offset. Every node records the offsets it hears.
+- **Replicas.** For `CLUSTER REPLICATE` a master needs no slots and an empty database 0 ("To set a master the node must be empty and without assigned slots."); the master can't be the node itself or a replica. The node takes its master's shard ID and closes its open slots. Its PINGs carry the replica flag, its master's ID, its master's slot bitmap and config epoch, and its replication offset. Every node records the offsets it hears.
 - **Replication.** The cluster package never calls the replication manager under its lock. A role goroutine started with the bus compares the role in the cluster state with the one it last applied, and points replication at the master's address (`ReplicaOf`) or stops it (`Promote`, as `REPLICAOF NO ONE`). It runs when the role changes and once a second, so a master that changes address is followed too. A node restarted from a nodes.conf that says `slave` resumes replicating.
 - **Reads.** A replica serves a keyed command for a slot of its master when the client sent `READONLY` (or for a shard channel) and the command, or a queued command of an EXEC, does not write; anything else gets `MOVED`. In cluster mode the redirection comes before the `READONLY You can't write against a read only replica` refusal, as in Redis; a write without keys, such as FLUSHALL, still gets that refusal.
-- **Replies.** `CLUSTER SLOTS` lists a replica after its master once it is not FAIL and has a non-zero replication offset (`isReplicaAvailable`). `CLUSTER SHARDS` reports `role`, `replication-offset` and `health` (`fail`, `loading` for a replica at offset 0, `online`).
-- **Election** (`clusterHandleSlaveFailover`, run by the cron and on every vote):
+- **Replies.** `CLUSTER SLOTS` lists a replica after its master once it is not FAIL and has a non-zero replication offset. `CLUSTER SHARDS` reports `role`, `replication-offset` and `health` (`fail`, `loading` for a replica at offset 0, `online`).
+- **Election** (moved along by the cron):
   - It runs on a replica whose master is FAIL and serves slots, or during a manual failover.
   - Unless the failover is manual, the replica gives up when its data is older than `repl-ping-replica-period` (10 s) + `node_timeout` × `replica_validity_factor`. The age is the time since the last read from the master, or since the link went down, less `node_timeout`.
-  - It schedules the election at 500 ms + random(0–500 ms) + rank × 1 s; the rank counts sibling replicas with a greater offset. It then sends a PONG to those siblings, and adds delay if its rank worsens before it asks.
+  - It schedules the election at 500 ms + random(0–500 ms) + rank × 1 s; the rank counts working sibling replicas with a greater offset, or the same offset and a smaller ID, so two equal replicas do not split the votes. It then sends a PONG to those siblings, and adds delay if its rank worsens before it asks.
   - It bumps `currentEpoch` and broadcasts FAILOVER_AUTH_REQUEST (type 5). A manual failover sets the FORCEACK flag.
   - An attempt expires after max(2 × `node_timeout`, 2 s) and is retried after twice that.
-- **Votes** (`clusterSendFailoverAuthIfNeeded`). Only a master that serves slots votes. It refuses:
+- **Votes.** Only a master that serves slots votes. It refuses:
   - a request whose epoch is older than its `currentEpoch`;
   - a second vote in one epoch (`lastVoteEpoch`, saved to nodes.conf before the FAILOVER_AUTH_ACK, type 6, goes out);
   - a requester that is not a replica, or whose master is unknown, or up without FORCEACK;
@@ -144,8 +158,8 @@ The failover code is in `internal/cluster/failover.go` and follows `cluster_lega
   - a claimed slot whose owner has a newer config epoch.
 
   The replica counts an ACK only from a slot-owning master whose epoch is at least the election epoch.
-- **Promotion** (`clusterFailoverReplaceYourMaster`). With votes from a majority of the slot-owning masters, the replica sets its config epoch to the election epoch. The role goroutine then stops replication first, keeping the data, so the node never serves its new slots as a read-only replica. Only then does it take the old master's slots, save nodes.conf and broadcast a PONG.
-- **Demotion.** In `clusterUpdateSlotsConfigWith`, a master left without slots by a newer config becomes a replica of the node that took them, as does a replica whose master was emptied (with `cluster-allow-replica-migration` on, its Redis default). A sub-replica moves to its grandmaster. A returning old master claims its slots with its old epoch; the other nodes answer with an UPDATE, and it becomes a replica of the new master. When a node that was a master announces itself as a replica of a master of the same shard, the other nodes give that master its slots.
+- **Promotion.** With votes from a majority of the slot-owning masters, the replica sets its config epoch to the election epoch. The role goroutine then stops replication first, keeping the data, so the node never serves its new slots as a read-only replica. Only then does it take the slots the old master served, save nodes.conf and broadcast a PONG.
+- **Demotion.** A master left without slots by a newer config becomes a replica of the node that took them, as does a replica whose master was emptied (with `cluster-allow-replica-migration` on, its Redis default). A sub-replica moves to its grandmaster. A returning old master claims its slots with its old epoch; the other nodes answer with an UPDATE, and it becomes a replica of the new master. When a node that was a master announces itself as a replica, the other nodes give the slots it had to its new master.
 - **Manual failover** (`CLUSTER FAILOVER`):
   - The replica sends MFSTART (type 8) to its master.
   - The master pauses client writes for 10 s and waits for the writes in flight. A write that took the write gate after the pause began goes back to waiting, so the offset it then reads is final. It pings the replica every 100 ms with the PAUSED flag and that offset.
@@ -153,11 +167,11 @@ The failover code is in `internal/cluster/failover.go` and follows `cluster_lega
   - The demoted master resumes its writers; their commands then get `MOVED`.
   - A manual failover that has not finished in 5 s is abandoned and the master resumes.
   - `FORCE` skips the master: the election starts at once.
-  - `TAKEOVER` bumps the config epoch without consensus (`clusterBumpConfigEpochWithoutConsensus`) and promotes without an election.
+  - `TAKEOVER` takes a new config epoch without asking the others and promotes without an election.
 - **Replica migration and delays.** A replica moves to a master that lost its last working replica (`cluster-migration-barrier`, `cluster-allow-replica-migration`); `cluster-replica-no-failover` keeps a replica from starting an automatic failover; a master waits before serving writes after a partition heals or a restart. See `09-cluster.md`.
 - **Tests.**
   - `internal/server/cluster_failover_test.go` runs 3 masters + 3 replicas in process with a 400 ms `node_timeout`. It covers the REPLICATE errors, NODES/SLOTS/SHARDS/REPLICAS shape, READONLY/READWRITE and MOVED, write propagation, automatic failover after a master is stopped (about 1.5 s) with the old master rejoining as a replica, and a manual failover under a concurrent writer that loses no acknowledged write. It also covers FORCE, TAKEOVER and the FORCE-needed error.
-  - `internal/cluster/failover_test.go` checks the vote rules and the replica rank.
+  - `internal/cluster/failover_test.go` checks the vote rules and the replica rank, `sim_test.go` whole failovers.
   - `scripts/cluster-smoke.sh` creates a 6-node cluster with `--cluster-replicas 1`, kills a master process, and checks that `redis-cli --cluster check` is OK again, the keys survive and go-redis ClusterClient still works.
 
 ### Phase 4: resharding (done)
@@ -169,7 +183,7 @@ The failover code is in `internal/cluster/failover.go` and follows `cluster_lega
 
 redis-cli moves a slot with `clusterManagerMoveSlot`: `SETSLOT IMPORTING` on the target, `SETSLOT MIGRATING` on the source, then `CLUSTER GETKEYSINSLOT slot <pipeline>` and `MIGRATE host port "" 0 timeout [REPLACE] [AUTH ...] KEYS ...` until the source holds no key of the slot, then `SETSLOT NODE <target>` on the target, the source and every other master.
 
-- **SETSLOT** (`internal/cluster/cluster.go`, `SetSlot`) follows Redis 7.4's `clusterCommandSetSlot`:
+- **SETSLOT** (`internal/cluster/slots.go`, `SetSlot`) answers as Redis 7.4 does:
   - MIGRATING needs the slot to be this node's and IMPORTING needs it not to be; both need a known master. They are saved to nodes.conf (`[slot->-id]`, `[slot-<-id]`).
   - NODE is refused while this node owns the slot and still holds keys for it; it never deletes keys. With no keys left, the MIGRATING state clears.
   - A master that gives away its last slot becomes a replica of the new owner (`cluster-allow-replica-migration`, on in Redis by default). redis-cli's next SETSLOT to it gets `Please use SETSLOT only with masters.`, which redis-cli accepts.

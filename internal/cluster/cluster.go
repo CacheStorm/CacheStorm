@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/cachestorm/cachestorm/internal/hashslot"
-	"github.com/cachestorm/cachestorm/internal/logger"
 	"github.com/cachestorm/cachestorm/internal/persistence"
 )
 
@@ -95,7 +94,7 @@ type Node struct {
 	meet         bool
 	replOffset   int64
 	votedTime    int64
-	// migrateTo is CLUSTER_NODE_MIGRATE_TO: this master has had replicas,
+	// migrateTo is set for a master that has had replicas,
 	// so a replica may migrate to it once it has none. orphanedTime is
 	// when it was first seen without a working replica.
 	migrateTo    bool
@@ -135,6 +134,7 @@ type Options struct {
 type Cluster struct {
 	mu          sync.RWMutex
 	saveMu      sync.Mutex
+	saved       string // lastingConfig of what nodes.conf holds
 	path        string
 	opts        Options
 	myself      *Node
@@ -158,23 +158,13 @@ type Cluster struct {
 
 	ipLearnable bool
 	blacklist   map[string]int64
-	todoSave    bool
+	after       effects
 	bus         *bus
 	stats       msgStats
 
-	failover failoverState
-	mf       manualFailover
-	// mfStartPause and mfUnpause ask unlockAndSave to pause or resume the
-	// writers for a manual failover.
-	mfStartPause bool
-	mfUnpause    bool
-	// roleDirty asks the role goroutine to bring the replication role in
-	// line with this node's role; roleApplied is the master address it
-	// last applied ("" for none), and only that goroutine touches it.
-	roleDirty   bool
-	roleApplied string
-	roleSet     bool
-	pendingAcks []*Node
+	election election
+	handover handover
+	role     role
 	// myOffset is this node's replication offset and dataAge the
 	// milliseconds since it last heard from its master, sampled by the cron.
 	myOffset atomic.Int64
@@ -249,7 +239,7 @@ func Open(path string, opts Options) (c *Cluster, created bool, err error) {
 	return c, false, nil
 }
 
-// updateMyselfFlagsLocked is clusterUpdateMyselfFlags: the nofailover flag
+// updateMyselfFlagsLocked keeps the flags in line with the settings: nofailover
 // follows cluster-replica-no-failover.
 func (c *Cluster) updateMyselfFlagsLocked() {
 	f := c.myself.Flags &^ FlagNoFailover
@@ -258,7 +248,7 @@ func (c *Cluster) updateMyselfFlagsLocked() {
 	}
 	if f != c.myself.Flags {
 		c.myself.Flags = f
-		c.todoSave = true
+		c.after.save = true
 	}
 }
 
@@ -273,7 +263,7 @@ func (c *Cluster) Options() Options {
 // does.
 func (c *Cluster) UpdateOptions(update func(*Options)) {
 	c.mu.Lock()
-	defer c.unlockAndSave()
+	defer c.release()
 	update(&c.opts)
 	c.updateMyselfFlagsLocked()
 	c.updateStateLocked()
@@ -353,49 +343,6 @@ func (c *Cluster) Healthy() bool {
 	return c.ok
 }
 
-func (c *Cluster) updateStateLocked() {
-	now := nowMs()
-	master := !c.myself.replica()
-	if master && !c.ok && now < c.writableAt && len(c.nodes) > 1 {
-		return
-	}
-	ok := true
-	if c.opts.RequireFullCoverage {
-		for _, n := range &c.owner {
-			if n == nil || n.Flags&FlagFail != 0 {
-				ok = false
-				break
-			}
-		}
-	}
-	size, reachable := 0, 0
-	for _, n := range c.nodes {
-		if n.Flags&FlagMaster != 0 && n.numSlots > 0 {
-			size++
-			if !n.failing() {
-				reachable++
-			}
-		}
-	}
-	c.size = size
-	if reachable < size/2+1 {
-		ok = false
-		if size > 0 {
-			c.minorityTime = now
-		}
-	}
-	if ok && !c.ok && master && c.minorityTime != 0 {
-		delay := int64(maxRejoinDelay)
-		if c.bus != nil {
-			delay = min(max(c.bus.timeout, minRejoinDelay), maxRejoinDelay)
-		}
-		if now-c.minorityTime < delay {
-			return
-		}
-	}
-	c.ok = ok
-}
-
 func (c *Cluster) addSlotLocked(n *Node, slot int) {
 	c.delSlotLocked(slot)
 	c.owner[slot] = n
@@ -421,283 +368,11 @@ func testBit(b []byte, i int) bool { return b[i>>3]&(1<<(i&7)) != 0 }
 // SlotRange is an inclusive range of slots.
 type SlotRange struct{ Start, End int }
 
-// checkAssignments is Redis' checkSlotAssignmentsOrReply.
-func (c *Cluster) checkAssignmentsLocked(seen []bool, del bool, r SlotRange) error {
-	for slot := r.Start; slot <= r.End; slot++ {
-		if del && c.owner[slot] == nil {
-			return fmt.Errorf("ERR Slot %d is already unassigned", slot)
-		}
-		if !del && c.owner[slot] != nil {
-			return fmt.Errorf("ERR Slot %d is already busy", slot)
-		}
-		if seen[slot] {
-			return fmt.Errorf("ERR Slot %d specified multiple times", slot)
-		}
-		seen[slot] = true
-	}
-	return nil
-}
-
-// CheckSlots validates one range of an ADDSLOTS (del false) or DELSLOTS
-// call, with seen holding the slots the call named before.
-func (c *Cluster) CheckSlots(seen []bool, del bool, r SlotRange) error {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.checkAssignmentsLocked(seen, del, r)
-}
-
-// AddSlots assigns the slots of ranges to this node (ADDSLOTS, ADDSLOTSRANGE).
-// Nothing changes when a slot is busy or given twice.
-func (c *Cluster) AddSlots(ranges []SlotRange) error {
-	return c.updateSlots(ranges, false)
-}
-
-// DelSlots unassigns the slots of ranges (DELSLOTS, DELSLOTSRANGE).
-func (c *Cluster) DelSlots(ranges []SlotRange) error {
-	return c.updateSlots(ranges, true)
-}
-
-func (c *Cluster) updateSlots(ranges []SlotRange, del bool) error {
-	c.mu.Lock()
-	seen := make([]bool, Slots)
-	for _, r := range ranges {
-		if err := c.checkAssignmentsLocked(seen, del, r); err != nil {
-			c.mu.Unlock()
-			return err
-		}
-	}
-	for slot, set := range seen {
-		if !set {
-			continue
-		}
-		c.importing[slot] = nil
-		if del {
-			c.delSlotLocked(slot)
-		} else {
-			c.addSlotLocked(c.myself, slot)
-		}
-	}
-	c.updateStateLocked()
-	c.mu.Unlock()
-	c.persist()
-	return nil
-}
-
-// FlushSlots unassigns every slot this node serves.
-func (c *Cluster) FlushSlots() {
-	c.mu.Lock()
-	for slot, n := range &c.owner {
-		if n == c.myself {
-			c.delSlotLocked(slot)
-		}
-	}
-	c.updateStateLocked()
-	c.mu.Unlock()
-	c.persist()
-}
-
-// ClaimSlot makes this node serve slot when nobody does, or marks it as
-// importing from its owner, the way Redis treats keys it finds at startup
-// in a slot it does not serve.
-func (c *Cluster) ClaimSlot(slot int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	switch n := c.owner[slot]; {
-	case n == c.myself || c.importing[slot] != nil:
-	case n == nil:
-		logger.Warn().Int("slot", slot).Msg("cluster: I have keys for an unassigned slot, taking responsibility for it")
-		c.addSlotLocked(c.myself, slot)
-	default:
-		logger.Warn().Int("slot", slot).Str("owner", n.ID).Msg("cluster: I have keys for a slot served by another node, setting it to importing")
-		c.importing[slot] = n
-	}
-	c.updateStateLocked()
-}
-
-func (c *Cluster) lookupMasterLocked(id string, unknown string) (*Node, error) {
-	n := c.nodes[id]
-	if n == nil {
-		return nil, fmt.Errorf(unknown, id)
-	}
-	if n.replica() {
-		return nil, errors.New("ERR Target node is not a master")
-	}
-	return n, nil
-}
-
-// SetSlot implements CLUSTER SETSLOT slot MIGRATING|IMPORTING|NODE|STABLE.
-// keysInSlot counts the keys this node holds in a slot.
-//
-// NODE follows Redis 7.4: a node giving away a slot must hold no keys for
-// it, and its MIGRATING state clears once it holds none; a master left
-// without slots becomes a replica of the new owner; the importing node bumps
-// its config epoch without consensus and broadcasts a PONG, so the rest of
-// the cluster learns the new owner at once.
-func (c *Cluster) SetSlot(slot int, action, nodeID string, keysInSlot func(int) int) error {
-	c.mu.Lock()
-	defer c.unlockAndSave()
-	if c.myself.replica() {
-		return errors.New("ERR Please use SETSLOT only with masters.") //nolint:staticcheck // Redis reply text
-	}
-	switch action {
-	case "MIGRATING":
-		if c.owner[slot] != c.myself {
-			return fmt.Errorf("ERR I'm not the owner of hash slot %d", slot)
-		}
-		n, err := c.lookupMasterLocked(nodeID, "ERR I don't know about node %s")
-		if err != nil {
-			return err
-		}
-		c.migrating[slot] = n
-	case "IMPORTING":
-		if c.owner[slot] == c.myself {
-			return fmt.Errorf("ERR I'm already the owner of hash slot %d", slot)
-		}
-		n, err := c.lookupMasterLocked(nodeID, "ERR I don't know about node %s")
-		if err != nil {
-			return err
-		}
-		c.importing[slot] = n
-	case "STABLE":
-		c.importing[slot], c.migrating[slot] = nil, nil
-	case "NODE":
-		n, err := c.lookupMasterLocked(nodeID, "ERR Unknown node %s")
-		if err != nil {
-			return err
-		}
-		keys := keysInSlot(slot)
-		if c.owner[slot] == c.myself && n != c.myself && keys != 0 {
-			return fmt.Errorf("ERR Can't assign hashslot %d to a different node while I still hold keys for this hash slot.", slot) //nolint:staticcheck // Redis reply text
-		}
-		if keys == 0 {
-			c.migrating[slot] = nil
-		}
-		wasMine := c.owner[slot] == c.myself
-		c.delSlotLocked(slot)
-		c.addSlotLocked(n, slot)
-		if wasMine && n != c.myself && c.myself.numSlots == 0 {
-			logger.Info().Str("master", n.ID).Msg("cluster: configuration change detected, reconfiguring this node as a replica")
-			c.setMyMasterLocked(n)
-		}
-		if n == c.myself && c.importing[slot] != nil {
-			if c.bumpEpochLocked() {
-				logger.Info().Uint64("epoch", c.myself.ConfigEpoch).Int("slot", slot).Msg("cluster: configEpoch updated after importing slot")
-			}
-			c.importing[slot] = nil
-			if c.bus != nil {
-				c.broadcastPongLocked(false)
-			}
-		}
-	}
-	c.todoSave = true
-	c.updateStateLocked()
-	return nil
-}
-
-func (c *Cluster) maxEpochLocked() uint64 {
-	max := c.currentEpoch
-	for _, n := range c.nodes {
-		if n.ConfigEpoch > max {
-			max = n.ConfigEpoch
-		}
-	}
-	return max
-}
-
-// bumpEpochLocked is clusterBumpConfigEpochWithoutConsensus.
-func (c *Cluster) bumpEpochLocked() bool {
-	if c.myself.ConfigEpoch == 0 || c.myself.ConfigEpoch != c.maxEpochLocked() {
-		c.currentEpoch++
-		c.myself.ConfigEpoch = c.currentEpoch
-		return true
-	}
-	return false
-}
-
-// BumpEpoch implements CLUSTER BUMPEPOCH: it reports whether the config
-// epoch changed and the epoch this node now has.
-func (c *Cluster) BumpEpoch() (bool, uint64) {
-	c.mu.Lock()
-	bumped := c.bumpEpochLocked()
-	epoch := c.myself.ConfigEpoch
-	c.mu.Unlock()
-	if bumped {
-		c.persist()
-	}
-	return bumped, epoch
-}
-
-// SetConfigEpoch implements CLUSTER SET-CONFIG-EPOCH.
-func (c *Cluster) SetConfigEpoch(epoch int64) error {
-	c.mu.Lock()
-	switch {
-	case epoch < 0:
-		c.mu.Unlock()
-		return fmt.Errorf("ERR Invalid config epoch specified: %d", epoch)
-	case len(c.nodes) > 1:
-		c.mu.Unlock()
-		return errors.New("ERR The user can assign a config epoch only when the node does not know any other node.") //nolint:staticcheck // Redis reply text
-	case c.myself.ConfigEpoch != 0:
-		c.mu.Unlock()
-		return errors.New("ERR Node config epoch is already non-zero")
-	}
-	c.myself.ConfigEpoch = uint64(epoch)
-	if c.currentEpoch < uint64(epoch) {
-		c.currentEpoch = uint64(epoch)
-	}
-	c.updateStateLocked()
-	c.mu.Unlock()
-	c.persist()
-	return nil
-}
-
-// Reset implements CLUSTER RESET: this node becomes a master serving no
-// slots and forgets every other node; a hard reset also zeroes the epochs and
-// takes a new node ID.
-func (c *Cluster) Reset(hard bool) {
-	c.mu.Lock()
-	c.myself.Flags = c.myself.Flags&^FlagSlave | FlagMaster
-	c.myself.MasterID = ""
-	c.resetManualFailoverLocked()
-	c.failover.promote = false
-	c.roleDirty = true
-	for slot := range c.owner {
-		c.migrating[slot], c.importing[slot] = nil, nil
-		c.delSlotLocked(slot)
-	}
-	for _, n := range c.nodes {
-		if n != c.myself {
-			c.delNodeLocked(n)
-		}
-	}
-	if hard {
-		c.currentEpoch, c.lastVoteEpoch, c.myself.ConfigEpoch = 0, 0, 0
-		delete(c.nodes, c.myself.ID)
-		c.myself.ID, c.myself.ShardID = NewID(), NewID()
-		c.nodes[c.myself.ID] = c.myself
-	}
-	c.updateStateLocked()
-	c.todoSave = true
-	c.unlockAndSave()
-}
-
 // IsReplica reports whether this node is a replica.
 func (c *Cluster) IsReplica() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.myself.replica()
-}
-
-// CountFailureReports implements CLUSTER COUNT-FAILURE-REPORTS: the number
-// of masters that recently reported node id as failing.
-func (c *Cluster) CountFailureReports(id string) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	n := c.nodes[id]
-	if n == nil {
-		return 0, fmt.Errorf("ERR Unknown node %s", id)
-	}
-	return c.failureReportsLocked(n, nowMs()), nil
 }
 
 // Info is the CLUSTER INFO text.
@@ -753,17 +428,24 @@ func (c *Cluster) sortedNodesLocked() []*Node {
 	return append([]*Node{c.myself}, out...)
 }
 
-// rangesLocked returns the slot ranges each node serves.
-func (c *Cluster) rangesLocked() map[*Node][]SlotRange {
+// rangesLocked returns the slot ranges each node serves; claimed leaves out
+// those the node has let go of and nobody has claimed yet.
+func (c *Cluster) rangesLocked(claimed bool) map[*Node][]SlotRange {
 	out := make(map[*Node][]SlotRange)
+	owner := func(slot int) *Node {
+		if claimed && testBit(c.notClaiming[:], slot) {
+			return nil
+		}
+		return c.owner[slot]
+	}
 	for slot := 0; slot < Slots; {
-		n := c.owner[slot]
+		n := owner(slot)
 		if n == nil {
 			slot++
 			continue
 		}
 		end := slot
-		for end+1 < Slots && c.owner[end+1] == n {
+		for end+1 < Slots && owner(end+1) == n {
 			end++
 		}
 		out[n] = append(out[n], SlotRange{slot, end})
@@ -828,7 +510,7 @@ func (c *Cluster) nodeLineLocked(n *Node, ranges []SlotRange, forConfig bool) st
 func (c *Cluster) Nodes() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	ranges := c.rangesLocked()
+	ranges := c.rangesLocked(false)
 	var b strings.Builder
 	for _, n := range c.sortedNodesLocked() {
 		b.WriteString(c.nodeLineLocked(n, ranges[n], false))
@@ -848,7 +530,7 @@ func (c *Cluster) Replicas(id string) ([]string, error) {
 	if m.replica() {
 		return nil, errors.New("ERR The specified node is not a master")
 	}
-	ranges := c.rangesLocked()
+	ranges := c.rangesLocked(false)
 	var out []string
 	for _, n := range c.sortedNodesLocked() {
 		if n.replica() && n.MasterID == id {
@@ -884,7 +566,7 @@ func (c *Cluster) offsetOfLocked(n *Node) int64 {
 	return n.replOffset
 }
 
-// replicaAvailableLocked is Redis' isReplicaAvailable: a replica that is not
+// replicaAvailableLocked reports whether a replica can serve reads: it is not
 // failing and has received data.
 func (c *Cluster) replicaAvailableLocked(n *Node) bool {
 	return n.Flags&FlagFail == 0 && c.offsetOfLocked(n) != 0
@@ -903,7 +585,7 @@ func (c *Cluster) SlotMap() []SlotsEntry {
 	defer c.mu.RUnlock()
 	var out []SlotsEntry
 	nodes := c.sortedNodesLocked()
-	for n, ranges := range c.rangesLocked() {
+	for n, ranges := range c.rangesLocked(false) {
 		views := []NodeView{c.viewLocked(n)}
 		for _, r := range nodes {
 			if r.replica() && r.MasterID == n.ID && c.replicaAvailableLocked(r) {
@@ -929,7 +611,7 @@ type Shard struct {
 func (c *Cluster) Shards() []Shard {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	ranges := c.rangesLocked()
+	ranges := c.rangesLocked(false)
 	byID := make(map[string]*Shard)
 	var order []string
 	for _, n := range c.sortedNodesLocked() {
@@ -972,7 +654,7 @@ func (c *Cluster) SetTagDigest(digest func() uint64, differs func(node string)) 
 func (c *Cluster) Config() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	ranges := c.rangesLocked()
+	ranges := c.rangesLocked(true)
 	var b strings.Builder
 	for _, n := range c.sortedNodesLocked() {
 		if n.Flags&FlagHandshake != 0 {
@@ -988,18 +670,44 @@ func (c *Cluster) Config() string {
 // Save writes nodes.conf atomically. Saves are serialized, so the file
 // always ends up with the latest state.
 func (c *Cluster) Save() error {
+	return c.save(true)
+}
+
+// save writes nodes.conf, unless always is false and the file already says
+// the same: nodes are often told of a slot's move by its new owner just before
+// the operator tells them.
+func (c *Cluster) save(always bool) error {
 	if c.path == "" {
 		return nil
 	}
 	c.saveMu.Lock()
 	defer c.saveMu.Unlock()
-	return persistence.WriteFileAtomic(c.path, []byte(c.Config()))
+	conf := c.Config()
+	lasting := lastingConfig(conf)
+	if !always && lasting == c.saved {
+		return nil
+	}
+	c.saved = ""
+	if err := persistence.WriteFileAtomic(c.path, []byte(conf)); err != nil {
+		return err
+	}
+	c.saved = lasting
+	return nil
 }
 
-// persist saves nodes.conf after a state change. The change stands even
-// when the write fails; the failure is logged.
-func (c *Cluster) persist() {
-	if err := c.Save(); err != nil {
-		logger.Error().Err(err).Str("path", c.path).Msg("cluster: saving the node config failed")
+// lastingConfig is conf without what changes all the time and means nothing
+// after a restart: the ping and pong times and the state of the links.
+func lastingConfig(conf string) string {
+	var b strings.Builder
+	for line := range strings.Lines(conf) {
+		fields := strings.SplitN(line, " ", 9)
+		for i, f := range fields {
+			if len(fields) >= 8 && (i == 4 || i == 5 || i == 7) {
+				continue
+			}
+			b.WriteString(f)
+			b.WriteByte(' ')
+		}
 	}
+	return b.String()
 }
