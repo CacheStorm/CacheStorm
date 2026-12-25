@@ -19,24 +19,23 @@ func (s *Store) ScheduleSetMemberExpiry(key string, v *SetValue) {
 
 // SetMemberClock is the time, in unix milliseconds, against which a command
 // judges whether a set member is logically expired: the command time, or 0,
-// meaning never, while the store is loading or applying its master's stream
-// (Redis' setTypeExpireTimeElapsed), which removes members itself.
+// meaning never, while the store is loading or applying its master's stream,
+// which removes members itself.
 func (s *Store) SetMemberClock() int64 { return s.HashFieldClock() }
 
 // SetMemberExpiryDeletes reports whether this node removes logically expired
 // members itself: not while loading, nor on a replica, which waits for its
-// master's SREM (Redis' setLazyDeletable). An expiry given in the past then
-// deletes the member right away too.
+// master's SREM. An expiry given in the past then deletes the member right
+// away too.
 func (s *Store) SetMemberExpiryDeletes() bool { return s.HashFieldExpiryDeletes() }
 
-// ReapSetMembers is Redis' lazy member expiry: it removes from the set at key
-// the members logically expired at now, the given ones (setTypeIsMemberLazy:
-// SISMEMBER, SMISMEMBER, SMOVE) or all of them when members is nil
-// (setTypeExpireIfNeeded: the commands that sample or store a set). Each
-// removal is recorded as an SREM, and the key is deleted when the set is
-// left empty. It does nothing where the node must not remove expired
-// members. It returns the members removed and whether the key was deleted.
-// The caller holds no lock of the set.
+// ReapSetMembers is lazy member expiry: it removes from the set at key the
+// members logically expired at now, the given ones (SISMEMBER, SMISMEMBER,
+// SMOVE) or all of them when members is nil (the commands that sample or
+// store a set). Each removal is recorded as an SREM, and the key is deleted
+// when the set is left empty. It does nothing where the node must not remove
+// expired members. It returns the members removed and whether the key was
+// deleted. The caller holds no lock of the set.
 func (s *Store) ReapSetMembers(key string, members []string, now int64) ([]string, bool) {
 	if now == 0 || !s.SetMemberExpiryDeletes() {
 		return nil, false
@@ -101,8 +100,8 @@ func (s *Store) reapSetMembersLocked(shard *Shard, key string, entry *Entry, set
 
 // finishSetReap applies what reapSetMembersLocked returned: the memory, the
 // counters and the keyspace events. A lookup that removed the last member
-// (one) announces only "del", as Redis' setLazyDeleteExpiredMember; the
-// other removals announce "sexpired" with the members, then "del".
+// (one) announces only "del", as in Redis; the other removals announce
+// "sexpired" with the members, then "del".
 func (s *Store) finishSetReap(key string, entry *Entry, removed []string, deleted bool, delta int64, one bool) {
 	if len(removed) == 0 {
 		return

@@ -667,7 +667,7 @@ func cmdHGETDEL(ctx *Context) error {
 	if _, err := getHash(ctx, key); err != nil {
 		return ctx.WriteError(err)
 	}
-	fields, err := hfeFields(ctx, 1)
+	fields, err := fieldsBlock.names(ctx.Args[1:])
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -706,6 +706,6 @@ func cmdHGETDEL(ctx *Context) error {
 		deleteIfEmpty(ctx, key, hash)
 	}
 	ctx.Store.TouchKey(key)
-	ctx.PropagateAs(ExecutedCommand{Name: "HDEL", Args: hfeArgs(key, deleted...), DB: ctx.DB})
+	ctx.PropagateAs(ExecutedCommand{Name: "HDEL", Args: cmdArgs(append([]string{key}, deleted...)...), DB: ctx.DB})
 	return ctx.WriteArray(results)
 }

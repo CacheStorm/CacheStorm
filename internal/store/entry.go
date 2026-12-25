@@ -179,7 +179,7 @@ func (v *HashValue) SetField(field string, val []byte) bool {
 // value's write lock.
 func (v *HashValue) SetFieldKeepTTL(field string, val []byte) bool {
 	old, exists := v.put(field, val)
-	v.noteLengthsLocked(field, val)
+	v.FitEncoding(field, val)
 	if exists {
 		v.size.add(int64(len(val)) - int64(len(old)))
 	} else {

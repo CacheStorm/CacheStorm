@@ -171,7 +171,7 @@ func (op *hashSetOp) apply() Value {
 		var seen map[string]bool
 		for i := 0; 2*i+1 < len(op.pairs); i++ {
 			field := string(op.pairs[2*i])
-			hash.noteLengthsLocked(field, op.pairs[2*i+1])
+			hash.FitEncoding(field, op.pairs[2*i+1])
 			if seen[field] {
 				continue
 			}
@@ -286,13 +286,10 @@ func (s *Store) ApplyHashSetEx(key string, args [][]byte, o HashSetExOptions) (b
 		}
 		applied = true
 		return ValuePlan{Size: size, Apply: func() Value {
-			// In argument order, as Redis sets them: the order decides
-			// where each field lands in the listpack.
+			// In argument order, a field given twice being set twice: the
+			// order decides where each field lands in the listpack.
 			for i := 0; i < len(args); i += 2 {
 				field := string(args[i])
-				if seen[field] != i {
-					continue
-				}
 				switch {
 				case o.KeepTTL:
 					hash.dropExpiredTTL(field, now)

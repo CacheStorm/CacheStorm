@@ -317,9 +317,9 @@ func (v *HashValue) convertLocked() {
 	v.order = nil
 }
 
-// noteLengthsLocked converts the hash when field or val is too long for the
-// listpack.
-func (v *HashValue) noteLengthsLocked(field string, val []byte) {
+// FitEncoding converts the hash when field or val is too long for the
+// listpack. The caller holds the value's write lock.
+func (v *HashValue) FitEncoding(field string, val []byte) {
 	if limit := hashListpackValue.Load(); !v.big && (int64(len(field)) > limit || int64(len(val)) > limit) {
 		v.convertLocked()
 	}

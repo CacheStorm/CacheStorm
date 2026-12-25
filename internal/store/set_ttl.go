@@ -9,12 +9,11 @@ import (
 )
 
 // Set member expiration, Redis 8.12's SEXPIRE family, STTL family, SPERSIST
-// and SADDEX (t_set.c). A set holds member expiries once it is in an
-// encoding that can: Redis' listpackex, a listpack of (member, expiry) pairs
-// ordered by expiry with the members without one at the end, or a hash
-// table given the expiry metadata. SetValue keeps a listpackex in its map
-// form with order in Redis' listpackex order, and both kinds hold the
-// expiries in ttl.
+// and SADDEX. A set holds member expiries once it is in an encoding that can:
+// Redis' listpackex, a listpack of (member, expiry) pairs ordered by expiry
+// with the members without one at the end, or a hash table given the expiry
+// metadata. SetValue keeps a listpackex in its map form with order in Redis'
+// listpackex order, and both kinds hold the expiries in ttl.
 //
 // A member whose expiry is before the command time is logically expired:
 // the reads skip it without removing it (SMEMBERS, SSCAN, SINTER...), a
@@ -28,16 +27,15 @@ import (
 const setMemberTTLOverhead = 40
 
 // MaxSubkeyExpireTime is the latest member or field expiry an RDB file may
-// hold (Redis' EB_EXPIRE_TIME_MAX, in unix milliseconds).
+// hold, in unix milliseconds: 48 bits.
 const MaxSubkeyExpireTime = int64(1)<<48 - 1
 
 // setMemberTTLs holds the expiry times, in unix milliseconds, of the members
-// of a set that have one, and the earliest of them in min (0 for none),
-// which is read without the set's lock. The heap orders the members by
-// expiry and, among equal ones, by when they got it, as Redis' ebuckets list
-// does for a hash table's members: active expiry removes them in that order.
-// An entry whose time or sequence no longer matches the map is stale and
-// skipped when it reaches the top.
+// of a set that have one, and the earliest of them in min (0 for none), which
+// is read without the set's lock. The heap orders the members by expiry and,
+// among equal ones, by when they got it, which is the order active expiry
+// removes them in, as in Redis. An entry whose time or sequence no longer
+// matches the map is stale and skipped when it reaches the top.
 type setMemberTTLs struct {
 	at   map[string]memberTTL
 	heap memberTTLHeap
@@ -141,9 +139,9 @@ func (t *setMemberTTLs) renumber(order []string) {
 // where nothing expires.
 func MemberExpired(at, now int64) bool { return at != 0 && now != 0 && at < now }
 
-// HasExpireSupport reports whether the set can hold member expiries as it
-// is, Redis' setTypeHasExpireSupport: it is a listpackex, or a hash table
-// that was given the expiry metadata. The caller holds the value's lock.
+// HasExpireSupport reports whether the set can hold member expiries as it is:
+// it is a listpackex, or a hash table that was given the expiry metadata. The
+// caller holds the value's lock.
 func (v *SetValue) HasExpireSupport() bool { return v.ttl.Load() != nil }
 
 // NextMemberExpiry returns the earliest member expiry, 0 when no member has
@@ -219,10 +217,10 @@ func (v *SetValue) LiveCard(now int64) int {
 	return n
 }
 
-// ConvertToExpireEncoding prepares the set to hold member expiries, Redis'
-// setTypeConvertToExpireEncoding: an intset or listpack whose members fit a
-// listpack becomes a listpackex in the same order, any other set a hash
-// table with the expiry metadata. The caller holds the value's write lock.
+// ConvertToExpireEncoding prepares the set to hold member expiries: an intset
+// or listpack whose members fit a listpack becomes a listpackex in the same
+// order, any other set a hash table with the expiry metadata. The caller
+// holds the value's write lock.
 func (v *SetValue) ConvertToExpireEncoding() {
 	if v.ttl.Load() != nil {
 		return
@@ -291,11 +289,10 @@ func (v *SetValue) putTTL(t *setMemberTTLs, member string, at int64) {
 }
 
 // SetMemberExpire sets the expiry of member, which is in the set, to at in
-// unix milliseconds, or clears it when at is 0: Redis' setExpire of the
-// set's encoding, which in a listpackex moves the member to the place of
-// its new expiry. The set must have expiry support when at is not 0. It
-// returns false when member is not in the set. The caller holds the value's
-// write lock.
+// unix milliseconds, or clears it when at is 0. In a listpackex the member
+// moves to the place of its new expiry. The set must have expiry support when
+// at is not 0. It returns false when member is not in the set. The caller
+// holds the value's write lock.
 func (v *SetValue) SetMemberExpire(member string, at int64) bool {
 	if !v.Has(member) {
 		return false
@@ -323,12 +320,11 @@ func (v *SetValue) SetMemberExpire(member string, at int64) bool {
 	return true
 }
 
-// AddMemberEx adds member with the expiry at (0 for none), Redis'
-// setTypeAddExAux: a member already in the set keeps its place and gets the
-// expiry. A listpackex that cannot take the member becomes a hash table,
-// keeping the expiries. It reports whether the member was added. The set
-// must have expiry support when at is not 0. The caller holds the value's
-// write lock.
+// AddMemberEx adds member with the expiry at (0 for none). A member already
+// in the set keeps its place and gets the expiry. A listpackex that cannot
+// take the member becomes a hash table, keeping the expiries. It reports
+// whether the member was added. The set must have expiry support when at is
+// not 0. The caller holds the value's write lock.
 func (v *SetValue) AddMemberEx(member string, at int64) bool {
 	if at == 0 {
 		return v.AddMember(member)
@@ -359,12 +355,12 @@ func (v *SetValue) AddMemberEx(member string, at int64) bool {
 	return true
 }
 
-// AddMergeExpire adds member to the result of a STORE command, Redis'
-// setTypeAddMergeExpire: a source member without an expiry is a plain add,
-// and one with an expiry gives the stored member that expiry unless it has
-// one already that is nearer (farthest false, SINTERSTORE and SDIFFSTORE)
-// or farther (farthest true, SUNIONSTORE). It reports whether the member
-// was added. The caller holds the value's write lock.
+// AddMergeExpire adds member to the result of a STORE command: a source
+// member without an expiry is a plain add, and one with an expiry gives the
+// stored member that expiry unless it has one already that is nearer
+// (farthest false, SINTERSTORE and SDIFFSTORE) or farther (farthest true,
+// SUNIONSTORE). It reports whether the member was added. The caller holds the
+// value's write lock.
 func (v *SetValue) AddMergeExpire(member string, at int64, farthest bool) bool {
 	if at == 0 {
 		return v.AddMember(member)

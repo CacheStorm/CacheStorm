@@ -118,8 +118,10 @@ because the time is already past. HTTL/HPTTL/HEXPIRETIME/HPEXPIRETIME reply
 `-2`, `-1` or `1`. An expired field is never returned; it is removed on access
 or by the background expiry, and the key goes away with its last field. HSET,
 HMSET and HSETEX without KEEPTTL clear a field's expiry; HINCRBY,
-HINCRBYFLOAT and HSETNX keep it. HGETEX and HSETEX follow Redis 8.6: their
-options may also come after the FIELDS block.
+HINCRBYFLOAT and HSETNX keep it. The options and the FIELDS
+block of HEXPIRE and friends, HGETEX and HSETEX may come in any order, as in
+Redis 8.12. An expired field counts nowhere, while Redis still counts it in
+HLEN, HDEL and HEXPIRE until something removes it.
 
 ### List Commands
 

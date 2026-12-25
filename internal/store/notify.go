@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// Keyspace notification classes, the NOTIFY_* flags of Redis' server.h.
+// Keyspace notification classes, one bit each.
 const (
 	NotifyKeyspace = 1 << 0
 	NotifyKeyevent = 1 << 1
@@ -23,7 +23,7 @@ const (
 	NotifyModule   = 1 << 13
 	NotifyNew      = 1 << 14
 	// NotifyOverwritten and NotifyTypeChanged announce a key replaced
-	// wholesale, as Redis' setKey, RENAME, COPY REPLACE and RESTORE REPLACE do.
+	// wholesale: by SET, RENAME, COPY REPLACE and RESTORE REPLACE.
 	NotifyOverwritten = 1 << 15
 	NotifyTypeChanged = 1 << 16
 	// NotifyBitmap is Redis 8.12's 'b': its roaring bitmaps announce
@@ -42,9 +42,8 @@ const (
 	NotifyAll = NotifyGeneric | NotifyString | NotifyList | NotifySet | NotifyHash | NotifyZSet | NotifyExpired | NotifyEvicted | NotifyStream | NotifyModule | NotifyBitmap | NotifyArray
 )
 
-// ParseNotifyFlags parses a notify-keyspace-events value as Redis'
-// keyspaceEventsStringToFlags does; ok is false when a character names no
-// event class.
+// ParseNotifyFlags parses a notify-keyspace-events value; ok is false when a
+// character names no event class.
 func ParseNotifyFlags(s string) (flags int, ok bool) {
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
@@ -102,7 +101,7 @@ func ParseNotifyFlags(s string) (flags int, ok bool) {
 }
 
 // FormatNotifyFlags renders flags the way CONFIG GET notify-keyspace-events
-// shows them (Redis' keyspaceEventsFlagsToString).
+// shows them.
 func FormatNotifyFlags(flags int) string {
 	var b []byte
 	if flags&NotifyAll == NotifyAll {
@@ -167,11 +166,11 @@ func (s *Store) Notifying(class int) bool {
 	return int(s.pubsub.notifyFlags.Load())&class != 0
 }
 
-// Notify publishes the keyspace notification event for key, as Redis'
-// notifyKeyspaceEvent: to __keyspace@<db>__:<key> with the event as the
-// message, and to __keyevent@<db>__:<event> with the key as the message.
-// Delivery is to this server's subscribers only. With the class disabled it
-// costs one atomic load.
+// Notify publishes the keyspace notification event for key: to
+// __keyspace@<db>__:<key> with the event as the message, and to
+// __keyevent@<db>__:<event> with the key as the message. Delivery is to this
+// server's subscribers only. With the class disabled it costs one atomic
+// load.
 func (s *Store) Notify(class int, event, key string) {
 	flags := int(s.pubsub.notifyFlags.Load())
 	if flags&class == 0 {
@@ -210,8 +209,8 @@ func (s *Store) NotifyingSubkeys(class int) bool {
 	return flags&class != 0 && flags&notifySubkeyChannels != 0
 }
 
-// NotifySubkeys publishes event for key as Notify does and, when subkeys
-// are given, on the subkey channels of Redis' notifyKeyspaceEventWithSubkeys:
+// NotifySubkeys publishes event for key as Notify does and, when subkeys are
+// given, on Redis' subkey channels:
 //
 //	__subkeyspace@<db>__:<key>              <event>|<subkeys>
 //	__subkeyevent@<db>__:<event>            <len>:<key>|<subkeys>
@@ -270,8 +269,8 @@ func (s *Store) NotifySubkeys(class int, event, key string, subkeys []string) {
 	}
 }
 
-// NotifyOverwrite announces that a write replaced a live key holding a
-// value of type old with one of type now, as Redis' setKey does.
+// NotifyOverwrite announces that a write replaced a live key holding a value
+// of type old with one of type now.
 func (s *Store) NotifyOverwrite(key string, old, now DataType) {
 	if old == 0 {
 		return
@@ -282,8 +281,8 @@ func (s *Store) NotifyOverwrite(key string, old, now DataType) {
 	}
 }
 
-// notifyNew announces that key was added to the keyspace (the "new" event
-// of Redis' dbAdd). Loading a dataset announces nothing.
+// notifyNew announces that key was added to the keyspace (the "new" event).
+// Loading a dataset announces nothing.
 func (s *Store) notifyNew(key string) {
 	if s.Notifying(NotifyNew) && !s.clock.loading.Load() {
 		s.Notify(NotifyNew, "new", key)

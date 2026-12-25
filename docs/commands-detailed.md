@@ -431,7 +431,8 @@ deleted because the time is 0 or in the past).
 
 NX sets only fields without an expiry, XX only fields with one, GT only when
 the new time is later (a field without expiry counts as infinite), LT only
-when it is earlier.
+when it is earlier. The condition may also come after the FIELDS block, as in
+Redis 8.12.
 
 ```
 HTTL key FIELDS numfields field [field ...]

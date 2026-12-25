@@ -10,7 +10,7 @@ import (
 const hashFieldTTLOverhead = 40
 
 // MaxHashFieldExpireMS is the latest absolute field expiry Redis 7.4 accepts
-// (EB_EXPIRE_TIME_MAX >> 2, in unix milliseconds).
+// (46 bits of unix milliseconds).
 const MaxHashFieldExpireMS = (int64(1)<<48 - 1) >> 2
 
 // hashFieldTTLs holds the expiry times of the fields of a hash that have one.

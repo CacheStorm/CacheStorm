@@ -456,12 +456,11 @@ func cmdSMOVE(ctx *Context) error {
 	return ctx.WriteInteger(0)
 }
 
-// smoveExpireMembers is the member expiry part of Redis' smoveCommand: a
-// source member that is logically expired is removed and nothing moves
-// (gone, also for a missing member), and a destination member that is
-// logically expired is removed so the moved one is new there. SMOVE within
-// one set only looks the member up. The type errors come in Redis' order:
-// none when the source is missing.
+// smoveExpireMembers removes member from the two sets where its time has
+// come, before SMOVE moves it, and reports whether the source does not have
+// it. In the destination it then arrives as a new member. SMOVE within one
+// set only asks whether the member is there. A missing source is answered
+// without looking at the destination, whatever that holds.
 func smoveExpireMembers(ctx *Context, srcKey, dstKey, member string) (bool, error) {
 	src, err := peekSet(ctx, srcKey)
 	if src == nil || err != nil {
@@ -472,28 +471,13 @@ func smoveExpireMembers(ctx *Context, srcKey, dstKey, member string) (bool, erro
 		return false, err
 	}
 	now := setMemberClock(ctx)
-	if srcKey == dstKey {
-		setIsMemberLazy(ctx, srcKey, src, member, now)
-		return false, nil
+	if live, _ := setIsMemberLazy(ctx, srcKey, src, member, now); !live {
+		return true, nil
 	}
-	// As Redis, each set is looked at only if it can hold member expiries:
-	// a source member missing from one that can is answered right away,
-	// before the destination is looked at.
-	if hasExpireSupport(src) {
-		if live, _ := setIsMemberLazy(ctx, srcKey, src, member, now); !live {
-			return true, nil
-		}
-	}
-	if dst != nil && hasExpireSupport(dst) {
+	if dst != nil && srcKey != dstKey {
 		setIsMemberLazy(ctx, dstKey, dst, member, now)
 	}
 	return false, nil
-}
-
-func hasExpireSupport(set *store.SetValue) bool {
-	set.RLock()
-	defer set.RUnlock()
-	return set.HasExpireSupport()
 }
 
 func cmdSSCAN(ctx *Context) error {

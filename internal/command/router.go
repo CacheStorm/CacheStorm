@@ -739,7 +739,7 @@ func (r *Router) executeHandler(ctx *Context, cmd *CommandDef, capture bool) (er
 	err = cmd.Handler(ctx)
 	ctx.EndTime = clockAfter(ctx.StartTime)
 	t := cmd.traitsFor(ctx.Command)
-	t.recordCall(ctx.Args, ctx.EndTime.Sub(ctx.StartTime)-ctx.waited, err != nil || ctx.Writer.Errors() > errsBefore)
+	t.recordCall(ctx, ctx.EndTime.Sub(ctx.StartTime)-ctx.waited, err != nil || ctx.Writer.Errors() > errsBefore)
 	if auditEnabled() {
 		recordAudit(ctx, err == nil && ctx.Writer.Errors() == errsBefore)
 	}

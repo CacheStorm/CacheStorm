@@ -100,7 +100,7 @@ func TestHExpirePropagatesAbsoluteMilliseconds(t *testing.T) {
 	}
 
 	reply, prop = r.do("HEXPIRE", "h", "0", "FIELDS", "2", "a", "c")
-	if reply != ints(2, 2) || fmt.Sprint(prop) != "[HDEL h a HDEL h c]" {
+	if reply != ints(2, 2) || fmt.Sprint(prop) != "[HDEL h a c]" {
 		t.Fatalf("past expiry: reply %q, propagated %v", reply, prop)
 	}
 	reply, prop = r.do("HPEXPIREAT", "h", "4102444800000", "NX", "FIELDS", "2", "b", "zz")

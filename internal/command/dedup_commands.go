@@ -44,8 +44,8 @@ func cmdDEDUPADD(ctx *Context) error {
 	ctx.notify(store.NotifyHash, "hset", key)
 	ctx.notify(store.NotifyHash, "hexpire", key)
 	ctx.PropagateAs(
-		ExecutedCommand{Name: "HSET", Args: hfeArgs(key, id, "1"), DB: ctx.DB},
-		ExecutedCommand{Name: "HPEXPIREAT", Args: hfeArgs(key, strconv.FormatInt(at, 10), "FIELDS", "1", id), DB: ctx.DB},
+		ExecutedCommand{Name: "HSET", Args: cmdArgs(key, id, "1"), DB: ctx.DB},
+		ExecutedCommand{Name: "HPEXPIREAT", Args: cmdArgs(key, strconv.FormatInt(at, 10), "FIELDS", "1", id), DB: ctx.DB},
 	)
 	return ctx.WriteInteger(1)
 }

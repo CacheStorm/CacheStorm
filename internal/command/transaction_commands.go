@@ -400,7 +400,7 @@ func execQueued(ctx *Context, qc queuedCommand) (*resp.Value, *Context) {
 	before := watchedKeysBefore(&sub)
 	sub.waited = 0
 	err := def.Handler(&sub)
-	recordCall(qc.cmd, qc.args, time.Since(sub.StartTime)-sub.waited, err != nil || sub.Writer.Errors() > 0)
+	traitsOf(qc.cmd).recordCall(&sub, time.Since(sub.StartTime)-sub.waited, err != nil || sub.Writer.Errors() > 0)
 	if ctx.Command == "EXEC" {
 		// HOTKEYS charges each command of a transaction to its own keys.
 		sub.EndTime = time.Now()

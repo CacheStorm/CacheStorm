@@ -243,19 +243,16 @@ func (t *commandTraits) stat(args [][]byte) *commandStat {
 	return st
 }
 
-// recordCall counts one execution of cmd that took d and whether it
-// answered with an error.
-func recordCall(cmd string, args [][]byte, d time.Duration, failed bool) {
-	traitsOf(cmd).recordCall(args, d, failed)
-}
-
-func (t *commandTraits) recordCall(args [][]byte, d time.Duration, failed bool) {
-	st := t.stat(args)
+// recordCall counts the execution of ctx's command, which took d, and whether
+// it answered with an error. A write that says it recorded nothing changed
+// nothing, and leaves no change to save.
+func (t *commandTraits) recordCall(ctx *Context, d time.Duration, failed bool) {
+	st := t.stat(ctx.Args)
 	if st == nil {
 		return
 	}
 	usec := int64(d / time.Microsecond)
-	if !failed && t.writeFlagged {
+	if !failed && t.writeFlagged && (!ctx.propagateSet || len(ctx.propagate) > 0) {
 		dirty.Add(1)
 	}
 	st.calls.Add(1)

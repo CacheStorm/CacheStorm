@@ -253,3 +253,10 @@ func parseInt64(s string) int64 {
 	}
 	return v
 }
+
+func boolInt(b bool) int64 {
+	if b {
+		return 1
+	}
+	return 0
+}

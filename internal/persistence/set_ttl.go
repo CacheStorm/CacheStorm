@@ -9,13 +9,12 @@ import (
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
-// Sets with member expiries (Redis 8.12). Redis saves them as
-// RDB_TYPE_SET_LISTPACK_EX (34), a listpackex's listpack of (member, expiry)
-// pairs in its order, and RDB_TYPE_SET_METADATA (35), a hash table's
-// members each with its expiry relative to the earliest one; both start with
-// the earliest expiry and need RDB version 17. A member past its expiry is
-// saved too, as Redis does: it is logically expired, and the active expiry
-// of the node that loads it removes it.
+// Sets with member expiries (Redis 8.12). Redis saves them as type 34, a
+// listpackex's listpack of (member, expiry) pairs in its order, and type 35,
+// a hash table's members each with its expiry relative to the earliest one;
+// both start with the earliest expiry and need RDB version 17. A member past
+// its expiry is saved too, as Redis does: it is logically expired, and the
+// active expiry of the node that loads it removes it.
 const (
 	dumpTypeSetListpackEx = 34
 	dumpTypeSetMetadata   = 35
@@ -87,8 +86,8 @@ func appendDumpSetTTL(out []byte, v *store.SetValue) ([]byte, bool) {
 	return out, true
 }
 
-// listpackInt reports whether Redis' lpAppend stores s as an integer: the
-// canonical decimal form of an int64.
+// listpackInt reports whether a listpack holds s as an integer: the canonical
+// decimal form of an int64.
 func listpackInt(s string) (int64, bool) {
 	if s == "" || len(s) > 20 {
 		return 0, false
@@ -100,7 +99,7 @@ func listpackInt(s string) (int64, bool) {
 	return n, true
 }
 
-// setWithTTLs decodes RDB_TYPE_SET_LISTPACK_EX and RDB_TYPE_SET_METADATA.
+// setWithTTLs decodes types 34 and 35.
 func (d *dumpDecoder) setWithTTLs(typ byte) store.Value {
 	b := d.take(8)
 	if len(b) != 8 || binary.LittleEndian.Uint64(b) > uint64(store.MaxSubkeyExpireTime) {
