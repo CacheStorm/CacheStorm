@@ -418,3 +418,39 @@ func TestTransactionCommandTimeStandsStill(t *testing.T) {
 		t.Fatalf("script: %s, want the same command time throughout", got)
 	}
 }
+
+// The digests of Redis 8.12 for a value of every kind, among them the two
+// forms a string is held in, a set member that expires and scores written
+// with few digits.
+func TestDebugDigestOfEveryKind(t *testing.T) {
+	c := dialRepl(t, startReplServer(t, nil))
+	for _, cmd := range []string{
+		"SET s 12", "SETBIT bit 43 1", "PFADD hll a", "RPUSH l a -0", "SADD set 1 2",
+		"SADD sx a b", "SEXPIRE sx 1000 MEMBERS 1 a", "ZADD z 0.1 a 1e16 b -inf c -0 d",
+		"HSET h a 1 b 2", "HEXPIRE h 1000 FIELDS 1 a", "XADD x 5-1 f v", "ARSET ar 7 v",
+		"JSON.SET j $ [1]", "SET ex v EX 1000",
+	} {
+		c.str(strings.Fields(cmd)...)
+	}
+	for _, d := range [][2]string{
+		{"s", "655ac46b180ad2f61a3cee25f0b1780fa2ec879a"},
+		{"bit", "bfd7a682067b270bf0b8d98b27e55206f61fe936"},
+		{"hll", "09bcf2acb3c67acdc3f3e435cb5957e34eeba631"},
+		{"l", "669682d50e885e874a093c0da1868cd760c314d3"},
+		{"set", "5d9842e5bd79f833c83b3535ec4a6836aba6d1fd"},
+		{"sx", "dd412491769dfdaf1b068049eb372e13d781ba63"},
+		{"z", "7e0e541ba2217691cd3ea3d564d582718ac138b1"},
+		{"h", "c07db73128914a41e685572f9d83e5ec946f598d"},
+		{"x", "9772ff973b35659052ee64022446d89c034a1d67"},
+		{"ar", "ef1f81acdf8ee177d78f233f94a7618f6a6d7238"},
+		{"j", "865b1024b47cf7b38672487172782cb7502865bb"},
+		{"ex", "311b17018163335616e089f6b951c82c477335ac"},
+	} {
+		if got := c.str("DEBUG", "DIGEST-VALUE", d[0]); got != "["+d[1]+"]" {
+			t.Errorf("digest of %s = %s, want %s", d[0], got, d[1])
+		}
+	}
+	if got := c.str("DEBUG", "DIGEST"); got != "150b109686962d0e3824e9324903b774ca4cc25c" {
+		t.Errorf("DEBUG DIGEST = %s", got)
+	}
+}

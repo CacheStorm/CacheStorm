@@ -32,7 +32,7 @@ var (
 	errJSONExpectArray    = errors.New("WRONGTYPE wrong type of path value - expected array")
 	errJSONExpectObject   = errors.New("WRONGTYPE wrong type of path value - expected object")
 	errJSONBadNumber      = errors.New("bad input number")
-	errJSONNotFinite      = errors.New("result is not a number")
+	errJSONNotFinite      = errors.New("ERR result is not a number")
 	errJSONIndexBounds    = errors.New("ERR index out of bounds")
 	errJSONParseInteger   = errors.New("Couldn't parse as integer")
 	errJSONDebugSubcomand = errors.New("ERR unknown subcommand - try `JSON.DEBUG HELP`")

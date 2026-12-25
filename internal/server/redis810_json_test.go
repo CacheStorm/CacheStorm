@@ -166,7 +166,7 @@ func TestJSONNumberParsing(t *testing.T) {
 	expect := jsonExpect(t, c)
 	expect("OK", "JSON.SET", "n", "$", "[-0,120.00000000465661,9007199254740993.0,1e-400]")
 	expect("[-0.0,120.0000000046566,9007199254740994.0,0.0]", "JSON.GET", "n")
-	expect("ERR:number out of range at line 1 column 13", "JSON.SET", "n", "$", "1e99999999999")
+	expect("ERR:number out of range at line 1 column 12", "JSON.SET", "n", "$", "1e99999999999")
 }
 
 // RedisJSON 8.10's JSONPath (Redis 8.2 refused or misread most of these):

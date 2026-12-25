@@ -508,12 +508,7 @@ func (d *dumpDecoder) cborJSONValue() store.Value {
 	if d.err != nil {
 		return nil
 	}
-	text, err := cborJSON([]byte(data))
-	if err != nil {
-		d.err = ErrDumpFormat
-		return nil
-	}
-	v, err := store.ParseJSONValue(text)
+	root, err := cborJSON([]byte(data))
 	if err != nil {
 		d.err = ErrDumpFormat
 		return nil
@@ -522,7 +517,7 @@ func (d *dumpDecoder) cborJSONValue() store.Value {
 		d.err = ErrDumpFormat
 		return nil
 	}
-	return v
+	return &store.JSONValue{Root: root}
 }
 
 // skipModuleData skips a module's data up to its EOF opcode: each item is an

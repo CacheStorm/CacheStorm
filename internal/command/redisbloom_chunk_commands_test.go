@@ -136,7 +136,7 @@ func TestJSONNumPowByRedisReplies(t *testing.T) {
 		{"$6\r\n[64,9]\r\n", "JSON.NUMPOWBY k $..a 2"},
 		{"$13\r\n[1,6.25,null]\r\n", "JSON.NUMPOWBY k $.b[*] 2"},
 		{"$3\r\n8.0\r\n", "JSON.NUMPOWBY k .a 0.5"},
-		{"-result is not a number\r\n", "JSON.NUMPOWBY k $.d 0.5"},
+		{"-ERR result is not a number\r\n", "JSON.NUMPOWBY k $.d 0.5"},
 		{"$2\r\n[]\r\n", "JSON.NUMPOWBY k $.nope abc"},
 		{"-ERR expected value at line 1 column 1\r\n", "JSON.NUMPOWBY k $.a x"},
 	} {

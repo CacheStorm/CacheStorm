@@ -4,249 +4,204 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"encoding/hex"
+	"math"
 	"strconv"
-	"strings"
 
-	"github.com/cachestorm/cachestorm/internal/persistence"
-	"github.com/cachestorm/cachestorm/internal/sparsearray"
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
-// digest is Redis' DEBUG DIGEST accumulator (debug.c), so a CacheStorm
-// server and a Redis server holding the same data report the same digest.
+// DEBUG DIGEST and DEBUG DIGEST-VALUE reduce the dataset, or a value, to 20
+// bytes that are the same on every server holding the same data, Redis
+// included, so that a master and its replica can be compared.
+
+// digest is a running SHA-1. What is added counts in any order; what is
+// appended counts in the order it came.
 type digest [sha1.Size]byte
 
-func (d *digest) xor(o digest) {
-	for i := range d {
-		d[i] ^= o[i]
+func (d *digest) add(p []byte) {
+	for i, b := range sha1.Sum(p) {
+		d[i] ^= b
 	}
 }
 
-// xorBytes is Redis' xorDigest: the SHA1 of p XORed into d, which makes the
-// result independent of the order elements are added in.
-func (d *digest) xorBytes(p []byte) { d.xor(sha1.Sum(p)) }
-
-// mix is Redis' mixDigest: xorBytes followed by replacing d with its own
-// SHA1, which makes the result depend on the order.
-func (d *digest) mix(p []byte) {
-	d.xorBytes(p)
+func (d *digest) append(p []byte) {
+	d.add(p)
 	*d = sha1.Sum(d[:])
 }
 
-func (d *digest) mixString(s string) { d.mix([]byte(s)) }
+func (d *digest) appendInt(n int64) { d.append(strconv.AppendInt(nil, n, 10)) }
 
-// Redis' object types, which the digest mixes in.
+func (d *digest) appendUint32(n uint32) { d.append(binary.BigEndian.AppendUint32(nil, n)) }
+
+// The number each type starts its values' digests with.
 const (
-	objString uint32 = iota
-	objList
-	objSet
-	objZSet
-	objHash
-	objModule
-	objStream
-	objArray
+	digestString uint32 = iota
+	digestList
+	digestSet
+	digestSortedSet
+	digestHash
+	digestModule
+	digestStream
+	digestArray
 )
 
-// objectDigest is Redis' xorObjectDigest: the value's type, its contents
-// and whether it has an expiry, mixed into d.
-func objectDigest(d *digest, e *store.Entry) {
-	v := e.Value
-	var aux [4]byte
-	typ := objModule
-	data, isString := stringValueOf(v)
-	switch {
-	case isString:
-		typ = objString
-	default:
-		switch v.(type) {
-		case *store.ListValue:
-			typ = objList
-		case *store.SetValue:
-			typ = objSet
-		case *store.SortedSetValue:
-			typ = objZSet
-		case *store.HashValue:
-			typ = objHash
-		case *store.StreamValue:
-			typ = objStream
-		case *store.ArrayValue:
-			typ = objArray
-		}
-	}
-	binary.BigEndian.PutUint32(aux[:], typ)
-	d.mix(aux[:])
+// Marks of a key, a hash field and a set member that have an expiry. When it
+// is does not count.
+const (
+	digestKeyExpires    = "!!expire!!"
+	digestFieldExpires  = "!!hexpire!!"
+	digestMemberExpires = "!!sexpire!!"
+)
 
-	switch val := v.(type) {
+// rlocker is a value that others may be changing.
+type rlocker interface {
+	RLock()
+	RUnlock()
+}
+
+// entry appends the value of e and whether it expires.
+func (d *digest) entry(e *store.Entry) {
+	if data, ok := stringValueOf(e.Value); ok {
+		d.appendUint32(digestString)
+		d.append(data)
+	} else {
+		d.collection(e.Value)
+	}
+	if e.ExpiresAt.Load() != 0 {
+		d.add([]byte(digestKeyExpires))
+	}
+}
+
+func (d *digest) collection(value store.Value) {
+	if v, ok := value.(rlocker); ok {
+		v.RLock()
+		defer v.RUnlock()
+	}
+	switch v := value.(type) {
 	case *store.ListValue:
-		val.RLock()
-		for _, el := range val.Elements() {
-			d.mix(el)
-		}
-		val.RUnlock()
+		d.appendUint32(digestList)
+		v.Range(0, false, func(_ int, element []byte) bool {
+			d.append(element)
+			return true
+		})
 	case *store.SetValue:
-		val.RLock()
-		for m := range val.All() {
-			if val.MemberExpireAt(m) == 0 {
-				d.xorBytes([]byte(m))
-				continue
+		d.appendUint32(digestSet)
+		v.Range(func(member string) bool {
+			if v.MemberExpireAt(member) == 0 {
+				d.add([]byte(member))
+				return true
 			}
-			// A member with an expiry (Redis 8.12), whatever the time.
-			var ed digest
-			ed.mixString(m)
-			ed.xorBytes([]byte("!!sexpire!!"))
-			d.xorBytes(ed[:])
-		}
-		val.RUnlock()
+			var one digest
+			one.append([]byte(member))
+			one.add([]byte(digestMemberExpires))
+			d.add(one[:])
+			return true
+		})
 	case *store.SortedSetValue:
-		val.RLock()
-		for m, score := range val.All() {
-			var ed digest
-			ed.mixString(m)
-			ed.mixString(fpconvDtoa(score))
-			d.xorBytes(ed[:])
+		d.appendUint32(digestSortedSet)
+		for member, score := range v.All() {
+			var one digest
+			one.append([]byte(member))
+			one.append([]byte(digestScore(score)))
+			d.add(one[:])
 		}
-		val.RUnlock()
 	case *store.HashValue:
-		val.RLock()
-		for f, fv := range val.All() {
-			var ed digest
-			ed.mixString(f)
-			ed.mix(fv)
-			if val.FieldExpireAt(f) != 0 {
-				ed.xorBytes([]byte("!!hexpire!!"))
+		d.appendUint32(digestHash)
+		v.Range(func(field string, value []byte) bool {
+			var one digest
+			one.append([]byte(field))
+			one.append(value)
+			if v.FieldExpireAt(field) != 0 {
+				one.add([]byte(digestFieldExpires))
 			}
-			d.xorBytes(ed[:])
-		}
-		val.RUnlock()
+			d.add(one[:])
+			return true
+		})
 	case *store.StreamValue:
-		val.RLock()
-		for _, entry := range val.EntriesLocked() {
-			d.mixString(strings.Replace(entry.ID, "-", ".", 1))
-			for _, p := range entry.Pairs {
-				d.mixString(p.Name)
-				d.mix(p.Value)
+		d.appendUint32(digestStream)
+		for _, e := range v.EntriesLocked() {
+			id := e.StreamID()
+			d.append([]byte(strconv.FormatUint(id.Ms, 10) + "." + strconv.FormatUint(id.Seq, 10)))
+			for _, f := range e.FieldPairs() {
+				d.append([]byte(f.Name))
+				d.append(f.Value)
 			}
 		}
-		val.RUnlock()
 	case *store.ArrayValue:
-		val.RLock()
-		arrayDigest(d, val.Array())
-		val.RUnlock()
-	case *store.VectorSetValue:
-		d.xorBytes(vectorSetDigest(val))
-	default:
-		switch {
-		case isString:
-			d.mix(data)
-		case moduleWithoutDigest(v.Type()):
-			// The Redis 8 modules of these types register no digest
-			// callback, so Redis digests only their type and expiry.
-		default:
-			// A type only CacheStorm has: its serialized form, so values
-			// that differ digest differently.
-			if payload, err := persistence.EncodeDump(v); err == nil {
-				d.xorBytes(payload)
+		// The empty places count too, each by itself.
+		d.appendUint32(digestArray)
+		array := v.Array()
+		for i := range array.Len() {
+			if element, ok := array.Get(i); ok {
+				d.append([]byte(element))
+			} else {
+				d.append([]byte("(null)"))
 			}
 		}
-	}
-	if e.ExpiresAt.Load() > 0 {
-		d.xorBytes([]byte("!!expire!!"))
+	case *store.VectorSetValue:
+		d.appendUint32(digestModule)
+		d.vectorSet(v)
+	default:
+		// The other types are of Redis modules that say nothing about
+		// their values.
+		d.appendUint32(digestModule)
 	}
 }
 
-// arrayDigest mixes every index below the array's length into d in order:
-// an empty slot as "(null)", a set one as its value (Redis 8.10's
-// xorObjectDigest). Like Redis it walks the gaps one index at a time.
-func arrayDigest(d *digest, ar *sparsearray.Array) {
-	n := ar.Len()
-	if n == 0 {
-		return
+// digestScore is score with the fewest digits, large whole numbers too.
+func digestScore(score float64) string {
+	if score == 0 || math.IsInf(score, 0) {
+		return formatZScore(score)
 	}
-	null := []byte("(null)")
-	next := uint64(0)
-	ar.Scan(0, n-1, func(idx uint64, v string) bool {
-		for ; next < idx; next++ {
-			d.mix(null)
+	return fpconvDtoa(score)
+}
+
+// vectorSet adds the size and dimension of a vector set and, in any order,
+// each element's vector as it is stored, name and attributes.
+func (d *digest) vectorSet(v *store.VectorSetValue) {
+	var all, one digest
+	one.appendInt(int64(v.Len()))
+	one.appendInt(int64(v.Index.Dim()))
+	all.add(one[:])
+	for name, node := range v.Elems {
+		one = digest{}
+		one.append(v.Index.Raw(node))
+		one.append([]byte(name))
+		if element, ok := node.Value.(*store.VectorElem); ok && len(element.Attr) > 0 {
+			one.append(element.Attr)
 		}
-		d.mixString(v)
-		next = idx + 1
-		return true
-	})
+		all.add(one[:])
+	}
+	d.add(all[:])
 }
 
-// keyDigest is DEBUG DIGEST-VALUE for one key: the value's digest without
-// the key name, zeros for a missing key. A logically expired key that is
-// still stored is digested, as in Redis.
+// keyDigest is the digest of the value at key, which its name is no part of:
+// zeros for a missing key. A key whose time has come counts while it is
+// still stored.
 func keyDigest(ctx *Context, key string) string {
 	var d digest
 	if e, ok := ctx.Store.PeekStored(key); ok {
-		objectDigest(&d, e)
+		d.entry(e)
 	}
 	return hex.EncodeToString(d[:])
 }
 
-// datasetDigest is DEBUG DIGEST, Redis' computeDatasetDigest: for each
-// database with keys its index is mixed in, then the digest of every key's
-// name and value is XORed in. An empty dataset digests to zeros.
+// datasetDigest is the digest of the names and values of all the keys of
+// every database: zeros when there is none.
 func datasetDigest(ctx *Context) string {
-	var total digest
-	dbs := ctx.databases()
-	for i := 0; i < dbs.Count(); i++ {
-		st := dbs.Existing(i)
-		if st == nil || st.KeyCount() == 0 {
-			continue
+	var all digest
+	ctx.databases().ForEach(func(index int, s *store.Store) {
+		if s.KeyCount() == 0 {
+			return
 		}
-		var db [4]byte
-		binary.BigEndian.PutUint32(db[:], uint32(i))
-		total.mix(db[:])
-		//nolint:errcheck // the callback never fails
-		st.ForEachLive(func(key string, e *store.Entry) error {
-			var d digest
-			d.mixString(key)
-			objectDigest(&d, e)
-			total.xorBytes(d[:])
+		all.appendUint32(uint32(index))
+		s.ForEachLive(func(key string, e *store.Entry) error { //nolint:errcheck // the function returns none
+			var one digest
+			one.append([]byte(key))
+			one.entry(e)
+			all.add(one[:])
 			return nil
 		})
-	}
-	return hex.EncodeToString(total[:])
-}
-
-// moduleWithoutDigest reports the module types whose Redis 8 module has no
-// digest callback: JSON, time series, the probabilistic types and
-// FT.SUG dictionaries.
-func moduleWithoutDigest(t store.DataType) bool {
-	switch t {
-	case store.DataTypeJSON, store.DataTypeTimeSeries, store.DataTypeBloom, store.DataTypeCuckoo,
-		store.DataTypeCMS, store.DataTypeTopK, store.DataTypeTDigest, store.DataTypeSuggest:
-		return true
-	}
-	return false
-}
-
-// vectorSetDigest is what a vector set adds to its key's digest, the same as
-// in Redis: the digest of its size and dimension, and one of each element's
-// stored vector, name and attributes, XORed so that their order does not
-// matter.
-func vectorSetDigest(v *store.VectorSetValue) []byte {
-	var x, o digest
-	end := func() {
-		x.xorBytes(o[:])
-		o = digest{}
-	}
-	v.RLock()
-	defer v.RUnlock()
-	o.mixString(strconv.FormatUint(v.Index.Len(), 10))
-	o.mixString(strconv.FormatUint(uint64(v.Index.Dim()), 10))
-	end()
-	for _, n := range v.Index.Nodes() {
-		o.mix(v.Index.Raw(n))
-		if e, ok := n.Value.(*store.VectorElem); ok {
-			o.mixString(e.Name)
-			if e.Attr != nil {
-				o.mix(e.Attr)
-			}
-		}
-		end()
-	}
-	return x[:]
+	})
+	return hex.EncodeToString(all[:])
 }

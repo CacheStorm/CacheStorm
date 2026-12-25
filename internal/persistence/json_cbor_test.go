@@ -55,7 +55,7 @@ func TestCBORJSONRejectsMalformed(t *testing.T) {
 	} {
 		b, _ := hex.DecodeString(bad)
 		if out, err := cborJSON(b); err == nil {
-			t.Fatalf("%s decoded to %s", bad, out)
+			t.Fatalf("%s decoded to %v", bad, out)
 		}
 	}
 	deep := make([]byte, 0, 200)
@@ -69,6 +69,30 @@ func TestCBORJSONRejectsMalformed(t *testing.T) {
 
 // The float16 and bfloat16 conversions agree with each other over every
 // value of the type.
+// Elements of a bfloat16 array come out with the digits RedisJSON 8.12 gives
+// them, whose last one is not always the shortest form's.
+func TestTinyBfloat16Elements(t *testing.T) {
+	for in, want := range map[float64]string{
+		4.819999999999999e-37:  "4.819999999999999e-37",
+		-9.199999999999999e-24: "-9.199999999999999e-24",
+		6.1000000000000005e-30: "6.1000000000000005e-30",
+		1.5:                    "1.5",
+		0.1:                    "0.1",
+	} {
+		bits := uint16(math.Float32bits(float32(in)) >> 16)
+		if math.Float32bits(float32(in))&0x8000 != 0 {
+			bits++
+		}
+		j, err := cborJSON([]byte{0xda, 0, 1, 0, 0, 0x42, byte(bits), byte(bits >> 8)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := string(store.AppendJSON(nil, j)); got != "["+want+"]" {
+			t.Errorf("%v came out as %s", in, got)
+		}
+	}
+}
+
 func TestHalfFloatRoundTrip(t *testing.T) {
 	for h := 0; h < 1<<16; h++ {
 		u := uint16(h)

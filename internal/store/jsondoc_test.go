@@ -33,6 +33,14 @@ func TestJSONParseAndFormatMatchRedisJSON(t *testing.T) {
 		{`{`, "EOF while parsing an object at line 1 column 1"},
 		{`1e400`, "number out of range at line 1 column 5"},
 		{`1 2`, "trailing characters at line 1 column 3"},
+		{`1e99999999999`, "number out of range at line 1 column 12"},
+		{`[1,`, "EOF while parsing a value at line 1 column 3"},
+		{`{"a":1,`, "EOF while parsing a value at line 1 column 7"},
+		{`"\u12g4"`, "invalid escape at line 1 column 7"},
+		{`"\ud800`, "EOF while parsing a string at line 1 column 7"},
+		{`"\ud800x"`, "unexpected end of hex escape at line 1 column 8"},
+		{`"\ud800\n"`, "unexpected end of hex escape at line 1 column 9"},
+		{"\"a\nb\"", "control character (\\u0000-\\u001F) found while parsing a string at line 2 column 0"},
 		// serde_json fails on the 128th bracket (Redis 8.2 and 8.12).
 		{strings.Repeat("[", JSONMaxDepth+1), "recursion limit exceeded at line 1 column 128"},
 		{strings.Repeat("[", JSONMaxDepth) + strings.Repeat("]", JSONMaxDepth), "recursion limit exceeded at line 1 column 128"},
@@ -135,6 +143,9 @@ func TestJSONIntArray(t *testing.T) {
 		"[9223372036854775807,1]":           true,
 		"[18446744073709551615,5]":          true,
 		"[-1,18446744073709551615]":         false,
+		"[127,18446744073709551615]":        false,
+		"[255,18446744073709551615]":        true,
+		"[63,255,9223372036854775808]":      false,
 		"[18446744073709551615,-1]":         false,
 		"[1,2.5]":                           false,
 		"[1,\"x\"]":                         false,
@@ -153,15 +164,18 @@ func TestJSONIntArray(t *testing.T) {
 	}
 }
 
-// A stored document deeper than a command may set loads: RedisJSON reads
-// RDB files and DUMP payloads with no recursion limit.
-func TestParseJSONValueHasNoDepthLimit(t *testing.T) {
+// A stored document deeper than a command may set loads, but one that would
+// exhaust the stack is an error.
+func TestParseJSONValueNestsDeeper(t *testing.T) {
 	deep := strings.Repeat("[", 300) + strings.Repeat("]", 300)
 	if _, err := ParseJSON(deep); err == nil {
 		t.Fatal("a command value nesting 300 levels parsed")
 	}
 	if _, err := ParseJSONValue([]byte(deep)); err != nil {
 		t.Fatalf("a stored document nesting 300 levels: %v", err)
+	}
+	if _, err := ParseJSONValue([]byte(strings.Repeat("[", 10_000_000))); err == nil {
+		t.Fatal("a stored document nesting 10 million levels parsed")
 	}
 }
 

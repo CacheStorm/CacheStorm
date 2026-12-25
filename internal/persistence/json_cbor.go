@@ -4,386 +4,339 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
-	"math/big"
 	"strconv"
-	"strings"
 	"unicode/utf8"
+
+	"github.com/cachestorm/cachestorm/internal/store"
 )
 
-// RedisJSON 8.10 saves a document (encoding version 4) as the CBOR its
-// ijson crate writes: null, booleans, integers, floats (ciborium writes a
-// float in the narrowest width that holds it exactly), text, arrays, maps
-// with text keys, and homogeneous numeric arrays as RFC 8746 typed arrays
-// (a tag and the elements' little-endian bytes; bf16 under tag 0x10000).
-// cborJSON turns such a document into JSON text that reads back as the
-// document RedisJSON holds: a float keeps a decimal point, an element of a
-// float16 or bfloat16 array is written with the fewest decimal places that
-// identify it in its own precision and a float32 one with the fewest digits
-// (as RedisJSON prints them), and a float that is not finite becomes null,
-// as ijson decodes it.
+// Redis 8.10 saves a JSON document as CBOR (RFC 8949), with arrays of numbers
+// of one type as typed arrays (RFC 8746).
 
-var errCBOR = errors.New("invalid CBOR document")
+var errCBOR = errors.New("malformed CBOR document")
 
+// cborMaxDepth is how deep items may nest.
 const cborMaxDepth = 128
 
-// The typed array tags ijson reads.
 const (
-	cborTagU8    = 64
-	cborTagU16LE = 69
-	cborTagU32LE = 70
-	cborTagU64LE = 71
-	cborTagI8    = 72
-	cborTagI16LE = 77
-	cborTagI32LE = 78
-	cborTagI64LE = 79
-	cborTagF16LE = 84
-	cborTagF32LE = 85
-	cborTagF64LE = 86
-	cborTagBF16  = 0x10000
+	cborUint = iota
+	cborNegative
+	cborBytes
+	cborText
+	cborArray
+	cborMap
+	cborTag
+	cborSimple
 )
 
+// cborElement is the type of a typed array's elements: how many bytes one
+// takes, and the value they stand for.
+type cborElement struct {
+	size int
+	read func(b []byte) *store.JNode
+}
+
+var cborElements = map[uint64]cborElement{
+	64: {1, func(b []byte) *store.JNode { return cborUnsigned(uint64(b[0])) }},
+	69: {2, func(b []byte) *store.JNode { return cborUnsigned(uint64(binary.LittleEndian.Uint16(b))) }},
+	70: {4, func(b []byte) *store.JNode { return cborUnsigned(uint64(binary.LittleEndian.Uint32(b))) }},
+	71: {8, func(b []byte) *store.JNode { return cborUnsigned(binary.LittleEndian.Uint64(b)) }},
+	72: {1, func(b []byte) *store.JNode { return cborSigned(int64(int8(b[0]))) }},
+	77: {2, func(b []byte) *store.JNode { return cborSigned(int64(int16(binary.LittleEndian.Uint16(b)))) }},
+	78: {4, func(b []byte) *store.JNode { return cborSigned(int64(int32(binary.LittleEndian.Uint32(b)))) }},
+	79: {8, func(b []byte) *store.JNode { return cborSigned(int64(binary.LittleEndian.Uint64(b))) }},
+	84: {2, func(b []byte) *store.JNode {
+		return cborShortFloat(halfToFloat(binary.LittleEndian.Uint16(b)), floatToHalf)
+	}},
+	85: {4, func(b []byte) *store.JNode {
+		f := float64(math.Float32frombits(binary.LittleEndian.Uint32(b)))
+		return cborDecimal(f, strconv.FormatFloat(f, 'e', -1, 32))
+	}},
+	86: {8, func(b []byte) *store.JNode {
+		return cborFloat(math.Float64frombits(binary.LittleEndian.Uint64(b)))
+	}},
+	// Not a registered tag: bfloat16, which only Redis writes so.
+	0x10000: {2, func(b []byte) *store.JNode {
+		return cborShortFloat(bf16ToFloat(binary.LittleEndian.Uint16(b)), floatToBF16)
+	}},
+}
+
+func cborSigned(n int64) *store.JNode { return &store.JNode{Kind: store.JInt, Int: n} }
+
+func cborUnsigned(n uint64) *store.JNode {
+	if n > math.MaxInt64 {
+		return &store.JNode{Kind: store.JUint, Uint: n}
+	}
+	return cborSigned(int64(n))
+}
+
+// cborFloat is f, or null when it is not finite, which JSON cannot say.
+func cborFloat(f float64) *store.JNode {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return &store.JNode{Kind: store.JNull}
+	}
+	return &store.JNode{Kind: store.JFloat, Float: f}
+}
+
+// cborDecimal is the float a decimal text of f stands for. An element of a
+// narrow type is what its shortest text says, as a client sees it in Redis:
+// 0.1 and not 0.10000000149011612.
+func cborDecimal(f float64, text string) *store.JNode {
+	n := cborFloat(f)
+	if short, err := strconv.ParseFloat(text, 64); err == nil && n.Kind == store.JFloat {
+		n.Float = short
+	}
+	return n
+}
+
+// cborShortFloat is the element f of a 16-bit type, which narrow converts to.
+// Its text has the fewest decimal places that still tell it from the others
+// of the type.
+func cborShortFloat(f float64, narrow func(float64) uint16) *store.JNode {
+	n := cborFloat(f)
+	if n.Kind != store.JFloat || f == math.Trunc(f) {
+		return n
+	}
+	for places := 0; ; places++ {
+		scale := tenTo(places)
+		if short := math.Round(f*scale) / scale; narrow(short) == narrow(f) {
+			n.Float = short
+			return n
+		}
+	}
+}
+
+// tenTo is 10 to the power of n by repeated squaring. Past 1e22 that is not
+// always the nearest double, and the last digit of a tiny element in Redis
+// shows it.
+func tenTo(n int) float64 {
+	r := 1.0
+	for b := 10.0; n > 0; n >>= 1 {
+		if n&1 == 1 {
+			r *= b
+		}
+		b *= b
+	}
+	return r
+}
+
+// halfToFloat widens a float16: a sign, 5 bits of exponent and 10 of fraction.
+func halfToFloat(h uint16) float64 {
+	fraction, exponent := float64(h&0x3ff), int(h>>10&0x1f)
+	var f float64
+	switch exponent {
+	case 0:
+		f = math.Ldexp(fraction, -24)
+	case 0x1f:
+		f = math.Inf(1)
+		if fraction != 0 {
+			f = math.NaN()
+		}
+	default:
+		f = math.Ldexp(1024+fraction, exponent-25)
+	}
+	if h>>15 != 0 {
+		f = -f
+	}
+	return f
+}
+
+// floatToHalf is the float16 nearest to f, the even one of two.
+func floatToHalf(f float64) uint16 {
+	sign := uint16(math.Float64bits(f) >> 48 & 0x8000)
+	f = math.Abs(f)
+	switch {
+	case math.IsNaN(f):
+		return sign | 0x7e00
+	case f >= 65520: // halfway from the largest one to what would be next
+		return sign | 0x7c00
+	case f < 0x1p-14:
+		return sign | uint16(math.RoundToEven(f*0x1p24))
+	}
+	fraction, exponent := math.Frexp(f)
+	// A fraction that rounds up to 2048 carries into the exponent.
+	return sign | (uint16(exponent+13)<<10 + uint16(math.RoundToEven(fraction*2048)))
+}
+
+// bf16ToFloat widens a bfloat16, the upper half of a float32.
+func bf16ToFloat(h uint16) float64 { return float64(math.Float32frombits(uint32(h) << 16)) }
+
+// floatToBF16 is the bfloat16 nearest to f, by way of float32, the even one
+// of two.
+func floatToBF16(f float64) uint16 {
+	bits := math.Float32bits(float32(f))
+	upper, lower := uint16(bits>>16), bits&0xffff
+	switch {
+	case f != f:
+		return upper | 0x40
+	case lower > 0x8000 || lower == 0x8000 && upper&1 == 1:
+		return upper + 1
+	}
+	return upper
+}
+
+// cborReader reads the items of data from the front.
 type cborReader struct {
 	data []byte
-	pos  int
-	out  []byte
 }
 
-func cborJSON(data []byte) ([]byte, error) {
-	r := &cborReader{data: data, out: make([]byte, 0, len(data)*2)}
-	if err := r.value(0); err != nil {
+// cborJSON reads a document that data is all of.
+func cborJSON(data []byte) (*store.JNode, error) {
+	r := cborReader{data}
+	n, err := r.value(1)
+	if err == nil && len(r.data) > 0 {
+		err = errCBOR
+	}
+	if err != nil {
 		return nil, err
 	}
-	if r.pos != len(r.data) {
-		return nil, errCBOR
-	}
-	return r.out, nil
+	return n, nil
 }
 
-// head reads an item's major type and argument.
-func (r *cborReader) head() (major byte, arg uint64, info byte, err error) {
-	if r.pos >= len(r.data) {
-		return 0, 0, 0, errCBOR
-	}
-	b := r.data[r.pos]
-	r.pos++
-	major, info = b>>5, b&31
-	switch {
-	case info < 24:
-		return major, uint64(info), info, nil
-	case info <= 27:
-		n := 1 << (info - 24)
-		if len(r.data)-r.pos < n {
-			return 0, 0, 0, errCBOR
-		}
-		for _, c := range r.data[r.pos : r.pos+n] {
-			arg = arg<<8 | uint64(c)
-		}
-		r.pos += n
-		return major, arg, info, nil
-	}
-	// Indefinite lengths and reserved values: ciborium writes neither.
-	return 0, 0, 0, errCBOR
-}
-
-func (r *cborReader) bytesOf(n uint64) ([]byte, error) {
-	if n > uint64(len(r.data)-r.pos) {
+func (r *cborReader) take(n uint64) ([]byte, error) {
+	if n > uint64(len(r.data)) {
 		return nil, errCBOR
 	}
-	b := r.data[r.pos : r.pos+int(n)]
-	r.pos += int(n)
+	b := r.data[:n]
+	r.data = r.data[n:]
 	return b, nil
 }
 
-func (r *cborReader) value(depth int) error {
-	if depth >= cborMaxDepth {
-		return errCBOR
-	}
-	major, arg, info, err := r.head()
+// head reads what an item starts with: its major type and argument, and in
+// size how many bytes that took, 0 when it was in the first byte. Items of
+// no given length are refused, as Redis writes none.
+func (r *cborReader) head() (major int, arg uint64, size int, err error) {
+	first, err := r.take(1)
 	if err != nil {
-		return err
+		return 0, 0, 0, err
+	}
+	major, arg = int(first[0]>>5), uint64(first[0]&0x1f)
+	if arg < 24 {
+		return major, arg, 0, nil
+	}
+	if arg > 27 {
+		return 0, 0, 0, errCBOR
+	}
+	size = 1 << (arg - 24)
+	b, err := r.take(uint64(size))
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	arg = 0
+	for _, c := range b {
+		arg = arg<<8 | uint64(c)
+	}
+	return major, arg, size, nil
+}
+
+func (r *cborReader) text(n uint64) (string, error) {
+	b, err := r.take(n)
+	if err == nil && !utf8.Valid(b) {
+		err = errCBOR
+	}
+	return string(b), err
+}
+
+func (r *cborReader) value(depth int) (*store.JNode, error) {
+	if depth > cborMaxDepth {
+		return nil, errCBOR
+	}
+	major, arg, size, err := r.head()
+	if err != nil {
+		return nil, err
 	}
 	switch major {
-	case 0:
-		r.out = strconv.AppendUint(r.out, arg, 10)
-	case 1:
+	case cborUint:
+		return cborUnsigned(arg), nil
+	case cborNegative:
 		if arg > math.MaxInt64 {
-			// Below -2^63: ijson has no such number.
-			return errCBOR
+			return nil, errCBOR
 		}
-		r.out = strconv.AppendInt(r.out, -1-int64(arg), 10)
-	case 3:
-		s, err := r.bytesOf(arg)
-		if err != nil || !utf8.Valid(s) {
-			return errCBOR
+		return cborSigned(-1 - int64(arg)), nil
+	case cborText:
+		s, err := r.text(arg)
+		if err != nil {
+			return nil, err
 		}
-		r.out = appendJSONString(r.out, s)
-	case 4:
-		if arg > uint64(len(r.data)-r.pos) {
-			return errCBOR
+		return &store.JNode{Kind: store.JString, Str: s}, nil
+	case cborArray, cborMap:
+		// Each element takes a byte at least.
+		if arg > uint64(len(r.data)) {
+			return nil, errCBOR
 		}
-		r.out = append(r.out, '[')
-		for i := uint64(0); i < arg; i++ {
-			if i > 0 {
-				r.out = append(r.out, ',')
-			}
-			if err := r.value(depth + 1); err != nil {
-				return err
-			}
+		if major == cborMap {
+			return r.object(arg, depth)
 		}
-		r.out = append(r.out, ']')
-	case 5:
-		if arg > uint64(len(r.data)-r.pos) {
-			return errCBOR
-		}
-		r.out = append(r.out, '{')
-		for i := uint64(0); i < arg; i++ {
-			if i > 0 {
-				r.out = append(r.out, ',')
-			}
-			kmajor, klen, _, err := r.head()
-			if err != nil || kmajor != 3 {
-				return errCBOR
-			}
-			k, err := r.bytesOf(klen)
-			if err != nil || !utf8.Valid(k) {
-				return errCBOR
-			}
-			r.out = append(appendJSONString(r.out, k), ':')
-			if err := r.value(depth + 1); err != nil {
-				return err
+		n := &store.JNode{Kind: store.JArray, Arr: make([]*store.JNode, arg)}
+		for i := range n.Arr {
+			if n.Arr[i], err = r.value(depth + 1); err != nil {
+				return nil, err
 			}
 		}
-		r.out = append(r.out, '}')
-	case 6:
+		return n, nil
+	case cborTag:
 		return r.typedArray(arg)
-	case 7:
-		switch info {
-		case 20:
-			r.out = append(r.out, "false"...)
-		case 21:
-			r.out = append(r.out, "true"...)
-		case 22:
-			r.out = append(r.out, "null"...)
-		case 25:
-			r.out = appendJSONFloat(r.out, halfToFloat(uint16(arg)), 64)
-		case 26:
-			r.out = appendJSONFloat(r.out, float64(math.Float32frombits(uint32(arg))), 64)
-		case 27:
-			r.out = appendJSONFloat(r.out, math.Float64frombits(arg), 64)
-		default:
-			return errCBOR
-		}
-	default:
-		// Byte strings stand alone nowhere in an ijson document.
-		return errCBOR
+	case cborSimple:
+		return cborSimpleValue(arg, size)
 	}
-	return nil
+	return nil, errCBOR
 }
 
-func (r *cborReader) typedArray(tag uint64) error {
-	major, n, _, err := r.head()
-	if err != nil || major != 2 {
-		return errCBOR
+func (r *cborReader) object(members uint64, depth int) (*store.JNode, error) {
+	b := store.NewJObjectBuilder(int(members))
+	for range members {
+		major, arg, _, err := r.head()
+		if err != nil {
+			return nil, err
+		}
+		if major != cborText {
+			return nil, errCBOR
+		}
+		key, err := r.text(arg)
+		if err != nil {
+			return nil, err
+		}
+		v, err := r.value(depth + 1)
+		if err != nil {
+			return nil, err
+		}
+		b.Put(key, v)
 	}
-	b, err := r.bytesOf(n)
+	return b.Node(), nil
+}
+
+func (r *cborReader) typedArray(tag uint64) (*store.JNode, error) {
+	element, ok := cborElements[tag]
+	if !ok {
+		return nil, errCBOR
+	}
+	major, arg, _, err := r.head()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	size := map[uint64]int{
-		cborTagU8: 1, cborTagI8: 1, cborTagU16LE: 2, cborTagI16LE: 2, cborTagF16LE: 2, cborTagBF16: 2,
-		cborTagU32LE: 4, cborTagI32LE: 4, cborTagF32LE: 4, cborTagU64LE: 8, cborTagI64LE: 8, cborTagF64LE: 8,
-	}[tag]
-	if size == 0 || len(b)%size != 0 {
-		return errCBOR
+	b, err := r.take(arg)
+	if err != nil || major != cborBytes || len(b)%element.size != 0 {
+		return nil, errCBOR
 	}
-	r.out = append(r.out, '[')
-	for i := 0; i < len(b); i += size {
-		if i > 0 {
-			r.out = append(r.out, ',')
-		}
-		e := b[i : i+size]
-		switch tag {
-		case cborTagU8:
-			r.out = strconv.AppendUint(r.out, uint64(e[0]), 10)
-		case cborTagI8:
-			r.out = strconv.AppendInt(r.out, int64(int8(e[0])), 10)
-		case cborTagU16LE:
-			r.out = strconv.AppendUint(r.out, uint64(binary.LittleEndian.Uint16(e)), 10)
-		case cborTagI16LE:
-			r.out = strconv.AppendInt(r.out, int64(int16(binary.LittleEndian.Uint16(e))), 10)
-		case cborTagU32LE:
-			r.out = strconv.AppendUint(r.out, uint64(binary.LittleEndian.Uint32(e)), 10)
-		case cborTagI32LE:
-			r.out = strconv.AppendInt(r.out, int64(int32(binary.LittleEndian.Uint32(e))), 10)
-		case cborTagU64LE:
-			r.out = strconv.AppendUint(r.out, binary.LittleEndian.Uint64(e), 10)
-		case cborTagI64LE:
-			r.out = strconv.AppendInt(r.out, int64(binary.LittleEndian.Uint64(e)), 10)
-		case cborTagF16LE:
-			h := binary.LittleEndian.Uint16(e)
-			r.out = appendShortest(r.out, halfToFloat(h), func(f float64) bool { return floatToHalf(f) == h })
-		case cborTagBF16:
-			h := binary.LittleEndian.Uint16(e)
-			r.out = appendShortest(r.out, bf16ToFloat(h), func(f float64) bool { return floatToBF16(f) == h })
-		case cborTagF32LE:
-			r.out = appendJSONFloat(r.out, float64(math.Float32frombits(binary.LittleEndian.Uint32(e))), 32)
-		case cborTagF64LE:
-			r.out = appendJSONFloat(r.out, math.Float64frombits(binary.LittleEndian.Uint64(e)), 64)
-		}
+	n := &store.JNode{Kind: store.JArray, Arr: make([]*store.JNode, 0, len(b)/element.size)}
+	for ; len(b) > 0; b = b[element.size:] {
+		n.Arr = append(n.Arr, element.read(b))
 	}
-	r.out = append(r.out, ']')
-	return nil
+	return n, nil
 }
 
-// appendJSONFloat writes f with the fewest digits that identify it at the
-// given bit size, keeping it a float in JSON; not finite becomes null.
-func appendJSONFloat(out []byte, f float64, bits int) []byte {
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return append(out, "null"...)
-	}
-	start := len(out)
-	out = strconv.AppendFloat(out, f, 'g', -1, bits)
-	return floatMarker(out, start)
-}
-
-// appendShortest writes f, a value of a 16-bit float type, as RedisJSON
-// prints one: with the fewest decimal places (rounding half away from zero)
-// that same reads back as it; the integer part is never shortened.
-func appendShortest(out []byte, f float64, same func(float64) bool) []byte {
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return append(out, "null"...)
-	}
-	// A 16-bit float is a short binary fraction, so this is its exact value.
-	exact := new(big.Float).SetFloat64(f).Text('f', 64)
-	start := len(out)
-	for places := 0; places <= 64; places++ {
-		out = append(out[:start], roundDecimal(exact, places)...)
-		if g, err := strconv.ParseFloat(string(out[start:]), 64); err == nil && same(g) {
-			break
-		}
-	}
-	return floatMarker(out, start)
-}
-
-// roundDecimal rounds the decimal number s (as big.Float's 'f' format writes
-// it) to places fractional digits, half away from zero.
-func roundDecimal(s string, places int) string {
-	neg := strings.HasPrefix(s, "-")
-	if neg {
-		s = s[1:]
-	}
-	intPart, frac, _ := strings.Cut(s, ".")
-	for len(frac) <= places {
-		frac += "0"
-	}
-	digits := []byte(intPart + frac[:places])
-	if frac[places] >= '5' {
-		i := len(digits) - 1
-		for ; i >= 0; i-- {
-			if digits[i] == '9' {
-				digits[i] = '0'
-				continue
-			}
-			digits[i]++
-			break
-		}
-		if i < 0 {
-			digits = append([]byte{'1'}, digits...)
-		}
-	}
-	n := len(digits) - places
-	res := string(digits[:n])
-	if places > 0 {
-		res += "." + string(digits[n:])
-	}
-	if neg {
-		res = "-" + res
-	}
-	return res
-}
-
-// floatMarker gives a whole number written from a float its ".0".
-func floatMarker(out []byte, start int) []byte {
-	for _, c := range out[start:] {
-		if c == '.' || c == 'e' || c == 'E' {
-			return out
-		}
-	}
-	return append(out, ".0"...)
-}
-
-func appendJSONString(out, s []byte) []byte {
-	out = append(out, '"')
-	for _, c := range s {
-		switch {
-		case c == '"' || c == '\\':
-			out = append(out, '\\', c)
-		case c < 0x20:
-			out = append(out, `\u00`...)
-			out = append(out, "0123456789abcdef"[c>>4], "0123456789abcdef"[c&15])
-		default:
-			out = append(out, c)
-		}
-	}
-	return append(out, '"')
-}
-
-func halfToFloat(h uint16) float64 {
-	sign := 1.0
-	if h&0x8000 != 0 {
-		sign = -1
-	}
-	exp, frac := int(h>>10&31), float64(h&1023)
-	switch exp {
-	case 0:
-		return sign * math.Ldexp(frac, -24)
-	case 31:
-		if frac == 0 {
-			return math.Inf(int(sign))
-		}
-		return math.NaN()
-	}
-	return sign * math.Ldexp(1024+frac, exp-25)
-}
-
-// floatToHalf rounds f to the nearest float16, ties to even.
-func floatToHalf(f float64) uint16 {
-	var sign uint16
-	if math.Signbit(f) {
-		sign, f = 0x8000, -f
-	}
+func cborSimpleValue(arg uint64, size int) (*store.JNode, error) {
 	switch {
-	case math.IsNaN(f):
-		return 0x7e00
-	case f >= 65520:
-		return sign | 0x7c00
-	case f < math.Ldexp(1, -14):
-		// Subnormal: a multiple of 2^-24.
-		return sign | uint16(math.RoundToEven(math.Ldexp(f, 24)))
+	case size == 2:
+		return cborFloat(halfToFloat(uint16(arg))), nil
+	case size == 4:
+		return cborFloat(float64(math.Float32frombits(uint32(arg)))), nil
+	case size == 8:
+		return cborFloat(math.Float64frombits(arg)), nil
+	case size == 0 && (arg == 20 || arg == 21):
+		return &store.JNode{Kind: store.JBool, Bool: arg == 21}, nil
+	case size == 0 && arg == 22:
+		return &store.JNode{Kind: store.JNull}, nil
 	}
-	frac, exp := math.Frexp(f) // f = frac * 2^exp, frac in [0.5, 1)
-	m := math.RoundToEven(math.Ldexp(frac, 11))
-	if m == 2048 {
-		m, exp = 1024, exp+1
-	}
-	e := exp + 14
-	if e >= 31 {
-		return sign | 0x7c00
-	}
-	return sign | uint16(e)<<10 | uint16(m-1024)
-}
-
-func bf16ToFloat(h uint16) float64 {
-	return float64(math.Float32frombits(uint32(h) << 16))
-}
-
-// floatToBF16 rounds f to the nearest bfloat16 (through float32), ties to
-// even, as the half crate converts.
-func floatToBF16(f float64) uint16 {
-	b := math.Float32bits(float32(f))
-	if b&0x7fffffff > 0x7f800000 {
-		return uint16(b>>16) | 0x40
-	}
-	round := uint32(0x7fff) + (b>>16)&1
-	return uint16((b + round) >> 16)
+	return nil, errCBOR
 }
