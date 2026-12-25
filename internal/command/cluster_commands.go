@@ -167,8 +167,8 @@ var errInvalidSlot = errors.New("ERR Invalid or out of range slot")
 
 // parseSlotArg is Redis' getSlotOrReply.
 func parseSlotArg(arg string) (int, error) {
-	n, err := strconv.ParseInt(arg, 10, 64)
-	if err != nil || n < 0 || n >= cluster.Slots {
+	n, ok := parseRedisInt([]byte(arg))
+	if !ok || n < 0 || n >= cluster.Slots {
 		return 0, errInvalidSlot
 	}
 	return int(n), nil

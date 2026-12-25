@@ -59,7 +59,7 @@ func cmdSUNIONCARD(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	src, err := openSetOpSources(ctx, keys)
+	src, err := openSets(ctx, keys)
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -105,7 +105,7 @@ func cmdSDIFFCARD(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	src, err := openSetOpSources(ctx, keys)
+	src, err := openSets(ctx, keys)
 	if err != nil {
 		return ctx.WriteError(err)
 	}

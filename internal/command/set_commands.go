@@ -601,7 +601,7 @@ func cmdSINTERCARD(ctx *Context) error {
 	for i := range keys {
 		keys[i] = ctx.ArgString(i + 1)
 	}
-	src, err := openSetOpSources(ctx, keys)
+	src, err := openSets(ctx, keys)
 	if err != nil {
 		return ctx.WriteError(err)
 	}

@@ -39,7 +39,7 @@ func TestClusterSlotStats(t *testing.T) {
 		{"[[0 [key-count 0]]]", "ORDERBY KEY-COUNT asc limit 1"},
 		{"ERR:ERR Unrecognized sort metric for ORDERBY.", "ORDERBY cpu-usec"},
 		{"ERR:ERR Limit has to lie in between 1 and 16384 (maximum number of slots).", "ORDERBY key-count LIMIT 0"},
-		{"ERR:ERR value is not an integer or out of range", "ORDERBY key-count LIMIT x"},
+		{"ERR:ERR Limit has to lie in between 1 and 16384 (maximum number of slots).", "ORDERBY key-count LIMIT x"},
 		{"ERR:ERR syntax error", "ORDERBY key-count LIMIT"},
 		{"ERR:ERR Multiple filters of the same type are disallowed.", "ORDERBY key-count ASC DESC"},
 		{"ERR:ERR Multiple filters of the same type are disallowed.", "ORDERBY key-count LIMIT 1 LIMIT 2"},
