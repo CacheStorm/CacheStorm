@@ -60,7 +60,7 @@ func TestJSONSetFormat(t *testing.T) {
 	expect("ERR:ERR wrong format", "JSON.SET", "k", "$", "1", "FORMAT", "json")
 	expect("ERR:ERR wrong number of arguments for 'json.set' command", "JSON.SET", "k", "$", "1", "FORMAT")
 	expect("ERR:ERR syntax error", "JSON.SET", "k", "$", "1", "NX", "XX")
-	expect("ERR:failed to fill whole buffer", "JSON.SET", "k", "$", "1", "FORMAT", "JSON", "FORMAT", "BSON")
+	expect("ERR:ERR invalid BSON at byte 0: a value of 4 bytes where 1 are left", "JSON.SET", "k", "$", "1", "FORMAT", "JSON", "FORMAT", "BSON")
 	expect("ERR:Existing key has wrong Redis type", "JSON.SET", "w", "$", "bad")
 	expect("ERR:ERR new objects must be created at the root", "JSON.SET", "nk", "$[bad", "1")
 	expect("ERR:expected value at line 1 column 1", "JSON.SET", "nk", "$.a", "bad")
@@ -69,7 +69,7 @@ func TestJSONSetFormat(t *testing.T) {
 	bson := "\x1c\x00\x00\x00\x07id\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x10n\x00\x05\x00\x00\x00\x00"
 	expect("OK", "JSON.SET", "b", "$", bson, "FORMAT", "BSON")
 	expect(`{"$oid":"0102030405060708090a0b0c"}`, "JSON.GET", "b")
-	expect(`ERR:malformed value: "document length incorrect"`, "JSON.SET", "b", "$", `{"a":1}`, "FORMAT", "BSON")
+	expect(`ERR:ERR invalid BSON at byte 0: a length of 576791163 where 5 to 7 fit`, "JSON.SET", "b", "$", `{"a":1}`, "FORMAT", "BSON")
 
 	expect("ERR:ERR syntax error", "JSON.MERGE", "k", "$", `{"b":2}`, "FORMAT", "JSON", "extra")
 	expect("ERR:ERR syntax error", "JSON.MERGE", "k", "$", `{"b":2}`, "NX")
@@ -159,14 +159,14 @@ func TestJSON810Writes(t *testing.T) {
 	expect("[[9,[9,1,2,3],[9,4]],[9,5,6]]", "JSON.GET", "t")
 }
 
-// RedisJSON reads numbers with serde_json's fast float parser, which can
-// land a unit off the nearest double, and keeps -0 as a float (8.2 too).
+// Numbers become the doubles RedisJSON stores, which can be a unit off the
+// nearest ones, and -0 stays a float (8.2 too).
 func TestJSONNumberParsing(t *testing.T) {
 	c := dialRepl(t, startReplServer(t, nil))
 	expect := jsonExpect(t, c)
 	expect("OK", "JSON.SET", "n", "$", "[-0,120.00000000465661,9007199254740993.0,1e-400]")
 	expect("[-0.0,120.0000000046566,9007199254740994.0,0.0]", "JSON.GET", "n")
-	expect("ERR:number out of range at line 1 column 12", "JSON.SET", "n", "$", "1e99999999999")
+	expect("ERR:number out of range at line 1 column 13", "JSON.SET", "n", "$", "1e99999999999")
 }
 
 // RedisJSON 8.10's JSONPath (Redis 8.2 refused or misread most of these):

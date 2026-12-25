@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -161,5 +162,24 @@ func TestParseJSONValueHasNoDepthLimit(t *testing.T) {
 	}
 	if _, err := ParseJSONValue([]byte(deep)); err != nil {
 		t.Fatalf("a stored document nesting 300 levels: %v", err)
+	}
+}
+
+func TestJObjectBuilder(t *testing.T) {
+	const keys = 50
+	b := NewJObjectBuilder(0)
+	for round := range int64(2) {
+		for i := range keys {
+			b.Put("k"+strconv.Itoa(i), &JNode{Kind: JInt, Int: int64(i) + round*100})
+		}
+	}
+	n := b.Node()
+	if len(n.Keys) != keys || len(n.Vals) != keys {
+		t.Fatalf("%d keys, %d values, want %d", len(n.Keys), len(n.Vals), keys)
+	}
+	for i, k := range n.Keys {
+		if k != "k"+strconv.Itoa(i) || n.Vals[i].Int != int64(i)+100 {
+			t.Errorf("member %d is %s: %d", i, k, n.Vals[i].Int)
+		}
 	}
 }

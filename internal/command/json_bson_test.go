@@ -1,19 +1,18 @@
 package command
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
-// TestBSONInput reads BSON documents as JSON.SET ... FORMAT BSON does. Each
-// input went to Redis 8.10.3 (RedisJSON on bson 2.15); want is what its
-// JSON.GET then returned, or its error. The cases cover every BSON type,
-// documents that use extended JSON keys ($oid, $date, $numberLong, ...)
-// which bson reads as the value they describe, a code with scope's scope
-// (written through bson's Serialize: canonical dates, binary as bytes) and
-// malformed input.
+// TestBSONInput reads BSON documents as JSON.SET ... FORMAT BSON does. The
+// values are what Redis 8.10.3 and 8.12 store for the same bytes, save where
+// a case says otherwise; the errors are our own. The cases cover every BSON
+// type, documents that spell a value out in extended JSON ($oid, $date,
+// $numberLong, ...), the scope of a code and malformed input.
 func TestBSONInput(t *testing.T) {
 	for _, c := range []struct {
 		name, in, want, err string
@@ -28,7 +27,7 @@ func TestBSONInput(t *testing.T) {
 		{"arr", "250000000461001d0000001030000100000002310002000000780003320005000000000000", "[1,\"x\",{}]", ""},
 		{"arrkeys", "1b0000000461001300000010350001000000107800020000000000", "[1,2]", ""},
 		{"bool", "090000000861000100", "true", ""},
-		{"bool2", "090000000861000200", "", "error at key \"a\": malformed value: \"malformed value: \\\"boolean must be stored as 0 or 1, got 2\\\"\""},
+		{"bool2", "090000000861000200", "", "ERR invalid BSON at byte 7: a boolean of 2"},
 		{"null", "080000000a610000", "null", ""},
 		{"undef", "0800000006610000", "{\"$undefined\":true}", ""},
 		{"oid", "14000000076100000102030405060708090a0b00", "{\"$oid\":\"000102030405060708090a0b\"}", ""},
@@ -44,68 +43,69 @@ func TestBSONInput(t *testing.T) {
 		{"dec", "180000001361000100000000000000000000000040303000", "{\"$numberDecimal\":\"12980742146337069071326240.82305025\"}", ""},
 		{"maxkey", "080000007f610000", "{\"$maxKey\":1}", ""},
 		{"dbptr", "1b0000000c6100030000006e730000000000000000000000000000", "{\"$dbPointer\":{\"$ref\":\"ns\",\"$id\":{\"$oid\":\"000000000000000000000000\"}}}", ""},
-		{"badtype", "0800000020610000", "", "error at key \"a\": malformed value: \"invalid tag: 32\""},
-		{"short", "050000", "", "failed to fill whole buffer"},
-		{"badlen", "6400000000", "", "malformed value: \"document length incorrect\""},
-		{"smalllen", "03000000000000", "", "document size too small"},
-		{"noterm", "0500000001", "", "malformed value: \"document not null-terminated\""},
+		{"badtype", "0800000020610000", "", "ERR invalid BSON at byte 7: an unknown type 0x20"},
+		{"short", "050000", "", "ERR invalid BSON at byte 0: a value of 4 bytes where 3 are left"},
+		{"badlen", "6400000000", "", "ERR invalid BSON at byte 0: a length of 100 where 5 to 5 fit"},
+		{"smalllen", "03000000000000", "", "ERR invalid BSON at byte 0: a length of 3 where 5 to 7 fit"},
+		{"noterm", "0500000001", "", "ERR invalid BSON at byte 0: a document without an end"},
 		{"trailing", "0c00000010610001000000007878", "1", ""},
-		{"len4", "0400000000", "", "document size too small"},
-		{"strbadlen", "0e00000002610032000000780000", "", "error at key \"a\": malformed value: \"expected buffer to contain at least 54 bytes, but it only has 7\""},
-		{"strnonull", "0e00000002610002000000787900", "", "error at key \"a\": malformed value: \"expected string to be null-terminated\""},
+		{"len4", "0400000000", "", "ERR invalid BSON at byte 0: a length of 4 where 5 to 5 fit"},
+		{"strbadlen", "0e00000002610032000000780000", "", "ERR invalid BSON at byte 11: a value of 50 bytes where 3 are left"},
+		{"strnonull", "0e00000002610002000000787900", "", "ERR invalid BSON at byte 11: a string without an end"},
 		{"deep", "2b000000036100230000000362001b0000000463001300000001300000000000000004400a310000000000", "{\"b\":{\"c\":[2.5,null]}}", ""},
-		{"empty_str_input", "", "", "failed to fill whole buffer"},
-		{"json_text", "7b2261223a317d", "", "malformed value: \"document length incorrect\""},
+		{"empty_str_input", "", "", "ERR invalid BSON at byte 0: a value of 4 bytes where 0 are left"},
+		{"json_text", "7b2261223a317d", "", "ERR invalid BSON at byte 0: a length of 576791163 where 5 to 7 fit"},
 		{"x_oid_hex", "370000000376002f00000002246f6964001900000030313032303330343035303630373038303930613062306300107800010000000000", "{\"$oid\":\"0102030405060708090a0b0c\"}", ""},
-		{"x_oid_badhex", "1a0000000376001200000002246f696400030000007a7a000000", "", "invalid value: string \"zz\", expected 24-character, big-endian hex string"},
+		{"x_oid_badhex", "1a0000000376001200000002246f696400030000007a7a000000", "", "ERR invalid BSON at byte 11: $oid takes 24 hex digits or 12 bytes"},
 		{"x_oid_upper", "300000000376002800000002246f69640019000000303130323033303430353036303730383039304130423043000000", "{\"$oid\":\"0102030405060708090a0b0c\"}", ""},
 		{"x_oid_bin", "240000000376001c00000005246f6964000c000000006162636465666768696a6b6c0000", "{\"$oid\":\"6162636465666768696a6b6c\"}", ""},
-		{"x_oid_bin5", "1d0000000376001500000005246f696400050000000061626364650000", "", "could not convert slice to array"},
-		{"x_oid_null", "130000000376000b0000000a246f6964000000", "", "invalid type: unit value, expected hexstring or byte array"},
-		{"x_oid_str_top", "2800000002246f696400190000003031303230333034303530363037303830393061306230630000", "", "invalid type: map, expected expected document, found extended JSON data type: ObjectId(\"0102030405060708090a0b0c\")"},
+		{"x_oid_bin5", "1d0000000376001500000005246f696400050000000061626364650000", "", "ERR invalid BSON at byte 11: $oid takes 24 hex digits or 12 bytes"},
+		{"x_oid_null", "130000000376000b0000000a246f6964000000", "", "ERR invalid BSON at byte 11: $oid takes 24 hex digits or 12 bytes"},
+		{"x_oid_str_top", "2800000002246f696400190000003031303230333034303530363037303830393061306230630000", "", "ERR invalid BSON at byte 4: an extended JSON value in place of a document"},
 		{"x_oid_second", "370000000376002f0000001078000100000002246f69640019000000303130323033303430353036303730383039306130623063000000", "{\"$oid\":\"0102030405060708090a0b0c\"}", ""},
 		{"x_sym", "1c00000003760014000000022473796d626f6c000200000071000000", "{\"$symbol\":\"q\"}", ""},
-		{"x_sym_int", "1a00000003760012000000102473796d626f6c00030000000000", "", "invalid type: integer `3`, expected a string"},
+		{"x_sym_int", "1a00000003760012000000102473796d626f6c00030000000000", "", "ERR invalid BSON at byte 11: $symbol takes a string"},
 		{"x_nint", "200000000376001800000002246e756d626572496e7400030000003432000000", "42", ""},
-		{"x_nint_bad", "200000000376001800000002246e756d626572496e7400030000003478000000", "", "invalid value: string \"4x\", expected 32-bit signed integer as a string"},
-		{"x_nint_big", "290000000376002100000002246e756d626572496e74000c0000003939393939393939393939000000", "", "invalid value: string \"99999999999\", expected 32-bit signed integer as a string"},
+		{"x_nint_bad", "200000000376001800000002246e756d626572496e7400030000003478000000", "", "ERR invalid BSON at byte 11: $numberInt takes a 32-bit integer in a string"},
+		{"x_nint_big", "290000000376002100000002246e756d626572496e74000c0000003939393939393939393939000000", "", "ERR invalid BSON at byte 11: $numberInt takes a 32-bit integer in a string"},
 		{"x_nint_plus", "200000000376001800000002246e756d626572496e7400030000002b35000000", "5", ""},
 		{"x_nlong", "220000000376001a00000002246e756d6265724c6f6e6700040000002d3432000000", "-42", ""},
-		{"x_nlong_int", "1e0000000376001600000010246e756d6265724c6f6e6700050000000000", "", "invalid type: integer `5`, expected a string"},
+		{"x_nlong_int", "1e0000000376001600000010246e756d6265724c6f6e6700050000000000", "", "ERR invalid BSON at byte 11: $numberLong takes a 64-bit integer in a string"},
 		{"x_ndbl", "240000000376001c00000002246e756d626572446f75626c650004000000322e35000000", "2.5", ""},
 		{"x_ndbl_inf", "290000000376002100000002246e756d626572446f75626c650009000000496e66696e697479000000", "{\"$numberDouble\":\"Infinity\"}", ""},
 		{"x_ndbl_nan", "240000000376001c00000002246e756d626572446f75626c6500040000004e614e000000", "{\"$numberDouble\":\"NaN\"}", ""},
 		{"x_ndbl_int", "220000000376001a00000002246e756d626572446f75626c65000200000033000000", "3.0", ""},
-		{"x_ndbl_bad", "220000000376001a00000002246e756d626572446f75626c65000200000078000000", "", "invalid value: string \"x\", expected 64-bit signed integer as a string"},
+		{"x_ndbl_bad", "220000000376001a00000002246e756d626572446f75626c65000200000078000000", "", "ERR invalid BSON at byte 11: $numberDouble takes a number in a string"},
 		{"x_ndbl_e", "260000000376001e00000002246e756d626572446f75626c6500060000003165343030000000", "{\"$numberDouble\":\"Infinity\"}", ""},
 		{"x_ndbl_inf2", "240000000376001c00000002246e756d626572446f75626c650004000000696e66000000", "{\"$numberDouble\":\"Infinity\"}", ""},
 		{"x_ndec", "250000000376001d00000002246e756d626572446563696d616c0004000000312e35000000", "{\"$numberDecimal\":\"1.5\"}", ""},
-		{"x_ndec_bad", "230000000376001b00000002246e756d626572446563696d616c000200000078000000", "", "invalid value: string \"x\", expected decimal128 as a string"},
+		{"x_ndec_bad", "230000000376001b00000002246e756d626572446563696d616c000200000078000000", "", "ERR invalid BSON at byte 11: $numberDecimal takes a decimal of up to 34 digits in a string"},
 		{"x_ndec_e", "260000000376001e00000002246e756d626572446563696d616c000500000031452b33000000", "{\"$numberDecimal\":\"1E+3\"}", ""},
-		{"x_code", "21000000037600190000000224636f646500020000006600107a00010000000000", "", "unknown field `z`, expected `$scope`"},
+		// Redis refuses a member beside $code, though not beside $oid and the rest.
+		{"x_code", "21000000037600190000000224636f646500020000006600107a00010000000000", "{\"$code\":\"f\"}", ""},
 		{"x_code_scope", "2e000000037600260000000224636f646500020000006600032473636f7065000c00000010610001000000000000", "{\"$code\":\"f\",\"$scope\":{\"a\":1}}", ""},
 		{"x_code_only", "1a000000037600120000000224636f6465000200000066000000", "{\"$code\":\"f\"}", ""},
 		{"x_scope_code", "270000000376001f000000032473636f70650005000000000224636f6465000200000067000000", "{\"$code\":\"g\",\"$scope\":{}}", ""},
-		{"x_scope_only", "1a00000003760012000000032473636f70650005000000000000", "", "missing field `$code`"},
+		{"x_scope_only", "1a00000003760012000000032473636f70650005000000000000", "", "ERR invalid BSON at byte 11: $scope needs a string as $code"},
 		{"x_maxkey1", "1a0000000376001200000010246d61784b657900010000000000", "{\"$maxKey\":1}", ""},
-		{"x_maxkey2", "1a0000000376001200000010246d61784b657900020000000000", "", "invalid value: integer `2`, expected value of $maxKey should always be 1"},
-		{"x_maxkeys", "1c0000000376001400000002246d61784b6579000200000031000000", "", "invalid type: string \"1\", expected u8"},
+		{"x_maxkey2", "1a0000000376001200000010246d61784b657900020000000000", "", "ERR invalid BSON at byte 11: $maxKey takes 1"},
+		{"x_maxkeys", "1c0000000376001400000002246d61784b6579000200000031000000", "", "ERR invalid BSON at byte 11: $maxKey takes 1"},
 		{"x_minkey1", "1a0000000376001200000010246d696e4b657900010000000000", "{\"$minKey\":1}", ""},
 		{"x_undef_t", "1a000000037600120000000824756e646566696e656400010000", "{\"$undefined\":true}", ""},
-		{"x_undef_f", "1a000000037600120000000824756e646566696e656400000000", "", "invalid value: boolean `false`, expected $undefined should always be true"},
+		{"x_undef_f", "1a000000037600120000000824756e646566696e656400000000", "", "ERR invalid BSON at byte 11: $undefined takes true"},
 		{"x_date_s", "31000000037600290000000224646174650019000000323032302d30312d30325430333a30343a30352e3637385a000000", "{\"$date\":\"2020-01-02T03:04:05.678Z\"}", ""},
 		{"x_date_s2", "320000000376002a000000022464617465001a000000323032302d30312d30325430333a30343a30352b30313a3030000000", "{\"$date\":\"2020-01-02T02:04:05Z\"}", ""},
 		{"x_date_nl", "2d00000003760025000000032464617465001900000002246e756d6265724c6f6e6700030000002d3500000000", "{\"$date\":{\"$numberLong\":\"-5\"}}", ""},
-		{"x_date_bad", "1a00000003760012000000022464617465000200000078000000", "", "invalid value: string \"x\", expected rfc3339 formatted utc datetime"},
+		{"x_date_bad", "1a00000003760012000000022464617465000200000078000000", "", "ERR invalid BSON at byte 11: $date takes an RFC 3339 time or milliseconds"},
 		{"x_ts", "2c00000003760024000000032474696d657374616d7000130000001074000100000010690002000000000000", "{\"$timestamp\":{\"t\":1,\"i\":2}}", ""},
 		{"x_ts_rev", "2c00000003760024000000032474696d657374616d7000130000001069000200000010740001000000000000", "{\"$timestamp\":{\"t\":1,\"i\":2}}", ""},
-		{"x_ts_extra", "330000000376002b000000032474696d657374616d70001a000000107400010000001069000200000010780003000000000000", "", "unknown field `x`, expected `t` or `i`"},
-		{"x_ts_missing", "250000000376001d000000032474696d657374616d70000c00000010740001000000000000", "", "missing field `i`"},
+		{"x_ts_extra", "330000000376002b000000032474696d657374616d70001a000000107400010000001069000200000010780003000000000000", "", "ERR invalid BSON at byte 11: $timestamp takes {\"t\": seconds, \"i\": increment}, both unsigned 32-bit integers"},
+		{"x_ts_missing", "250000000376001d000000032474696d657374616d70000c00000010740001000000000000", "", "ERR invalid BSON at byte 11: $timestamp takes {\"t\": seconds, \"i\": increment}, both unsigned 32-bit integers"},
 		{"x_re", "450000000376003d0000000324726567756c617245787072657373696f6e0024000000027061747465726e00020000006100026f7074696f6e7300030000006d6900000000", "{\"$regularExpression\":{\"pattern\":\"a\",\"options\":\"im\"}}", ""},
 		{"x_re_rev", "440000000376003c0000000324726567756c617245787072657373696f6e0023000000026f7074696f6e7300020000007800027061747465726e00020000006100000000", "{\"$regularExpression\":{\"pattern\":\"a\",\"options\":\"x\"}}", ""},
 		{"x_bin", "3c00000003760034000000032462696e617279002600000002626173653634000500000059574a6a0002737562547970650003000000303500000000", "{\"$binary\":{\"base64\":\"YWJj\",\"subType\":\"05\"}}", ""},
-		{"x_bin_bad", "3a00000003760032000000032462696e617279002400000002626173653634000300000021210002737562547970650003000000303500000000", "", "invalid value: string \"!!\", expected base64 encoded bytes"},
-		{"x_bin_legacy", "2d00000003760025000000022462696e617279000500000059574a6a0002247479706500030000003030000000", "", "invalid type: string \"YWJj\", expected struct BinaryBody"},
+		{"x_bin_bad", "3a00000003760032000000032462696e617279002400000002626173653634000300000021210002737562547970650003000000303500000000", "", "ERR invalid BSON at byte 11: $binary takes {\"base64\": padded base64, \"subType\": two hex digits}"},
+		{"x_bin_legacy", "2d00000003760025000000022462696e617279000500000059574a6a0002247479706500030000003030000000", "", "ERR invalid BSON at byte 11: $binary takes {\"base64\": padded base64, \"subType\": two hex digits}"},
 		{"x_uuid", "3d00000003760035000000022475756964002500000030303131323233332d343435352d363637372d383839392d616162626363646465656666000000", "{\"$binary\":{\"base64\":\"ABEiM0RVZneImaq7zN3u/w==\",\"subType\":\"04\"}}", ""},
 		{"x_dbp", "570000000376004f00000003246462506f696e746572003e000000022472656600020000006e0003246964002800000002246f696400190000003031303230333034303530363037303830393061306230630000000000", "{\"$dbPointer\":{\"$ref\":\"n\",\"$id\":{\"$oid\":\"0102030405060708090a0b0c\"}}}", ""},
 		{"x_arr_special", "28000000047600200000000330001800000002246e756d6265724c6f6e6700020000003700000000", "[7]", ""},
@@ -133,12 +133,31 @@ func TestBSONInput(t *testing.T) {
 		{"scope_arr", "2a0000000f76002200000002000000660018000000047800100000000930000100000000000000000000", "{\"$code\":\"f\",\"$scope\":{\"x\":[{\"$date\":{\"$numberLong\":\"1\"}}]}}", ""},
 		{"scope_cws", "290000000f760021000000020000006600170000000f78000f00000002000000670005000000000000", "{\"$code\":\"f\",\"$scope\":{\"x\":{\"$code\":\"g\",\"$scope\":{}}}}", ""},
 		{"scope_special", "320000000f76002a000000020000006600200000000378001800000002246e756d6265724c6f6e6700020000003700000000", "{\"$code\":\"f\",\"$scope\":{\"x\":7}}", ""},
+		// Redis stores 10209824.228154255.
+		{"double_exact", "10000000017600280a4d074479634100", "10209824.228154257", ""},
+		{"x_after", "420000000376003a0000001061000100000002246f696400190000003031303230333034303530363037303830393061306230630010246461746500050000000000", "{\"$oid\":\"0102030405060708090a0b0c\"}", ""},
+		// Redis does not read what follows $oid.
+		{"x_after_bad", "340000000376002c00000002246f6964001900000030313032303330343035303630373038303930613062306300087a00050000", "", "ERR invalid BSON at byte 49: a boolean of 5"},
+		{"x_scope_symbol", "28000000037600200000000224636f6465000200000066000e2473636f7065000200000073000000", "", "ERR invalid BSON at byte 11: $code needs a document as $scope"},
+		{"x_date_space", "2d000000037600250000000224646174650015000000323032302d30312d30322030333a30343a30357a000000", "{\"$date\":\"2020-01-02T03:04:05Z\"}", ""},
+		{"x_date_comma", "2f000000037600270000000224646174650017000000323032302d30312d30325430333a30343a30352c355a000000", "", "ERR invalid BSON at byte 11: $date takes an RFC 3339 time or milliseconds"},
+		{"x_date_9999", "1c0000000376001400000012246461746500ffdb1fd277e600000000", "{\"$date\":\"9999-12-31T23:59:59.999Z\"}", ""},
+		{"x_date_10000", "1c000000037600140000001224646174650000dc1fd277e600000000", "{\"$date\":{\"$numberLong\":\"253402300800000\"}}", ""},
+		{"x_uuid_brace", "3f0000000376003700000002247575696400270000007b30303131323233332d343435352d363637372d383839392d4141424243434444454546467d000000", "{\"$binary\":{\"base64\":\"ABEiM0RVZneImaq7zN3u/w==\",\"subType\":\"04\"}}", ""},
+		{"x_uuid_bad", "3c000000037600340000000224757569640024000000303031312d3232333334343535363637372d383839392d616162626363646465656666000000", "", "ERR invalid BSON at byte 11: $uuid takes a UUID in a string"},
+		{"scope_nan", "220000000f76001a00000002000000660010000000017800000000000000f87f0000", "{\"$code\":\"f\",\"$scope\":{\"x\":null}}", ""},
+		{"dec_inf", "180000001376000000000000000000000000000000007800", "{\"$numberDecimal\":\"Infinity\"}", ""},
+		{"dec_neginf", "18000000137600000000000000000000000000000000f800", "{\"$numberDecimal\":\"-Infinity\"}", ""},
+		{"dec_nan", "180000001376000000000000000000000000000000007c00", "{\"$numberDecimal\":\"NaN\"}", ""},
+		{"dec_long", "180000001376000100000000000000000000000000006c00", "{\"$numberDecimal\":\"0E-32\"}", ""},
+		{"bin2_inner", "120000000576000500000002020000006100", "", "ERR invalid BSON at byte 12: old binary data with a wrong inner length"},
+		{"cws_long", "170000000f76000f000000010000000005000000000000", "", "ERR invalid BSON at byte 21: 1 bytes left over"},
 	} {
 		in, err := hex.DecodeString(c.in)
 		if err != nil {
 			t.Fatal(c.name, err)
 		}
-		out, err := bsonFirstValueJSON(in)
+		n, err := decodeBSON(in)
 		if c.err != "" {
 			if err == nil || err.Error() != c.err {
 				t.Errorf("%s: err = %v, want %q", c.name, err, c.err)
@@ -149,37 +168,73 @@ func TestBSONInput(t *testing.T) {
 			t.Errorf("%s: %v", c.name, err)
 			continue
 		}
-		n, err := store.ParseJSON(string(out))
-		if err != nil {
-			t.Errorf("%s: %s does not parse: %v", c.name, out, err)
-			continue
-		}
 		if got := string(store.AppendJSON(nil, n)); got != c.want {
 			t.Errorf("%s: got %s, want %s", c.name, got, c.want)
 		}
 	}
 }
 
-// TestDecimal128Text parses decimal128 text as bson does ({"$numberDecimal":
-// ...}) and prints it back; the expectations are Redis 8.10.3's.
+// TestDecimal128Text parses decimal128 text as {"$numberDecimal": ...}
+// takes it and prints it back as Redis 8.12 does. Redis also takes text
+// without digits.
 func TestDecimal128Text(t *testing.T) {
 	for in, want := range map[string]string{
 		"1.5": "1.5", "1E+3": "1E+3", "1e3": "1E+3", "-0": "-0", "0.001": "0.001",
 		"0.0000001": "1E-7", "123456789": "123456789", "+5": "5", "1.50": "1.50",
 		"inf": "Infinity", "-Infinity": "-Infinity", "NaN": "NaN", "-nan": "NaN",
-		"1E6112": "1.0E+6112", "1E6111": "1E+6111", "": "0", "++5": "5", "1.": "1", ".": "0",
+		"1E6112": "1.0E+6112", "1E6111": "1E+6111", "1.": "1", ".5": "0.5", "0E9999": "0E+6111",
 		"12345678901234567890123456789012340": "1.234567890123456789012345678901234E+34",
 		"10E-6177":                            "1E-6176", "0E-9999": "0E-6176",
 	} {
 		got, ok := parseDecimal128(in)
-		if !ok || got != want {
+		if !ok || got.String() != want {
 			t.Errorf("parseDecimal128(%q) = %q %v, want %q", in, got, ok, want)
 		}
 	}
-	for _, in := range []string{"x", "1e", "1.2.3", "1E6145", "1E99999", "+-5", "1E-6177",
+	for _, in := range []string{"", ".", "-", "++5", "E5", "x", "1e", "1E 5", "0E99999999999", "1.2.3", "1E6145", "1E99999", "+-5", "1E-6177",
 		"12345678901234567890123456789012345"} {
 		if got, ok := parseDecimal128(in); ok {
 			t.Errorf("parseDecimal128(%q) = %q, want an error", in, got)
 		}
 	}
+}
+
+// TestBSONDepth allows the depth JSON text may have.
+func TestBSONDepth(t *testing.T) {
+	nested := func(depth int) []byte {
+		b := []byte{5, 0, 0, 0, 0}
+		for range depth {
+			b = append(append(binary.LittleEndian.AppendUint32(nil, uint32(len(b)+8)), 3, 'a', 0), append(b, 0)...)
+		}
+		return b
+	}
+	if _, err := decodeBSON(nested(store.JSONMaxDepth - 1)); err != nil {
+		t.Error(err)
+	}
+	for _, depth := range []int{store.JSONMaxDepth, 10000} {
+		if _, err := decodeBSON(nested(depth)); err == nil {
+			t.Errorf("depth %d: no error", depth)
+		}
+	}
+}
+
+// FuzzBSON decodes any bytes without a panic, into JSON that reads back.
+func FuzzBSON(f *testing.F) {
+	for _, s := range []string{"0500000000", "1b0000000c6100030000006e730000000000000000000000000000",
+		"24000000036100", "2c0000000f7600240000000200000066001a0000000c7800020000006e000000000000000000000000000000"} {
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(b)
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		n, err := decodeBSON(b)
+		if err != nil {
+			return
+		}
+		if _, err := store.ParseJSONUnlimited(string(store.AppendJSON(nil, n))); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

@@ -424,11 +424,7 @@ func jsonFormatArg(ctx *Context, i *int) (bool, error) {
 // FORMAT BSON the first value of a BSON document.
 func parseJSONInput(b []byte, bson bool) (*store.JNode, error) {
 	if bson {
-		text, err := bsonFirstValueJSON(b)
-		if err != nil {
-			return nil, err
-		}
-		b = text
+		return decodeBSON(b)
 	}
 	return parseJSONArg(b, false)
 }

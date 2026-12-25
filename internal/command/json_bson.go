@@ -1,1734 +1,605 @@
 package command
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"math"
-	"math/big"
 	"slices"
-	"sort"
 	"strconv"
-	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/cachestorm/cachestorm/internal/store"
 )
 
-// This file reads JSON.SET ... FORMAT BSON input the way RedisJSON does:
-// the bson crate (2.15) deserializes the whole document into a bson
-// Document, the first element's value becomes relaxed extended JSON, and
-// that JSON is stored. bson's deserializer reads a (sub)document holding
-// one of the extended JSON keys ($oid, $date, $numberLong, ...) as the
-// value it describes, so those are handled here too, with bson's errors.
-
-// bsonFirstValueJSON returns the first value of BSON document b as JSON
-// text (null for an empty document).
-func bsonFirstValueJSON(b []byte) ([]byte, error) {
-	out, err := bsonFirstValue(b)
-	if err != nil {
-		return nil, errors.New(moduleErrorText(err.Error()))
-	}
-	return out, nil
-}
-
-// moduleErrorText is an error as redis-module-rs replies it: each
-// character cut down to its low byte, and NUL, CR and LF as spaces.
-func moduleErrorText(s string) string {
-	out := make([]byte, 0, len(s))
-	for _, r := range s {
-		switch c := byte(r); c {
-		case 0, '\r', '\n':
-			out = append(out, ' ')
-		default:
-			out = append(out, c)
-		}
-	}
-	return string(out)
-}
-
-func bsonFirstValue(b []byte) ([]byte, error) {
-	if len(b) < 4 {
-		return nil, errors.New("failed to fill whole buffer")
-	}
-	length := int32(binary.LittleEndian.Uint32(b))
-	if length < 5 {
-		return nil, errors.New("document size too small")
-	}
-	// bson reads at most length bytes and ignores what follows.
-	if int64(len(b)) > int64(length) {
-		b = b[:length]
-	}
-	if len(b) < 5 {
-		return nil, bsonMalformed("document too short")
-	}
-	if len(b) != int(length) {
-		return nil, bsonMalformed("document length incorrect")
-	}
-	if b[len(b)-1] != 0 {
-		return nil, bsonMalformed("document not null-terminated")
-	}
-	d := bsonDecoder{}
-	top, err := d.visitMap(&bsonIter{b: b, off: 4})
-	if err != nil {
-		return nil, err
-	}
-	if top.kind != bsonDocument {
-		return nil, bsonNotDocument(top)
-	}
-	if len(top.vals) == 0 {
-		return []byte("null"), nil
-	}
-	return top.vals[0].appendJSON(nil), nil
-}
-
-// ---- errors ----
-
-type bsonError struct{ msg string }
-
-func (e *bsonError) Error() string { return e.msg }
-
-func bsonErr(format string, args ...any) error {
-	return &bsonError{fmt.Sprintf(format, args...)}
-}
-
-// bsonMalformed is bson's raw::Error for a malformed value that has no key.
-func bsonMalformed(msg string) error {
-	return &bsonError{"malformed value: " + rustDebugString(msg)}
-}
-
-// bsonMalformedAt is that error found at a key.
-func bsonMalformedAt(key, msg string) error {
-	return &bsonError{"error at key \"" + key + "\": malformed value: " + rustDebugString(msg)}
-}
-
-// bsonKeyed is a raw error that still needs the element's key (or none).
-type bsonKeyed struct {
-	msg  string
-	utf8 bool // a UTF-8 error rather than a malformed value
-}
-
-func (e *bsonKeyed) Error() string { return e.msg }
-
-func withBSONKey(err error, key string) error {
-	var k *bsonKeyed
-	if errors.As(err, &k) {
-		if k.utf8 {
-			return bsonErr("error at key \"%s\": utf-8 encoding error: %s", key, k.msg)
-		}
-		return bsonMalformedAt(key, k.msg)
-	}
-	return err
-}
-
-func unkeyed(err error) error {
-	var k *bsonKeyed
-	if errors.As(err, &k) {
-		if k.utf8 {
-			return bsonErr("utf-8 encoding error: %s", k.msg)
-		}
-		return bsonMalformed(k.msg)
-	}
-	return err
-}
-
-// rustDebugString quotes s as Rust's {:?} does for a str.
-func rustDebugString(s string) string {
-	var sb strings.Builder
-	sb.WriteByte('"')
-	for _, r := range s {
-		switch r {
-		case '"':
-			sb.WriteString(`\"`)
-		case '\\':
-			sb.WriteString(`\\`)
-		case '\n':
-			sb.WriteString(`\n`)
-		case '\r':
-			sb.WriteString(`\r`)
-		case '\t':
-			sb.WriteString(`\t`)
-		case 0:
-			sb.WriteString(`\0`)
-		default:
-			if r < 0x20 || r == 0x7f {
-				fmt.Fprintf(&sb, `\u{%x}`, r)
-			} else {
-				sb.WriteRune(r)
-			}
-		}
-	}
-	sb.WriteByte('"')
-	return sb.String()
-}
-
-// rustUTF8Error is the text of Rust's Utf8Error for invalid s.
-func rustUTF8Error(s []byte) string {
-	i := 0
-	for i < len(s) {
-		r, n := utf8.DecodeRune(s[i:])
-		if r == utf8.RuneError && n <= 1 {
-			if !utf8.FullRune(s[i:]) {
-				return fmt.Sprintf("incomplete utf-8 byte sequence from index %d", i)
-			}
-			return fmt.Sprintf("invalid utf-8 sequence of 1 bytes from index %d", i)
-		}
-		i += n
-	}
-	return "invalid utf-8"
-}
-
-// ---- raw iteration (bson's RawIter) ----
-
-type bsonIter struct {
-	b    []byte
-	off  int
-	done bool
-}
-
-// bsonElem is one raw element: its key, type tag and value bytes (b is the
-// whole enclosing document, v starts at offset start).
-type bsonElem struct {
-	key   string
-	tag   byte
-	b     []byte
-	start int
-	v     []byte
-}
-
-func (it *bsonIter) next() (*bsonElem, error) {
-	b := it.b
-	if it.done {
-		return nil, nil
-	}
-	if it.off == len(b)-1 {
-		if b[it.off] == 0 {
-			it.done = true
-			return nil, nil
-		}
-		it.done = true
-		return nil, bsonMalformed("document not null terminated")
-	}
-	if it.off >= len(b) {
-		it.done = true
-		return nil, bsonMalformed("iteration overflowed document")
-	}
-	key, err := bsonCString(b, it.off+1)
-	if err != nil {
-		it.done = true
-		return nil, unkeyed(err)
-	}
-	tag := b[it.off]
-	start := it.off + 1 + len(key) + 1
-	size, err := bsonElementSize(b, tag, start)
-	if err != nil {
-		it.done = true
-		return nil, withBSONKey(err, key)
-	}
-	it.off = start + size
-	return &bsonElem{key: key, tag: tag, b: b, start: start, v: b[start : start+size]}, nil
-}
-
-// bsonCheckedCString reads a null-terminated string already checked.
-func bsonCheckedCString(b []byte, at int) string {
-	for i := at; i < len(b); i++ {
-		if b[i] == 0 {
-			return string(b[at:i])
-		}
-	}
-	return string(b[at:])
-}
-
-func bsonCString(b []byte, at int) (string, error) {
-	if at > len(b) {
-		at = len(b)
-	}
-	i := -1
-	for j, c := range b[at:] {
-		if c == 0 {
-			i = j
-			break
-		}
-	}
-	if i < 0 {
-		return "", &bsonKeyed{msg: "expected null terminator"}
-	}
-	s := b[at : at+i]
-	if !utf8.Valid(s) {
-		return "", &bsonKeyed{msg: rustUTF8Error(s), utf8: true}
-	}
-	return string(s), nil
-}
-
-// bsonElementSize is the byte length of the value of an element of type tag
-// starting at start, checked against what is left of the document.
-func bsonElementSize(b []byte, tag byte, start int) (int, error) {
-	var size uint64
-	switch tag {
-	case 0x08:
-		size = 1
-	case 0x10:
-		size = 4
-	case 0x01, 0x09, 0x11, 0x12:
-		size = 8
-	case 0x07:
-		size = 12
-	case 0x13:
-		size = 16
-	case 0x06, 0x0A, 0x7F, 0xFF:
-		size = 0
-	case 0x02, 0x0D, 0x0E, 0x0C:
-		n, err := bsonStringLen(b[start:])
-		if err != nil {
-			return 0, err
-		}
-		size = n
-		if tag == 0x0C {
-			size += 12
-		}
-	case 0x03, 0x04:
-		if err := bsonEnough(b, start, 5); err != nil {
-			return 0, err
-		}
-		// bson reads the length as a usize: a negative one wraps around.
-		n := uint64(int64(int32(binary.LittleEndian.Uint32(b[start:]))))
-		if n < 5 {
-			return 0, &bsonKeyed{msg: fmt.Sprintf("document too small: %d bytes", n)}
-		}
-		if err := bsonEnough(b, start, n); err != nil {
-			return 0, err
-		}
-		if b[start+int(n)-1] != 0 {
-			return 0, &bsonKeyed{msg: "not null terminated"}
-		}
-		size = n
-	case 0x05, 0x0F:
-		if len(b)-start < 4 {
-			return 0, &bsonKeyed{msg: fmt.Sprintf("expected 4 bytes to read i32, instead got %d", len(b)-start)}
-		}
-		n := int32(binary.LittleEndian.Uint32(b[start:]))
-		if n < 0 {
-			return 0, &bsonKeyed{msg: "lengths can't be negative"}
-		}
-		size = uint64(n)
-		if tag == 0x05 {
-			size += 5
-		}
-	case 0x0B:
-		p, err := bsonCString(b, start)
-		if err != nil {
-			return 0, err
-		}
-		o, err := bsonCString(b, start+len(p)+1)
-		if err != nil {
-			return 0, err
-		}
-		size = uint64(len(p) + 1 + len(o) + 1)
-	default:
-		return 0, &bsonKeyed{msg: fmt.Sprintf("invalid tag: %d", tag)}
-	}
-	if err := bsonEnough(b, start, size); err != nil {
-		return 0, err
-	}
-	return int(size), nil
-}
-
-func bsonEnough(b []byte, start int, n uint64) error {
-	if n > math.MaxUint64-uint64(start) {
-		return &bsonKeyed{msg: "attempted to add with overflow"}
-	}
-	if uint64(start)+n > uint64(len(b)) {
-		return &bsonKeyed{msg: fmt.Sprintf("length exceeds remaining length of buffer: %d vs %d", n, len(b)-start)}
-	}
-	return nil
-}
-
-// bsonStringLen checks a length-prefixed, null-terminated string at the
-// start of buf and returns its full length.
-func bsonStringLen(buf []byte) (uint64, error) {
-	if len(buf) < 4 {
-		return 0, &bsonKeyed{msg: fmt.Sprintf("expected buffer with string to contain at least 4 bytes, but it only has %d", len(buf))}
-	}
-	n := int32(binary.LittleEndian.Uint32(buf))
-	if n < 0 {
-		return 0, &bsonKeyed{msg: "out of range integral type conversion attempted"}
-	}
-	end := uint64(n) + 4
-	if end < 5 {
-		return 0, &bsonKeyed{msg: fmt.Sprintf("BSON length encoded string needs to be at least 5 bytes, instead got %d", end)}
-	}
-	if uint64(len(buf)) < end {
-		return 0, &bsonKeyed{msg: fmt.Sprintf("expected buffer to contain at least %d bytes, but it only has %d", end, len(buf))}
-	}
-	if buf[end-1] != 0 {
-		return 0, &bsonKeyed{msg: "expected string to be null-terminated"}
-	}
-	return end, nil
-}
-
-// bsonStr reads a checked length-prefixed string's text.
-func bsonStr(v []byte) (string, error) {
-	s := v[4 : len(v)-1]
-	if !utf8.Valid(s) {
-		return "", bsonErr("utf-8 encoding error: %s", rustUTF8Error(s))
-	}
-	return string(s), nil
-}
-
-// ---- values ----
-
-type bsonKind uint8
+// Element types of the BSON specification (bsonspec.org).
+const (
+	bsonDouble        = 0x01
+	bsonString        = 0x02
+	bsonDocument      = 0x03
+	bsonArray         = 0x04
+	bsonBinary        = 0x05
+	bsonUndefined     = 0x06
+	bsonObjectID      = 0x07
+	bsonBool          = 0x08
+	bsonDate          = 0x09
+	bsonNull          = 0x0a
+	bsonRegex         = 0x0b
+	bsonDBPointer     = 0x0c
+	bsonCode          = 0x0d
+	bsonSymbol        = 0x0e
+	bsonCodeWithScope = 0x0f
+	bsonInt32         = 0x10
+	bsonTimestamp     = 0x11
+	bsonInt64         = 0x12
+	bsonDecimal       = 0x13
+	bsonMaxKey        = 0x7f
+	bsonMinKey        = 0xff
+)
 
 const (
-	bsonDouble bsonKind = iota
-	bsonString
-	bsonDocument
-	bsonArrayKind
-	bsonBinary
-	bsonUndefined
-	bsonObjectID
-	bsonBool
-	bsonDateTime
-	bsonNull
-	bsonRegex
-	bsonDBPointer
-	bsonCode
-	bsonSymbol
-	bsonCodeWithScope
-	bsonInt32
-	bsonTimestamp
-	bsonInt64
-	bsonDecimal
-	bsonMinKey
-	bsonMaxKey
+	bsonBinaryGeneric = 0x00
+	bsonBinaryOld     = 0x02
+	bsonBinaryUUID    = 0x04
 )
 
-// bsonVal is a decoded bson::Bson.
-type bsonVal struct {
-	kind   bsonKind
-	f      float64
-	i      int64
-	s      string // string, symbol, code, regex pattern, namespace, decimal text
-	s2     string // regex options
-	raw    []byte // binary data, object id
-	sub    byte   // binary subtype
-	t, inc uint32
-	keys   []string
-	vals   []*bsonVal
+const bsonOIDLen = 12
+
+// bsonReader decodes a BSON document straight into JSON nodes. Types JSON
+// lacks become MongoDB's relaxed extended JSON ({"$oid": ...}), and a
+// subdocument that spells such a value out is read as that value.
+type bsonReader struct {
+	b     []byte
+	pos   int
+	end   int // where the innermost open document or value stops
+	depth int
+	// scope is set inside a code's $scope, whose values are written in a
+	// form of their own: dates in milliseconds, generic binary as an array
+	// of bytes, and null for a double that is not finite.
+	scope bool
 }
 
-type bsonDecoder struct{ depth int }
-
-// bsonMaxDepth stops a hostile document from recursing without bound.
-const bsonMaxDepth = 512
-
-// value decodes one element the way bson's Bson deserializer does.
-func (d *bsonDecoder) value(e *bsonElem) (*bsonVal, error) {
-	v := e.v
-	switch e.tag {
-	case 0x01:
-		return &bsonVal{kind: bsonDouble, f: math.Float64frombits(binary.LittleEndian.Uint64(v))}, nil
-	case 0x02, 0x0D, 0x0E:
-		s, err := bsonStr(v)
-		if err != nil {
-			return nil, err
-		}
-		kind := bsonString
-		switch e.tag {
-		case 0x0D:
-			kind = bsonCode
-		case 0x0E:
-			kind = bsonSymbol
-		}
-		return &bsonVal{kind: kind, s: s}, nil
-	case 0x03:
-		return d.visitMap(&bsonIter{b: v, off: 4})
-	case 0x04:
-		return d.array(v)
-	case 0x05:
-		sub := v[4]
-		data := v[5:]
-		if sub == 0x02 {
-			if len(data) < 4 {
-				return nil, bsonMalformedAt(e.key, "old binary subtype has no inner declared length")
-			}
-			if uint64(binary.LittleEndian.Uint32(data))+4 != uint64(len(data)) {
-				return nil, bsonMalformedAt(e.key, "old binary subtype has wrong inner declared length")
-			}
-			data = data[4:]
-		}
-		return &bsonVal{kind: bsonBinary, sub: sub, raw: data}, nil
-	case 0x06:
-		return &bsonVal{kind: bsonUndefined}, nil
-	case 0x07:
-		return &bsonVal{kind: bsonObjectID, raw: v}, nil
-	case 0x08:
-		if v[0] > 1 {
-			return nil, bsonMalformedAt(e.key, "malformed value: "+rustDebugString(fmt.Sprintf("boolean must be stored as 0 or 1, got %d", v[0])))
-		}
-		return &bsonVal{kind: bsonBool, i: int64(v[0])}, nil
-	case 0x09:
-		return &bsonVal{kind: bsonDateTime, i: int64(binary.LittleEndian.Uint64(v))}, nil
-	case 0x0A:
-		return &bsonVal{kind: bsonNull}, nil
-	case 0x0B:
-		// Both strings were checked when the element was read.
-		p := bsonCheckedCString(e.b, e.start)
-		return bsonRegexVal(p, bsonCheckedCString(e.b, e.start+len(p)+1)), nil
-	case 0x0C:
-		ns, err := bsonStr(v[:len(v)-12])
-		if err != nil {
-			return nil, err
-		}
-		return &bsonVal{kind: bsonDBPointer, s: ns, raw: v[len(v)-12:]}, nil
-	case 0x0F:
-		return d.codeWithScope(e)
-	case 0x10:
-		return &bsonVal{kind: bsonInt32, i: int64(int32(binary.LittleEndian.Uint32(v)))}, nil
-	case 0x11:
-		return &bsonVal{kind: bsonTimestamp, inc: binary.LittleEndian.Uint32(v), t: binary.LittleEndian.Uint32(v[4:])}, nil
-	case 0x12:
-		return &bsonVal{kind: bsonInt64, i: int64(binary.LittleEndian.Uint64(v))}, nil
-	case 0x13:
-		return &bsonVal{kind: bsonDecimal, s: bsonDecimal128(v)}, nil
-	case 0x7F:
-		return &bsonVal{kind: bsonMaxKey}, nil
-	default: // 0xFF
-		return &bsonVal{kind: bsonMinKey}, nil
-	}
+type bsonField struct {
+	key string
+	tag byte
+	at  int    // where the element starts
+	raw []byte // the value as encoded
+	val *store.JNode
 }
 
-func bsonRegexVal(pattern, options string) *bsonVal {
-	opts := []rune(options)
-	sort.Slice(opts, func(i, j int) bool { return opts[i] < opts[j] })
-	return &bsonVal{kind: bsonRegex, s: pattern, s2: string(opts)}
-}
-
-func (d *bsonDecoder) enter() error {
-	d.depth++
-	if d.depth > bsonMaxDepth {
-		return bsonMalformed("recursion limit exceeded")
-	}
-	return nil
-}
-
-func (d *bsonDecoder) array(v []byte) (*bsonVal, error) {
-	if err := d.enter(); err != nil {
-		return nil, err
-	}
-	defer func() { d.depth-- }()
-	out := &bsonVal{kind: bsonArrayKind}
-	it := &bsonIter{b: v, off: 4}
-	for {
-		e, err := it.next()
-		if err != nil {
-			return nil, err
-		}
-		if e == nil {
-			return out, nil
-		}
-		x, err := d.value(e)
-		if err != nil {
-			return nil, err
-		}
-		out.vals = append(out.vals, x)
-	}
-}
-
-// codeWithScopeRaw makes bson's raw checks of a code with scope value and
-// returns its code and its scope document.
-func (d *bsonDecoder) codeWithScopeRaw(e *bsonElem) (string, []byte, error) {
-	v := e.v
-	if len(v) < 14 {
-		return "", nil, bsonMalformedAt(e.key, "code with scope length too small")
-	}
-	n, err := bsonStringLen(v[4:])
-	if err != nil {
-		return "", nil, unkeyed(err)
-	}
-	code, err := bsonStr(v[4 : 4+n])
-	if err != nil {
-		return "", nil, err
-	}
-	scope := v[4+n:]
-	if len(scope) < 5 {
-		return "", nil, bsonMalformed("document too short")
-	}
-	if uint64(len(scope)) != uint64(int64(int32(binary.LittleEndian.Uint32(scope)))) {
-		return "", nil, bsonMalformed("document length incorrect")
-	}
-	if scope[len(scope)-1] != 0 {
-		return "", nil, bsonMalformed("document not null-terminated")
-	}
-	return code, scope, nil
-}
-
-func (d *bsonDecoder) codeWithScope(e *bsonElem) (*bsonVal, error) {
-	code, scope, err := d.codeWithScopeRaw(e)
+// decodeBSON returns the first value of a BSON document, or null when it is
+// empty. The whole document has to be well formed.
+func decodeBSON(b []byte) (*store.JNode, error) {
+	r := &bsonReader{b: b, end: len(b)}
+	fields, err := r.fields()
 	if err != nil {
 		return nil, err
 	}
-	doc, err := d.visitMap(&bsonIter{b: scope, off: 4})
-	if err != nil {
-		return nil, err
+	if len(fields) == 0 {
+		return &store.JNode{Kind: store.JNull}, nil
 	}
-	if doc.kind != bsonDocument {
-		return nil, bsonNotDocument(doc)
+	if i := slices.IndexFunc(fields, bsonField.extended); i >= 0 {
+		return nil, bsonError(fields[i].at, "an extended JSON value in place of a document")
 	}
-	return &bsonVal{kind: bsonCodeWithScope, s: code, keys: doc.keys, vals: doc.vals}, nil
+	first := fields[0]
+	for _, f := range fields[1:] {
+		if f.key == first.key {
+			first = f
+		}
+	}
+	return first.val, nil
 }
 
-// visitMap is bson's BsonVisitor::visit_map: the keys become a document
-// until an extended JSON key turns the whole map into the value it names
-// (what came before is dropped and what follows is not read).
-func (d *bsonDecoder) visitMap(it *bsonIter) (*bsonVal, error) {
-	if err := d.enter(); err != nil {
-		return nil, err
-	}
-	defer func() { d.depth-- }()
-	out := &bsonVal{kind: bsonDocument}
-	var index map[string]int
-	for {
-		e, err := it.next()
-		if err != nil {
-			return nil, err
-		}
-		if e == nil {
-			return out, nil
-		}
-		if strings.HasPrefix(e.key, "$") {
-			if v, handled, err := d.special(e, it); handled {
-				return v, err
-			}
-		}
-		x, err := d.value(e)
-		if err != nil {
-			return nil, err
-		}
-		if i, ok := index[e.key]; ok {
-			out.vals[i] = x
-			continue
-		}
-		if index == nil {
-			index = make(map[string]int)
-		}
-		index[e.key] = len(out.keys)
-		out.keys = append(out.keys, e.key)
-		out.vals = append(out.vals, x)
-	}
+func bsonError(at int, format string, args ...any) error {
+	return fmt.Errorf("ERR invalid BSON at byte %d: %s", at, fmt.Sprintf(format, args...))
 }
 
-// special reads the value of an extended JSON key.
-func (d *bsonDecoder) special(e *bsonElem, it *bsonIter) (*bsonVal, bool, error) {
-	switch e.key {
-	case "$oid":
-		v, err := d.oidValue(e)
-		return v, true, err
-	case "$symbol":
-		s, err := d.asString(e)
-		return &bsonVal{kind: bsonSymbol, s: s}, true, err
-	case "$numberInt", "$numberLong":
-		s, err := d.asString(e)
-		if err != nil {
-			return nil, true, err
-		}
-		bits, kind, what := 32, bsonInt32, "32-bit signed integer as a string"
-		if e.key == "$numberLong" {
-			bits, kind, what = 64, bsonInt64, "64-bit signed integer as a string"
-		}
-		n, ok := rustParseInt(s, bits)
-		if !ok {
-			return nil, true, bsonInvalidValue("string "+rustDebugString(s), what)
-		}
-		return &bsonVal{kind: kind, i: n}, true, nil
-	case "$numberDouble":
-		s, err := d.asString(e)
-		if err != nil {
-			return nil, true, err
-		}
-		var f float64
-		switch s {
-		case "Infinity":
-			f = math.Inf(1)
-		case "-Infinity":
-			f = math.Inf(-1)
-		case "NaN":
-			f = math.NaN()
-		default:
-			var ok bool
-			if f, ok = rustParseFloat(s); !ok {
-				return nil, true, bsonInvalidValue("string "+rustDebugString(s), "64-bit signed integer as a string")
-			}
-		}
-		return &bsonVal{kind: bsonDouble, f: f}, true, nil
-	case "$numberDecimal":
-		s, err := d.asString(e)
-		if err != nil {
-			return nil, true, err
-		}
-		text, ok := parseDecimal128(s)
-		if !ok {
-			return nil, true, bsonInvalidValue("string "+rustDebugString(s), "decimal128 as a string")
-		}
-		return &bsonVal{kind: bsonDecimal, s: text}, true, nil
-	case "$numberDecimalBytes":
-		if e.tag == 0x05 && e.v[4] == 0 {
-			if len(e.v)-5 != 16 {
-				return nil, true, bsonErr("invalid length %d, expected 16 bytes", len(e.v)-5)
-			}
-			return &bsonVal{kind: bsonDecimal, s: bsonDecimal128(e.v[5:])}, true, nil
-		}
-		x, err := d.unexpected(e)
-		if err != nil {
-			return nil, true, err
-		}
-		return nil, true, bsonInvalidType(x, "byte array")
-	case "$binary":
-		var body [2]string
-		err := d.asStruct(e, "BinaryBody", []string{"base64", "subType"}, func(i int, f *bsonElem) error {
-			s, err := d.asString(f)
-			body[i] = s
-			return err
-		})
-		if err != nil {
-			return nil, true, err
-		}
-		data, ok := rustBase64(body[0])
-		if !ok {
-			return nil, true, bsonInvalidValue("string "+rustDebugString(body[0]), "base64 encoded bytes")
-		}
-		sub, err := hex.DecodeString(body[1])
-		if err != nil {
-			return nil, true, bsonInvalidValue("string "+rustDebugString(body[1]), "hexadecimal number as a string")
-		}
-		if len(sub) != 1 {
-			return nil, true, bsonInvalidValue("byte array", "one byte subtype")
-		}
-		return &bsonVal{kind: bsonBinary, sub: sub[0], raw: data}, true, nil
-	case "$uuid":
-		s, err := d.asString(e)
-		if err != nil {
-			return nil, true, err
-		}
-		u, ok := parseUUID(s)
-		if !ok {
-			return nil, true, bsonInvalidValue("string "+rustDebugString(s), "$uuid value does not follow RFC 4122 format regarding length and hyphens")
-		}
-		return &bsonVal{kind: bsonBinary, sub: 4, raw: u}, true, nil
-	case "$code":
-		code, err := d.asString(e)
-		if err != nil {
-			return nil, true, err
-		}
-		next, err := it.next()
-		if err != nil {
-			return nil, true, err
-		}
-		if next == nil {
-			return &bsonVal{kind: bsonCode, s: code}, true, nil
-		}
-		if next.key != "$scope" {
-			return nil, true, bsonErr("unknown field `%s`, expected `$scope`", next.key)
-		}
-		scope, err := d.asDocument(next)
-		if err != nil {
-			return nil, true, err
-		}
-		return &bsonVal{kind: bsonCodeWithScope, s: code, keys: scope.keys, vals: scope.vals}, true, nil
-	case "$scope":
-		scope, err := d.asDocument(e)
-		if err != nil {
-			return nil, true, err
-		}
-		next, err := it.next()
-		if err != nil {
-			return nil, true, err
-		}
-		if next == nil {
-			return nil, true, bsonErr("missing field `$code`")
-		}
-		if next.key != "$code" {
-			return nil, true, bsonErr("unknown field `%s`, expected `$code`", next.key)
-		}
-		code, err := d.asString(next)
-		if err != nil {
-			return nil, true, err
-		}
-		return &bsonVal{kind: bsonCodeWithScope, s: code, keys: scope.keys, vals: scope.vals}, true, nil
-	case "$timestamp":
-		var ti [2]uint32
-		err := d.asStruct(e, "TimestampBody", []string{"t", "i"}, func(i int, f *bsonElem) error {
-			n, err := d.asUint(f, 32)
-			ti[i] = uint32(n)
-			return err
-		})
-		if err != nil {
-			return nil, true, err
-		}
-		return &bsonVal{kind: bsonTimestamp, t: ti[0], inc: ti[1]}, true, nil
-	case "$regularExpression":
-		var body [2]string
-		err := d.asStruct(e, "RegexBody", []string{"pattern", "options"}, func(i int, f *bsonElem) error {
-			s, err := d.asString(f)
-			body[i] = s
-			return err
-		})
-		if err != nil {
-			return nil, true, err
-		}
-		return bsonRegexVal(body[0], body[1]), true, nil
-	case "$dbPointer":
-		var ns, oid string
-		err := d.asStruct(e, "DbPointerBody", []string{"$ref", "$id"}, func(i int, f *bsonElem) error {
-			if i == 0 {
-				s, err := d.asString(f)
-				ns = s
-				return err
-			}
-			return d.asStruct(f, "ObjectId", []string{"$oid"}, func(_ int, g *bsonElem) error {
-				s, err := d.asString(g)
-				oid = s
-				return err
-			})
-		})
-		if err != nil {
-			return nil, true, err
-		}
-		raw, err := parseObjectIDHex(oid)
-		if err != nil {
-			return nil, true, err
-		}
-		return &bsonVal{kind: bsonDBPointer, s: ns, raw: raw}, true, nil
-	case "$date":
-		ms, err := d.dateBody(e)
-		if err != nil {
-			return nil, true, err
-		}
-		return &bsonVal{kind: bsonDateTime, i: ms}, true, nil
-	case "$maxKey", "$minKey":
-		n, err := d.asUint(e, 8)
-		if err != nil {
-			return nil, true, err
-		}
-		if n != 1 {
-			return nil, true, bsonInvalidValue(fmt.Sprintf("integer `%d`", n), "value of "+e.key+" should always be 1")
-		}
-		if e.key == "$maxKey" {
-			return &bsonVal{kind: bsonMaxKey}, true, nil
-		}
-		return &bsonVal{kind: bsonMinKey}, true, nil
-	case "$undefined":
-		if e.tag != 0x08 {
-			x, err := d.unexpected(e)
-			if err != nil {
-				return nil, true, err
-			}
-			return nil, true, bsonInvalidType(x, "a boolean")
-		}
-		v, err := d.value(e)
-		if err != nil {
-			return nil, true, err
-		}
-		if v.i == 0 {
-			return nil, true, bsonInvalidValue("boolean `false`", "$undefined should always be true")
-		}
-		return &bsonVal{kind: bsonUndefined}, true, nil
+func (r *bsonReader) take(n int) ([]byte, error) {
+	if n < 0 || n > r.end-r.pos {
+		return nil, bsonError(r.pos, "a value of %d bytes where %d are left", n, r.end-r.pos)
 	}
-	return nil, false, nil
-}
-
-func bsonInvalidType(unexpected, expected string) error {
-	return bsonErr("invalid type: %s, expected %s", unexpected, expected)
-}
-
-func bsonInvalidValue(unexpected, expected string) error {
-	return bsonErr("invalid value: %s, expected %s", unexpected, expected)
-}
-
-// unexpected describes an element as serde's Unexpected does for a
-// visitor that does not take it.
-func (d *bsonDecoder) unexpected(e *bsonElem) (string, error) {
-	v, err := d.valueChecked(e)
-	if err != nil {
-		return "", err
-	}
-	switch e.tag {
-	case 0x10, 0x12:
-		return fmt.Sprintf("integer `%d`", v.i), nil
-	case 0x01:
-		return "floating point `" + rustFloat(v.f) + "`", nil
-	case 0x02:
-		return "string " + rustDebugString(v.s), nil
-	case 0x08:
-		return fmt.Sprintf("boolean `%t`", v.i == 1), nil
-	case 0x0A:
-		return "unit value", nil
-	case 0x04:
-		return "sequence", nil
-	case 0x05:
-		if e.v[4] == 0 {
-			return "byte array", nil
-		}
-	}
-	return "map", nil
-}
-
-// valueChecked runs the raw checks bson makes reading a value, without
-// reading a subdocument as extended JSON.
-func (d *bsonDecoder) valueChecked(e *bsonElem) (*bsonVal, error) {
-	switch e.tag {
-	case 0x03, 0x04:
-		return &bsonVal{}, nil
-	case 0x0F:
-		_, _, err := d.codeWithScopeRaw(e)
-		return &bsonVal{}, err
-	}
-	return d.value(e)
-}
-
-// deepCheck reads a value whole without extended JSON interpretation, as
-// serde buffering it for an untagged enum does, raising the errors that
-// reading finds.
-func (d *bsonDecoder) deepCheck(e *bsonElem) error {
-	if _, err := d.valueChecked(e); err != nil {
-		return err
-	}
-	var body []byte
-	switch e.tag {
-	case 0x03, 0x04:
-		body = e.v
-	case 0x0F:
-		_, scope, err := d.codeWithScopeRaw(e)
-		if err != nil {
-			return err
-		}
-		body = scope
-	default:
-		return nil
-	}
-	if err := d.enter(); err != nil {
-		return err
-	}
-	defer func() { d.depth-- }()
-	it := &bsonIter{b: body, off: 4}
-	for {
-		f, err := it.next()
-		if err != nil {
-			return err
-		}
-		if f == nil {
-			return nil
-		}
-		if err := d.deepCheck(f); err != nil {
-			return err
-		}
-	}
-}
-
-// contentString is a buffered value read as a string: a string, or
-// generic binary holding UTF-8.
-func contentString(e *bsonElem) (string, bool) {
-	switch e.tag {
-	case 0x02:
-		s, err := bsonStr(e.v)
-		return s, err == nil
-	case 0x05:
-		if e.v[4] == 0 && utf8.Valid(e.v[5:]) {
-			return string(e.v[5:]), true
-		}
-	}
-	return "", false
-}
-
-// bsonSyntheticKey is the key bson's deserializer shows a map visitor for
-// a value of a type that has no JSON form ("" for the others).
-func bsonSyntheticKey(e *bsonElem) string {
-	switch e.tag {
-	case 0x05:
-		if e.v[4] != 0 {
-			return "$binary"
-		}
-	case 0x06:
-		return "$undefined"
-	case 0x07:
-		return "$oid"
-	case 0x09:
-		return "$date"
-	case 0x0B:
-		return "$regularExpression"
-	case 0x0C:
-		return "$dbPointer"
-	case 0x0D, 0x0F:
-		return "$code"
-	case 0x0E:
-		return "$symbol"
-	case 0x11:
-		return "$timestamp"
-	case 0x13:
-		return "$numberDecimalBytes"
-	case 0x7F:
-		return "$maxKey"
-	case 0xFF:
-		return "$minKey"
-	}
-	return ""
-}
-
-// bsonInt reads an int32 or int64 element.
-func bsonInt(e *bsonElem) int64 {
-	if e.tag == 0x10 {
-		return int64(int32(binary.LittleEndian.Uint32(e.v)))
-	}
-	return int64(binary.LittleEndian.Uint64(e.v))
-}
-
-func (d *bsonDecoder) asString(e *bsonElem) (string, error) {
-	switch e.tag {
-	case 0x02:
-		return bsonStr(e.v)
-	case 0x05:
-		if e.v[4] == 0 {
-			if data := e.v[5:]; utf8.Valid(data) {
-				return string(data), nil
-			}
-			return "", bsonInvalidValue("byte array", "a string")
-		}
-	}
-	x, err := d.unexpected(e)
-	if err != nil {
-		return "", err
-	}
-	return "", bsonInvalidType(x, "a string")
-}
-
-func (d *bsonDecoder) asUint(e *bsonElem, bits int) (uint64, error) {
-	name := fmt.Sprintf("u%d", bits)
-	if e.tag == 0x10 || e.tag == 0x12 {
-		n := bsonInt(e)
-		if n < 0 || (bits < 64 && n >= 1<<bits) {
-			return 0, bsonInvalidValue(fmt.Sprintf("integer `%d`", n), name)
-		}
-		return uint64(n), nil
-	}
-	x, err := d.unexpected(e)
-	if err != nil {
-		return 0, err
-	}
-	return 0, bsonInvalidType(x, name)
-}
-
-// asDocument reads a value as bson's Document deserializer does.
-func (d *bsonDecoder) asDocument(e *bsonElem) (*bsonVal, error) {
-	v, err := d.value(e)
-	if err != nil {
-		return nil, err
-	}
-	if v.kind != bsonDocument {
-		return nil, bsonNotDocument(v)
-	}
+	v := r.b[r.pos : r.pos+n]
+	r.pos += n
 	return v, nil
 }
 
-func bsonNotDocument(v *bsonVal) error {
-	return bsonInvalidType("map", "expected document, found extended JSON data type: "+v.display())
+func (r *bsonReader) int32() (int, error) {
+	v, err := r.take(4)
+	if err != nil {
+		return 0, err
+	}
+	return int(int32(binary.LittleEndian.Uint32(v))), nil
 }
 
-// asStruct reads a subdocument into a struct with these fields, the way
-// serde's derived Deserialize with deny_unknown_fields does.
-func (d *bsonDecoder) asStruct(e *bsonElem, name string, fields []string, set func(int, *bsonElem) error) error {
-	if e.tag == 0x04 {
-		// serde's derived visit_seq: the fields in order.
-		it := &bsonIter{b: e.v, off: 4}
-		for i := range fields {
-			f, err := it.next()
-			if err != nil {
-				return err
-			}
-			if f == nil {
-				return bsonErr("invalid length %d, expected struct %s with %d elements", i, name, len(fields))
-			}
-			if err := set(i, f); err != nil {
-				return err
-			}
-		}
-		return nil
+func (r *bsonReader) uint64() (uint64, error) {
+	v, err := r.take(8)
+	if err != nil {
+		return 0, err
 	}
-	if e.tag != 0x03 {
-		x, err := d.unexpected(e)
-		if err != nil {
-			return err
-		}
-		if k := bsonSyntheticKey(e); k != "" && !slices.Contains(fields, k) {
-			return bsonErr("unknown field `%s`, %s", k, serdeExpected(fields))
-		}
-		return bsonInvalidType(x, "struct "+name)
+	return binary.LittleEndian.Uint64(v), nil
+}
+
+func (r *bsonReader) cstring() (string, error) {
+	n := bytes.IndexByte(r.b[r.pos:r.end], 0)
+	if n < 0 {
+		return "", bsonError(r.pos, "a name without an end")
 	}
-	if err := d.enter(); err != nil {
+	return r.text(n)
+}
+
+// text reads n bytes of UTF-8 and the zero byte after them.
+func (r *bsonReader) text(n int) (string, error) {
+	at := r.pos
+	v, err := r.take(n + 1)
+	if err != nil {
+		return "", err
+	}
+	if v[n] != 0 {
+		return "", bsonError(at, "a string without an end")
+	}
+	if !utf8.Valid(v[:n]) {
+		return "", bsonError(at, "a string that is not UTF-8")
+	}
+	return string(v[:n]), nil
+}
+
+func (r *bsonReader) str() (string, error) {
+	at := r.pos
+	n, err := r.int32()
+	if err != nil {
+		return "", err
+	}
+	if n < 1 {
+		return "", bsonError(at, "a string length of %d", n)
+	}
+	return r.text(n - 1)
+}
+
+// within runs read on the size bytes that start at start, which it has to
+// use up.
+func (r *bsonReader) within(start, size, least int, read func() error) error {
+	if size < least || size > r.end-start {
+		return bsonError(start, "a length of %d where %d to %d fit", size, least, r.end-start)
+	}
+	outer := r.end
+	r.end = start + size
+	if err := read(); err != nil {
 		return err
 	}
-	defer func() { d.depth-- }()
-	seen := make([]bool, len(fields))
-	it := &bsonIter{b: e.v, off: 4}
-	for {
-		f, err := it.next()
-		if err != nil {
-			return err
-		}
-		if f == nil {
-			break
-		}
-		i := -1
-		for j, name := range fields {
-			if f.key == name {
-				i = j
-			}
-		}
-		if i < 0 {
-			return bsonErr("unknown field `%s`, %s", f.key, serdeExpected(fields))
-		}
-		if seen[i] {
-			return bsonErr("duplicate field `%s`", f.key)
-		}
-		seen[i] = true
-		if err := set(i, f); err != nil {
-			return err
-		}
+	if r.pos != r.end {
+		return bsonError(r.pos, "%d bytes left over", r.end-r.pos)
 	}
-	for i, ok := range seen {
-		if !ok {
-			return bsonErr("missing field `%s`", fields[i])
-		}
-	}
+	r.end = outer
 	return nil
 }
 
-// serdeExpected lists the expected fields as serde's unknown_field does.
-func serdeExpected(fields []string) string {
-	switch len(fields) {
-	case 0:
-		return "there are no fields"
-	case 1:
-		return "expected `" + fields[0] + "`"
-	case 2:
-		return "expected `" + fields[0] + "` or `" + fields[1] + "`"
+// fields reads a document or an array.
+func (r *bsonReader) fields() (fields []bsonField, err error) {
+	start := r.pos
+	size, err := r.int32()
+	if err != nil {
+		return nil, err
 	}
-	return "expected one of `" + strings.Join(fields, "`, `") + "`"
+	err = r.within(start, size, 5, func() error {
+		for r.pos < r.end-1 {
+			f, err := r.field()
+			if err != nil {
+				return err
+			}
+			fields = append(fields, f)
+		}
+		if end, err := r.take(1); err != nil || end[0] != 0 {
+			return bsonError(start, "a document without an end")
+		}
+		return nil
+	})
+	return fields, err
 }
 
-func (d *bsonDecoder) oidValue(e *bsonElem) (*bsonVal, error) {
-	switch e.tag {
-	case 0x02:
-		s, err := bsonStr(e.v)
+func (r *bsonReader) field() (f bsonField, err error) {
+	f.at = r.pos
+	tag, err := r.take(1)
+	if err != nil {
+		return f, err
+	}
+	f.tag = tag[0]
+	if f.key, err = r.cstring(); err != nil {
+		return f, err
+	}
+	outer := r.scope
+	r.scope = outer || f.key == "$scope"
+	start := r.pos
+	f.val, err = r.value(f.tag)
+	f.raw = r.b[start:r.pos]
+	r.scope = outer
+	return f, err
+}
+
+func (r *bsonReader) value(tag byte) (*store.JNode, error) {
+	at := r.pos
+	switch tag {
+	case bsonDocument, bsonArray:
+		return r.nested(tag == bsonArray)
+	case bsonDouble:
+		v, err := r.uint64()
+		return r.double(math.Float64frombits(v)), err
+	case bsonString:
+		s, err := r.str()
+		return jsonStr(s), err
+	case bsonSymbol:
+		s, err := r.str()
+		return jsonObj("$symbol", jsonStr(s)), err
+	case bsonCode:
+		s, err := r.str()
+		return jsonObj("$code", jsonStr(s)), err
+	case bsonCodeWithScope:
+		return r.codeWithScope()
+	case bsonBinary:
+		return r.binary()
+	case bsonObjectID:
+		v, err := r.take(bsonOIDLen)
+		return bsonOIDNode(v), err
+	case bsonDBPointer:
+		ns, err := r.str()
 		if err != nil {
 			return nil, err
 		}
-		raw, err := hex.DecodeString(s)
-		if err != nil || len(raw) != 12 {
-			return nil, bsonInvalidValue("string "+rustDebugString(s), "24-character, big-endian hex string")
+		id, err := r.take(bsonOIDLen)
+		return bsonPointerNode(ns, bsonOIDNode(id)), err
+	case bsonBool:
+		v, err := r.take(1)
+		if err != nil {
+			return nil, err
 		}
-		return &bsonVal{kind: bsonObjectID, raw: raw}, nil
-	case 0x05:
-		if e.v[4] == 0 {
-			if len(e.v)-5 != 12 {
-				return nil, bsonErr("could not convert slice to array")
-			}
-			return &bsonVal{kind: bsonObjectID, raw: e.v[5:]}, nil
+		if v[0] > 1 {
+			return nil, bsonError(at, "a boolean of %d", v[0])
 		}
+		return &store.JNode{Kind: store.JBool, Bool: v[0] == 1}, nil
+	case bsonDate:
+		v, err := r.uint64()
+		return r.date(int64(v)), err
+	case bsonRegex:
+		pattern, err := r.cstring()
+		if err != nil {
+			return nil, err
+		}
+		options, err := r.cstring()
+		return bsonRegexNode(pattern, options), err
+	case bsonInt32:
+		v, err := r.int32()
+		return jsonInt(int64(v)), err
+	case bsonInt64:
+		v, err := r.uint64()
+		return jsonInt(int64(v)), err
+	case bsonTimestamp:
+		v, err := r.uint64()
+		return bsonTimestampNode(jsonInt(int64(v>>32)), jsonInt(int64(uint32(v)))), err
+	case bsonDecimal:
+		v, err := r.take(16)
+		if err != nil {
+			return nil, err
+		}
+		return jsonObj("$numberDecimal", jsonStr(decimalFromBits(v).String())), nil
+	case bsonNull:
+		return &store.JNode{Kind: store.JNull}, nil
+	case bsonUndefined:
+		return jsonObj("$undefined", &store.JNode{Kind: store.JBool, Bool: true}), nil
+	case bsonMinKey:
+		return jsonObj("$minKey", jsonInt(1)), nil
+	case bsonMaxKey:
+		return jsonObj("$maxKey", jsonInt(1)), nil
 	}
-	x, err := d.unexpected(e)
+	return nil, bsonError(at, "an unknown type 0x%02x", tag)
+}
+
+// nested reads a document or array inside another, within the depth that
+// JSON text may have.
+func (r *bsonReader) nested(array bool) (*store.JNode, error) {
+	r.depth++
+	if r.depth >= store.JSONMaxDepth {
+		return nil, bsonError(r.pos, "documents nested over %d deep", store.JSONMaxDepth-1)
+	}
+	fields, err := r.fields()
+	r.depth--
 	if err != nil {
 		return nil, err
 	}
-	return nil, bsonInvalidType(x, "hexstring or byte array")
+	if array {
+		n := &store.JNode{Kind: store.JArray, Arr: make([]*store.JNode, len(fields))}
+		for i, f := range fields {
+			n.Arr[i] = f.val
+		}
+		return n, nil
+	}
+	if i := slices.IndexFunc(fields, bsonField.extended); i >= 0 {
+		return r.extendedValue(fields, fields[i])
+	}
+	obj := store.NewJObjectBuilder(len(fields))
+	for _, f := range fields {
+		obj.Put(f.key, f.val)
+	}
+	return obj.Node(), nil
 }
 
-func parseObjectIDHex(s string) ([]byte, error) {
-	if len(s) != 24 {
-		return nil, bsonErr("provided hex string representation must be exactly 12 bytes, instead got: %s, length %d", rustDebugString(s), len(s))
-	}
-	raw, err := hex.DecodeString(s)
+func (r *bsonReader) binary() (*store.JNode, error) {
+	n, err := r.int32()
 	if err != nil {
-		for i, r := range s {
-			if !strings.ContainsRune("0123456789abcdefABCDEF", r) {
-				return nil, bsonErr("invalid character %s was found at index %d in the provided hex string: %s", rustDebugChar(r), i, rustDebugString(s))
-			}
-		}
 		return nil, err
 	}
-	return raw, nil
-}
-
-func rustDebugChar(r rune) string {
-	s := rustDebugString(string(r))
-	return "'" + strings.ReplaceAll(s[1:len(s)-1], `\"`, `"`) + "'"
-}
-
-// dateBody reads $date's value as serde's untagged DateTimeBody: a
-// {"$numberLong": "<ms>"} struct (from a map or a one-element sequence),
-// an RFC 3339 string, or a number of milliseconds.
-func (d *bsonDecoder) dateBody(e *bsonElem) (int64, error) {
-	noMatch := bsonErr("data did not match any variant of untagged enum DateTimeBody")
-	if err := d.deepCheck(e); err != nil {
-		return 0, err
-	}
-	canonical := func(text string) (int64, error) {
-		ms, ok := rustParseInt(text, 64)
-		if !ok {
-			return 0, bsonInvalidValue("string "+rustDebugString(text), "i64 as a string")
-		}
-		return ms, nil
-	}
-	switch e.tag {
-	case 0x10, 0x12:
-		return bsonInt(e), nil
-	case 0x02, 0x05:
-		s, ok := contentString(e)
-		if !ok {
-			return 0, noMatch
-		}
-		t, err := time.Parse(time.RFC3339Nano, s)
-		if err != nil || !rfc3339Strict(s) {
-			return 0, bsonInvalidValue("string "+rustDebugString(s), "rfc3339 formatted utc datetime")
-		}
-		return t.UnixMilli(), nil
-	case 0x03, 0x04:
-		var elems []*bsonElem
-		it := &bsonIter{b: e.v, off: 4}
-		for {
-			f, err := it.next()
-			if err != nil {
-				return 0, err
-			}
-			if f == nil {
-				break
-			}
-			elems = append(elems, f)
-		}
-		if len(elems) != 1 || (e.tag == 0x03 && elems[0].key != "$numberLong") {
-			return 0, noMatch
-		}
-		text, ok := contentString(elems[0])
-		if !ok {
-			return 0, noMatch
-		}
-		return canonical(text)
-	}
-	return 0, noMatch
-}
-
-// rfc3339Strict refuses what Go's time.Parse takes but RFC 3339 does not:
-// a lower-case t or z.
-func rfc3339Strict(s string) bool {
-	return len(s) > 10 && s[10] == 'T' && !strings.HasSuffix(s, "z")
-}
-
-// ---- number and text parsing as Rust does it ----
-
-// rustParseInt is str::parse for i32 or i64: an optional sign, then digits.
-func rustParseInt(s string, bits int) (int64, bool) {
-	t := s
-	if strings.HasPrefix(t, "+") && !strings.HasPrefix(t, "+-") {
-		t = t[1:]
-	}
-	if t == "" || t == "-" {
-		return 0, false
-	}
-	for i, c := range t {
-		if (c < '0' || c > '9') && (i != 0 || c != '-') {
-			return 0, false
-		}
-	}
-	n, err := strconv.ParseInt(t, 10, bits)
-	return n, err == nil
-}
-
-// rustParseFloat is str::parse::<f64>: decimal notation or inf, infinity
-// and nan in any case; out of range values become infinities.
-func rustParseFloat(s string) (float64, bool) {
-	t := strings.TrimLeft(s, "+-")
-	if len(s)-len(t) > 1 || t == "" {
-		return 0, false
-	}
-	switch strings.ToLower(t) {
-	case "inf", "infinity", "nan":
-	default:
-		for _, c := range t {
-			if (c < '0' || c > '9') && !strings.ContainsRune(".eE+-", c) {
-				return 0, false
-			}
-		}
-	}
-	f, err := strconv.ParseFloat(s, 64)
+	sub, err := r.take(1)
 	if err != nil {
-		var ne *strconv.NumError
-		if errors.As(err, &ne) && errors.Is(ne.Err, strconv.ErrRange) {
-			return f, true
+		return nil, err
+	}
+	at := r.pos
+	data, err := r.take(n)
+	if err != nil {
+		return nil, err
+	}
+	if sub[0] == bsonBinaryOld {
+		// The old form repeats the length in front of the data.
+		if n < 4 || int64(binary.LittleEndian.Uint32(data)) != int64(n-4) {
+			return nil, bsonError(at, "old binary data with a wrong inner length")
 		}
-		return 0, false
+		data = data[4:]
 	}
-	return f, true
+	return r.binaryNode(data, sub[0]), nil
 }
 
-// rustBase64 decodes standard, padded base64 as the base64 crate does.
-func rustBase64(s string) ([]byte, bool) {
-	if strings.ContainsAny(s, "\r\n") {
-		return nil, false
+func (r *bsonReader) codeWithScope() (*store.JNode, error) {
+	start := r.pos
+	size, err := r.int32()
+	if err != nil {
+		return nil, err
 	}
-	b, err := base64.StdEncoding.Strict().DecodeString(s)
-	return b, err == nil
-}
-
-// parseUUID takes the forms the uuid crate parses: 32 hex digits, the
-// hyphenated form, braced, or with a urn:uuid: prefix.
-func parseUUID(s string) ([]byte, bool) {
-	switch {
-	case len(s) == 45 && strings.HasPrefix(s, "urn:uuid:"):
-		s = s[9:]
-	case len(s) == 38 && s[0] == '{' && s[37] == '}':
-		s = s[1:37]
-	}
-	if len(s) == 36 {
-		for _, i := range []int{8, 13, 18, 23} {
-			if s[i] != '-' {
-				return nil, false
-			}
+	var code string
+	var scope *store.JNode
+	err = r.within(start, size, 14, func() (err error) {
+		if code, err = r.str(); err != nil {
+			return err
 		}
-		s = s[:8] + s[9:13] + s[14:18] + s[19:23] + s[24:]
+		outer := r.scope
+		r.scope = true
+		scope, err = r.nested(false)
+		r.scope = outer
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
-	if len(s) != 32 {
-		return nil, false
+	if scope.Kind != store.JObject {
+		return nil, bsonError(start, "a scope that is not a document")
 	}
-	b, err := hex.DecodeString(s)
-	return b, err == nil
+	return jsonObj("$code", jsonStr(code), "$scope", scope), nil
 }
 
-// rustFloat is Rust's Display for f64 as serde's Unexpected::Float shows it.
-func rustFloat(f float64) string {
+func (r *bsonReader) double(f float64) *store.JNode {
 	switch {
+	case !math.IsNaN(f) && !math.IsInf(f, 0):
+		return &store.JNode{Kind: store.JFloat, Float: f}
+	case r.scope:
+		return &store.JNode{Kind: store.JNull}
 	case math.IsNaN(f):
-		return "NaN"
-	case math.IsInf(f, 1):
-		return "inf"
-	case math.IsInf(f, -1):
-		return "-inf"
+		return jsonObj("$numberDouble", jsonStr("NaN"))
+	case f > 0:
+		return jsonObj("$numberDouble", jsonStr("Infinity"))
 	}
-	s := strconv.FormatFloat(f, 'f', -1, 64)
-	if !strings.Contains(s, ".") {
-		s += ".0"
-	}
-	return s
+	return jsonObj("$numberDouble", jsonStr("-Infinity"))
 }
 
-// ---- output ----
-
-// appendJSON writes the value as relaxed extended JSON, as bson's
-// into_relaxed_extjson and serde_json would.
-func (v *bsonVal) appendJSON(out []byte) []byte { return v.appendJSONMode(out, false) }
-
-// appendJSONMode writes the value; serialized (for a code with scope's
-// scope, which bson writes through its Serialize impl rather than the
-// relaxed conversion) writes datetimes as {"$numberLong": ...}, generic
-// binary as an array of bytes, and NaN and the infinities as null.
-func (v *bsonVal) appendJSONMode(out []byte, serialized bool) []byte {
-	obj := func(out []byte, key string, inner func([]byte) []byte) []byte {
-		out = append(out, '{')
-		out = jsonQuote(out, key)
-		out = append(out, ':')
-		out = inner(out)
-		return append(out, '}')
+// date writes a time of the years 1970 to 9999 as text and any other as
+// milliseconds.
+func (r *bsonReader) date(ms int64) *store.JNode {
+	const year10000 = 253402300800000
+	if r.scope || ms < 0 || ms >= year10000 {
+		return jsonObj("$date", jsonObj("$numberLong", jsonStr(strconv.FormatInt(ms, 10))))
 	}
-	str := func(s string) func([]byte) []byte {
-		return func(out []byte) []byte { return jsonQuote(out, s) }
+	return jsonObj("$date", jsonStr(time.UnixMilli(ms).UTC().Format(time.RFC3339Nano)))
+}
+
+func (r *bsonReader) binaryNode(data []byte, sub byte) *store.JNode {
+	if r.scope && sub == bsonBinaryGeneric {
+		n := &store.JNode{Kind: store.JArray, Arr: make([]*store.JNode, len(data))}
+		for i, c := range data {
+			n.Arr[i] = jsonInt(int64(c))
+		}
+		return n
 	}
-	switch v.kind {
-	case bsonDouble:
-		if serialized && (math.IsNaN(v.f) || math.IsInf(v.f, 0)) {
-			return append(out, "null"...)
+	return jsonObj("$binary", jsonObj(
+		"base64", jsonStr(base64.StdEncoding.EncodeToString(data)),
+		"subType", jsonStr(hex.EncodeToString([]byte{sub}))))
+}
+
+func bsonOIDNode(id []byte) *store.JNode {
+	return jsonObj("$oid", jsonStr(hex.EncodeToString(id)))
+}
+
+func bsonPointerNode(ns string, id *store.JNode) *store.JNode {
+	return jsonObj("$dbPointer", jsonObj("$ref", jsonStr(ns), "$id", id))
+}
+
+func bsonTimestampNode(t, i *store.JNode) *store.JNode {
+	return jsonObj("$timestamp", jsonObj("t", t, "i", i))
+}
+
+func bsonRegexNode(pattern, options string) *store.JNode {
+	sorted := []rune(options)
+	slices.Sort(sorted)
+	return jsonObj("$regularExpression", jsonObj("pattern", jsonStr(pattern), "options", jsonStr(string(sorted))))
+}
+
+func jsonStr(s string) *store.JNode { return &store.JNode{Kind: store.JString, Str: s} }
+
+func jsonInt(i int64) *store.JNode { return &store.JNode{Kind: store.JInt, Int: i} }
+
+// jsonObj builds an object of one or two members.
+func jsonObj(key string, val *store.JNode, more ...any) *store.JNode {
+	n := &store.JNode{Kind: store.JObject, Keys: []string{key}, Vals: []*store.JNode{val}}
+	for i := 0; i+1 < len(more); i += 2 {
+		n.Keys = append(n.Keys, more[i].(string))
+		n.Vals = append(n.Vals, more[i+1].(*store.JNode))
+	}
+	return n
+}
+
+// extended reports whether the field's name makes its document extended
+// JSON.
+func (f bsonField) extended() bool {
+	switch f.key {
+	case "$oid", "$symbol", "$numberInt", "$numberLong", "$numberDouble", "$numberDecimal",
+		"$binary", "$uuid", "$code", "$scope", "$timestamp", "$regularExpression",
+		"$dbPointer", "$date", "$minKey", "$maxKey", "$undefined":
+		return true
+	}
+	return false
+}
+
+// extendedValue is the value a document spells out in extended JSON; f is
+// its first field with such a name, the others do not count.
+func (r *bsonReader) extendedValue(fields []bsonField, f bsonField) (*store.JNode, error) {
+	v := f.val
+	text, isText := v.Str, v.Kind == store.JString
+	wrong := func(want string) (*store.JNode, error) {
+		return nil, bsonError(f.at, "%s takes %s", f.key, want)
+	}
+	switch f.key {
+	case "$oid":
+		var id []byte
+		if isText {
+			id, _ = hex.DecodeString(text) //nolint:errcheck // a short result is refused below
+		} else if f.tag == bsonBinary && f.raw[4] == bsonBinaryGeneric {
+			id = f.raw[5:]
 		}
-		switch {
-		case math.IsNaN(v.f):
-			if math.Signbit(v.f) {
-				return append(out, `{"$numberDouble":"-NaN"}`...)
+		if len(id) != bsonOIDLen {
+			return wrong("24 hex digits or 12 bytes")
+		}
+		return bsonOIDNode(id), nil
+	case "$symbol":
+		if !isText {
+			return wrong("a string")
+		}
+		return jsonObj(f.key, v), nil
+	case "$numberInt", "$numberLong":
+		bits := 64
+		if f.key == "$numberInt" {
+			bits = 32
+		}
+		n, err := strconv.ParseInt(text, 10, bits)
+		if !isText || err != nil {
+			return wrong(fmt.Sprintf("a %d-bit integer in a string", bits))
+		}
+		return jsonInt(n), nil
+	case "$numberDouble":
+		n, ok := parseDecimalFloat(text)
+		if !isText || !ok {
+			return wrong("a number in a string")
+		}
+		return r.double(n), nil
+	case "$numberDecimal":
+		d, ok := parseDecimal128(text)
+		if !isText || !ok {
+			return wrong("a decimal of up to 34 digits in a string")
+		}
+		return jsonObj(f.key, jsonStr(d.String())), nil
+	case "$binary":
+		m, ok := jsonMembers(v, store.JString, "base64", "subType")
+		if ok {
+			data, ok1 := decodeBase64(m[0].Str)
+			sub, err := hex.DecodeString(m[1].Str)
+			if ok1 && err == nil && len(sub) == 1 {
+				return r.binaryNode(data, sub[0]), nil
 			}
-			return append(out, `{"$numberDouble":"NaN"}`...)
-		case math.IsInf(v.f, 1):
-			return append(out, `{"$numberDouble":"Infinity"}`...)
-		case math.IsInf(v.f, -1):
-			return append(out, `{"$numberDouble":"-Infinity"}`...)
 		}
-		s := strconv.FormatFloat(v.f, 'g', -1, 64)
-		if !strings.ContainsAny(s, ".e") {
-			s += ".0"
+		return wrong(`{"base64": padded base64, "subType": two hex digits}`)
+	case "$uuid":
+		id, ok := parseUUID(text)
+		if !isText || !ok {
+			return wrong("a UUID in a string")
 		}
-		return append(out, s...)
-	case bsonString:
-		return jsonQuote(out, v.s)
-	case bsonDocument:
-		return appendBSONObject(out, v.keys, v.vals, serialized)
-	case bsonArrayKind:
-		out = append(out, '[')
-		for i, x := range v.vals {
-			if i > 0 {
-				out = append(out, ',')
-			}
-			out = x.appendJSONMode(out, serialized)
+		return r.binaryNode(id, bsonBinaryUUID), nil
+	case "$code", "$scope":
+		return bsonCodeValue(fields, f)
+	case "$timestamp":
+		m, ok := jsonMembers(v, store.JInt, "t", "i")
+		if !ok || m[0].Int != int64(uint32(m[0].Int)) || m[1].Int != int64(uint32(m[1].Int)) {
+			return wrong(`{"t": seconds, "i": increment}, both unsigned 32-bit integers`)
 		}
-		return append(out, ']')
-	case bsonBinary:
-		if serialized && v.sub == 0 {
-			out = append(out, '[')
-			for i, c := range v.raw {
-				if i > 0 {
-					out = append(out, ',')
+		return bsonTimestampNode(m[0], m[1]), nil
+	case "$regularExpression":
+		m, ok := jsonMembers(v, store.JString, "pattern", "options")
+		if !ok {
+			return wrong(`{"pattern": string, "options": string}`)
+		}
+		return bsonRegexNode(m[0].Str, m[1].Str), nil
+	case "$dbPointer":
+		if v.Kind == store.JObject && len(v.Keys) == 2 {
+			ref, id := v.Get("$ref"), v.Get("$id")
+			if ref != nil && ref.Kind == store.JString && id != nil {
+				if _, ok := jsonMembers(id, store.JString, "$oid"); ok {
+					return bsonPointerNode(ref.Str, id), nil
 				}
-				out = strconv.AppendUint(out, uint64(c), 10)
 			}
-			return append(out, ']')
 		}
-		return obj(out, "$binary", func(out []byte) []byte {
-			out = append(out, `{"base64":`...)
-			out = jsonQuote(out, base64.StdEncoding.EncodeToString(v.raw))
-			out = append(out, `,"subType":`...)
-			out = jsonQuote(out, hex.EncodeToString([]byte{v.sub}))
-			return append(out, '}')
-		})
-	case bsonUndefined:
-		return append(out, `{"$undefined":true}`...)
-	case bsonObjectID:
-		return obj(out, "$oid", str(hex.EncodeToString(v.raw)))
-	case bsonBool:
-		if v.i == 1 {
-			return append(out, "true"...)
+		return wrong(`{"$ref": string, "$id": object id}`)
+	case "$date":
+		if v.Kind == store.JInt {
+			return r.date(v.Int), nil
 		}
-		return append(out, "false"...)
-	case bsonDateTime:
-		t := time.UnixMilli(v.i).UTC()
-		if !serialized && v.i >= 0 && t.Year() <= 9999 {
-			return obj(out, "$date", str(t.Format(time.RFC3339Nano)))
+		ms, ok := parseBSONDate(text)
+		if !isText || !ok {
+			return wrong("an RFC 3339 time or milliseconds")
 		}
-		return obj(out, "$date", func(out []byte) []byte {
-			return obj(out, "$numberLong", str(strconv.FormatInt(v.i, 10)))
-		})
-	case bsonNull:
-		return append(out, "null"...)
-	case bsonRegex:
-		return obj(out, "$regularExpression", func(out []byte) []byte {
-			out = append(out, `{"pattern":`...)
-			out = jsonQuote(out, v.s)
-			out = append(out, `,"options":`...)
-			out = jsonQuote(out, v.s2)
-			return append(out, '}')
-		})
-	case bsonDBPointer:
-		return obj(out, "$dbPointer", func(out []byte) []byte {
-			out = append(out, `{"$ref":`...)
-			out = jsonQuote(out, v.s)
-			out = append(out, `,"$id":`...)
-			out = obj(out, "$oid", str(hex.EncodeToString(v.raw)))
-			return append(out, '}')
-		})
-	case bsonCode:
-		return obj(out, "$code", str(v.s))
-	case bsonSymbol:
-		return obj(out, "$symbol", str(v.s))
-	case bsonCodeWithScope:
-		out = append(out, `{"$code":`...)
-		out = jsonQuote(out, v.s)
-		out = append(out, `,"$scope":`...)
-		out = appendBSONObject(out, v.keys, v.vals, true)
-		return append(out, '}')
-	case bsonInt32, bsonInt64:
-		return strconv.AppendInt(out, v.i, 10)
-	case bsonTimestamp:
-		return obj(out, "$timestamp", func(out []byte) []byte {
-			return fmt.Appendf(out, `{"t":%d,"i":%d}`, v.t, v.inc)
-		})
-	case bsonDecimal:
-		return obj(out, "$numberDecimal", str(v.s))
-	case bsonMinKey:
-		return append(out, `{"$minKey":1}`...)
-	default: // bsonMaxKey
-		return append(out, `{"$maxKey":1}`...)
+		return r.date(ms), nil
+	case "$minKey", "$maxKey":
+		if v.Kind != store.JInt || v.Int != 1 {
+			return wrong("1")
+		}
+		return jsonObj(f.key, v), nil
+	default: // $undefined
+		if v.Kind != store.JBool || !v.Bool {
+			return wrong("true")
+		}
+		return jsonObj(f.key, v), nil
 	}
 }
 
-func appendBSONObject(out []byte, keys []string, vals []*bsonVal, serialized bool) []byte {
-	out = append(out, '{')
-	for i, k := range keys {
-		if i > 0 {
-			out = append(out, ',')
+func bsonCodeValue(fields []bsonField, f bsonField) (*store.JNode, error) {
+	var code, scope *store.JNode
+	var scopeTag byte
+	for _, m := range fields {
+		switch m.key {
+		case "$code":
+			code = m.val
+		case "$scope":
+			scope, scopeTag = m.val, m.tag
 		}
-		out = jsonQuote(out, k)
-		out = append(out, ':')
-		out = vals[i].appendJSONMode(out, serialized)
 	}
-	return append(out, '}')
-}
-
-// display is bson's Display for a Bson value, which its "expected
-// document" error shows.
-func (v *bsonVal) display() string {
-	switch v.kind {
-	case bsonDouble:
-		return strings.TrimSuffix(rustFloat(v.f), ".0")
-	case bsonString:
-		return `"` + v.s + `"`
-	case bsonDocument, bsonCodeWithScope:
-		if v.kind == bsonCodeWithScope {
-			return v.s
-		}
-		if len(v.keys) == 0 {
-			return "{}"
-		}
-		parts := make([]string, len(v.keys))
-		for i, k := range v.keys {
-			parts[i] = `"` + k + `": ` + v.vals[i].display()
-		}
-		return "{ " + strings.Join(parts, ", ") + " }"
-	case bsonArrayKind:
-		parts := make([]string, len(v.vals))
-		for i, x := range v.vals {
-			parts[i] = x.display()
-		}
-		return "[" + strings.Join(parts, ", ") + "]"
-	case bsonBinary:
-		return fmt.Sprintf("Binary(%#x, %s)", v.sub, base64.StdEncoding.EncodeToString(v.raw))
-	case bsonUndefined:
-		return "undefined"
-	case bsonObjectID:
-		return `ObjectId("` + hex.EncodeToString(v.raw) + `")`
-	case bsonBool:
-		return strconv.FormatBool(v.i == 1)
-	case bsonDateTime:
-		return `DateTime("` + bsonDateDisplay(v.i) + `")`
-	case bsonNull:
-		return "null"
-	case bsonRegex:
-		return "/" + v.s + "/" + v.s2
-	case bsonDBPointer:
-		return "DbPointer(" + v.s + ", " + hex.EncodeToString(v.raw) + ")"
-	case bsonCode:
-		return v.s
-	case bsonSymbol:
-		return `Symbol("` + v.s + `")`
-	case bsonInt32, bsonInt64:
-		return strconv.FormatInt(v.i, 10)
-	case bsonTimestamp:
-		return fmt.Sprintf("Timestamp(%d, %d)", v.t, v.inc)
-	case bsonDecimal:
-		return v.s
-	case bsonMinKey:
-		return "MinKey"
-	default:
-		return "MaxKey"
-	}
-}
-
-// bsonDateDisplay is bson's Display for a DateTime: the time crate's
-// OffsetDateTime Display (built with large dates), or the milliseconds
-// past its year range.
-func bsonDateDisplay(ms int64) string {
-	t := time.UnixMilli(ms).UTC()
-	y := t.Year()
-	if y < -999999 || y > 999999 {
-		return strconv.FormatInt(ms, 10)
-	}
-	date := fmt.Sprintf("%04d-%02d-%02d", y, t.Month(), t.Day())
 	switch {
-	case y < 0:
-		date = fmt.Sprintf("-%04d-%02d-%02d", -y, t.Month(), t.Day())
-	case y > 9999:
-		date = "+" + date
+	case code == nil || code.Kind != store.JString:
+		return nil, bsonError(f.at, "%s needs a string as $code", f.key)
+	case scope == nil:
+		return jsonObj("$code", code), nil
+	case scope.Kind != store.JObject || scopeTag != bsonDocument:
+		return nil, bsonError(f.at, "%s needs a document as $scope", f.key)
 	}
-	frac := strings.TrimRight(fmt.Sprintf("%09d", t.Nanosecond()), "0")
-	if frac == "" {
-		frac = "0"
-	}
-	return fmt.Sprintf("%s %d:%02d:%02d.%s +00:00:00", date, t.Hour(), t.Minute(), t.Second(), frac)
+	return jsonObj("$code", code, "$scope", scope), nil
 }
 
-// ---- decimal128 ----
-
-const decimal128MaxDigits = 34
-
-// bsonDecimal128 formats a BSON decimal128 (IEEE 754 BID, little endian)
-// as bson's Display does.
-func bsonDecimal128(v []byte) string {
-	lo := binary.LittleEndian.Uint64(v)
-	hi := binary.LittleEndian.Uint64(v[8:])
-	neg := hi>>63 == 1
-	if (hi>>59)&0xF == 0xF {
-		if (hi>>58)&1 == 1 {
-			return "NaN"
+// jsonMembers returns the values of an object that has exactly the named
+// members, all of one kind.
+func jsonMembers(n *store.JNode, kind store.JKind, names ...string) ([]*store.JNode, bool) {
+	if n.Kind != store.JObject || len(n.Keys) != len(names) {
+		return nil, false
+	}
+	vals := make([]*store.JNode, len(names))
+	for i, name := range names {
+		v := n.Get(name)
+		if v == nil || v.Kind != kind {
+			return nil, false
 		}
-		if neg {
-			return "-Infinity"
-		}
-		return "Infinity"
+		vals[i] = v
 	}
-	var exp int
-	coeff := new(big.Int)
-	if (hi>>61)&3 == 3 {
-		// The 0b100 coefficient prefix is always past the largest
-		// coefficient, which bson reads as zero.
-		exp = int((hi>>47)&0x3FFF) - 6176
-	} else {
-		exp = int((hi>>49)&0x3FFF) - 6176
-		coeff.SetUint64(hi & (1<<49 - 1))
-		coeff.Lsh(coeff, 64)
-		coeff.Or(coeff, new(big.Int).SetUint64(lo))
-		if len(coeff.String()) > decimal128MaxDigits {
-			coeff.SetUint64(0)
-		}
-	}
-	return formatDecimal128(neg, coeff.String(), exp)
-}
-
-func formatDecimal128(neg bool, digits string, exp int) string {
-	var sb strings.Builder
-	if neg {
-		sb.WriteByte('-')
-	}
-	adj := exp + len(digits) - 1
-	if exp <= 0 && adj >= -6 {
-		switch {
-		case exp == 0:
-			sb.WriteString(digits)
-		case -exp >= len(digits):
-			sb.WriteString("0.")
-			sb.WriteString(strings.Repeat("0", -exp-len(digits)))
-			sb.WriteString(digits)
-		default:
-			sb.WriteString(digits[:len(digits)+exp])
-			sb.WriteByte('.')
-			sb.WriteString(digits[len(digits)+exp:])
-		}
-		return sb.String()
-	}
-	sb.WriteString(digits[:1])
-	if len(digits) > 1 {
-		sb.WriteByte('.')
-		sb.WriteString(digits[1:])
-	}
-	sb.WriteByte('E')
-	if adj > 0 {
-		sb.WriteByte('+')
-	}
-	sb.WriteString(strconv.Itoa(adj))
-	return sb.String()
-}
-
-// parseDecimal128 parses a decimal128 string as bson does and returns how
-// bson then prints it.
-func parseDecimal128(s string) (string, bool) {
-	neg := false
-	if s != "" && (s[0] == '-' || s[0] == '+') {
-		neg = s[0] == '-'
-		s = s[1:]
-	}
-	switch strings.ToLower(s) {
-	case "nan", "snan":
-		return "NaN", true
-	case "infinity", "inf":
-		if neg {
-			return "-Infinity", true
-		}
-		return "Infinity", true
-	}
-	lower := strings.ToLower(s)
-	digits, expText := lower, "0"
-	if i := strings.IndexByte(lower, 'e'); i >= 0 {
-		digits, expText = lower[:i], lower[i+1:]
-		if expText == "" {
-			return "", false
-		}
-	}
-	e64, ok := rustParseInt(expText, 16)
-	if !ok {
-		return "", false
-	}
-	exp := int(e64)
-	if i := strings.IndexByte(digits, '.'); i >= 0 {
-		frac := digits[i+1:]
-		exp -= len(frac)
-		if exp < math.MinInt16 {
-			return "", false
-		}
-		digits = digits[:i] + frac
-	}
-	digits = strings.TrimLeft(digits, "0")
-	if digits == "" {
-		digits = "0"
-	}
-	round := func(d string, precision int) (string, bool) {
-		if precision < 0 || precision > len(d) {
-			return "", false
-		}
-		if strings.Trim(d[precision:], "0") != "" {
-			return "", false
-		}
-		if precision == 0 {
-			return "0", true
-		}
-		return d[:precision], true
-	}
-	if len(digits) > decimal128MaxDigits {
-		n := len(digits)
-		if digits, ok = round(digits, decimal128MaxDigits); !ok {
-			return "", false
-		}
-		exp += n - len(digits)
-		if exp > math.MaxInt16 {
-			return "", false
-		}
-	}
-	const tiny, maxExp = -6176, 6111
-	if exp < tiny {
-		if digits != "0" {
-			if digits, ok = round(digits, len(digits)-(tiny-exp)); !ok {
-				return "", false
-			}
-		}
-		exp = tiny
-	}
-	if exp > maxExp {
-		if digits != "0" {
-			delta := exp - maxExp
-			if len(digits)+delta > decimal128MaxDigits {
-				return "", false
-			}
-			digits += strings.Repeat("0", delta)
-		}
-		exp = maxExp
-	}
-	// The coefficient is then read as a u128, which takes one leading +.
-	coeff := strings.TrimPrefix(digits, "+")
-	for _, c := range coeff {
-		if c < '0' || c > '9' {
-			return "", false
-		}
-	}
-	if coeff == "" {
-		return "", false
-	}
-	n, _ := new(big.Int).SetString(coeff, 10)
-	return formatDecimal128(neg, n.String(), exp), true
-}
-
-// jsonQuote appends s as a JSON string.
-func jsonQuote(out []byte, s string) []byte {
-	out = append(out, '"')
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c == '"' || c == '\\':
-			out = append(out, '\\', c)
-		case c < 0x20:
-			out = fmt.Appendf(out, `\u%04x`, c)
-		default:
-			out = append(out, c)
-		}
-	}
-	return append(out, '"')
+	return vals, true
 }

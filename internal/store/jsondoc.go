@@ -105,6 +105,41 @@ func (n *JNode) Put(key string, v *JNode) {
 	n.Vals = append(n.Vals, v)
 }
 
+// JObjectBuilder collects the members of an object. A repeated key replaces
+// the value and keeps its place.
+type JObjectBuilder struct {
+	n  *JNode
+	at map[string]int // where each key is, once there are many
+}
+
+const jsonBuilderScan = 16
+
+func NewJObjectBuilder(size int) *JObjectBuilder {
+	return &JObjectBuilder{n: &JNode{Kind: JObject, Keys: make([]string, 0, size), Vals: make([]*JNode, 0, size)}}
+}
+
+func (b *JObjectBuilder) Put(key string, v *JNode) {
+	if b.at == nil {
+		if len(b.n.Keys) < jsonBuilderScan {
+			b.n.Put(key, v)
+			return
+		}
+		b.at = make(map[string]int, 2*len(b.n.Keys))
+		for i, k := range b.n.Keys {
+			b.at[k] = i
+		}
+	}
+	if i, ok := b.at[key]; ok {
+		b.n.Vals[i] = v
+		return
+	}
+	b.at[key] = len(b.n.Keys)
+	b.n.Keys = append(b.n.Keys, key)
+	b.n.Vals = append(b.n.Vals, v)
+}
+
+func (b *JObjectBuilder) Node() *JNode { return b.n }
+
 // Remove deletes key from an object, moving the last key into its place.
 func (n *JNode) Remove(key string) bool {
 	i := n.Index(key)
@@ -376,11 +411,11 @@ func (p *jsonParser) object() (*JNode, error) {
 	}
 	defer func() { p.depth-- }()
 	p.pos++
-	n := &JNode{Kind: JObject, Keys: []string{}, Vals: []*JNode{}}
+	obj := NewJObjectBuilder(0)
 	p.skipSpace()
 	if p.pos < len(p.s) && p.s[p.pos] == '}' {
 		p.pos++
-		return n, nil
+		return obj.Node(), nil
 	}
 	for {
 		p.skipSpace()
@@ -411,7 +446,7 @@ func (p *jsonParser) object() (*JNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		n.Put(key, v)
+		obj.Put(key, v)
 		p.skipSpace()
 		if p.pos >= len(p.s) {
 			return nil, p.eof("an object")
@@ -421,7 +456,7 @@ func (p *jsonParser) object() (*JNode, error) {
 			p.pos++
 		case '}':
 			p.pos++
-			return n, nil
+			return obj.Node(), nil
 		default:
 			return nil, p.errAt("expected `,` or `}`", p.pos+1)
 		}
@@ -566,15 +601,15 @@ func (p *jsonParser) number() (*JNode, error) {
 			return nil, p.errAt("invalid number", p.pos+1)
 		}
 	}
-	n, errAt := serdeNumber(p.s[start:p.pos])
-	if errAt > 0 {
-		return nil, p.errAt("number out of range", start+errAt)
+	n, ok := jsonNumber(p.s[start:p.pos])
+	if !ok {
+		return nil, p.errAt("number out of range", p.pos)
 	}
 	return n, nil
 }
 
-// serdePow10 holds 1e0 to 1e308, serde_json's POW10 table.
-var serdePow10 = func() (t [309]float64) {
+// jsonPow10 holds 1e0 to 1e308.
+var jsonPow10 = func() (t [309]float64) {
 	for i := range t {
 		f, err := strconv.ParseFloat("1e"+strconv.Itoa(i), 64)
 		if err != nil {
@@ -585,142 +620,76 @@ var serdePow10 = func() (t [309]float64) {
 	return t
 }()
 
-// serdeNumber computes the value serde_json gives a JSON number (text is
-// already known to be well formed). serde_json, as RedisJSON builds it,
-// does not round floats exactly: it collects at most 19 or 20 significant
-// digits into a u64, drops the rest, and multiplies or divides by a power
-// of ten, so a 17-digit number can land one unit off the nearest double.
-// A negative zero integer is a float. errAt, when not zero, is how many
-// bytes in serde_json finds the number out of range.
-func serdeNumber(text string) (*JNode, int) {
-	i := 0
-	positive := true
-	if text[0] == '-' {
-		positive = false
-		i++
-	}
-	digit := func(i int) bool { return i < len(text) && text[i] >= '0' && text[i] <= '9' }
+// jsonNumber reads a well-formed JSON number and reports whether it is in
+// range. It gives the double that Redis gives, which is not always the
+// nearest one: the leading digits that fit a uint64 are kept, the others
+// only count for the scale, and the result is multiplied or divided by a
+// power of ten.
+func jsonNumber(text string) (*JNode, bool) {
+	digits, neg := strings.CutPrefix(text, "-")
 	var sig uint64
-	exp := int32(0)
-	if text[i] == '0' {
-		i++
-	} else {
-		for digit(i) {
-			d := uint64(text[i] - '0')
-			if sig >= math.MaxUint64/10 && (sig > math.MaxUint64/10 || d > math.MaxUint64%10) {
-				// Too long for a u64: the remaining integer digits only
-				// scale it.
-				for digit(i) {
-					i++
-					exp++
-				}
-				break
+	scale := int64(0)
+	full, frac, exponent := false, false, ""
+scan:
+	for i := 0; i < len(digits); i++ {
+		switch c := digits[i]; c {
+		case '.':
+			frac, full = true, false
+		case 'e', 'E':
+			exponent = digits[i+1:]
+			break scan
+		default:
+			const last = math.MaxUint64 / 10
+			full = full || sig > last || sig == last && c-'0' > math.MaxUint64%10
+			if !full {
+				sig = sig*10 + uint64(c-'0')
 			}
-			sig = sig*10 + d
-			i++
+			if frac && !full {
+				scale--
+			} else if full && !frac {
+				scale++
+			}
 		}
 	}
-	isFloat := exp != 0
-	if i < len(text) && text[i] == '.' {
-		isFloat = true
-		i++
-		for digit(i) {
-			d := uint64(text[i] - '0')
-			if sig >= math.MaxUint64/10 && (sig > math.MaxUint64/10 || d > math.MaxUint64%10) {
-				for digit(i) {
-					i++
-				}
-				break
-			}
-			sig = sig*10 + d
-			exp--
-			i++
+	if !frac && exponent == "" && scale == 0 {
+		switch {
+		case !neg && sig > math.MaxInt64:
+			return &JNode{Kind: JUint, Uint: sig}, true
+		case !neg:
+			return &JNode{Kind: JInt, Int: int64(sig)}, true
+		case sig > 0 && sig <= 1<<63:
+			return &JNode{Kind: JInt, Int: -int64(sig)}, true
 		}
-	}
-	if i < len(text) && (text[i] == 'e' || text[i] == 'E') {
-		isFloat = true
-		i++
-		positiveExp := true
-		if text[i] == '+' || text[i] == '-' {
-			positiveExp = text[i] == '+'
-			i++
-		}
-		e := int32(text[i] - '0')
-		i++
-		for digit(i) {
-			d := int32(text[i] - '0')
-			i++
-			if e >= math.MaxInt32/10 && (e > math.MaxInt32/10 || d > math.MaxInt32%10) {
-				if sig != 0 && positiveExp {
-					return nil, i
-				}
-				return &JNode{Kind: JFloat, Float: serdeSign(positive, 0)}, 0
-			}
-			e = e*10 + d
-		}
-		if positiveExp {
-			exp = saturatingAdd32(exp, e)
-		} else {
-			exp = saturatingAdd32(exp, -e)
-		}
-	}
-	if !isFloat {
-		if positive {
-			if sig <= math.MaxInt64 {
-				return &JNode{Kind: JInt, Int: int64(sig)}, 0
-			}
-			return &JNode{Kind: JUint, Uint: sig}, 0
-		}
-		if neg := -int64(sig); neg < 0 {
-			return &JNode{Kind: JInt, Int: neg}, 0
-		}
-		return &JNode{Kind: JFloat, Float: -float64(sig)}, 0
 	}
 	f := float64(sig)
-	for {
-		abs := int64(exp)
-		if abs < 0 {
-			abs = -abs
+	if exponent != "" && sig != 0 {
+		// ParseInt stops at the nearest bound when the exponent is too
+		// long, and either bound is far past what a double can hold.
+		e, err := strconv.ParseInt(exponent, 10, 32)
+		if err != nil && !errors.Is(err, strconv.ErrRange) {
+			return nil, false
 		}
-		if abs < int64(len(serdePow10)) {
-			if exp >= 0 {
-				f *= serdePow10[abs]
-				if math.IsInf(f, 0) {
-					return nil, len(text)
-				}
-			} else {
-				f /= serdePow10[abs]
-			}
-			break
-		}
-		if f == 0 {
-			break
-		}
-		if exp >= 0 {
-			return nil, len(text)
-		}
+		scale += e
+	}
+	for ; scale < -308 && f != 0; scale += 308 {
 		f /= 1e308
-		exp += 308
 	}
-	return &JNode{Kind: JFloat, Float: serdeSign(positive, f)}, 0
-}
-
-func serdeSign(positive bool, f float64) float64 {
-	if positive {
-		return f
+	switch {
+	case f == 0:
+	case scale > 308:
+		return nil, false
+	case scale >= 0:
+		f *= jsonPow10[scale]
+	default:
+		f /= jsonPow10[-scale]
 	}
-	return -f
-}
-
-func saturatingAdd32(a, b int32) int32 {
-	s := int64(a) + int64(b)
-	if s > math.MaxInt32 {
-		return math.MaxInt32
+	if math.IsInf(f, 0) {
+		return nil, false
 	}
-	if s < math.MinInt32 {
-		return math.MinInt32
+	if neg {
+		f = -f
 	}
-	return int32(s)
+	return &JNode{Kind: JFloat, Float: f}, true
 }
 
 // FormatJSONFloat prints f as serde_json does (ryu): plain decimal notation
