@@ -206,6 +206,8 @@ func (r *requestReader) checkOptions() error {
 			return argsError("Numeric/Geo filter value/s cannot be empty")
 		}
 	}
+	// A later DIALECT 4 no longer changes what the total counts.
+	r.pageTotal = r.pageTotal || !r.counted && r.dialect() >= 4
 	switch {
 	case r.opts.ExplainScore && !r.withScores:
 		return argsError("EXPLAINSCORE must be accompanied with WITHSCORES")
@@ -227,9 +229,6 @@ func (r *requestReader) checkOptions() error {
 // finish works out what only the whole request tells.
 func (r *requestReader) finish() *searchRequest {
 	req := r.searchRequest
-	if !req.counted && req.dialect() >= 4 {
-		req.pageTotal = true
-	}
 	req.multi = req.dialect() >= 3 || req.expand
 	for i := range req.steps {
 		if s := &req.steps[i]; s.kind == arrangeStep {

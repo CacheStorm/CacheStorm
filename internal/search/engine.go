@@ -230,7 +230,8 @@ func (e *scoreEngine) intersection(n *qnode, fields uint64) walker {
 	a := newAllOf(members, n.exact || n.inOrder, n.weight)
 	switch {
 	case n.exact:
-		a.accept = func(d *Document) bool { return e.idx.exactPhrase(n, d) }
+		words := n.phrase()
+		a.accept = func(d *Document) bool { return e.idx.exactPhrase(words, d) }
 	case n.hasSlop:
 		a.accept = func(d *Document) bool { return e.withinRange(a.match(), d, n.slop, n.inOrder) }
 	case n.inOrder:

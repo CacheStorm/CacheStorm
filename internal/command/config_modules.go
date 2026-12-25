@@ -117,20 +117,10 @@ func searchModuleValue(sc searchConfig) string {
 
 // searchFTValue is a module parameter value as FT.CONFIG holds it.
 func searchFTValue(sc searchConfig, v string) string {
-	switch {
-	case sc.kind == cfgBool:
-		if v == "yes" {
-			return "true"
-		}
-		return "false"
-	case sc.ft == "MAXSEARCHRESULTS" || sc.ft == "MAXAGGREGATERESULTS":
-		// -1 is unlimited, and a larger value than the ceiling is the
-		// ceiling, which FT.CONFIG shows as unlimited.
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && (n < 0 || n >= 1<<31) {
-			return "unlimited"
-		}
+	if sc.kind != cfgBool {
+		return search.ConfigHeld(sc.ft, v)
 	}
-	return v
+	return strconv.FormatBool(v == "yes")
 }
 
 func searchParam(sc searchConfig) *configParam {
@@ -182,11 +172,7 @@ func searchParam(sc searchConfig) *configParam {
 		}
 	}
 	p.applyText = func(v string) {
-		ft := search.ClampConfigInt(sc.ft, searchFTValue(sc, v))
-		search.SetConfigValue(sc.ft, ft)
-		if sc.ft == "MAXPREFIXEXPANSIONS" {
-			search.SetConfigValue("MAXEXPANSIONS", ft)
-		}
+		search.SetConfigValue(sc.ft, searchFTValue(sc, v))
 	}
 	return p
 }

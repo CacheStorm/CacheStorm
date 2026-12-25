@@ -80,7 +80,7 @@ func ResolveVectorParams(spec *VectorSpec, params [][2]string, qt VecQueryType) 
 			}
 		case "EPSILON":
 			rules = []rule{
-				{!hnsw, vecNoOption, "EPSILON is only valid for HNSW or SVS indexes"},
+				{!hnsw && !strings.HasPrefix(spec.Algorithm, "SVS"), vecNoOption, "EPSILON is only valid for HNSW or SVS indexes"},
 				{qt != VecRange, vecNotRange, "EPSILON is only valid for range queries"},
 				twice,
 				{!positiveFloat(value), vecBadValue, "EPSILON must be a positive number"},

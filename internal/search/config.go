@@ -8,33 +8,15 @@ import (
 	"time"
 )
 
-// FT.CONFIG's options, with RediSearch's names, help texts, defaults and
-// validation (config_table.go). Like RediSearch's, they belong to the
-// process. The ones that change behaviour here are read through the
-// accessors below.
-
-type configKind int
-
-const (
-	configImmutable configKind = iota
-	configGe0
-	configGe1
-	configUnlimited
-	configBool
-	configFlag
-	configStemlen
-	configDialect
-	configOntimeout
-	configScorer
-	configRangeparents
-	configOnOOM
-)
+// FT.CONFIG's options, with the names, help texts and defaults Redis 8.12 lists
+// (config_table.go); configRules says what they take. They belong to the
+// process. The ones that change behaviour here are read through the accessors
+// below.
 
 type configOption struct {
 	value *string
 	name  string
 	help  string
-	kind  configKind
 }
 
 func ptr(s string) *string { return &s }
@@ -95,7 +77,7 @@ func ConfigGet(name string) []ConfigOption {
 	return out
 }
 
-// FT.CONFIG SET's errors, with RediSearch 8.12's codes.
+// FT.CONFIG SET's errors.
 var (
 	errConfigInvalid   = CodedError("SEARCH_OPTION_INVALID ", "Invalid option")
 	errConfigImmutable = CodedError("SEARCH_OPTION_BAD ", "Not modifiable at runtime")
@@ -104,44 +86,34 @@ var (
 	errConfigNoArg     = CodedError("SEARCH_PARSE_ARGS ", "Expected an argument, but none provided")
 )
 
-// ConfigSet sets an option from args; excess reports arguments it did not
-// use, which RediSearch answers with EXCESSARGS after setting the option.
+// ConfigSet sets an option from args; excess reports that some were left over,
+// though the option is set.
 func ConfigSet(name string, args []string) (excess bool, err error) {
-	var opt *configOption
-	for i := range configOptions {
-		if strings.EqualFold(name, configOptions[i].name) {
-			opt = &configOptions[i]
-		}
-	}
-	if opt == nil {
+	at := slices.IndexFunc(configOptions, func(o configOption) bool { return strings.EqualFold(o.name, name) })
+	if at < 0 {
 		return false, errConfigInvalid
 	}
-	if opt.name == "OSS_GLOBAL_PASSWORD" {
-		// Deprecated: RediSearch takes and drops its argument.
-		return len(args) > 1, nil
-	}
-	if opt.kind == configImmutable {
+	name = configOptions[at].name
+	taken, arg := 1, ""
+	switch configRules[name].(type) {
+	case nil:
 		return false, errConfigImmutable
+	case switchOption:
+		taken = 0
+	case droppedOption:
+		return len(args) > 1, nil
+	default:
+		if len(args) == 0 {
+			return false, errConfigNoArg
+		}
+		arg = args[0]
 	}
-	if opt.kind == configFlag {
-		setConfig(opt.name, "true")
-		return len(args) > 0, nil
-	}
-	if len(args) == 0 {
-		return false, errConfigNoArg
-	}
-	v, err := opt.parse(args[0])
+	v, err := configRules[name].read(arg)
 	if err != nil {
 		return false, err
 	}
-	setConfig(opt.name, v)
-	switch opt.name {
-	case "MAXEXPANSIONS":
-		setConfig("MAXPREFIXEXPANSIONS", v)
-	case "MAXPREFIXEXPANSIONS":
-		setConfig("MAXEXPANSIONS", v)
-	}
-	return len(args) > 1, nil
+	SetConfigValue(name, v)
+	return len(args) > taken, nil
 }
 
 // ConfigValue returns an FT.CONFIG option's value, false when it has none.
@@ -153,7 +125,16 @@ func ConfigValue(name string) (string, bool) {
 }
 
 // SetConfigValue sets an FT.CONFIG option, which the caller has checked.
-func SetConfigValue(name, v string) { setConfig(name, v) }
+func SetConfigValue(name, v string) {
+	setConfig(name, v)
+	// Two names of one option.
+	switch name {
+	case "MAXEXPANSIONS":
+		setConfig("MAXPREFIXEXPANSIONS", v)
+	case "MAXPREFIXEXPANSIONS":
+		setConfig("MAXEXPANSIONS", v)
+	}
+}
 
 func setConfig(name, v string) {
 	configMu.Lock()
@@ -165,83 +146,6 @@ func setConfig(name, v string) {
 		}
 	}
 	configValues[name] = &v
-}
-
-func (o *configOption) parse(arg string) (string, error) {
-	if spec, ok := configInts[o.name]; ok {
-		v, err := spec.parse(o.name, arg)
-		if err != nil {
-			return "", err
-		}
-		// Negative is unlimited, and so is the ceiling a larger value
-		// is clamped to.
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && o.kind == configUnlimited && (n < 0 || n >= 1<<31) {
-			return "unlimited", nil
-		}
-		return v, nil
-	}
-	switch o.kind {
-	case configBool:
-		switch strings.ToLower(arg) {
-		case "true", "false":
-			return strings.ToLower(arg), nil
-		}
-		return "", errConfigType
-	case configOnOOM:
-		switch strings.ToLower(arg) {
-		case "return", "fail", "ignore":
-			return strings.ToLower(arg), nil
-		}
-		return "", CodedError("SEARCH_VALUE_BAD ", "Invalid ON_OOM value")
-	case configOntimeout:
-		switch strings.ToLower(arg) {
-		case "return", "fail", "return-strict":
-			return strings.ToLower(arg), nil
-		}
-		return "", CodedError("SEARCH_VALUE_BAD ", "Invalid ON_TIMEOUT value")
-	case configScorer:
-		// A scorer is named exactly as it is registered.
-		if !slices.Contains(scorerNames, arg) {
-			return "", CodedError("SEARCH_VALUE_BAD ", "Invalid default scorer value")
-		}
-		return arg, nil
-	case configDialect:
-		n, err := strconv.ParseUint(arg, 10, 32)
-		if err != nil || n < 1 || n > 4 {
-			return "", CodedError("SEARCH_VALUE_BAD ", "Default dialect version cannot be higher than 4")
-		}
-		return arg, nil
-	case configRangeparents:
-		n, err := strconv.ParseUint(arg, 10, 64)
-		if err != nil || n > 2 {
-			return "", CodedError("SEARCH_PARSE_ARGS ", "Max depth for range cannot be higher than max depth for balance")
-		}
-		return strconv.FormatUint(n, 10), nil
-	}
-	n, err := strconv.ParseInt(arg, 10, 64)
-	if err != nil {
-		return "", errConfigType
-	}
-	switch o.kind {
-	case configUnlimited:
-		// Negative is unlimited, and so is the ceiling a larger value
-		// is clamped to.
-		if n < 0 || n >= 1<<31 {
-			return "unlimited", nil
-		}
-	case configGe0:
-		if n < 0 {
-			return "", errConfigBounds
-		}
-	case configGe1, configStemlen:
-		if n < 1 {
-			return "", errConfigBounds
-		}
-		if o.kind == configStemlen && n < 2 {
-			return "", CodedError("SEARCH_SYNTAX ", "Minimum stem length cannot be lower than 2")
-		}
-	}
-	return strconv.FormatInt(n, 10), nil
 }
 
 // DefaultDialect is the dialect of queries that name none.

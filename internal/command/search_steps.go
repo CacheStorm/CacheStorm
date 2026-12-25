@@ -70,6 +70,8 @@ func (p *searchPipe) value(docKey, name string) (string, bool, bool) {
 
 // stepHit is a search result the steps run on.
 type stepHit struct {
+	// id is the document's id in the index, which doc need not hold.
+	id     int64
 	doc    *search.Document
 	score  float64
 	yields [][2]string
@@ -122,7 +124,7 @@ func newStepSearch(idx *search.Index, req *searchRequest, query search.Node, hit
 	arrange := func() error {
 		arranged = true
 		// A page whose query scores nothing is of the first results.
-		return s.arrange(!req.pageTotal || search.QueryNeedsScore(query) || search.NearestFirst(query))
+		return s.arrange(!req.pageTotal || search.QueryNeedsScore(query) || search.FindsNearest(query))
 	}
 	for i := range req.steps {
 		var err error
@@ -163,7 +165,7 @@ func (s *stepSearch) nextHit() (*search.Row, error) {
 	if s.req.multi {
 		r.SetMulti(s.req.expand)
 	}
-	r.SetDocID(int64(s.next))
+	r.SetDocID(h.id)
 	r.SetScore(h.score)
 	for _, y := range h.yields {
 		r.Set(y[0], y[1])
@@ -325,9 +327,13 @@ func (s *stepSearch) run() ([]int, *searchPipe, error) {
 		}
 	}
 	pipe.loadedOrder = keys.replyOrder()[len(keys.order):]
+	places := make(map[int64]int, len(s.hits))
+	for i := range s.hits {
+		places[s.hits[i].id] = i
+	}
 	order := make([]int, len(rows))
 	for i, r := range rows {
-		order[i] = int(r.DocID()) - 1
+		order[i] = places[r.DocID()]
 		pipe.rows[s.hits[order[i]].doc.Key] = r
 	}
 	return order, pipe, nil

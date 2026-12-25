@@ -40,7 +40,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	if !search.NearestFirst(query) {
+	if !search.FindsNearest(query) {
 		sort.Slice(found, func(i, j int) bool { return found[i].Doc.Before(found[j].Doc) })
 	}
 	agg, err := newAggregation(ctx.Store, idx, req, query, found)
@@ -374,18 +374,18 @@ func (f *documentFeed) next() (*search.Row, error) {
 		}
 		f.at++
 		f.a.total++
-		return f.a.newRow(f.row(doc), h, f.at), nil
+		return f.a.newRow(f.row(doc), h), nil
 	}
 	f.done = true
 	return nil, nil
 }
 
-// newRow fills the row of a document found, the nth.
-func (a *aggregation) newRow(r *search.Row, h *search.Hit, n int) *search.Row {
+// newRow fills the row of a document found.
+func (a *aggregation) newRow(r *search.Row, h *search.Hit) *search.Row {
 	if a.req.multi {
 		r.SetMulti(a.req.expand)
 	}
-	r.SetDocID(int64(n))
+	r.SetDocID(h.Doc.ID())
 	r.SetSource(h.Doc)
 	r.SetScore(h.Score)
 	if a.req.opts.MatchedTerms {

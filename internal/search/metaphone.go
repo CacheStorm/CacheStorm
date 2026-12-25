@@ -311,15 +311,3 @@ func soundsAt(text, word string, at int) bool {
 }
 
 func isSoundVowel(c byte) bool { return strings.IndexByte("AEIOUY", c) >= 0 }
-
-// phoneticAttribute reads a $phonetic attribute, 1 for on and 2 for off, and
-// false when it is neither.
-func phoneticAttribute(v string) (int8, bool) {
-	switch strings.ToLower(v) {
-	case "1", "true":
-		return 1, true
-	case "0", "false":
-		return 2, true
-	}
-	return 0, false
-}

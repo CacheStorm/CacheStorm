@@ -581,7 +581,7 @@ func cmdFTSEARCH(ctx *Context) error {
 			if doc == nil {
 				doc = h.doc
 			}
-			sh = append(sh, stepHit{doc: doc, score: h.score, yields: h.yields})
+			sh = append(sh, stepHit{id: h.doc.ID(), doc: doc, score: h.score, yields: h.yields})
 		}
 		if steps, err = newStepSearch(idx, req, query, sh); err != nil {
 			return ctx.WriteError(err)
@@ -738,7 +738,7 @@ func cmdFTSEARCH(ctx *Context) error {
 	}
 	if req.pageTotal {
 		total = req.totalOfPage(total)
-		if steps == nil && req.sortBy == "" && !search.QueryNeedsScore(query) && !search.NearestFirst(query) {
+		if steps == nil && req.sortBy == "" && !search.QueryNeedsScore(query) && !search.FindsNearest(query) {
 			// Without a scorer or sorter the results come as the index
 			// reads them.
 			sort.SliceStable(hits, func(i, j int) bool { return hits[i].doc.Before(hits[j].doc) })

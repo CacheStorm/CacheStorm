@@ -394,6 +394,9 @@ func (idx *Index) checkVectors(st *store.Store, n *qnode, opts QueryOptions, out
 	if err != nil {
 		return err
 	}
+	if n.yield != "" && idx.fieldByName(n.yield) != nil {
+		return CodedError("SEARCH_INDEX_EXISTS ", "Property `"+n.yield+"` already exists in schema")
+	}
 	out[n] = q
 	return nil
 }

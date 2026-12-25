@@ -712,12 +712,10 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 		c.stats.vectors, c.stats.noTagScore = nil, false
 	}
 	if knn != nil {
-		if knn.byScore {
-			for i := range hits {
-				hits[i].Score = 0
-			}
-		}
 		hits = idx.knn(knn, qs[knn], hits)
+		if root == nil {
+			newScoreEngine(idx, c, c.stats).rateNearest(hits, opts)
+		}
 	}
 	return hits, nil
 }
@@ -749,9 +747,23 @@ func (e *scoreEngine) hits(root *qnode, opts QueryOptions) []Hit {
 	return hits
 }
 
-// NearestFirst reports whether a query's results come nearest first: a
-// KNN query without a filter.
-func NearestFirst(n Node) bool { return n != nil && n.typ == qVector && n.knn && n.byScore }
+// rateNearest scores the nearest documents of a query without any filter,
+// which have matched no word: only their own scores tell.
+func (e *scoreEngine) rateNearest(hits []Hit, opts QueryOptions) {
+	if opts.Extra != nil && opts.Extra.Payload != nil {
+		e.payload, e.hasPayload = *opts.Extra.Payload, true
+	}
+	scorer := scorerOf(opts)
+	nothing := match{kind: matchValue, weight: 1}
+	for i := range hits {
+		s := e.score(scorer, &nothing, hits[i].Doc, opts.ExplainScore)
+		hits[i].Score, hits[i].Explain = s.score, s.explain
+	}
+	normalizeScores(scorer, hits)
+}
+
+// FindsNearest reports whether a query is one for the nearest vectors.
+func FindsNearest(n Node) bool { return n != nil && n.typ == qVector && n.knn }
 
 // reach finds what a NUMERIC or GEO filter's numbers are in f's index. A
 // circle's are those of the boxes that cover it, so some may be outside it.

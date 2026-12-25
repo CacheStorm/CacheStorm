@@ -2,9 +2,7 @@ package search
 
 import (
 	"fmt"
-	"math"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/cachestorm/cachestorm/internal/snowball"
@@ -58,18 +56,18 @@ type qnode struct {
 	// value takes in its own case.
 	raw      string
 	expanded bool
-	// phonetic is the node's $phonetic attribute: 0 unset, 1 true, 2
-	// false.
-	phonetic int8
+	sounds   soundsAttr
 	shape    *geoShape
 	// slop (with hasSlop) and inOrder constrain where an intersection's
 	// terms lie: SLOP and INORDER, or $slop and $inorder.
 	slop             int
 	hasSlop, inOrder bool
-	// slopAttr marks a $slop attribute of 0 or more, and inOrderSet an
+	// slopAttr marks a $slop attribute but -1, and inOrderSet an
 	// $inorder one, attrInOrder its value: FT.EXPLAIN prints them, and
 	// they check the node's fields' order as SLOP and INORDER do.
 	slopAttr, inOrderSet, attrInOrder bool
+	// filters is how many of the first children were put before the query's.
+	filters int
 	// prefix and suffix tell an affix's kind: both for an infix.
 	prefix, suffix bool
 	dist           int
@@ -86,12 +84,14 @@ type qnode struct {
 	// A vector query: KNN (k nearest, the root of a query, whose child is
 	// the filter) or a range; str is the blob parameter's name, blob its
 	// value, yield the field the distance is returned as.
-	knn      bool
-	k        int
-	byScore  bool
-	blob     string
-	yield    string
-	vecAttrs [][2]string
+	knn     bool
+	k       int
+	byScore bool
+	blob    string
+	yield   string
+	// yieldGiven tells that the clause itself names the yield, with AS.
+	yieldGiven bool
+	vecAttrs   [][2]string
 	// keys are a qIDs node's keys.
 	keys map[string]bool
 	// keyList are the INKEYS keys in their order, and explainIDs their
@@ -252,7 +252,7 @@ func (idx *Index) expand(pn **qnode, by expansion) {
 		u.add(syn)
 	}
 	// Its sound, where a field of the query matches by sound.
-	if by.sounds && (n.phonetic == 1 || n.phonetic == 0 && (by.everySound || idx.phoneticIn(scope))) {
+	if by.sounds && (n.sounds == soundsOn || n.sounds == soundsUnset && (by.everySound || idx.phoneticIn(scope))) {
 		if code := phoneticCode(n.str); code != "" {
 			union()
 			ph := tokenNode(code)
@@ -401,7 +401,7 @@ func (idx *Index) dumpNode(b *strings.Builder, n *qnode, depth int, tagged map[i
 			b.WriteString("(expanded)")
 		}
 		if n.weight != 1 {
-			fmt.Fprintf(b, " => {$weight: %s;}", formatG(n.weight))
+			fmt.Fprintf(b, " => {$weight: %s;}", FormatCG(n.weight))
 		}
 		b.WriteString("\n")
 		return
@@ -429,7 +429,7 @@ func (idx *Index) dumpNode(b *strings.Builder, n *qnode, depth int, tagged map[i
 		b.WriteString("OPTIONAL{\n")
 		children()
 	case qNumeric:
-		fmt.Fprintf(b, "NUMERIC {%s %s @%s %s %s}", cfmtF(n.lo), lessSign(n.loIncl), n.field, lessSign(n.hiIncl), cfmtF(n.hi))
+		fmt.Fprintf(b, "NUMERIC {%s %s @%s %s %s}", formatCF(n.lo), lessSign(n.loIncl), n.field, lessSign(n.hiIncl), formatCF(n.hi))
 	case qIDs:
 		if n.null {
 			b.WriteString("<empty>")
@@ -452,7 +452,7 @@ func (idx *Index) dumpNode(b *strings.Builder, n *qnode, depth int, tagged map[i
 		pad(b, depth)
 		b.WriteString("}")
 	case qGeo:
-		fmt.Fprintf(b, "GEO %s:{%s,%s --> %s %s}", n.field, cfmtF(n.lon), cfmtF(n.lat), cfmtF(n.radius), n.unit)
+		fmt.Fprintf(b, "GEO %s:{%s,%s --> %s %s}", n.field, formatCF(n.lon), formatCF(n.lat), formatCF(n.radius), n.unit)
 	case qWildcard:
 		b.WriteString("<WILDCARD>")
 	case qWildcardQuery:
@@ -474,7 +474,7 @@ func (idx *Index) dumpNode(b *strings.Builder, n *qnode, depth int, tagged map[i
 		if n.knn {
 			fmt.Fprintf(b, "K=%d nearest vectors to `$%s` ", n.k, n.str)
 		} else {
-			fmt.Fprintf(b, "Vectors that are within %s distance radius from `$%s` ", formatG(n.radius), n.str)
+			fmt.Fprintf(b, "Vectors that are within %s distance radius from `$%s` ", FormatCG(n.radius), n.str)
 		}
 		b.WriteString("in vector index associated with field @" + n.field)
 		for _, a := range n.vecAttrs {
@@ -490,7 +490,7 @@ func (idx *Index) dumpNode(b *strings.Builder, n *qnode, depth int, tagged map[i
 	if n.weight != 1 || n.slopAttr || n.attrInOrder {
 		b.WriteString(" => {")
 		if n.weight != 1 {
-			fmt.Fprintf(b, " $weight: %s;", formatG(n.weight))
+			fmt.Fprintf(b, " $weight: %s;", FormatCG(n.weight))
 		}
 		if n.slopAttr {
 			fmt.Fprintf(b, " $slop: %d;", n.slop)
@@ -563,53 +563,6 @@ func lessSign(incl bool) string {
 		return "<="
 	}
 	return "<"
-}
-
-func formatG(f float64) string { return strconv.FormatFloat(f, 'g', 6, 64) }
-
-// FormatCG is C's %g.
-func FormatCG(f float64) string {
-	switch {
-	case f != f:
-		if math.Signbit(f) {
-			return "-nan"
-		}
-		return "nan"
-	case math.IsInf(f, 1):
-		return "inf"
-	case math.IsInf(f, -1):
-		return "-inf"
-	}
-	s := strconv.FormatFloat(f, 'g', 6, 64)
-	if strings.Contains(s, "e") {
-		mant, exp, _ := strings.Cut(s, "e")
-		if strings.Contains(mant, ".") {
-			mant = strings.TrimRight(strings.TrimRight(mant, "0"), ".")
-		}
-		sign := exp[0]
-		digits := exp[1:]
-		if len(digits) < 2 {
-			digits = "0" + digits
-		}
-		return mant + "e" + string(sign) + digits
-	}
-	if strings.Contains(s, ".") {
-		s = strings.TrimRight(strings.TrimRight(s, "0"), ".")
-	}
-	return s
-}
-
-// cfmtF formats like C's %f.
-func cfmtF(f float64) string {
-	switch {
-	case math.IsInf(f, 1):
-		return "inf"
-	case math.IsInf(f, -1):
-		return "-inf"
-	case math.IsNaN(f):
-		return "nan"
-	}
-	return strconv.FormatFloat(f, 'f', 6, 64)
 }
 
 // fillTerms gives each affix and fuzzy node in n the index terms it
@@ -883,25 +836,6 @@ func (idx *Index) exactPhrase(n *qnode, doc *Document) bool {
 	return withinSlop(offsets, 0, true)
 }
 
-// applySlop gives the intersections of a query SLOP and INORDER, where
-// their own attributes do not say otherwise.
-func applySlop(n *qnode, opts QueryOptions) {
-	if n == nil {
-		return
-	}
-	if n.typ == qPhrase && !n.exact {
-		if opts.HasSlop && !n.hasSlop {
-			n.slop, n.hasSlop = opts.Slop, true
-		}
-		if opts.InOrder {
-			n.inOrder = true
-		}
-	}
-	for _, c := range n.children {
-		applySlop(c, opts)
-	}
-}
-
 // streamWord is a word of a document's text and the field it is in.
 type streamWord struct {
 	w string
@@ -945,81 +879,4 @@ func (idx *Index) termAt(t string, sw streamWord) bool {
 		return hasString(idx.synonymGroups(sw.w), t)
 	}
 	return false
-}
-
-// applySlopAttribute applies $slop (a number, negative for none) or
-// $inorder (true/1 or false/0) to a node.
-// applyAttribute applies one => {$name: value} attribute as RediSearch
-// 8.12's QueryNode_ApplyAttribute does: an empty value is refused first;
-// a vector node takes its search parameters, kept for its iterator to
-// resolve, and SHARD_K_RATIO; an attribute nothing takes is refused.
-func applyAttribute(n *qnode, name, v string) error {
-	invalid := func() error {
-		return CodedError("SEARCH_SYNTAX ", "Invalid value ("+v+") for `"+name+"`")
-	}
-	if v == "" {
-		return invalid()
-	}
-	lname := strings.ToLower(name)
-	switch {
-	case lname == "slop" || lname == "inorder":
-		if applySlopAttribute(n, lname, v) != nil {
-			return invalid()
-		}
-		return nil
-	case lname == "weight":
-		w, ok := FastFloatWhole(CString(v))
-		if !ok || w < 0 {
-			return invalid()
-		}
-		n.weight, n.weighted = w, true
-		return nil
-	case lname == "phonetic":
-		ph, ok := phoneticAttribute(v)
-		if !ok {
-			return invalid()
-		}
-		n.phonetic = ph
-		return nil
-	case lname == "yield_distance_as" && n.typ == qVector:
-		n.yield = v
-		return nil
-	case n.typ == qVector && lname == "shard_k_ratio":
-		r, ok := FastFloatWhole(CString(v))
-		if !ok {
-			return CodedError("SEARCH_QUERY_BAD ", "Invalid shard k ratio value '"+CString(v)+"'")
-		}
-		if r <= 0 || r > 1 {
-			return CodedError("SEARCH_QUERY_BAD ", "Invalid shard k ratio value: Shard k ratio must be greater than 0 and at most 1 (got "+FormatCG(r)+")")
-		}
-		return nil
-	case n.typ == qVector && (lname == "ef_runtime" || lname == "epsilon" || lname == "hybrid_policy" || lname == "batch_size" || lname == "rerank"):
-		n.vecAttrs = append(n.vecAttrs, [2]string{name, v})
-		return nil
-	}
-	return CodedError("SEARCH_OPTION_INVALID ", "Invalid attribute "+name)
-}
-
-func applySlopAttribute(n *qnode, name, v string) error {
-	if name == "slop" {
-		s, err := strconv.Atoi(v)
-		if err != nil || s < -1 {
-			return CodedError("SEARCH_SYNTAX ", "Invalid value ("+v+") for `slop`")
-		}
-		if s >= 0 {
-			n.slop, n.hasSlop, n.slopAttr = s, true, true
-		} else {
-			n.hasSlop, n.slopAttr = false, false
-		}
-		return nil
-	}
-	switch strings.ToLower(v) {
-	case "true", "1":
-		n.inOrder, n.inOrderSet, n.attrInOrder = true, true, true
-	case "false", "0":
-		n.inOrder, n.inOrderSet, n.attrInOrder = false, true, false
-	default:
-		return CodedError("SEARCH_SYNTAX ", "Invalid value ("+v+") for `inorder`")
-	}
-	return nil
 }

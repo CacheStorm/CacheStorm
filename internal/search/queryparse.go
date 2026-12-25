@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -63,7 +64,9 @@ type queryParser struct {
 	// paramErr is the first parameter that is missing or no number. An error
 	// in the query itself goes before it.
 	paramErr error
-	depth    int
+	// sounded are the words with a $phonetic attribute.
+	sounded []*qnode
+	depth   int
 	// inText is set in dialect 2 where no field may be named: in a field's
 	// expression and in a union of text from its third member on.
 	inText bool
@@ -89,6 +92,9 @@ func parseQueryText(idx *Index, q string, opts QueryOptions) (Node, error) {
 	n := p.query()
 	if p.err == nil {
 		p.err = p.paramErr
+	}
+	if p.err == nil && slices.ContainsFunc(p.sounded, func(n *qnode) bool { return !idx.phoneticIn(n.mask) }) {
+		p.err = CodedError("SEARCH_QUERY_BAD ", "field does not support phonetics")
 	}
 	if p.err != nil {
 		return nil, p.err
@@ -530,6 +536,7 @@ func (p *queryParser) fuzzy() *qnode {
 
 // attributes parses => {$name: value; ...} and gives them to the node.
 func (p *queryParser) attributes(n *qnode) {
+	missing := p.paramErr
 	p.expect('{')
 	var list [][2]string
 	for p.tok.kind == ';' || p.tok.kind == tokParam {
@@ -553,11 +560,23 @@ func (p *queryParser) attributes(n *qnode) {
 	if p.err != nil || n == nil {
 		return
 	}
+	if missing != p.paramErr {
+		// A parameter that is not there is told before what else is wrong.
+		p.fail(p.paramErr)
+		return
+	}
+	if n.knn && p.tok.kind != tokEnd {
+		p.unexpected()
+		return
+	}
 	for _, a := range list {
-		if err := applyAttribute(n, a[0], a[1]); err != nil {
+		if err := n.setAttribute(a[0], a[1]); err != nil {
 			p.fail(err)
 			return
 		}
+	}
+	if n.typ == qToken && n.sounds != soundsUnset {
+		p.sounded = append(p.sounded, n)
 	}
 }
 
@@ -570,8 +589,10 @@ func (p *queryParser) attributeValue() (string, bool) {
 		if !p.v2 {
 			return "", false
 		}
-		if v := p.param(t.text); v != "" {
+		if v, ok := p.opts.Params[t.text]; ok {
 			value = v
+		} else {
+			p.param(t.text)
 		}
 	case tokStopword, tokAs, tokIsMissing, tokQuoted:
 		if !p.v2 {
@@ -1069,7 +1090,7 @@ func (p *queryParser) nearestVectors(filter *qnode) *qnode {
 			return nil
 		}
 		if option.kind == tokAs {
-			n.yield = value
+			n.yield, n.yieldGiven = value, true
 			break
 		}
 		n.vecAttrs = append(n.vecAttrs, [2]string{option.text, value})

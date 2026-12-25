@@ -171,9 +171,9 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 				values[i] = []string{string(val)}
 			}
 		}
-		keep := idx.passesFilter(key, func(path string) (string, bool, bool) {
+		keep := idx.admits(key, func(path string) cell {
 			val, ok := v.Get(path)
-			return string(val), false, ok
+			return cell{v: string(val), present: ok}
 		})
 		if idx.HasScoreField {
 			if val, ok := v.Get(idx.ScoreField); ok {
@@ -228,17 +228,16 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 		if full {
 			doc.JSON = root.Clone()
 		}
-		keep := idx.passesFilter(key, func(path string) (string, bool, bool) {
+		keep := idx.admits(key, func(path string) cell {
 			p, err := parseJSONPathCached(path)
 			if err != nil {
-				return "", false, false
+				return cell{}
 			}
 			ms := p.Eval(root)
 			if len(ms) == 0 {
-				return "", false, false
+				return cell{}
 			}
-			n := ms[0].Node
-			return jsonOut(n), n.Kind == store.JInt || n.Kind == store.JUint || n.Kind == store.JFloat, true
+			return filterValue(ms[0].Node)
 		})
 		first := func(path string) *store.JNode {
 			if path == "" {
@@ -425,22 +424,9 @@ func parseGeoValue(s string) (lon, lat float64, err error) {
 		return 0, 0, err
 	}
 	if math.Abs(lon) > 180 || math.Abs(lat) > 85.05112878 {
-		return 0, 0, CodedError("SEARCH_GEO_COORDINATES_INVALID ", "Invalid geo coordinates: "+cFormatF(lon)+", "+cFormatF(lat))
+		return 0, 0, CodedError("SEARCH_GEO_COORDINATES_INVALID ", "Invalid geo coordinates: "+formatCF(lon)+", "+formatCF(lat))
 	}
 	return lon, lat, nil
-}
-
-// cFormatF is C's %f.
-func cFormatF(f float64) string {
-	switch {
-	case math.IsInf(f, 1):
-		return "inf"
-	case math.IsInf(f, -1):
-		return "-inf"
-	case f != f:
-		return "nan"
-	}
-	return strconv.FormatFloat(f, 'f', 6, 64)
 }
 
 // wktTypeError is the error RediSearch's WKT reader (boost.geometry's)
@@ -835,16 +821,19 @@ func ParseQuery(idx *Index, q string, opts QueryOptions) (Node, error) {
 	if err := idx.validate(n, opts.HasSlop && opts.Slop >= 0 || opts.InOrder); err != nil {
 		return nil, err
 	}
+	if n == nil && opts.InKeys != nil {
+		n = EmptyNode()
+	}
 	if opts.Extra != nil && n != nil {
 		for _, f := range opts.Extra.Filters {
-			n = idx.setFilterNode(n, f, opts)
+			n = narrow(n, f)
 		}
 	}
-	if opts.InKeys != nil && n != nil {
-		n = idx.withInKeys(n, opts)
+	if opts.InKeys != nil {
+		n = narrow(n, keysNode(opts.InKeys))
 	}
 	if opts.HasSlop || opts.InOrder {
-		applySlop(n, opts)
+		n.place(&opts)
 	}
 	if !opts.Verbatim {
 		idx.expand(&n, idx.expansion(opts.Extra))
@@ -920,11 +909,8 @@ func (idx *Index) validate(n Node, ordered bool) error {
 	if n.typ == qToken && n.str == "" && n.mask != allFields && !idx.indexEmptyIn(n.mask) {
 		return errIndexEmpty
 	}
-	if n.phonetic != 0 && !idx.phoneticIn(n.mask) {
-		return CodedError("SEARCH_QUERY_BAD ", "field does not support phonetics")
-	}
 	if n.typ == qNumeric && n.lo > n.hi {
-		return CodedError("SEARCH_SYNTAX ", fmt.Sprintf("Invalid numeric range (min > max): @%s:[%s %s]", n.field, cfmtF(n.lo), cfmtF(n.hi)))
+		return CodedError("SEARCH_SYNTAX ", fmt.Sprintf("Invalid numeric range (min > max): @%s:[%s %s]", n.field, formatCF(n.lo), formatCF(n.hi)))
 	}
 	for _, c := range n.children {
 		if err := idx.validate(c, ordered); err != nil {
@@ -967,16 +953,6 @@ func NumericFilter(field string, lo, hi float64, loIncl, hiIncl bool) Node {
 
 func GeoFilter(field string, lon, lat, radius float64, unit string) (Node, error) {
 	return geoNode(field, lon, lat, radius, unit)
-}
-
-// And joins nodes into one that requires all of them.
-func And(nodes ...Node) Node {
-	for _, n := range nodes {
-		if n == nil {
-			return nil
-		}
-	}
-	return newNode(qPhrase).add(nodes...)
 }
 
 func (n *qnode) numRange() numRange {
@@ -1052,85 +1028,6 @@ func jsonOut(n *store.JNode) string {
 }
 
 func parseJSONPathCached(s string) (*store.JSONPath, error) { return store.ParseJSONPath(s) }
-
-// withInKeys adds INKEYS's id list to the query as RediSearch's
-// setFilterNode does: the first child of an intersection at the root (which
-// then counts its slop with it), otherwise in an intersection with the
-// root, limited to INFIELDS's fields.
-func (idx *Index) withInKeys(n *qnode, opts QueryOptions) *qnode {
-	ids := newNode(qIDs)
-	ids.keys = make(map[string]bool, len(opts.InKeys))
-	for _, k := range opts.InKeys {
-		ids.keys[k] = true
-	}
-	ids.keyList = opts.InKeys
-	return idx.setFilterNode(n, ids, opts)
-}
-
-// setFilterNode is RediSearch's: a filter leads the root's intersection,
-// or a KNN query's filter, or an intersection made for it.
-func (idx *Index) setFilterNode(n, ids *qnode, opts QueryOptions) *qnode {
-	if n.typ == qPhrase {
-		n.children = append([]*qnode{ids}, n.children...)
-		return n
-	}
-	if n.typ == qVector && n.knn {
-		if len(n.children) == 0 {
-			n.children = []*qnode{ids}
-			return n
-		}
-		n.children[0] = newNode(qPhrase).add(ids, n.children[0])
-		return n
-	}
-	root := newNode(qPhrase).add(ids, n)
-	if len(opts.InFields) > 0 {
-		var mask uint64
-		for _, f := range opts.InFields {
-			mask |= idx.textFieldBit(f)
-		}
-		root.mask = mask
-	}
-	return root
-}
-
-// passesFilter is SchemaRule_ShouldIndex's FILTER: the expression over
-// the properties it names, each loaded by its schema field's path (or as
-// it is named) as a string, a JSON number as a number, and __key as the
-// key. A document it fails on, or that it cannot evaluate, is not
-// indexed.
-func (idx *Index) passesFilter(key string, get func(path string) (value string, isNum, ok bool)) bool {
-	if !idx.HasFilter {
-		return true
-	}
-	expr := idx.filterParsed
-	if expr == nil {
-		return true
-	}
-	r := &Row{idx: idx}
-	for _, prop := range expr.Properties() {
-		name, path := prop, prop
-		for i := range idx.Fields {
-			if f := &idx.Fields[i]; f.Name == prop || f.Identifier == prop {
-				name, path = f.Name, f.Identifier
-				break
-			}
-		}
-		if path == "__key" {
-			r.Set(name, key)
-			continue
-		}
-		v, isNum, ok := get(path)
-		switch {
-		case !ok:
-		case isNum:
-			r.SetNumber(name, v)
-		default:
-			r.Set(name, v)
-		}
-	}
-	keep, ok := expr.Keep(r, &EvalState{})
-	return ok && keep
-}
 
 // KnownLanguage reports whether LANGUAGE takes the name.
 func KnownLanguage(name string) bool { return languageNames[strings.ToLower(name)] }
