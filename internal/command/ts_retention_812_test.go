@@ -1,14 +1,24 @@
 package command
 
-import "testing"
+import (
+	"regexp"
+	"testing"
+)
+
+var tsMemoryUsage = regexp.MustCompile(`\+memoryUsage\r\n:\d+`)
+
+// expectTSInfo is expect without memoryUsage, which counts CacheStorm's memory.
+func expectTSInfo(h *cursorHarness, want string, args ...string) {
+	h.t.Helper()
+	if got := tsMemoryUsage.ReplaceAllString(h.do(args...), "+memoryUsage\r\n:0"); got != want {
+		h.t.Errorf("%v:\n got %q\nwant %q", args, got, want)
+	}
+}
 
 // RedisTimeSeries 8.12 drops samples past a series' retention only with
 // their chunk, when a new chunk is made: until then reads, compactions and
-// TS.INFO skip them while TS.DEL counts them. TS.INFO's memoryUsage counts
-// the chunks as they sit after out-of-order writes and splits, the key's
-// name and the series' share of the label index. The replies are Redis
-// 8.12's.
-func TestTSRetentionAndMemoryAsRedisTimeSeries812(t *testing.T) {
+// TS.INFO skip them while TS.DEL counts them. The replies are Redis 8.12's.
+func TestTSRetentionAndChunksAsRedisTimeSeries812(t *testing.T) {
 	h := newTSHarness(t)
 	// Retention: samples past it stay in their chunk, hidden from reads and TS.INFO, counted by TS.DEL
 	h.expect("+OK\r\n", "TS.CREATE", "r", "RETENTION", "100")
@@ -17,7 +27,7 @@ func TestTSRetentionAndMemoryAsRedisTimeSeries812(t *testing.T) {
 	h.expect(":120\r\n", "TS.ADD", "r", "120", "1")
 	h.expect(":200\r\n", "TS.ADD", "r", "200", "1")
 	h.expect("*2\r\n*2\r\n:120\r\n+1\r\n*2\r\n:200\r\n+1\r\n", "TS.RANGE", "r", "-", "+")
-	h.expect("*28\r\n+totalSamples\r\n:2\r\n+memoryUsage\r\n:5480\r\n+firstTimestamp\r\n:120\r\n+lastTimestamp\r\n:200\r\n+retentionTime\r\n:100\r\n+chunkCount\r\n:1\r\n+chunkSize\r\n:4096\r\n+chunkType\r\n+compressed\r\n+duplicatePolicy\r\n+block\r\n+labels\r\n*0\r\n+sourceKey\r\n$-1\r\n+rules\r\n*0\r\n+ignoreMaxTimeDiff\r\n:0\r\n+ignoreMaxValDiff\r\n$1\r\n0\r\n", "TS.INFO", "r")
+	expectTSInfo(h, "*28\r\n+totalSamples\r\n:2\r\n+memoryUsage\r\n:0\r\n+firstTimestamp\r\n:120\r\n+lastTimestamp\r\n:200\r\n+retentionTime\r\n:100\r\n+chunkCount\r\n:1\r\n+chunkSize\r\n:4096\r\n+chunkType\r\n+compressed\r\n+duplicatePolicy\r\n+block\r\n+labels\r\n*0\r\n+sourceKey\r\n$-1\r\n+rules\r\n*0\r\n+ignoreMaxTimeDiff\r\n:0\r\n+ignoreMaxValDiff\r\n$1\r\n0\r\n", "TS.INFO", "r")
 	h.expect(":2\r\n", "TS.DEL", "r", "0", "60")
 	h.expect("+OK\r\n", "TS.CREATE", "a", "RETENTION", "100")
 	h.expect(":10\r\n", "TS.ADD", "a", "10", "1")
@@ -69,9 +79,9 @@ func TestTSRetentionAndMemoryAsRedisTimeSeries812(t *testing.T) {
 	h.expect(":280\r\n", "TS.ADD", "c", "280", "0")
 	h.expect(":287\r\n", "TS.ADD", "c", "287", "2")
 	h.expect(":294\r\n", "TS.ADD", "c", "294", "4")
-	h.expect("*28\r\n+totalSamples\r\n:8\r\n+memoryUsage\r\n:736\r\n+firstTimestamp\r\n:245\r\n+lastTimestamp\r\n:294\r\n+retentionTime\r\n:50\r\n+chunkCount\r\n:2\r\n+chunkSize\r\n:48\r\n+chunkType\r\n+compressed\r\n+duplicatePolicy\r\n+block\r\n+labels\r\n*0\r\n+sourceKey\r\n$-1\r\n+rules\r\n*0\r\n+ignoreMaxTimeDiff\r\n:0\r\n+ignoreMaxValDiff\r\n$1\r\n0\r\n", "TS.INFO", "c")
+	expectTSInfo(h, "*28\r\n+totalSamples\r\n:8\r\n+memoryUsage\r\n:0\r\n+firstTimestamp\r\n:245\r\n+lastTimestamp\r\n:294\r\n+retentionTime\r\n:50\r\n+chunkCount\r\n:2\r\n+chunkSize\r\n:48\r\n+chunkType\r\n+compressed\r\n+duplicatePolicy\r\n+block\r\n+labels\r\n*0\r\n+sourceKey\r\n$-1\r\n+rules\r\n*0\r\n+ignoreMaxTimeDiff\r\n:0\r\n+ignoreMaxValDiff\r\n$1\r\n0\r\n", "TS.INFO", "c")
 	h.expect(":9\r\n", "TS.DEL", "c", "0", "200")
-	h.expect("*28\r\n+totalSamples\r\n:8\r\n+memoryUsage\r\n:736\r\n+firstTimestamp\r\n:245\r\n+lastTimestamp\r\n:294\r\n+retentionTime\r\n:50\r\n+chunkCount\r\n:2\r\n+chunkSize\r\n:48\r\n+chunkType\r\n+compressed\r\n+duplicatePolicy\r\n+block\r\n+labels\r\n*0\r\n+sourceKey\r\n$-1\r\n+rules\r\n*0\r\n+ignoreMaxTimeDiff\r\n:0\r\n+ignoreMaxValDiff\r\n$1\r\n0\r\n", "TS.INFO", "c")
+	expectTSInfo(h, "*28\r\n+totalSamples\r\n:8\r\n+memoryUsage\r\n:0\r\n+firstTimestamp\r\n:245\r\n+lastTimestamp\r\n:294\r\n+retentionTime\r\n:50\r\n+chunkCount\r\n:2\r\n+chunkSize\r\n:48\r\n+chunkType\r\n+compressed\r\n+duplicatePolicy\r\n+block\r\n+labels\r\n*0\r\n+sourceKey\r\n$-1\r\n+rules\r\n*0\r\n+ignoreMaxTimeDiff\r\n:0\r\n+ignoreMaxValDiff\r\n$1\r\n0\r\n", "TS.INFO", "c")
 	h.expect("*3\r\n*2\r\n:240\r\n+2.119047619047619\r\n*2\r\n:260\r\n+1.9107142857142858\r\n*2\r\n:280\r\n+2\r\n", "TS.RANGE", "c", "-", "+", "AGGREGATION", "twa", "20")
 	// twa reads no neighbour past the retention
 	h.expect("+OK\r\n", "TS.CREATE", "w", "RETENTION", "100")
@@ -116,11 +126,11 @@ func TestTSRetentionAndMemoryAsRedisTimeSeries812(t *testing.T) {
 	h.expect(":5\r\n", "TS.ADD", "oo", "5", "5")
 	h.expect(":12\r\n", "TS.ADD", "oo", "12", "3")
 	h.expect(":12\r\n", "TS.ADD", "oo", "12", "3")
-	h.expect("*32\r\n+totalSamples\r\n:21\r\n+memoryUsage\r\n:472\r\n+firstTimestamp\r\n:5\r\n+lastTimestamp\r\n:100\r\n+retentionTime\r\n:0\r\n+chunkCount\r\n:1\r\n+chunkSize\r\n:48\r\n+chunkType\r\n+compressed\r\n+duplicatePolicy\r\n+last\r\n+labels\r\n*0\r\n+sourceKey\r\n$-1\r\n+rules\r\n*0\r\n+ignoreMaxTimeDiff\r\n:0\r\n+ignoreMaxValDiff\r\n$1\r\n0\r\n+keySelfName\r\n$2\r\noo\r\n+Chunks\r\n*1\r\n*10\r\n+startTimestamp\r\n:5\r\n+endTimestamp\r\n:100\r\n+samples\r\n:21\r\n+size\r\n:48\r\n+bytesPerSample\r\n$18\r\n2.2857143878936768\r\n", "TS.INFO", "oo", "DEBUG")
-	// Labels: the series' share of the label index
+	expectTSInfo(h, "*32\r\n+totalSamples\r\n:21\r\n+memoryUsage\r\n:0\r\n+firstTimestamp\r\n:5\r\n+lastTimestamp\r\n:100\r\n+retentionTime\r\n:0\r\n+chunkCount\r\n:1\r\n+chunkSize\r\n:48\r\n+chunkType\r\n+compressed\r\n+duplicatePolicy\r\n+last\r\n+labels\r\n*0\r\n+sourceKey\r\n$-1\r\n+rules\r\n*0\r\n+ignoreMaxTimeDiff\r\n:0\r\n+ignoreMaxValDiff\r\n$1\r\n0\r\n+keySelfName\r\n$2\r\noo\r\n+Chunks\r\n*1\r\n*10\r\n+startTimestamp\r\n:5\r\n+endTimestamp\r\n:100\r\n+samples\r\n:21\r\n+size\r\n:48\r\n+bytesPerSample\r\n$18\r\n2.2857143878936768\r\n", "TS.INFO", "oo", "DEBUG")
+	// Labels
 	h.expect("+OK\r\n", "TS.CREATE", "k", "LABELS", "x", "1", "y", "2")
-	h.expect("*28\r\n+totalSamples\r\n:0\r\n+memoryUsage\r\n:6184\r\n+firstTimestamp\r\n:0\r\n+lastTimestamp\r\n:0\r\n+retentionTime\r\n:0\r\n+chunkCount\r\n:1\r\n+chunkSize\r\n:4096\r\n+chunkType\r\n+compressed\r\n+duplicatePolicy\r\n+block\r\n+labels\r\n*2\r\n*2\r\n$1\r\nx\r\n$1\r\n1\r\n*2\r\n$1\r\ny\r\n$1\r\n2\r\n+sourceKey\r\n$-1\r\n+rules\r\n*0\r\n+ignoreMaxTimeDiff\r\n:0\r\n+ignoreMaxValDiff\r\n$1\r\n0\r\n", "TS.INFO", "k")
+	expectTSInfo(h, "*28\r\n+totalSamples\r\n:0\r\n+memoryUsage\r\n:0\r\n+firstTimestamp\r\n:0\r\n+lastTimestamp\r\n:0\r\n+retentionTime\r\n:0\r\n+chunkCount\r\n:1\r\n+chunkSize\r\n:4096\r\n+chunkType\r\n+compressed\r\n+duplicatePolicy\r\n+block\r\n+labels\r\n*2\r\n*2\r\n$1\r\nx\r\n$1\r\n1\r\n*2\r\n$1\r\ny\r\n$1\r\n2\r\n+sourceKey\r\n$-1\r\n+rules\r\n*0\r\n+ignoreMaxTimeDiff\r\n:0\r\n+ignoreMaxValDiff\r\n$1\r\n0\r\n", "TS.INFO", "k")
 	h.expect("+OK\r\n", "TS.CREATE", "other", "LABELS", "x", "1", "z", "3")
-	h.expect("*28\r\n+totalSamples\r\n:0\r\n+memoryUsage\r\n:6136\r\n+firstTimestamp\r\n:0\r\n+lastTimestamp\r\n:0\r\n+retentionTime\r\n:0\r\n+chunkCount\r\n:1\r\n+chunkSize\r\n:4096\r\n+chunkType\r\n+compressed\r\n+duplicatePolicy\r\n+block\r\n+labels\r\n*2\r\n*2\r\n$1\r\nx\r\n$1\r\n1\r\n*2\r\n$1\r\ny\r\n$1\r\n2\r\n+sourceKey\r\n$-1\r\n+rules\r\n*0\r\n+ignoreMaxTimeDiff\r\n:0\r\n+ignoreMaxValDiff\r\n$1\r\n0\r\n", "TS.INFO", "k")
-	h.expect("*28\r\n+totalSamples\r\n:0\r\n+memoryUsage\r\n:6160\r\n+firstTimestamp\r\n:0\r\n+lastTimestamp\r\n:0\r\n+retentionTime\r\n:0\r\n+chunkCount\r\n:1\r\n+chunkSize\r\n:4096\r\n+chunkType\r\n+compressed\r\n+duplicatePolicy\r\n+block\r\n+labels\r\n*2\r\n*2\r\n$1\r\nx\r\n$1\r\n1\r\n*2\r\n$1\r\nz\r\n$1\r\n3\r\n+sourceKey\r\n$-1\r\n+rules\r\n*0\r\n+ignoreMaxTimeDiff\r\n:0\r\n+ignoreMaxValDiff\r\n$1\r\n0\r\n", "TS.INFO", "other")
+	expectTSInfo(h, "*28\r\n+totalSamples\r\n:0\r\n+memoryUsage\r\n:0\r\n+firstTimestamp\r\n:0\r\n+lastTimestamp\r\n:0\r\n+retentionTime\r\n:0\r\n+chunkCount\r\n:1\r\n+chunkSize\r\n:4096\r\n+chunkType\r\n+compressed\r\n+duplicatePolicy\r\n+block\r\n+labels\r\n*2\r\n*2\r\n$1\r\nx\r\n$1\r\n1\r\n*2\r\n$1\r\ny\r\n$1\r\n2\r\n+sourceKey\r\n$-1\r\n+rules\r\n*0\r\n+ignoreMaxTimeDiff\r\n:0\r\n+ignoreMaxValDiff\r\n$1\r\n0\r\n", "TS.INFO", "k")
+	expectTSInfo(h, "*28\r\n+totalSamples\r\n:0\r\n+memoryUsage\r\n:0\r\n+firstTimestamp\r\n:0\r\n+lastTimestamp\r\n:0\r\n+retentionTime\r\n:0\r\n+chunkCount\r\n:1\r\n+chunkSize\r\n:4096\r\n+chunkType\r\n+compressed\r\n+duplicatePolicy\r\n+block\r\n+labels\r\n*2\r\n*2\r\n$1\r\nx\r\n$1\r\n1\r\n*2\r\n$1\r\nz\r\n$1\r\n3\r\n+sourceKey\r\n$-1\r\n+rules\r\n*0\r\n+ignoreMaxTimeDiff\r\n:0\r\n+ignoreMaxValDiff\r\n$1\r\n0\r\n", "TS.INFO", "other")
 }

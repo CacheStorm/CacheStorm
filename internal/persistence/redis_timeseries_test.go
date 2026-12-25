@@ -200,29 +200,28 @@ func TestRedisTimeSeriesRDBRoundTrip(t *testing.T) {
 }
 
 // TestRedisTimeSeriesInfoAfterLoad keeps TS.INFO's chunk figures of a
-// series Redis saved: its chunks as they were, and memory as Redis counts
-// it after loading.
+// series Redis saved: its chunks stay as they were.
 func TestRedisTimeSeriesInfoAfterLoad(t *testing.T) {
 	v, err := DecodeDump(mustHex(t, goldenTSDump["tsx:g1"]))
 	if err != nil {
 		t.Fatal(err)
 	}
 	ts := v.(*store.TimeSeriesValue)
-	counts, sizes := ts.ChunkLayout()
-	var total int64
-	for _, n := range counts {
-		total += n
+	chunks := ts.Chunks()
+	total := 0
+	for _, c := range chunks {
+		total += len(c.Samples)
 	}
-	if total != int64(len(ts.Samples)) || len(counts) != len(sizes) || ts.Info().ChunkCount != int64(len(counts)) {
-		t.Fatalf("layout %v %v for %d samples", counts, sizes, len(ts.Samples))
+	if total != len(ts.Samples) || ts.Info().ChunkCount != int64(len(chunks)) {
+		t.Fatalf("%d chunks with %d of %d samples", len(chunks), total, len(ts.Samples))
 	}
 	// The upsert at 1500 grew its chunk past CHUNK_SIZE, as Redis keeps it.
 	grown := false
-	for _, s := range sizes {
-		grown = grown || s > 128
+	for _, c := range chunks {
+		grown = grown || c.Size > 128
 	}
 	if !grown {
-		t.Fatalf("sizes = %v", sizes)
+		t.Fatal("no chunk is longer than CHUNK_SIZE")
 	}
 }
 
@@ -366,7 +365,7 @@ func TestRedisTimeSeriesOlderEncodings(t *testing.T) {
 				t.Fatalf("encver %d: %v", encver, err)
 			}
 			ts := v.(*store.TimeSeriesValue)
-			if fmt.Sprint(ts.Samples) != "[{10 1 map[]} {20 2.5 map[]} {35 -4 map[]}]" || ts.Labels["a"] != "b" || len(ts.Rules) != 3 {
+			if fmt.Sprint(ts.Samples) != "[{10 1} {20 2.5} {35 -4}]" || ts.Labels["a"] != "b" || len(ts.Rules) != 3 {
 				t.Fatalf("encver %d: %+v", encver, ts)
 			}
 			if ts.Rules[0].Aggregation != "avg" || ts.Rules[0].Open.Count != 1 || ts.Rules[2].Open.High != -4 {

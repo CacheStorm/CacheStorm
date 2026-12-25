@@ -34,7 +34,7 @@ func TestTimeSeriesUpsertPoliciesRetentionAndIgnore(t *testing.T) {
 	if _, err := ts.Upsert(0, 7, ""); err != nil || ts.Samples[0].Timestamp != 0 {
 		t.Fatal("an older sample must be inserted in order")
 	}
-	if _, err := ts.Upsert(1, 1, "BLOCK"); err != ErrTSDuplicateBlock {
+	if _, err := ts.Upsert(1, 1, "BLOCK"); err != ErrTSDuplicate {
 		t.Fatalf("BLOCK = %v", err)
 	}
 
@@ -64,7 +64,7 @@ func TestTimeSeriesUpsertPoliciesRetentionAndIgnore(t *testing.T) {
 }
 
 func TestTSAggregate(t *testing.T) {
-	s := []TimeSeriesSample{{1000, 1, nil}, {2000, 3, nil}}
+	s := []TimeSeriesSample{{1000, 1}, {2000, 3}}
 	for agg, want := range map[string]float64{"avg": 2, "sum": 4, "min": 1, "max": 3, "range": 2, "count": 2,
 		"first": 1, "last": 3, "var.s": 2, "var.p": 1, "std.p": 1, "twa": 2} {
 		if got := TSAggregate(agg, s); got != want {

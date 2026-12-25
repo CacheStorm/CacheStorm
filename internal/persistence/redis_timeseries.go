@@ -3,119 +3,98 @@ package persistence
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
-// RedisTimeSeries' series type. Redis 8.2 saves encoding version 8; every
-// version it loads (0 to 8) is read.
+// A series is saved as Redis 8 saves one, so that files, full syncs and DUMP
+// payloads go both ways. Versions 0 to 9 of the layout are read and
+// version 8, which Redis 8.2 and later load, is written.
 var rdbModuleTimeSeries = rdbModuleID("TSDB-TYPE", tsEncVer)
 
-// The encoding versions that changed the layout, as RedisTimeSeries names
-// them.
+// The versions that changed the layout.
 const (
-	tsEncUncompressed = 1 // options saved
-	tsEncSize         = 2 // chunks saved whole, chunk size in bytes
-	tsEncResetDupPol  = 3 // duplicate policy, first's isResetted
-	tsEncOverflow     = 4 // avg's overflow flag
-	tsEncAlignment    = 6 // rule alignment
-	tsEncLastAggEmpty = 7 // single-value contexts lose isResetted
-	tsEncVer          = 8 // ignore settings
-	// tsEncNaN is RedisTimeSeries 8.10's: each rule saves whether its open
-	// bucket has had a sample that is not NaN. CacheStorm reads it and
-	// still saves at tsEncVer, which Redis 8.10 loads with the field true.
-	tsEncNaN           = 9
+	tsEncUncompressed = 1 // the kind of chunks is saved
+	tsEncSize         = 2 // chunks are saved whole, their size in bytes
+	tsEncResetDupPol  = 3 // the duplicate policy; a flag with single values
+	tsEncOverflow     = 4 // a flag with averages
+	tsEncAlignment    = 6 // the alignment of rules
+	tsEncLastAggEmpty = 7 // the flag with single values is gone, but for first
+	tsEncVer          = 8 // IGNORE
+	tsEncNaN          = 9 // whether a rule's open bucket has a number
+
 	tsOptUncompressed  = 1
 	tsOptCompressedGor = 2
 )
 
-// tsAggTypes are RedisTimeSeries' aggregation types by their enum value.
+// tsAggTypes are the aggregations by the number they are saved as.
 var tsAggTypes = []string{"", "min", "max", "sum", "avg", "count", "first", "last", "range", "std.p", "std.s", "var.p", "var.s", "twa", "countnan", "countall"}
 
-// tsDupPolicies are the duplicate policies by their enum value; 0 is none,
-// a series that follows the module's default.
+// tsDupPolicies are the duplicate policies by the number they are saved as.
 var tsDupPolicies = []string{store.TSNoPolicy, "BLOCK", "LAST", "FIRST", "MIN", "MAX", "SUM"}
 
-func tsAggType(agg string) uint64 {
-	for i, a := range tsAggTypes {
-		if a == agg && i > 0 {
-			return uint64(i)
-		}
-	}
-	return 0
-}
+func tsAggType(agg string) uint64 { return uint64(max(slices.Index(tsAggTypes, agg), 0)) }
 
-// maxTSRetentionMillis is the longest retention a series keeps, as
-// TS.CREATE clamps it: what a duration holds.
+// maxTSRetentionMillis is the longest retention a duration holds.
 const maxTSRetentionMillis = math.MaxInt64 / int64(time.Millisecond)
 
-// appendRedisTimeSeries writes a series as series_rdb_save does at encoding
-// version 8. crossRefs saves its source key and rules, which RedisTimeSeries
-// saves only while persisting (an RDB, a full sync, an AOF rewrite), not in
-// a DUMP payload. key is the series' own name, saved in the value; RESTORE
-// replaces it with the key restored to.
+// appendRedisTimeSeries writes the series named key. Its source and rules
+// name other keys: crossRefs is false in a DUMP payload, which has neither.
 func appendRedisTimeSeries(w *moduleWriter, key string, v *store.TimeSeriesValue, crossRefs bool) {
 	v.RLock()
 	defer v.RUnlock()
-	w.rdbString([]byte(key))
-	w.uint(uint64(v.Retention.Milliseconds()))
-	chunkSize := v.ChunkSize
-	if chunkSize <= 0 {
-		chunkSize = store.TSDefaultChunkSize
+	info := v.Info()
+	last, _ := v.Last()
+	source, rules := v.SourceKey, v.Rules
+	if !crossRefs {
+		source, rules = "", nil
 	}
-	w.uint(uint64(chunkSize))
-	options := uint64(tsOptCompressedGor)
+
+	w.text(key)
+	w.sint(v.Retention.Milliseconds())
+	w.sint(info.ChunkSize)
 	if v.Uncompressed {
-		options = tsOptUncompressed
-	}
-	w.uint(options)
-	var lastTS uint64
-	var lastValue float64
-	if last, ok := v.Last(); ok {
-		lastTS, lastValue = uint64(last.Timestamp), last.Value
-	}
-	w.uint(lastTS)
-	w.double(lastValue)
-	w.uint(uint64(v.TotalSamples()))
-	policy := uint64(1)
-	for i, p := range tsDupPolicies {
-		if p == v.DuplicatePolicy {
-			policy = uint64(i)
-		}
-	}
-	w.uint(policy)
-	if crossRefs && v.SourceKey != "" {
-		w.uint(1)
-		w.rdbString([]byte(v.SourceKey))
+		w.uint(tsOptUncompressed)
 	} else {
-		w.uint(0)
+		w.uint(tsOptCompressedGor)
+	}
+	w.sint(last.Timestamp)
+	w.double(store.TSCanonical(last.Value))
+	w.uint(uint64(len(v.Samples)))
+	policy := slices.Index(tsDupPolicies, v.DuplicatePolicy)
+	if policy < 0 {
+		policy = 1
+	}
+	w.uint(uint64(policy))
+	w.uint(tsBool(source != ""))
+	if source != "" {
+		w.text(source)
 	}
 	w.sint(v.IgnoreMaxTimeDiff)
 	w.double(v.IgnoreMaxValDiff)
+
 	labels := v.LabelList()
 	w.uint(uint64(len(labels)))
 	for _, l := range labels {
-		w.rdbString([]byte(l[0]))
-		w.rdbString([]byte(l[1]))
+		w.text(l[0])
+		w.text(l[1])
 	}
-	if !crossRefs {
-		w.uint(0)
-	} else {
-		w.uint(uint64(len(v.Rules)))
-		for i := range v.Rules {
-			r := &v.Rules[i]
-			w.rdbString([]byte(r.Dest))
-			w.sint(r.Bucket)
-			w.sint(r.Align)
-			w.uint(tsAggType(r.Aggregation))
-			start := uint64(math.MaxUint64)
-			if r.Started {
-				start = uint64(r.Start)
-			}
-			w.uint(start)
-			appendTSOpenBucket(w, r)
+
+	w.uint(uint64(len(rules)))
+	for i := range rules {
+		r := &rules[i]
+		w.text(r.Dest)
+		w.sint(r.Bucket)
+		w.sint(r.Align)
+		w.uint(tsAggType(r.Aggregation))
+		if r.Started {
+			w.sint(r.Start)
+		} else {
+			w.uint(math.MaxUint64)
 		}
+		appendTSOpenBucket(w, r)
 	}
 	appendTSChunks(w, v)
 }
@@ -185,305 +164,206 @@ func appendTSOpenBucket(w *moduleWriter, r *store.TSRule) {
 	}
 }
 
-// appendTSChunks writes the samples in chunks of chunkSize bytes, filled
-// as RedisTimeSeries fills them appending in order; an empty series has one
-// empty chunk, as a new series does.
+// appendTSChunks writes the samples in the chunks the series has.
 func appendTSChunks(w *moduleWriter, v *store.TimeSeriesValue) {
-	counts, sizes := v.ChunkLayout()
-	w.uint(uint64(len(counts)))
-	samples := v.Samples
-	for i, n := range counts {
-		chunk := samples[:n]
-		samples = samples[n:]
-		size := uint64(sizes[i])
-		if v.Uncompressed {
-			size = max(size, uint64(n)*16)
-			var base uint64
-			if len(chunk) > 0 {
-				base = uint64(chunk[0].Timestamp)
+	chunks := v.Chunks()
+	w.uint(uint64(len(chunks)))
+	for _, c := range chunks {
+		data := make([]byte, 0, c.Size)
+		if p := c.Packed; p != nil {
+			w.sint(c.Size)
+			w.uint(uint64(p.Count))
+			w.uint(p.Bits)
+			w.uint(math.Float64bits(p.First.Value))
+			w.sint(p.First.Timestamp)
+			w.sint(p.Last.Timestamp)
+			w.sint(p.Step)
+			w.uint(math.Float64bits(p.Last.Value))
+			w.uint(uint64(p.Lead))
+			w.uint(uint64(p.Trail))
+			for _, word := range p.Words {
+				data = binary.LittleEndian.AppendUint64(data, word)
 			}
-			w.uint(base)
-			w.uint(uint64(len(chunk)))
-			w.uint(size)
-			data := make([]byte, size)
-			for j, s := range chunk {
-				binary.LittleEndian.PutUint64(data[j*16:], uint64(s.Timestamp))
-				binary.LittleEndian.PutUint64(data[j*16+8:], math.Float64bits(s.Value))
+		} else {
+			var first int64
+			if len(c.Samples) > 0 {
+				first = c.Samples[0].Timestamp
 			}
-			w.rdbString(data)
-			continue
-		}
-		c := store.NewTSGorillaChunk(size, true)
-		for _, s := range chunk {
-			// As ensureAddSample grows a chunk an upsert overfills.
-			for !c.Append(uint64(s.Timestamp), s.Value) {
-				c.Size += 32
-				c.Data = append(c.Data, 0, 0, 0, 0)
+			w.sint(first)
+			w.uint(uint64(len(c.Samples)))
+			w.sint(c.Size)
+			for _, s := range c.Samples {
+				data = binary.LittleEndian.AppendUint64(data, uint64(s.Timestamp))
+				data = binary.LittleEndian.AppendUint64(data, math.Float64bits(store.TSCanonical(s.Value)))
 			}
 		}
-		w.uint(c.Size)
-		w.uint(c.Count)
-		w.uint(c.Idx)
-		w.uint(c.BaseValue)
-		w.uint(c.BaseTimestamp)
-		w.uint(c.PrevTimestamp)
-		w.sint(c.PrevDelta)
-		w.uint(c.PrevValue)
-		w.uint(uint64(c.PrevLeading))
-		w.uint(uint64(c.PrevTrailing))
-		data := make([]byte, 0, len(c.Data)*8)
-		for _, word := range c.Data {
-			data = binary.LittleEndian.AppendUint64(data, word)
-		}
-		w.rdbString(data[:c.Size])
+		w.text(string(data[:c.Size]))
 	}
 }
 
-// rdbString writes a string item as RedisModule_SaveStringBuffer does,
-// with rdbSaveRawString's integer and LZF encodings.
-func (w *moduleWriter) rdbString(b []byte) {
-	w.out = appendRDBRawString(appendDumpLength(w.out, rdbModuleOpcodeStr), b)
-}
-
-// moduleStringEnc reads a module string item into a string of its own,
-// and how it was saved: plainly, as an integer or LZF-compressed.
-func (d *dumpDecoder) moduleStringEnc() (string, store.RedisStringEnc) {
-	if op, _ := d.length(); op != rdbModuleOpcodeStr {
-		d.err = ErrDumpFormat
-		return "", store.RedisStringPlain
-	}
-	enc := store.RedisStringPlain
-	if d.err == nil && d.pos < len(d.data) && d.data[d.pos]>>6 == 3 {
-		enc = store.RedisStringInt
-		if d.data[d.pos]&63 == 3 {
-			enc = store.RedisStringLZF
-		}
-	}
-	b, _ := d.raw()
-	return string(b), enc
+// text writes a string as short as an RDB file can have it.
+func (w *moduleWriter) text(s string) {
+	w.out = appendRDBRawString(appendDumpLength(w.out, rdbModuleOpcodeStr), s)
 }
 
 // moduleString reads a module string item into a string of its own.
 func (d *dumpDecoder) moduleString() string { return string(d.moduleBuffer()) }
 
-// timeSeries reads a series as series_rdb_load does at encoding version
-// encver, refusing what it refuses. Its rules are loaded in reverse, as
-// RedisTimeSeries prepends each rule it loads.
+// moduleTime reads a time or a duration, which is not negative.
+func (d *dumpDecoder) moduleTime() int64 {
+	n := d.moduleUint()
+	if n > math.MaxInt64 {
+		d.err = ErrDumpFormat
+		return 0
+	}
+	return int64(n)
+}
+
+// timeSeries reads a series in version encver of the layout.
 func (d *dumpDecoder) timeSeries(encver uint64) store.Value {
-	d.moduleString()
-	retention := d.moduleUint()
-	chunkSize := d.moduleUint()
-	if encver < tsEncSize {
-		chunkSize *= 16
-	}
-	options := uint64(tsOptUncompressed)
-	if encver >= tsEncUncompressed {
-		options = d.moduleUint()
-	}
-	if d.err != nil || chunkSize == 0 || chunkSize%8 != 0 || chunkSize > math.MaxInt32 {
+	if encver > tsEncNaN {
 		d.err = ErrDumpFormat
 		return nil
 	}
-	policy := uint64(0)
-	hasSrc := false
-	var last store.TimeSeriesSample
-	var total uint64
-	if encver >= tsEncSize {
-		lastTS := d.moduleUint()
-		last = store.TimeSeriesSample{Timestamp: int64(lastTS), Value: d.moduleDouble()}
-		total = d.moduleUint()
-		if lastTS > math.MaxInt64 || total > math.MaxInt64 {
-			d.err = ErrDumpFormat
-		}
+	d.moduleBuffer() // the key it had
+	v := store.NewTimeSeriesValue(time.Duration(min(d.moduleUint(), uint64(maxTSRetentionMillis))) * time.Millisecond)
+	size := d.moduleUint()
+	if encver < tsEncSize {
+		size *= tsPlainSample // it was a number of samples
 	}
+	v.Uncompressed = true
+	if encver >= tsEncUncompressed {
+		v.Uncompressed = d.moduleUint()&tsOptUncompressed != 0
+	}
+	if d.err != nil || size == 0 || size%8 != 0 || size > math.MaxInt32 {
+		d.err = ErrDumpFormat
+		return nil
+	}
+	v.ChunkSize = int64(size)
+
+	if encver >= tsEncSize {
+		// The last sample and the number of samples: the chunks tell.
+		d.moduleUint()
+		d.moduleDouble()
+		d.moduleUint()
+	}
+	v.DuplicatePolicy = store.TSNoPolicy
 	if encver >= tsEncResetDupPol {
-		policy = d.moduleUint()
+		policy := d.moduleUint()
+		if policy >= uint64(len(tsDupPolicies)) {
+			d.err = ErrDumpFormat
+			return nil
+		}
+		v.DuplicatePolicy = tsDupPolicies[policy]
 	}
-	if encver >= tsEncSize {
-		hasSrc = d.moduleUint() != 0
-	}
-	v := store.NewTimeSeriesValue(0)
-	if hasSrc {
+	if encver >= tsEncSize && d.moduleUint() != 0 {
 		v.SourceKey = d.moduleString()
 	}
 	if encver >= tsEncVer {
-		v.IgnoreMaxTimeDiff = d.moduleSint()
+		v.IgnoreMaxTimeDiff = d.moduleTime()
 		v.IgnoreMaxValDiff = d.moduleDouble()
 	}
-	if d.err != nil || policy >= uint64(len(tsDupPolicies)) {
-		d.err = ErrDumpFormat
-		return nil
+
+	var names, values []string
+	for n := d.moduleUint(); n > 0 && d.err == nil; n-- {
+		names = append(names, d.moduleString())
+		values = append(values, d.moduleString())
 	}
-	v.DuplicatePolicy = tsDupPolicies[policy]
-	v.ChunkSize = int64(chunkSize)
-	v.Uncompressed = options&tsOptUncompressed != 0
-	nlabels := d.moduleUint()
-	if d.err != nil || nlabels > uint64(len(d.data)-d.pos) {
-		d.err = ErrDumpFormat
-		return nil
+	v.SetLabels(names, values)
+
+	for n := d.moduleUint(); n > 0 && d.err == nil; n-- {
+		v.Rules = append(v.Rules, d.tsRule(encver))
 	}
-	keys := make([]string, 0, nlabels)
-	values := make([]string, 0, nlabels)
-	var labelMem int64
-	for i := uint64(0); i < nlabels && d.err == nil; i++ {
-		k, kenc := d.moduleStringEnc()
-		val, venc := d.moduleStringEnc()
-		keys, values = append(keys, k), append(values, val)
-		labelMem += store.RedisLoadedStringSize(len(k), kenc) + store.RedisLoadedStringSize(len(val), venc)
-	}
-	v.SetLabels(keys, values)
-	if len(v.LabelKeys) == len(keys) {
-		v.SetLoadedLabelSizes(labelMem)
-	}
-	nrules := d.moduleUint()
-	if d.err != nil || nrules > uint64(len(d.data)-d.pos) {
-		d.err = ErrDumpFormat
-		return nil
-	}
-	for i := uint64(0); i < nrules && d.err == nil; i++ {
-		r := store.TSRule{Dest: d.moduleString()}
-		bucket := d.moduleUint()
-		var align uint64
-		if encver >= tsEncAlignment {
-			align = d.moduleUint()
-		}
-		agg := d.moduleUint()
-		start := d.moduleUint()
-		// Before version 9 a rule had no such flag: an open bucket was
-		// always written, as with the flag set.
-		filled := true
-		if encver >= tsEncNaN {
-			filled = d.moduleUint() != 0
-		}
-		if d.err != nil || bucket == 0 || bucket > math.MaxInt64 || agg == 0 || agg >= uint64(len(tsAggTypes)) {
-			d.err = ErrDumpFormat
-			return nil
-		}
-		r.Bucket, r.Align, r.Aggregation = int64(bucket), int64(align), tsAggTypes[agg]
-		r.Started, r.Start = start <= math.MaxInt64, int64(start)
-		r.Open = d.tsOpenBucket(r.Aggregation, encver, filled && r.Started)
-		v.Rules = append([]store.TSRule{r}, v.Rules...)
-	}
-	if d.err != nil {
-		return nil
-	}
-	var samples []store.TimeSeriesSample
-	var counts, sizes []int64
-	var tail *store.TSGorillaChunk
+	// Redis puts the rule it loads before those it has.
+	slices.Reverse(v.Rules)
+
 	if encver < tsEncSize {
-		n := d.moduleUint()
-		if d.err != nil || n > uint64(len(d.data)-d.pos) {
-			d.err = ErrDumpFormat
-			return nil
+		for n := d.moduleUint(); n > 0 && d.err == nil; n-- {
+			at := d.moduleTime()
+			v.UpsertSample(at, d.moduleDouble())
 		}
-		for i := uint64(0); i < n && d.err == nil; i++ {
-			ts := d.moduleUint()
-			value := d.moduleDouble()
-			if ts > math.MaxInt64 {
-				d.err = ErrDumpFormat
-			}
-			if _, err := v.Upsert(int64(ts), value, "LAST"); err != nil {
-				d.err = ErrDumpFormat
-			}
-		}
-		samples = v.Samples
 	} else {
-		n := d.moduleUint()
-		if d.err != nil || n == 0 || n > uint64(len(d.data)-d.pos) {
-			d.err = ErrDumpFormat
-			return nil
-		}
-		for i := uint64(0); i < n && d.err == nil; i++ {
-			before := len(samples)
-			var size uint64
-			if v.Uncompressed {
-				samples, size = d.tsUncompressedChunk(samples)
-			} else {
-				samples, tail = d.tsCompressedChunk(samples)
-				if tail != nil {
-					size = tail.Size
-				}
-			}
-			counts, sizes = append(counts, int64(len(samples)-before)), append(sizes, int64(size))
+		for n := d.moduleUint(); n > 0 && d.err == nil; n-- {
+			d.tsChunk(v)
 		}
 	}
 	if d.err != nil {
 		return nil
 	}
-	for i := 1; i < len(samples); i++ {
-		if samples[i].Timestamp <= samples[i-1].Timestamp {
-			d.err = ErrDumpFormat
-			return nil
-		}
-	}
-	v.Samples = samples
-	if encver >= tsEncSize {
-		v.SetLast(last)
-		v.SetTotalSamples(int64(total))
-	}
-	v.MarkLoaded()
-	if counts != nil {
-		v.SetLoadedChunks(counts, sizes, tail)
-	}
-	v.SetRetention(time.Duration(min(retention, uint64(maxTSRetentionMillis))) * time.Millisecond)
 	return v
 }
 
-func tsSample(ts uint64, value uint64) (store.TimeSeriesSample, bool) {
-	return store.TimeSeriesSample{Timestamp: int64(ts), Value: math.Float64frombits(value)}, ts <= math.MaxInt64
+func (d *dumpDecoder) tsRule(encver uint64) store.TSRule {
+	r := store.TSRule{Dest: d.moduleString(), Bucket: d.moduleTime()}
+	if encver >= tsEncAlignment {
+		r.Align = d.moduleTime()
+	}
+	agg, start := d.moduleUint(), d.moduleUint()
+	if agg == 0 || agg >= uint64(len(tsAggTypes)) || r.Bucket == 0 || start > math.MaxInt64 && start != math.MaxUint64 {
+		d.err = ErrDumpFormat
+		return r
+	}
+	r.Aggregation = tsAggTypes[agg]
+	if start != math.MaxUint64 {
+		r.Started, r.Start = true, int64(start)
+	}
+	filled := r.Started
+	if encver >= tsEncNaN {
+		filled = d.moduleUint() != 0 && filled
+	}
+	r.Open = d.tsOpenBucket(r.Aggregation, encver, filled)
+	return r
 }
 
-// tsUncompressedChunk reads an uncompressed chunk as
-// Uncompressed_LoadFromRDB does and appends its samples.
-func (d *dumpDecoder) tsUncompressedChunk(out []store.TimeSeriesSample) ([]store.TimeSeriesSample, uint64) {
-	d.moduleUint()
-	n, size := d.moduleUint(), d.moduleUint()
-	data := d.moduleBuffer()
-	if d.err != nil || n > size/16 || size != uint64(len(data)) {
-		d.err = ErrDumpFormat
-		return nil, 0
-	}
-	for i := uint64(0); i < n; i++ {
-		s, ok := tsSample(binary.LittleEndian.Uint64(data[i*16:]), binary.LittleEndian.Uint64(data[i*16+8:]))
-		if !ok {
+const tsPlainSample = 16 // the bytes of a sample not compressed
+
+// tsChunk reads a chunk and gives its samples to the series.
+func (d *dumpDecoder) tsChunk(v *store.TimeSeriesValue) {
+	if v.Uncompressed {
+		d.moduleTime() // its first timestamp
+		count, size := d.moduleUint(), d.moduleUint()
+		data := d.moduleBuffer()
+		if d.err != nil || size != uint64(len(data)) || count > size/tsPlainSample {
 			d.err = ErrDumpFormat
-			return nil, 0
+			return
 		}
-		out = append(out, s)
+		samples := make([]store.TimeSeriesSample, count)
+		for i := range samples {
+			at := binary.LittleEndian.Uint64(data[i*tsPlainSample:])
+			if at > math.MaxInt64 {
+				d.err = ErrDumpFormat
+				return
+			}
+			samples[i] = store.TimeSeriesSample{Timestamp: int64(at),
+				Value: math.Float64frombits(binary.LittleEndian.Uint64(data[i*tsPlainSample+8:]))}
+		}
+		v.AddChunk(samples, int64(size), count*tsPlainSample*8)
+		return
 	}
-	return out, size
-}
 
-// tsCompressedChunk reads a compressed chunk as Compressed_LoadFromRDB does,
-// refusing what it refuses and bits past the buffer, and appends its
-// samples.
-func (d *dumpDecoder) tsCompressedChunk(out []store.TimeSeriesSample) ([]store.TimeSeriesSample, *store.TSGorillaChunk) {
-	c := &store.TSGorillaChunk{Size: d.moduleUint(), Count: d.moduleUint(), Idx: d.moduleUint()}
-	c.BaseValue, c.BaseTimestamp = d.moduleUint(), d.moduleUint()
-	c.PrevTimestamp, c.PrevDelta, c.PrevValue = d.moduleUint(), int64(d.moduleUint()), d.moduleUint()
-	c.PrevLeading, c.PrevTrailing = uint8(d.moduleUint()), uint8(d.moduleUint())
+	size, count := d.moduleUint(), d.moduleUint()
+	p := store.TSPacked{Bits: d.moduleUint()}
+	p.First.Value = math.Float64frombits(d.moduleUint())
+	p.First.Timestamp = d.moduleTime()
+	for range 5 {
+		d.moduleUint() // the last sample and window, for appending to it
+	}
 	data := d.moduleBuffer()
-	n := uint64(len(data))
-	if d.err != nil || n == 0 || c.Idx > n*8 || c.Size != n || n%8 != 0 || (c.Count > 0 && c.Idx/2 < c.Count-1) {
+	if d.err != nil || size != uint64(len(data)) || size%8 != 0 || count > p.Bits/2+1 {
 		d.err = ErrDumpFormat
-		return nil, nil
+		return
 	}
-	c.Data = make([]uint64, n/8)
-	for i := range c.Data {
-		c.Data[i] = binary.LittleEndian.Uint64(data[i*8:])
+	p.Count = int(count)
+	p.Words = make([]uint64, size/8)
+	for i := range p.Words {
+		p.Words[i] = binary.LittleEndian.Uint64(data[i*8:])
 	}
-	samples, err := c.Samples()
+	samples, err := p.Samples()
 	if err != nil {
 		d.err = ErrDumpFormat
-		return nil, nil
+		return
 	}
-	for _, s := range samples {
-		if s.Timestamp < 0 {
-			d.err = ErrDumpFormat
-			return nil, nil
-		}
-	}
-	return append(out, samples...), c
+	v.AddChunk(samples, int64(size), p.Bits)
 }
 
 // tsOpenBucket reads the aggregate of a rule's open bucket. Most say nothing
@@ -562,8 +442,7 @@ func appendTimeSeriesValue(out []byte, key string, v *store.TimeSeriesValue, cro
 }
 
 // encodeTimeSeriesRestore is a RESTORE payload of a series that keeps its
-// source key and rules, as RedisTimeSeries' payloads do while persisting:
-// the AOF rewrite restores series from it.
+// source key and rules: the AOF rewrite restores series from it.
 func encodeTimeSeriesRestore(key string, v *store.TimeSeriesValue) []byte {
 	out := appendTimeSeriesValue(nil, key, v, true)
 	out = binary.LittleEndian.AppendUint16(out, 11)
@@ -597,10 +476,7 @@ type legacyTimeSeries struct {
 // value converts the series, aggregating each rule's open samples.
 func (l *legacyTimeSeries) value() *store.TimeSeriesValue {
 	v := store.NewTimeSeriesValue(l.Retention)
-	v.Samples = l.Samples
-	if v.Samples == nil {
-		v.Samples = []store.TimeSeriesSample{}
-	}
+	v.Samples = append(v.Samples, l.Samples...)
 	if l.Labels != nil {
 		v.Labels = l.Labels
 	}

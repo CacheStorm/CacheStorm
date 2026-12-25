@@ -209,7 +209,8 @@ func TestTSREAD(t *testing.T) {
 	expect("[[30 NaN]]", "TS.READ", "r", "25", "BLOCK", "50", "2")
 	expect("OK", "MULTI")
 	expect("QUEUED", "TS.READ", "r", "$", "BLOCK", "10", "1")
-	expect("[ERR:TSDB: blocking TS.READ (with BLOCK) is not allowed inside MULTI, EVAL, or a deny-blocking context]", "EXEC")
+	expect("QUEUED", "TS.READ", "r", "+", "BLOCK", "10", "1")
+	expect("[ERR:TSDB: blocking TS.READ (with BLOCK) is not allowed inside MULTI, EVAL, or a deny-blocking context [[30 NaN]]]", "EXEC")
 
 	waitFor := func(args ...string) <-chan string {
 		out := make(chan string, 1)
@@ -235,6 +236,10 @@ func TestTSREAD(t *testing.T) {
 	expect("40", "TS.ADD", "r", "40", "4")
 	expect("41", "TS.ADD", "r", "41", "5")
 	got(ch, "[[40 4] [41 5]]")
+	// Woken by one sample of two, the wait still ends when its time is up.
+	ch = waitFor("TS.READ", "r", "$", "BLOCK", "400", "2")
+	expect("42", "TS.ADD", "r", "42", "6")
+	got(ch, "[[42 6]]")
 	// A deleted series ends the wait with nothing.
 	ch = waitFor("TS.READ", "r", "$", "BLOCK", "0", "1")
 	expect("1", "DEL", "r")

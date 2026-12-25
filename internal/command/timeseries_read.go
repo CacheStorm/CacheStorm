@@ -3,7 +3,8 @@ package command
 import (
 	"errors"
 	"math"
-	"strconv"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -11,7 +12,6 @@ import (
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
-// RedisTimeSeries 8.10's TS.READ errors.
 var (
 	errTSReadBlockMs    = errors.New("TSDB: BLOCK milliseconds must be a non-negative integer")
 	errTSReadMinCount   = errors.New("TSDB: BLOCK min_count must be a positive integer")
@@ -21,199 +21,177 @@ var (
 	errTSReadNoBlock    = errors.New("TSDB: blocking TS.READ (with BLOCK) is not allowed inside MULTI, EVAL, or a deny-blocking context")
 )
 
-// tsReadArgs are TS.READ's arguments once parsed and the cursor resolved.
-type tsReadArgs struct {
-	key      string
-	cursor   uint64 // samples at or after it qualify
-	minCount int64  // with BLOCK, wait for this many
-	maxCount int64  // reply cap, -1 for none
-	block    bool
-	timeout  int64 // BLOCK milliseconds, 0 for no limit
+// tsRead is a TS.READ command.
+type tsRead struct {
+	key  string
+	from string // where to begin, as given: a time, -, + or $
+	// atLeast is how many samples BLOCK waits for, 0 without it, and wait
+	// how long, 0 for ever.
+	atLeast int64
+	wait    time.Duration
+	atMost  int64
 }
 
-// tsReadOptionAfter returns the index after the first argument from 2 on
-// equal (any case) to name, or -1.
-func tsReadOptionAfter(ctx *Context, name string) int {
-	for i := 2; i < ctx.ArgCount(); i++ {
-		if strings.EqualFold(ctx.ArgString(i), name) {
-			return i + 1
-		}
+// parseTSRead reads the arguments. The options come in either order, each
+// once and whole; what they hold is looked at after that.
+func parseTSRead(ctx *Context) (tsRead, error) {
+	if ctx.ArgCount() < 2 {
+		return tsRead{}, arityError(ctx.Command)
 	}
-	return -1
-}
-
-func parseTSReadArgs(ctx *Context) (tsReadArgs, error) {
-	a := tsReadArgs{key: ctx.ArgString(0), minCount: 1, maxCount: -1}
-	blockAt, maxAt := tsReadOptionAfter(ctx, "BLOCK"), tsReadOptionAfter(ctx, "MAX_COUNT")
-	want := 2
-	if blockAt > 0 {
-		want += 3
-	}
-	if maxAt > 0 {
-		want += 2
-	}
-	if ctx.ArgCount() != want {
-		return a, arityError(ctx.Command)
-	}
-	if blockAt > 0 {
-		a.block = true
-		if blockAt+1 >= ctx.ArgCount() {
-			return a, errTSReadBlockMs
+	c := tsRead{key: ctx.ArgString(0), from: ctx.ArgString(1), atMost: math.MaxInt64}
+	block, most := 0, 0
+	for i := 2; i < ctx.ArgCount(); {
+		at, values := &most, 1
+		if tsReadOption(ctx.ArgString(i)) == "BLOCK" {
+			at, values = &block, 2
+		} else if tsReadOption(ctx.ArgString(i)) == "" {
+			return c, arityError(ctx.Command)
 		}
-		ms, err1 := strictInt64(ctx.ArgString(blockAt))
-		min, err2 := strictInt64(ctx.ArgString(blockAt + 1))
-		if err1 != nil || err2 != nil || ms < 0 {
-			return a, errTSReadBlockMs
+		if *at != 0 || i+values >= ctx.ArgCount() {
+			return c, arityError(ctx.Command)
 		}
-		if min <= 0 {
-			return a, errTSReadMinCount
-		}
-		a.timeout, a.minCount = ms, min
-	}
-	if maxAt > 0 {
-		if maxAt >= ctx.ArgCount() {
-			return a, errTSReadMaxCount
-		}
-		n, err := strictInt64(ctx.ArgString(maxAt))
-		if err != nil || n <= 0 {
-			return a, errTSReadMaxCount
-		}
-		a.maxCount = n
-	}
-	if a.maxCount >= 0 && a.minCount > a.maxCount {
-		return a, errTSReadMinOverMax
-	}
-	switch at := ctx.ArgString(1); at {
-	case "-":
-	case "+", "$":
-		// The newest sample now, inclusive for +, after it for $, resolved
-		// once so the cursor stays put while the client waits.
-		ts, err := getTimeSeries(ctx, a.key, store.ErrWrongType)
-		if err != nil {
-			return a, err
-		}
-		if ts != nil {
-			ts.RLock()
-			last, ok := ts.Last()
-			ts.RUnlock()
-			if ok {
-				a.cursor = uint64(last.Timestamp)
-				if at == "$" && a.cursor < math.MaxUint64 {
-					a.cursor++
-				}
+		for v := range values {
+			if tsReadOption(ctx.ArgString(i+1+v)) != "" {
+				return c, arityError(ctx.Command)
 			}
 		}
-	default:
-		n, err := strictInt64(at)
-		if err != nil || n < 0 {
-			return a, errTSReadTimestamp
+		*at = i + 1
+		i += 1 + values
+	}
+
+	if block != 0 {
+		ms, ok := parseRedisInt(ctx.Arg(block))
+		least, whole := parseRedisInt(ctx.Arg(block + 1))
+		if !ok || !whole || ms < 0 {
+			return c, errTSReadBlockMs
 		}
-		a.cursor = uint64(n)
+		if c.atLeast = least; least < 1 {
+			return c, errTSReadMinCount
+		}
+		c.wait = -1
+		if ms <= maxTSReadWait {
+			c.wait = time.Duration(ms) * time.Millisecond
+		}
 	}
-	return a, nil
+	if most != 0 {
+		var ok bool
+		if c.atMost, ok = parseRedisInt(ctx.Arg(most)); !ok || c.atMost < 1 {
+			return c, errTSReadMaxCount
+		}
+		if c.atLeast > c.atMost {
+			return c, errTSReadMinOverMax
+		}
+	}
+	return c, nil
 }
 
-// strictInt64 reads an integer as Redis' string2ll does: no sign but '-',
-// no leading zeros or spaces.
-func strictInt64(s string) (int64, error) {
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || strconv.FormatInt(n, 10) != s {
-		return 0, strconv.ErrSyntax
+// maxTSReadWait is the longest BLOCK, in milliseconds, a duration holds.
+const maxTSReadWait = math.MaxInt64 / int64(time.Millisecond)
+
+func tsReadOption(arg string) string {
+	for _, name := range []string{"BLOCK", "MAX_COUNT"} {
+		if strings.EqualFold(arg, name) {
+			return name
+		}
 	}
-	return n, nil
+	return ""
 }
 
-// tsReadReply is RedisTimeSeries' TSDB_read_try_reply: the samples at or
-// after the cursor (at most maxCount), or nil when strict and fewer than
-// minCount qualify (the caller keeps waiting).
-func tsReadReply(ctx *Context, a tsReadArgs, strict bool) (*resp.Value, error) {
-	ts, err := getTimeSeries(ctx, a.key, store.ErrWrongType)
+// begin is the first time the command reads. What + and $ mean is settled by
+// the newest sample there is when it starts.
+func (c *tsRead) begin(ts *store.TimeSeriesValue) (int64, error) {
+	switch c.from {
+	case "-":
+		return 0, nil
+	case "+", "$":
+		if ts == nil {
+			return 0, nil
+		}
+		ts.RLock()
+		defer ts.RUnlock()
+		last, ok := ts.Last()
+		if ok && c.from == "$" {
+			if last.Timestamp == math.MaxInt64 {
+				return -1, nil
+			}
+			return last.Timestamp + 1, nil
+		}
+		return last.Timestamp, nil
+	}
+	at, ok := parseRedisInt([]byte(c.from))
+	if !ok || at < 0 {
+		return 0, errTSReadTimestamp
+	}
+	return at, nil
+}
+
+// cmdTSREAD replies with the samples from a time on. With BLOCK it first
+// waits until there are enough; when the time is up it replies with those
+// there are. A series deleted meanwhile ends the wait.
+func cmdTSREAD(ctx *Context) error {
+	c, err := parseTSRead(ctx)
 	if err != nil {
-		return nil, err
+		return ctx.WriteError(err)
 	}
-	empty := resp.ArrayValue([]*resp.Value{})
-	if ts == nil {
-		if strict {
-			return nil, nil
+	if _, err = c.begin(nil); err != nil {
+		return ctx.WriteError(err)
+	}
+	ts, err := getTimeSeries(ctx, c.key, store.ErrWrongType)
+	if err != nil {
+		return ctx.WriteError(err)
+	}
+	from, err := c.begin(ts)
+	if err != nil {
+		return ctx.WriteError(err)
+	}
+
+	existed := ts != nil
+	enough := func(string) bool {
+		now, err := getTimeSeries(ctx, c.key, store.ErrWrongType)
+		if now == nil {
+			return err != nil || existed
 		}
-		return empty, nil
+		existed = true
+		return int64(len(c.samples(now, from))) >= c.atLeast
+	}
+	if c.atLeast > 0 && !enough(c.key) {
+		if ctx.InExec || ctx.InScript {
+			return ctx.WriteError(errTSReadNoBlock)
+		}
+		if c.wait < 0 {
+			return ctx.WriteError(errTimeoutOutOfRange)
+		}
+		limit := c.wait
+		if limit == 0 {
+			limit = math.MaxInt64
+		}
+		// A wake-up without enough samples goes on with the time left.
+		start := time.Now()
+		for left := limit; left > 0; left = limit - time.Since(start) {
+			if _, woken := ctx.waitForStreamKeys([]string{c.key}, left, enough); !woken || enough(c.key) {
+				break
+			}
+		}
+	}
+
+	ts, err = getTimeSeries(ctx, c.key, store.ErrWrongType)
+	if err != nil {
+		return ctx.WriteError(err)
+	}
+	if ts == nil {
+		return ctx.WriteValue(resp.ArrayValue([]*resp.Value{}))
+	}
+	return ctx.WriteValue(tsSamplesReply(ctx.Writer.IsRESP3(), c.samples(ts, from)))
+}
+
+// samples are those to reply with; from is -1 when no time is left to read.
+func (c *tsRead) samples(ts *store.TimeSeriesValue, from int64) []store.TimeSeriesSample {
+	if from < 0 {
+		return nil
 	}
 	ts.RLock()
-	var samples []store.TimeSeriesSample
-	// As RedisTimeSeries, nothing qualifies when the series' last timestamp
-	// is before the cursor, even if a sample written to a compaction's
-	// destination lies later.
-	last, _ := ts.Last()
-	if a.cursor <= math.MaxInt64 && last.Timestamp >= int64(a.cursor) {
-		samples = ts.Range(int64(a.cursor), math.MaxInt64)
-	}
-	ts.RUnlock()
-	if a.maxCount >= 0 && int64(len(samples)) > a.maxCount {
-		samples = samples[:a.maxCount]
-	}
-	if strict && int64(len(samples)) < a.minCount {
-		return nil, nil
-	}
-	return tsSamplesReply(ctx.Writer.IsRESP3(), samples), nil
-}
-
-// cmdTSREAD is RedisTimeSeries 8.10's TS.READ key timestamp [BLOCK
-// milliseconds min_count] [MAX_COUNT max_count]: the samples from timestamp
-// on (- for all, + from the newest, $ after it), waiting with BLOCK until
-// min_count of them exist. Appending a sample wakes the waiters; a deleted
-// series ends the wait with what is left (nothing).
-func cmdTSREAD(ctx *Context) error {
-	if ctx.ArgCount() < 2 {
-		return ctx.WriteError(arityError(ctx.Command))
-	}
-	a, err := parseTSReadArgs(ctx)
-	if err != nil {
-		return ctx.WriteError(err)
-	}
-	reply, err := tsReadReply(ctx, a, a.block)
-	if err != nil {
-		return ctx.WriteError(err)
-	}
-	if reply != nil {
-		return ctx.WriteValue(reply)
-	}
-	if ctx.InExec || ctx.InScript {
-		return ctx.WriteError(errTSReadNoBlock)
-	}
-	_, existed := ctx.Store.Get(a.key)
-	ready := func(string) bool {
-		r, err := tsReadReply(ctx, a, true)
-		return err != nil || r != nil
-	}
-	// A deletion sends no wakeup, so the wait looks again now and then.
-	const recheck = 100 * time.Millisecond
-	deadline := time.Now().Add(time.Duration(a.timeout) * time.Millisecond)
-	for {
-		wait := recheck
-		if a.timeout > 0 {
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				reply, err := tsReadReply(ctx, a, false)
-				if err != nil {
-					return ctx.WriteError(err)
-				}
-				return ctx.WriteValue(reply)
-			}
-			wait = min(wait, remaining)
-		}
-		ctx.waitForStreamKeys([]string{a.key}, wait, ready)
-		if streamClientGone(ctx) {
-			return ctx.WriteNullArray()
-		}
-		_, exists := ctx.Store.Get(a.key)
-		gone := existed && !exists
-		existed = exists
-		reply, err := tsReadReply(ctx, a, !gone)
-		if err != nil {
-			return ctx.WriteError(err)
-		}
-		if reply != nil {
-			return ctx.WriteValue(reply)
-		}
-	}
+	defer ts.RUnlock()
+	samples := ts.ValidSamples()
+	samples = samples[sort.Search(len(samples), func(i int) bool { return samples[i].Timestamp >= from }):]
+	return slices.Clone(samples[:min(int64(len(samples)), c.atMost)])
 }

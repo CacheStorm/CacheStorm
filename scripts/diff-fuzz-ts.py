@@ -23,8 +23,9 @@ direction or on the bucket read before (twa and last next to NaN samples,
 which FUZZ_TS_NONAN=1 leaves out), and where it leaves the empty buckets out
 because ALIGN is past the range's start.
 
-FUZZ_TS_MEM=1 compares TS.INFO's firstTimestamp, chunkCount and
-memoryUsage too, which follow how the samples sit in chunks.
+FUZZ_TS_MEM=1 compares TS.INFO's firstTimestamp too, and chunkCount, which
+can be lower than Redis' after late samples: a chunk they split takes new
+samples until it is full again.
 
 Timestamps stay below 400 and EMPTY queries get numeric bounds: Redis fills
 an open-ended EMPTY range bucket by bucket up to the largest timestamp and
@@ -217,7 +218,7 @@ def state(conn):
             samples = ordered
         row = (samples, info.get(("+", "totalSamples")), info.get(("+", "rules")), info.get(("+", "sourceKey")))
         if MEM:
-            row += tuple(info.get(("+", f)) for f in ("firstTimestamp", "chunkCount", "memoryUsage"))
+            row += tuple(info.get(("+", f)) for f in ("firstTimestamp", "chunkCount"))
         out.append(row)
     return out
 

@@ -397,16 +397,9 @@ func (w *RDBWriter) writeValue(f io.Writer, v store.Value, valueType int) error 
 			if err := binary.Write(f, binary.LittleEndian, sample.Value); err != nil {
 				return err
 			}
-			if err := w.writeLength(f, len(sample.Labels)); err != nil {
+			// This format has labels for each sample, which none has.
+			if err := w.writeLength(f, 0); err != nil {
 				return err
-			}
-			for k, val := range sample.Labels {
-				if err := w.writeString(f, k); err != nil {
-					return err
-				}
-				if err := w.writeString(f, val); err != nil {
-					return err
-				}
 			}
 		}
 	default:
@@ -1079,18 +1072,9 @@ func (r *RDBReader) readEntry(f io.Reader, valueType byte, expiresAtMS int64, ta
 			if err != nil {
 				return err
 			}
-			if sampleLabelCount > 0 {
-				sample.Labels = make(map[string]string, sampleLabelCount)
-				for j := 0; j < sampleLabelCount; j++ {
-					k, err := r.readString(f)
-					if err != nil {
-						return err
-					}
-					val, err := r.readString(f)
-					if err != nil {
-						return err
-					}
-					sample.Labels[k] = val
+			for range 2 * sampleLabelCount {
+				if _, err := r.readString(f); err != nil {
+					return err
 				}
 			}
 			ts.Samples = append(ts.Samples, sample)

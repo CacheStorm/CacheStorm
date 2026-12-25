@@ -35,7 +35,7 @@ func TestRDBSaveLoadRoundTripExtendedTypes(t *testing.T) {
 	ts.Labels = map[string]string{"sensor_id": "42", "area": "factory"}
 	ts.Samples = []store.TimeSeriesSample{
 		{Timestamp: 1700000000000, Value: 21.5},
-		{Timestamp: 1700000060000, Value: 22.0, Labels: map[string]string{"quality": "good"}},
+		{Timestamp: 1700000060000, Value: 22.0},
 	}
 	src.Set("ts:temp", ts, store.SetOptions{TTL: 10 * time.Minute})
 
@@ -113,7 +113,7 @@ func TestRDBSaveLoadRoundTripExtendedTypes(t *testing.T) {
 		t.Fatalf("consumer groups should start empty on load, got %d", len(streamOut.Groups))
 	}
 
-	// TimeSeries: retention, labels, samples (incl. per-sample labels), TTL.
+	// TimeSeries: retention, labels, samples, TTL.
 	tsEntry, ok := dst.Get("ts:temp")
 	if !ok {
 		t.Fatal("ts:temp missing after load")
@@ -134,7 +134,7 @@ func TestRDBSaveLoadRoundTripExtendedTypes(t *testing.T) {
 	if tsOut.Samples[0].Timestamp != 1700000000000 || tsOut.Samples[0].Value != 21.5 {
 		t.Fatalf("sample[0] = %+v", tsOut.Samples[0])
 	}
-	if tsOut.Samples[1].Value != 22.0 || tsOut.Samples[1].Labels["quality"] != "good" {
+	if tsOut.Samples[1].Value != 22.0 {
 		t.Fatalf("sample[1] = %+v", tsOut.Samples[1])
 	}
 	ttl := tsEntry.TTL()

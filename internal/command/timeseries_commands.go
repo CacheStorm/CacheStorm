@@ -3,6 +3,7 @@ package command
 import (
 	"errors"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -300,7 +301,7 @@ func parseTSTimestamp(s string) (int64, error) {
 }
 
 // parseTSValue reads a sample value: a finite number, or "nan", "+nan" or
-// "-nan" in any case (RedisTimeSeries 8.10's is_nan_string), which is a NaN
+// "-nan" in any case (as RedisTimeSeries 8.10 does), which is a NaN
 // sample.
 func parseTSValue(s string) (float64, bool) {
 	if len(s) == 3 && strings.EqualFold(s, "nan") || len(s) == 4 && (s[0] == '+' || s[0] == '-') && strings.EqualFold(s[1:], "nan") {
@@ -315,12 +316,10 @@ func parseTSNumber(s string) (float64, bool) {
 	return v, err == nil && !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
-// tsDropDeadRefs is RedisTimeSeries' deleteReferenceToDeletedSeries: the
-// series at key forgets a source that no longer has a rule to it, and the
-// rules whose destination is gone, is no series or names another source.
-// RedisTimeSeries leaves these references when a series is deleted and
-// drops them the next time it opens one of the series this way (TS.INFO,
-// TS.CREATERULE, TS.DELETERULE, a write to a series with rules).
+// tsDropDeadRefs forgets what a series no longer has to do with: a source
+// without a rule to it, and rules to a key that is gone or is not a series
+// they fill. Deleting a key does not do that; the commands that use these
+// links do, first.
 func tsDropDeadRefs(ctx *Context, key string, ts *store.TimeSeriesValue) {
 	ts.RLock()
 	source := ts.SourceKey
@@ -329,50 +328,38 @@ func tsDropDeadRefs(ctx *Context, key string, ts *store.TimeSeriesValue) {
 		dests[i] = ts.Rules[i].Dest
 	}
 	ts.RUnlock()
-	dropSource := false
-	if source != "" {
-		src, err := getTimeSeries(ctx, source, errTSWrongType)
-		ok := err == nil && src != nil
-		if ok {
+
+	orphan := source != ""
+	if orphan {
+		if src, err := getTimeSeries(ctx, source, errTSWrongType); err == nil && src != nil {
 			src.RLock()
-			ok = false
-			for i := range src.Rules {
-				ok = ok || src.Rules[i].Dest == key
-			}
+			orphan = !slices.ContainsFunc(src.Rules, func(r store.TSRule) bool { return r.Dest == key })
 			src.RUnlock()
 		}
-		dropSource = !ok
 	}
-	dead := make(map[string]bool)
-	for _, d := range dests {
-		dest, err := getTimeSeries(ctx, d, errTSWrongType)
-		ok := err == nil && dest != nil
-		if ok {
-			dest.RLock()
-			ok = dest.SourceKey == key
-			dest.RUnlock()
+	dead := map[string]bool{}
+	for _, name := range dests {
+		dest, err := getTimeSeries(ctx, name, errTSWrongType)
+		if err != nil || dest == nil {
+			dead[name] = true
+			continue
 		}
-		if !ok {
-			dead[d] = true
+		dest.RLock()
+		if dest.SourceKey != key {
+			dead[name] = true
 		}
+		dest.RUnlock()
 	}
-	if !dropSource && len(dead) == 0 {
+	if !orphan && len(dead) == 0 {
 		return
 	}
+
 	ts.Lock()
-	if dropSource && ts.SourceKey == source {
+	defer ts.Unlock()
+	if orphan && ts.SourceKey == source {
 		ts.SourceKey = ""
 	}
-	if len(dead) > 0 {
-		kept := ts.Rules[:0]
-		for i := range ts.Rules {
-			if !dead[ts.Rules[i].Dest] {
-				kept = append(kept, ts.Rules[i])
-			}
-		}
-		ts.Rules = kept
-	}
-	ts.Unlock()
+	ts.Rules = slices.DeleteFunc(ts.Rules, func(r store.TSRule) bool { return dead[r.Dest] })
 }
 
 // addSample adds a sample to the series at key and feeds its compaction
@@ -837,11 +824,8 @@ func tsGetReply(ctx *Context, key string, ts *store.TimeSeriesValue, latest bool
 	return tsLastReply(ctx.Writer.IsRESP3(), ts)
 }
 
-// latestSample is RedisTimeSeries' calculate_latest_sample, what LATEST
-// adds for a compaction (a series a rule fills): the rule's open bucket, its
-// aggregate as it stands. ok is false for a series that
-// is not a compaction, whose source is empty, or whose rule has no open
-// bucket.
+// latestSample is what LATEST adds for a series a rule fills: the rule's open
+// bucket, its aggregate as it stands. There is none if the source is empty.
 func latestSample(ctx *Context, key string, ts *store.TimeSeriesValue) (store.TimeSeriesSample, bool) {
 	ts.RLock()
 	source := ts.SourceKey
@@ -855,7 +839,7 @@ func latestSample(ctx *Context, key string, ts *store.TimeSeriesValue) (store.Ti
 	}
 	src.RLock()
 	defer src.RUnlock()
-	if src.TotalSamples() == 0 {
+	if len(src.Samples) == 0 {
 		return store.TimeSeriesSample{}, false
 	}
 	for i := range src.Rules {
@@ -871,28 +855,26 @@ func latestSample(ctx *Context, key string, ts *store.TimeSeriesValue) (store.Ti
 	return store.TimeSeriesSample{}, false
 }
 
-// tsAggTypesMax is RedisTimeSeries' TS_AGG_TYPES_MAX, the most aggregators
-// one AGGREGATION takes.
-const tsAggTypesMax = 16
+// tsMostAggs is how many aggregations a query may list.
+const tsMostAggs = 16
 
-// parseTSAggSpec is ParseAggSpec: one aggregator, or several separated by
-// commas (RedisTimeSeries 8.10).
+// parseTSAggSpec reads an aggregation, or several separated by commas.
 func parseTSAggSpec(spec string) ([]string, error) {
-	var out []string
-	for _, tok := range strings.Split(spec, ",") {
-		if tok == "" {
+	var aggs []string
+	for name := range strings.SplitSeq(spec, ",") {
+		if name == "" {
 			return nil, errTSAggEmpty
 		}
-		if len(out) >= tsAggTypesMax {
+		if len(aggs) == tsMostAggs {
 			return nil, errTSAggTooMany
 		}
-		agg, ok := store.ParseTSAggregation(tok)
+		agg, ok := store.ParseTSAggregation(name)
 		if !ok {
 			return nil, errTSAggregation
 		}
-		out = append(out, agg)
+		aggs = append(aggs, agg)
 	}
-	return out, nil
+	return aggs, nil
 }
 
 // tsRow is one bucket of a query with several aggregators.
@@ -1317,52 +1299,6 @@ func matchingSeries(ctx *Context, filters []tsFilter) ([]string, map[string]*sto
 	return keys, series, err
 }
 
-// tsIndexMemUsage is RedisTimeSeries 8.12's IndexMemUsage: what a series'
-// labels take in the label index. The series' own dictionary of the index
-// entries it is under ("__index_label=value" and "__key_index_label" for
-// each label) counts whole; each entry's dictionary of the series under it
-// counts divided among them.
-func tsIndexMemUsage(ctx *Context, key string, labels [][2]string) int64 {
-	if len(labels) == 0 {
-		return 0
-	}
-	own := make([]string, 0, 2*len(labels))
-	under := make(map[string][]string, 2*len(labels))
-	for _, l := range labels {
-		kv, k := "__index_"+l[0]+"="+l[1], "__key_index_"+l[0]
-		own = append(own, kv, k)
-		under[kv], under[k] = nil, nil
-	}
-	ctx.Store.ForEachLive(func(name string, entry *store.Entry) error { //nolint:errcheck // the callback never fails
-		ts, ok := entry.Value.(*store.TimeSeriesValue)
-		if !ok {
-			return nil
-		}
-		ts.RLock()
-		for k, v := range ts.Labels {
-			for _, entry := range []string{"__index_" + k + "=" + v, "__key_index_" + k} {
-				if names, ok := under[entry]; ok {
-					under[entry] = append(names, name)
-				}
-			}
-		}
-		ts.RUnlock()
-		return nil
-	})
-	sort.Strings(own)
-	size := store.RedisDictSize(own, false)
-	for _, names := range under {
-		if len(names) == 0 {
-			// The series is under its own entries; this only guards the
-			// division should the scan not have met it.
-			names = []string{key}
-		}
-		sort.Strings(names)
-		size += store.RedisDictSize(names, false) / int64(len(names))
-	}
-	return size
-}
-
 // labelsReply is the labels part of TS.MGET and TS.MRANGE.
 func labelsReply(resp3 bool, ts *store.TimeSeriesValue, all bool, selected []string) *resp.Value {
 	ts.RLock()
@@ -1720,15 +1656,8 @@ func cmdTSINFO(ctx *Context) error {
 	}
 	tsDropDeadRefs(ctx, key, ts)
 	ts.RLock()
-	labels := ts.LabelList()
-	ts.RUnlock()
-	indexMem := tsIndexMemUsage(ctx, key, labels)
-	ts.RLock()
 	defer ts.RUnlock()
 	info := ts.Info()
-	// RedisTimeSeries 8.12 counts the key's name and its share of the
-	// label index too.
-	info.Memory += store.RedisLoadedStringSize(len(key), store.RedisStringPlain) + indexMem
 	chunkType := "compressed"
 	if ts.Uncompressed {
 		chunkType = "uncompressed"
@@ -1758,7 +1687,7 @@ func cmdTSINFO(ctx *Context) error {
 	}
 	reply := []*resp.Value{
 		resp.SimpleString("totalSamples"), resp.IntegerValue(info.Samples),
-		resp.SimpleString("memoryUsage"), resp.IntegerValue(info.Memory),
+		resp.SimpleString("memoryUsage"), resp.IntegerValue(info.Memory + int64(len(key))),
 		resp.SimpleString("firstTimestamp"), resp.IntegerValue(info.First),
 		resp.SimpleString("lastTimestamp"), resp.IntegerValue(info.Last),
 		resp.SimpleString("retentionTime"), resp.IntegerValue(ts.Retention.Milliseconds()),
@@ -1774,18 +1703,14 @@ func cmdTSINFO(ctx *Context) error {
 	}
 	if ctx.ArgCount() == 2 && strings.EqualFold(ctx.ArgString(1), "DEBUG") {
 		var chunks []*resp.Value
-		samples := ts.Samples
-		counts, sizes := ts.ChunkLayout()
-		for c, n := range counts {
+		for _, c := range ts.Chunks() {
+			n := len(c.Samples)
 			start, end := int64(-1), int64(-1)
-			if n > 0 {
-				start, end = samples[0].Timestamp, samples[n-1].Timestamp
-			}
-			samples = samples[n:]
-			// RedisTimeSeries divides in single precision.
 			var perSample float64
 			if n > 0 {
-				perSample = float64(float32(sizes[c]) / float32(n))
+				start, end = c.Samples[0].Timestamp, c.Samples[n-1].Timestamp
+				// In single precision, as Redis has it.
+				perSample = float64(float32(c.Size) / float32(n))
 			}
 			perSampleReply := resp.BulkString(fpconvDtoa(perSample))
 			if resp3 {
@@ -1794,8 +1719,8 @@ func cmdTSINFO(ctx *Context) error {
 			chunks = append(chunks, resp.PairsValue([]*resp.Value{
 				resp.SimpleString("startTimestamp"), resp.IntegerValue(start),
 				resp.SimpleString("endTimestamp"), resp.IntegerValue(end),
-				resp.SimpleString("samples"), resp.IntegerValue(n),
-				resp.SimpleString("size"), resp.IntegerValue(sizes[c]),
+				resp.SimpleString("samples"), resp.IntegerValue(int64(n)),
+				resp.SimpleString("size"), resp.IntegerValue(c.Size),
 				resp.SimpleString("bytesPerSample"), perSampleReply,
 			}))
 		}
