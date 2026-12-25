@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
@@ -449,9 +450,11 @@ type StreamValue struct {
 	// EntriesAdded counts every entry ever added, including the deleted.
 	EntriesAdded int64
 	Groups       map[string]*ConsumerGroup
-	// idmp is the IDMP state, nil until a stream uses IDMP.
-	idmp *StreamIDMP
-	size sizeCounter
+	// producers is what XADD IDMP remembers, nil until a stream uses it, and
+	// producerBytes the memory that takes.
+	producers     *producerTable
+	producerBytes atomic.Int64
+	size          sizeCounter
 }
 
 func (v *StreamValue) Lock()    { v.mu.Lock() }
@@ -461,16 +464,16 @@ func (v *StreamValue) RUnlock() { v.mu.RUnlock() }
 
 func NewStreamValue(maxLen int64) *StreamValue {
 	return &StreamValue{
-		MaxLen: maxLen,
-		Groups: make(map[string]*ConsumerGroup),
-		idmp:   newStreamIDMP(),
+		MaxLen:    maxLen,
+		Groups:    make(map[string]*ConsumerGroup),
+		producers: newStreamProducers(),
 	}
 }
 
 func (v *StreamValue) Type() DataType { return DataTypeStream }
 func (v *StreamValue) SizeOf() int64 {
 	if n, ok := v.size.load(); ok {
-		return streamBaseSize + n
+		return streamBaseSize + v.producerBytes.Load() + n
 	}
 	v.mu.RLock()
 	defer v.mu.RUnlock()
@@ -479,7 +482,7 @@ func (v *StreamValue) SizeOf() int64 {
 		n += streamNodeOverhead + int64(len(node.buf))
 	}
 	v.size.set(n)
-	return streamBaseSize + n
+	return streamBaseSize + v.producerBytes.Load() + n
 }
 
 // RecountSize counts SizeOf from the nodes, for tests checking the
@@ -487,7 +490,7 @@ func (v *StreamValue) SizeOf() int64 {
 func (v *StreamValue) RecountSize() int64 {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	n := int64(streamBaseSize)
+	n := streamBaseSize + v.producerBytes.Load()
 	for _, node := range v.nodes {
 		n += streamNodeOverhead + int64(len(node.buf))
 	}
@@ -520,7 +523,7 @@ func (v *StreamValue) Clone() Value {
 	defer v.mu.RUnlock()
 
 	cloned := &StreamValue{
-		idmp:         v.idmp.clone(),
+		producers:    v.producers.clone(),
 		nodes:        make([]*streamNode, len(v.nodes)),
 		count:        v.count,
 		LastID:       v.LastID,
@@ -530,6 +533,7 @@ func (v *StreamValue) Clone() Value {
 		EntriesAdded: v.EntriesAdded,
 		Groups:       make(map[string]*ConsumerGroup),
 	}
+	cloned.producerBytes.Store(v.producerBytes.Load())
 
 	for i, node := range v.nodes {
 		c := *node

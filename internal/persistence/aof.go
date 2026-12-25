@@ -959,12 +959,12 @@ func (rw *AOFRewriter) writeArray(w *bufio.Writer, key string, v *store.ArrayVal
 	return nil
 }
 
-// writeStreamIDMP re-emits a stream's IDMP state as Redis rewrites it:
+// writeStreamIDMP re-emits what a stream remembers of its producers:
 // XCFGSET when its settings are not the server's defaults, then one
 // XIDMPRECORD per remembered iid whose entry is still in the stream. The
 // caller holds the stream's read lock.
 func (rw *AOFRewriter) writeStreamIDMP(w *bufio.Writer, key string, sv *store.StreamValue) error {
-	m := sv.IDMPLocked()
+	m := sv.DescribeIDMPLocked(time.Now().UnixMilli())
 	if m == nil {
 		m = &store.StreamIDMP{Duration: store.DefaultIDMPDuration, MaxSize: store.DefaultIDMPMaxSize}
 	}
@@ -975,18 +975,12 @@ func (rw *AOFRewriter) writeStreamIDMP(w *bufio.Writer, key string, sv *store.St
 			return err
 		}
 	}
-	pids := make([]string, 0, len(m.Producers))
-	for pid := range m.Producers {
-		pids = append(pids, pid)
-	}
-	sort.Strings(pids)
-	expired := time.Now().UnixMilli() - m.Duration*1000
-	for _, pid := range pids {
-		for _, e := range m.Producers[pid] {
-			if int64(e.ID.Ms) <= expired || !sv.HasEntryLocked(e.ID) {
+	for _, p := range m.Producers {
+		for _, e := range p.Entries {
+			if !sv.HasEntryLocked(e.ID) {
 				continue
 			}
-			if err := rw.writeCommand(w, "XIDMPRECORD", key, pid, e.IID, e.ID.String()); err != nil {
+			if err := rw.writeCommand(w, "XIDMPRECORD", key, p.PID, e.IID, e.ID.String()); err != nil {
 				return err
 			}
 		}

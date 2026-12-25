@@ -31,8 +31,8 @@ func TestDumpStreamIDMPAndNackZone(t *testing.T) {
 		t.Fatal("MarkLoadedNacked")
 	}
 	v.Groups["g"] = g
-	v.SetLoadedIDMP(&store.StreamIDMP{Duration: 100, MaxSize: 50, Added: 7, Duplicates: 2,
-		Producers: map[string][]store.IDMPEntry{"p1": {{IID: "a", ID: store.StreamID{Ms: now, Seq: 1}}}}})
+	v.LoadIDMP(&store.StreamIDMP{Duration: 100, MaxSize: 50, Added: 7, Duplicates: 2,
+		Producers: []store.IDMPProducer{{PID: "p1", Entries: []store.IDMPEntry{{IID: "a", ID: store.StreamID{Ms: now, Seq: 1}}}}}}, int64(now))
 
 	payload, err := EncodeDump(v)
 	if err != nil {
@@ -49,8 +49,8 @@ func TestDumpStreamIDMPAndNackZone(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := back.(*store.StreamValue)
-	m := s.IDMP()
-	if m == nil || m.Duration != 100 || m.MaxSize != 50 || m.Added != 7 || m.Duplicates != 2 || len(m.Producers["p1"]) != 1 {
+	m := s.DescribeIDMP(int64(now))
+	if m == nil || m.Duration != 100 || m.MaxSize != 50 || m.Added != 7 || m.Duplicates != 2 || len(m.Producers) != 1 || len(m.Producers[0].Entries) != 1 {
 		t.Fatalf("IDMP after round trip: %+v", m)
 	}
 	bg := s.Groups["g"]

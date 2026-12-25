@@ -66,6 +66,8 @@ func TestXAddIDMP(t *testing.T) {
 	expect("ERR:ERR IDMP-MAXSIZE specified multiple times", "XCFGSET", "s", "IDMP-MAXSIZE", "1", "IDMP-MAXSIZE", "1")
 	expect("ERR:ERR syntax error", "XCFGSET", "s", "BOGUS", "1")
 	expect("ERR:ERR no such key", "XCFGSET", "missing", "IDMP-MAXSIZE", "1")
+	expect("ERR:ERR no such key", "XCFGSET", "missing", "BOGUS")
+	expect("ERR:ERR Invalid stream ID specified as stream command argument", "XIDMPRECORD", "missing", "", "", "bad")
 	expect("OK", "XCFGSET", "s", "IDMP-DURATION", "100")
 	if got := idmpCounts(t, c, "s"); got != "100 100 2 3 3 2" {
 		t.Fatalf("IDMP fields after XCFGSET to the same value = %s", got)

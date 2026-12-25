@@ -326,49 +326,66 @@ func cmdXADD(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	created := false
-	if stream == nil {
-		if a.noMkStream {
-			return ctx.WriteNull()
-		}
-		stream = store.NewStreamValue(0)
-		created = true
-	}
-	if a.idmpPID != "" {
-		return xaddIDMP(ctx, key, idIdx, stream, created, &a, pairs)
+	if stream == nil && a.noMkStream {
+		ctx.PropagateAs()
+		return ctx.WriteNull()
 	}
 
-	entry, trimmed, err := stream.XAddTrim(a.id, pairs, a.trim, uint64(ctx.nowMS()))
+	req := store.IDMPRequest{PID: a.idmpPID, IID: a.idmpIID}
+	if a.idmpAuto {
+		req.IID = contentIID(pairs)
+	}
+	var id string
+	var trimmed int64
+	var duplicate bool
+	add := func(s *store.StreamValue) error {
+		now := uint64(ctx.nowMS())
+		if req.PID != "" {
+			added, n, dup, err := s.XAddIDMP(a.id, pairs, a.trim, now, req)
+			id, trimmed, duplicate = added.String(), n, dup
+			return err
+		}
+		entry, n, err := s.XAddTrim(a.id, pairs, a.trim, now)
+		if err == nil {
+			id, trimmed = entry.ID, n
+		}
+		return err
+	}
+	if stream != nil {
+		err = add(stream)
+	} else {
+		// The new stream gets its entry before others can see it. Another
+		// client may create the key first; the entry then goes to that one.
+		created := store.NewStreamValue(0)
+		if err = add(created); err == nil {
+			var v store.Value
+			var installed bool
+			v, installed, err = ctx.Store.GetOrCreate(key, func() store.Value { return created })
+			if err == nil && !installed {
+				if existing, ok := v.(*store.StreamValue); ok {
+					err = add(existing)
+				} else {
+					err = store.ErrWrongType
+				}
+			}
+		}
+	}
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	if created {
-		// Install the new stream only if the key is still missing: a plain
-		// Set let two concurrent creators both store one, the second
-		// replacing the first and its entry.
-		v, installed, err := ctx.Store.GetOrCreate(key, func() store.Value { return stream })
-		if err != nil {
-			return ctx.WriteError(err)
-		}
-		if !installed {
-			existing, ok := v.(*store.StreamValue)
-			if !ok {
-				return ctx.WriteError(store.ErrWrongType)
-			}
-			if entry, trimmed, err = existing.XAddTrim(a.id, pairs, a.trim, uint64(ctx.nowMS())); err != nil {
-				return ctx.WriteError(err)
-			}
-		}
-	}
+	// Replicas and the AOF get the ID, which for a duplicate says that
+	// nothing was added.
 	if !a.id.IDGiven || !a.id.SeqGiven {
-		ctx.Args[idIdx] = []byte(entry.ID)
+		ctx.Args[idIdx] = []byte(id)
 	}
-	ctx.notify(store.NotifyStream, "xadd", key)
-	if trimmed > 0 {
-		ctx.notify(store.NotifyStream, "xtrim", key)
+	if !duplicate {
+		ctx.notify(store.NotifyStream, "xadd", key)
+		if trimmed > 0 {
+			ctx.notify(store.NotifyStream, "xtrim", key)
+		}
+		ctx.Store.KeyNotifier().NotifyKey(key)
 	}
-	ctx.Store.KeyNotifier().NotifyKey(key)
-	return ctx.WriteBulkString(entry.ID)
+	return ctx.WriteBulkString(id)
 }
 
 func cmdXLEN(ctx *Context) error {
@@ -1328,7 +1345,7 @@ func cmdXINFO(ctx *Context) error {
 		resp.BulkString("entries-added"), resp.IntegerValue(info.EntriesAdded),
 		resp.BulkString("recorded-first-entry-id"), resp.BulkString(info.FirstID),
 	}
-	out = append(out, idmpInfoFields(stream)...)
+	out = append(out, idmpInfoFields(ctx, stream)...)
 	if !full {
 		edge := func(e *store.StreamEntry) *resp.Value {
 			if e == nil {

@@ -125,7 +125,7 @@ func appendDumpStream(out []byte, v *store.StreamValue) []byte {
 	// Redis 8.6 or 8.8 type that holds them; any other keeps _3, which
 	// Redis 7.2 and later read.
 	kind := byte(rdbTypeStreamListpacks3)
-	idmp := v.IDMPLocked()
+	idmp := v.DescribeIDMPLocked(time.Now().UnixMilli())
 	if idmp != nil {
 		kind = rdbTypeStreamListpacks4
 	}
@@ -267,26 +267,12 @@ func appendStreamIDMP(out []byte, m *store.StreamIDMP) []byte {
 	}
 	out = appendDumpLength(out, uint64(m.Duration))
 	out = appendDumpLength(out, uint64(m.MaxSize))
-	pids := make([]string, 0, len(m.Producers))
-	for pid := range m.Producers {
-		pids = append(pids, pid)
-	}
-	sort.Strings(pids)
-	out = appendDumpLength(out, uint64(len(pids)))
-	expired := uint64(max(time.Now().UnixMilli()-m.Duration*1000, 0))
-	for _, pid := range pids {
-		out = appendDumpLength(out, uint64(len(pid)))
-		out = append(out, pid...)
-		var live []store.IDMPEntry
-		for _, e := range m.Producers[pid] {
-			if e.ID.Ms > expired {
-				live = append(live, e)
-			}
-		}
-		out = appendDumpLength(out, uint64(len(live)))
-		for _, e := range live {
-			out = appendDumpLength(out, uint64(len(e.IID)))
-			out = append(out, e.IID...)
+	out = appendDumpLength(out, uint64(len(m.Producers)))
+	for _, p := range m.Producers {
+		out = append(appendDumpLength(out, uint64(len(p.PID))), p.PID...)
+		out = appendDumpLength(out, uint64(len(p.Entries)))
+		for _, e := range p.Entries {
+			out = append(appendDumpLength(out, uint64(len(e.IID))), e.IID...)
 			out = appendDumpLength(appendDumpLength(out, e.ID.Ms), e.ID.Seq)
 		}
 	}
@@ -471,31 +457,21 @@ func (d *dumpDecoder) streamIDMP(v *store.StreamValue) {
 		d.err = ErrDumpFormat
 		return
 	}
-	m := &store.StreamIDMP{Duration: int64(duration), MaxSize: int64(maxSize), Producers: map[string][]store.IDMPEntry{}}
+	m := &store.StreamIDMP{Duration: int64(duration), MaxSize: int64(maxSize)}
 	producers := d.count()
 	for i := 0; i < producers && d.err == nil; i++ {
-		pid := d.str()
+		p := store.IDMPProducer{PID: d.str()}
 		n := d.count()
-		var entries []store.IDMPEntry
-		seen := map[string]bool{}
 		for j := 0; j < n && d.err == nil; j++ {
-			iid := d.str()
-			ms, _ := d.length()
-			seq, _ := d.length()
-			if !seen[iid] && int64(ms) > time.Now().UnixMilli()-int64(duration)*1000 {
-				seen[iid] = true
-				entries = append(entries, store.IDMPEntry{IID: iid, ID: store.StreamID{Ms: ms, Seq: seq}})
-			}
+			p.Entries = append(p.Entries, store.IDMPEntry{IID: d.str(), ID: d.streamID()})
 		}
-		if len(entries) > 0 {
-			m.Producers[pid] = entries
-		}
+		m.Producers = append(m.Producers, p)
 	}
 	added, _ := d.length()
 	dups, _ := d.length()
 	m.Added, m.Duplicates = int64(added), int64(dups)
 	if d.err == nil {
-		v.SetLoadedIDMP(m)
+		v.LoadIDMP(m, time.Now().UnixMilli())
 	}
 }
 
