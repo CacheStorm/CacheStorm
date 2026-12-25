@@ -1,9 +1,11 @@
 package command
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -756,6 +758,7 @@ func cmdFTSEARCH(ctx *Context) error {
 			order.add(name)
 		}
 	}
+	columns := newSentColumns(idx, req, search.Yields(query))
 	for i := start; i < len(hits) && i-start < req.limit; i++ {
 		h := hits[i]
 		key := h.doc.Key
@@ -802,13 +805,31 @@ func cmdFTSEARCH(ctx *Context) error {
 		}
 		// The highlighter wrote the row's values before they reply.
 		text := replyText(idx, h.doc, req, h.yields, hl)
-		if req.withSortKeys {
-			add("sortkey", replyKeyValue(searchReplyKey(idx, req, h.doc, h.yields, req.sortBy, true, text)))
+		rewrite := func(c sentColumn) func(string) string {
+			return func(v string) string {
+				if c.kept() {
+					return v
+				}
+				if h.doc.JSON != nil {
+					if _, single := search.JSONText(idx, h.doc, cmp.Or(columns.source[c.name], c.name)); !single {
+						return v
+					}
+				}
+				return text(c.name, v)
+			}
 		}
-		if required := req.required; len(required) > requiredFrom(req.withSortKeys) {
+		var row *search.Row
+		if columns != nil {
+			row = columns.row(idx, h.doc, h.yields)
+		}
+		if req.withSortKeys {
+			add("sortkey", sentReply(columns.sort.value(row).Rewrite(rewrite(columns.sort))))
+		}
+		if required := req.requiredNames(); len(required) > 0 {
 			var pairs []*resp.Value
-			for _, name := range required[requiredFrom(req.withSortKeys):] {
-				v := replyKeyValue(searchReplyKey(idx, req, h.doc, h.yields, name, false, text))
+			for _, name := range required {
+				column := columns.keys.column(name)
+				v := sentReply(column.required(row).Rewrite(rewrite(column)))
 				if resp3 {
 					pairs = append(pairs, resp.BulkString(name), v)
 				} else {
@@ -821,6 +842,9 @@ func cmdFTSEARCH(ctx *Context) error {
 		}
 		if !req.noContent {
 			doc := documentReply(idx, h.doc, req, order, h.yields, hl)
+			if !req.returnSet {
+				doc.Array = append(doc.Array, columns.joinedFields(idx, h.doc)...)
+			}
 			if resp3 {
 				doc = resp.PairsValue(doc.Array)
 			}
@@ -912,17 +936,6 @@ func yieldValue(yields [][2]string, name string) (string, bool) {
 	return "", false
 }
 
-// searchSortName is the name SORTBY's field takes in a search's reply.
-func searchSortName(idx *search.Index, req *searchRequest) string {
-	if req.sortBy == "" {
-		return ""
-	}
-	if f := idx.Field(req.sortBy); f != nil && !idx.JSON {
-		return f.Identifier
-	}
-	return req.sortBy
-}
-
 // fieldOrder is the order a search's replies give fields in: RediSearch
 // lists a result's fields in the order the query first met them, the
 // SORTBY field first.
@@ -951,8 +964,8 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 	for _, y := range yields {
 		o.add(y[0])
 	}
-	if sortName := searchSortName(idx, req); sortName != "" {
-		o.add(sortName)
+	if req.sortBy != "" {
+		o.add(req.sortBy)
 	}
 	// The fields HIGHLIGHT and SUMMARIZE name are looked up when the reply
 	// is built, before the document loads the others.
@@ -987,12 +1000,18 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		expanded := make(map[string]*resp.Value)
 		for _, r := range req.returns {
 			o.add(r[1])
+			if f := idx.NamedField(req.sortBy); f != nil && (idx.JSON || !f.Sortable) && r[1] == req.sortBy {
+				// The SORTBY loaded it already.
+				r[0] = req.sortBy
+			}
 			if req.pipe != nil && req.pipe.owned[r[1]] {
 				// A key the steps wrote or loaded, which RETURN does not
 				// load again.
 				if v, null, ok := req.pipe.value(doc.Key, r[1]); ok {
 					if null {
 						expanded[r[1]] = resp.NullBulkString()
+					} else if ms := req.pipe.loadedMatches(doc.Key, r[1]); ms != nil && req.expand {
+						expanded[r[1]] = expandJSONMatches(ms)
 					} else if f, ok := req.pipe.rows[doc.Key].PlainNumber(r[1]); ok && req.expand {
 						expanded[r[1]] = expandNumber(f)
 					} else {
@@ -1030,14 +1049,13 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 					}
 				}
 			}
-			if !req.multi && doc.JSON != nil && r[0] == req.sortBy && r[1] == r[0] {
-				// Before dialect 3 the SORTBY field, returned under its own
-				// name, keeps the value the sorter read: a SORTABLE field's
-				// sorting vector value (an array's first value, nothing for
-				// a null).
-				if f := idx.Field(r[0]); f != nil && f.Name == r[0] && f.Sortable {
-					if v, ok := search.JSONSortOf(idx, doc, r[0], false); ok && v.Kind != search.JSONSortNull {
-						values[r[1]] = v.Out
+			if !req.multi && doc.JSON != nil && r[1] == r[0] && (r[0] == req.sortBy || req.pipe.read(r[0])) {
+				// Before dialect 3 a SORTABLE field the SORTBY or a step
+				// read keeps the value it was read as: an array's first
+				// value, nothing for a null.
+				if f := idx.NamedField(r[0]); f != nil && f.Sortable {
+					if v := sortedReply(idx, doc, f, req); v != nil {
+						expanded[r[1]] = v
 					}
 					continue
 				}
@@ -1059,7 +1077,11 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		}
 	case doc.JSON != nil:
 		for _, y := range yields {
-			out = append(out, resp.BulkString(y[0]), resp.BulkString(y[1]))
+			v := resp.BulkString(y[1])
+			if f, err := strconv.ParseFloat(y[1], 64); err == nil && req.expand {
+				v = expandNumber(f)
+			}
+			out = append(out, resp.BulkString(y[0]), v)
 		}
 		if req.pipe != nil {
 			// The steps' keys: a JSON document loads none of its fields
@@ -1072,6 +1094,8 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 					if v, ok := r.Value(name); ok {
 						if r.IsNull(name) {
 							out = append(out, resp.BulkString(name), resp.NullBulkString())
+						} else if ms := req.pipe.loadedMatches(doc.Key, name); ms != nil && req.expand {
+							out = append(out, resp.BulkString(name), expandJSONMatches(ms))
 						} else if f, ok := r.PlainNumber(name); ok && req.expand {
 							out = append(out, resp.BulkString(name), expandNumber(f))
 						} else {
@@ -1083,12 +1107,10 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		} else if req.sortBy != "" && req.limit > 0 {
 			// The SORTBY field RediSearch loaded comes before the document.
 			if _, ok := yieldValue(yields, req.sortBy); !ok {
-				// A null RediSearch loaded (a field not SORTABLE) replies as
-				// one.
-				if v, ok := search.JSONSortOf(idx, doc, req.sortBy, req.multi); ok && v.Kind == search.JSONSortNull {
-					out = append(out, resp.BulkString(req.sortBy), resp.NullBulkString())
-				} else if ok {
-					out = append(out, resp.BulkString(req.sortBy), resp.BulkString(v.Out))
+				if f := idx.NamedField(req.sortBy); f != nil {
+					if v := sortedReply(idx, doc, f, req); v != nil {
+						out = append(out, resp.BulkString(req.sortBy), v)
+					}
 				}
 			}
 		}
@@ -1100,12 +1122,6 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		default:
 			out = append(out, resp.BulkString("$"), resp.BulkBytes(store.AppendJSON(nil, doc.JSON)))
 		}
-		if fields := requiredJSONFields(idx, req, yields); len(fields) > 0 {
-			// They reply as RETURN would send them.
-			sub := *req
-			sub.returns, sub.returnSet, sub.pipe, sub.sortBy = fields, true, nil, ""
-			out = append(out, documentReply(idx, doc, &sub, nil, nil, nil).Array...)
-		}
 	default:
 		values := make(map[string]string, len(doc.Fields))
 		for _, y := range yields {
@@ -1114,6 +1130,22 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		for _, kv := range doc.Fields {
 			o.add(kv[0])
 			values[kv[0]] = kv[1]
+		}
+		// A field a SORTBY or a step read under a name the hash does not
+		// have replies too, as it was read.
+		for _, name := range slices.Concat([]string{req.sortBy}, req.pipe.readNames()) {
+			if _, ok := values[name]; ok {
+				continue
+			}
+			if f := idx.NamedField(name); f != nil && f.Name != f.Identifier {
+				if f.Sortable {
+					if v, ok := idx.Kept(doc, f).Reply(); ok {
+						values[name] = v
+					}
+				} else if v, ok := doc.HashField(f.Identifier); ok {
+					values[name] = v
+				}
+			}
 		}
 		// The keys an APPLY wrote keep their values; a field the steps only
 		// read or LOAD loaded loads again from the document.

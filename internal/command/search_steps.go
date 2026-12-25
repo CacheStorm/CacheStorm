@@ -2,9 +2,11 @@ package command
 
 import (
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/cachestorm/cachestorm/internal/search"
+	"github.com/cachestorm/cachestorm/internal/store"
 )
 
 // An FT.SEARCH with APPLY, LOAD or FILTER steps runs them over its results
@@ -53,6 +55,28 @@ func (p *searchPipe) summarized(docKey, name string) bool {
 	}
 	_, num := r.Number(name)
 	return !num
+}
+
+// readNames are the names the steps read or wrote.
+func (p *searchPipe) readNames() []string {
+	if p == nil {
+		return nil
+	}
+	return p.order
+}
+
+// read reports whether a step read name of the index and none wrote it.
+func (p *searchPipe) read(name string) bool {
+	return p != nil && !p.owned[name] && slices.Contains(p.order, name)
+}
+
+// loadedMatches are the JSON values a LOAD or a step read as name, for FORMAT EXPAND.
+func (p *searchPipe) loadedMatches(docKey, name string) []*store.JNode {
+	if r := p.rows[docKey]; r != nil && (p.loaded[name] || !p.owned[name]) {
+		ms, _ := r.Expanded(name)
+		return ms
+	}
+	return nil
 }
 
 // value returns a key's value the steps wrote for a document.
@@ -192,8 +216,7 @@ func (s *stepSearch) arrange(ranks bool) error {
 		}
 		s.prepare(n.run)
 		// What a later step writes to the name does not change the key.
-		req.sortKeyField, _ = s.keys.field(req.sortBy)
-		req.sortKeySet = true
+		req.sortColumn = s.keys.column(req.sortBy)
 		s.gather("Sorter", func(rows []*search.Row) ([]*search.Row, error) {
 			return search.SortRowsTopErr(rows, keys, len(rows))
 		})
@@ -252,7 +275,7 @@ func (s *stepSearch) addExpr(step *requestStep) error {
 		return nil
 	}
 	s.apply(parsed, e.name)
-	s.keys.write(e.name)
+	s.keys.apply(e.name, parsed)
 	if s.used[e.name] {
 		s.renamed[e.name] = true
 	}

@@ -200,10 +200,7 @@ func (r *Row) LoadAll(skip func(name string) bool) {
 	if r.doc.JSON != nil {
 		if skip == nil || !skip("$") {
 			if r.multi {
-				r.Set("$", "["+jsonText(r.doc)+"]")
-				if r.expand {
-					r.setExpanded("$", []*store.JNode{r.doc.JSON})
-				}
+				r.wholeJSON()
 			} else {
 				r.Set("$", jsonText(r.doc))
 			}
@@ -269,8 +266,10 @@ func (r *Row) LoadAs(name, as string) {
 			if as == name {
 				r.masked = append(r.masked, as)
 			}
-			return
+		} else {
+			r.setSortValue(as, v)
 		}
+		return
 	}
 	if r.doc.JSON != nil {
 		if first, ok := firstJSONMatch(r.idx, r.doc, name); ok {
@@ -473,6 +472,20 @@ func jsonScalarValue(n *store.JNode) JSONSortValue {
 	return JSONSortValue{Kind: JSONSortStr, Str: out, Out: out}
 }
 
+// keptJSONValue is a single value as the index keeps it for a SORTABLE
+// field: a boolean as its name, a number as a double.
+func keptJSONValue(n *store.JNode) JSONSortValue {
+	v := jsonScalarValue(n)
+	switch {
+	case n.Kind == store.JBool:
+		name := strconv.FormatBool(n.Bool)
+		return JSONSortValue{Kind: JSONSortStr, Str: name, Out: name}
+	case v.Kind == JSONSortNum:
+		v.Out = FormatNumber(v.Num)
+	}
+	return v
+}
+
 // JSONSortOf is a JSON document's sort value for a field or path: a
 // SORTABLE field's sorting vector value (an array's pair of its first
 // value and its matches), or the value RediSearch loads, which from
@@ -530,7 +543,7 @@ func JSONSortOf(idx *Index, doc *Document, name string, multi bool) (JSONSortVal
 		if ms[0].Kind == store.JNull {
 			return JSONSortValue{}, false
 		}
-		return jsonScalarValue(ms[0]), true
+		return keptJSONValue(ms[0]), true
 	case f != nil && f.Sortable:
 		return duo(serialized())
 	case multi:

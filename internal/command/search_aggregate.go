@@ -77,7 +77,7 @@ type aggregation struct {
 	// started is set once a reply was read.
 	started bool
 	// sortKey reads what WITHSORTKEYS sends, nil without a sort.
-	sortKey func(r *search.Row) search.ReplyKey
+	sortKey func(r *search.Row) search.Sent
 	// explains are the rows' scores explained (EXPLAINSCORE).
 	explains map[*search.Row]*search.ScoreExplain
 	// required are the names _REQUIRED_FIELDS gave. They are looked up
@@ -91,9 +91,7 @@ type aggregation struct {
 func newAggregation(st *store.Store, idx *search.Index, req *searchRequest, query search.Node, found []search.Hit) (*aggregation, error) {
 	a := &aggregation{req: req, idx: idx, keys: newRowKeys(idx)}
 	a.docs = newDocumentFeed(a, st, found)
-	if from := requiredFrom(req.withSortKeys); len(req.required) > from {
-		a.required = req.required[from:]
-	}
+	a.required = req.requiredNames()
 	pass := func(*search.Row) error { return nil }
 	a.from("Index", a.docs.next)
 	for _, name := range search.Yields(query) {
@@ -208,7 +206,7 @@ func (a *aggregation) addExpr(s *requestStep) error {
 		return nil
 	}
 	a.apply(expr, s.name)
-	a.keys.write(s.name)
+	a.keys.apply(s.name, expr)
 	return nil
 }
 
@@ -248,7 +246,7 @@ func (a *aggregation) addSort(arr arrangement, byIndex bool) error {
 		}
 		return search.SortRowsTopErr(rows, arr.keys, keep)
 	})
-	a.sortKey = sortKeyReader(a.idx, a.keys, arr.keys[0].Field)
+	a.sortKey = a.keys.column(arr.keys[0].Field).value
 	return nil
 }
 
@@ -284,9 +282,10 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 		return nil, false, err
 	}
 	if len(rows) > 0 && a.late == nil {
+		a.keys.settle()
 		a.late = a.reads()
 		for _, name := range a.required {
-			if _, known := a.keys.field(name); !known {
+			if f := a.keys.schemaField(name); f != nil && f.Sortable {
 				a.late.read(name, false)
 			}
 		}
@@ -428,16 +427,16 @@ func (a *aggregation) reply(r *search.Row, order []string, resp3 bool) []*resp.V
 		add("payload", resp.NullBulkString())
 	}
 	if a.req.withSortKeys {
-		var key search.ReplyKey
+		var key search.Sent
 		if a.sortKey != nil {
 			key = a.sortKey(r)
 		}
-		add("sortkey", replyKeyValue(key))
+		add("sortkey", sentReply(key))
 	}
 	if len(a.required) > 0 {
 		var pairs []*resp.Value
 		for _, name := range a.required {
-			v := replyKeyValue(requiredKey(a.idx, a.keys, r, name))
+			v := sentReply(a.keys.column(name).required(r))
 			if resp3 {
 				pairs = append(pairs, resp.BulkString(name), v)
 			} else {

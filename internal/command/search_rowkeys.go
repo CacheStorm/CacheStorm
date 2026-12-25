@@ -41,6 +41,8 @@ type rowKey struct {
 	// read it. Neither is loaded over. fetched is set when a step read
 	// the document for it.
 	written, loaded, fetched bool
+	// copied is set for a value an APPLY only copied from another name.
+	copied bool
 }
 
 func newRowKeys(idx *search.Index) *rowKeys {
@@ -83,6 +85,17 @@ func (k *rowKeys) replyOrder() []string {
 	return order
 }
 
+// settle ends what LOAD * does to the names read after it, which come after
+// those it came across.
+func (k *rowKeys) settle() {
+	for _, name := range k.metOrder {
+		if !k.has(name) {
+			k.add(name, k.met[name])
+		}
+	}
+	k.everything = false
+}
+
 // schemaField is the field of a name, as long as rows have documents.
 func (k *rowKeys) schemaField(name string) *search.Field {
 	if k.grouped {
@@ -100,6 +113,12 @@ func (k *rowKeys) write(name string) {
 	key.written, key.field = true, nil
 }
 
+// apply notes that an APPLY writes expr's value as name.
+func (k *rowKeys) apply(name string, expr *search.Expr) {
+	k.write(name)
+	k.keys[name].copied = expr.Copies()
+}
+
 // load notes that a LOAD reads the field src as name, and reports whether
 // it does: a value the request wrote or loaded stays.
 func (k *rowKeys) load(src, name string) bool {
@@ -111,6 +130,9 @@ func (k *rowKeys) load(src, name string) bool {
 		return false
 	}
 	key.loaded = true
+	if !k.idx.JSON {
+		key.field = k.schemaField(src)
+	}
 	return true
 }
 

@@ -153,7 +153,7 @@ func (r *searchRequest) checkReply(idx *search.Index) error {
 	if r.noContent || r.limit == 0 || !r.hl.active() {
 		return nil
 	}
-	return r.hl.checkSummarized(idx, r, searchSortName(idx, r))
+	return r.hl.checkSummarized(idx, r, r.sortBy)
 }
 
 // hasSteps reports whether a search has an APPLY, LOAD or FILTER step.

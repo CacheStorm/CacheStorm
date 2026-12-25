@@ -282,7 +282,7 @@ func countReplyRows(v *resp.Value, resp3 bool, req *searchRequest) int {
 		return 0
 	}
 	n := len(v.Array) - 1
-	width := max(0, len(req.required)-requiredFrom(req.withSortKeys))
+	width := len(req.requiredNames())
 	for _, on := range []bool{req.searching, req.withScores, req.withPayloads, req.withSortKeys, !req.noContent} {
 		if on {
 			width++

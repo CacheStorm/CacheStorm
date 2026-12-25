@@ -51,10 +51,8 @@ type searchRequest struct {
 	// stepKeys the keys they made.
 	pipe     *searchPipe
 	stepKeys *rowKeys
-	// sortKeyField is the schema field of the sorter's key, when the
-	// steps' sorter found one (sortKeySet).
-	sortKeyField *search.Field
-	sortKeySet   bool
+	// sortColumn is what the steps' sorter sorted by.
+	sortColumn sentColumn
 }
 
 type stepKind int
