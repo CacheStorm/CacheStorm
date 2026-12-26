@@ -555,35 +555,32 @@ func currentMemoryFigures(ctx *Context) (memoryFigures, int64) {
 	return readMemoryFigures(ctx, used, readGoMemory()), keys
 }
 
-// memoryDoctorReport is MEMORY DOCTOR: Redis' checks for an empty instance,
-// a past peak and a large RSS overhead, plus a maxmemory that is nearly
-// reached with nothing to evict.
+// memoryDoctorReport is MEMORY DOCTOR: it looks for a past peak, for memory the
+// process holds beyond its data, and for a maxmemory that is nearly reached with
+// nothing to evict.
 func memoryDoctorReport(ctx *Context) string {
 	m, _ := currentMemoryFigures(ctx)
 	if m.used < 5<<20 {
-		return "Hi Sam, this instance is empty or is using very little memory, my issues detector can't be used in these conditions. " +
-			"Please, leave for your mission on Earth and fill it with some data. The new Sam and I will be back to our programming as soon as I finished rebooting."
+		return "There is less than 5 MB of data, too little to tell anything from. Ask again when there is more."
 	}
-	var issues []string
+	var found []string
 	if m.peak > m.used*3/2 {
-		issues = append(issues, " * Peak memory: In the past this instance used more than 150% the memory that is currently using ("+humanBytes(m.peak)+
-			" against "+humanBytes(m.used)+"). The Go runtime returns freed memory to the operating system gradually, so the RSS can stay high for a while after a peak. "+
-			"If the peak was occasional and you want the memory back now, run MEMORY PURGE.")
+		found = append(found, "Past peak: the data once took "+humanBytes(m.peak)+" and takes "+humanBytes(m.used)+
+			" now. Freed memory goes back to the operating system little by little; MEMORY PURGE returns it at once.")
 	}
 	if m.fragmentation() > 1.4 && m.rss-m.used > 64<<20 {
-		issues = append(issues, " * High total RSS: This instance has an RSS of "+humanBytes(m.rss)+" for "+humanBytes(m.used)+" of data, a ratio of "+
-			strconv.FormatFloat(m.fragmentation(), 'f', 2, 64)+". This is usually due to a memory peak (see above) or to garbage the Go runtime has not collected yet. "+
-			"MEMORY PURGE runs a collection and returns free memory to the operating system; a lower GOGC trades CPU for a smaller heap.")
+		found = append(found, "Overhead: the process holds "+humanBytes(m.rss)+" for "+humanBytes(m.used)+" of data, "+
+			strconv.FormatFloat(m.fragmentation(), 'f', 2, 64)+" times as much. After a peak, or between two garbage collections, this is normal. "+
+			"MEMORY PURGE collects now; a lower GOGC keeps the process smaller and costs CPU time.")
 	}
 	if limit, policy := ctx.Store.MemoryLimit(); limit > 0 && m.used > limit*9/10 && policy == store.EvictionNoEviction {
-		issues = append(issues, " * Near maxmemory: "+humanBytes(m.used)+" of the "+humanBytes(limit)+
-			" maxmemory is used and the policy is noeviction, so writes will soon be refused with OOM. Raise maxmemory or choose an eviction policy.")
+		found = append(found, "Near maxmemory: "+humanBytes(m.used)+" of "+humanBytes(limit)+
+			" are in use and the policy is noeviction, so writes will soon fail with OOM. Raise maxmemory or choose a policy that evicts.")
 	}
-	if len(issues) == 0 {
-		return "Hi Sam, I can't find any memory issue in your instance. I can only account for what occurs on this base."
+	if len(found) == 0 {
+		return "No memory problem found."
 	}
-	return "Sam, I detected a few issues in this CacheStorm instance memory implants:\n\n" + strings.Join(issues, "\n\n") +
-		"\n\nI'm here to keep you safe, Sam. I want to help you.\n"
+	return "Found " + strconv.Itoa(len(found)) + " to look at:\n\n* " + strings.Join(found, "\n\n* ") + "\n"
 }
 
 // zsetIsSkiplist reports whether Redis holds the sorted set as a skiplist

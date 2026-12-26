@@ -4,7 +4,7 @@ import "sync/atomic"
 
 // Byte estimates for the collection types. SizeOf of a collection is its base
 // plus the sum of its elements' sizes. The figures were measured from the live
-// heap these structures take (Go map groups, order slices, skiplist nodes, the
+// heap these structures take (Go map groups, order slices, orderTree leaves, the
 // packed buffers of small hashes, sets and sorted sets), so used_memory and
 // maxmemory track what the process really holds: within about a fifth for
 // collections of one to two hundred elements. The size counter of a hash, set
@@ -18,7 +18,7 @@ const (
 	setBaseSize       = 337
 	setMemberOverhead = 45
 	zsetBaseSize      = 930
-	zsetMemberOverhd  = 122
+	zsetMemberOverhd  = 90
 	streamBaseSize    = 48
 	// The compact forms: a packed hash or listpack set costs its struct
 	// and a few bytes per element besides the bytes themselves, an intset

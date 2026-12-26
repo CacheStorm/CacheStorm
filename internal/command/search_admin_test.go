@@ -33,7 +33,7 @@ func TestFTConfig(t *testing.T) {
 		{"+OK\r\n", []string{"SET", "MAXSEARCHRESULTS", "1000000"}},
 		{"-SEARCH_VALUE_BAD Default dialect version cannot be higher than 4\r\n", []string{"SET", "DEFAULT_DIALECT", "5"}},
 		{"-SEARCH_SYNTAX Minimum stem length cannot be lower than 2\r\n", []string{"SET", "MINSTEMLEN", "1"}},
-		{"*1\r\n*5\r\n+TIMEOUT\r\n+Description\r\n+Query (search) timeout\r\n+Value\r\n$3\r\n500\r\n", []string{"HELP", "TIMEOUT"}},
+		{"*1\r\n*5\r\n+TIMEOUT\r\n+Description\r\n+Milliseconds a query may take. Accepted for compatibility, without effect in CacheStorm.\r\n+Value\r\n$3\r\n500\r\n", []string{"HELP", "TIMEOUT"}},
 		{"*0\r\n", []string{"GET", "NOSUCH"}},
 		{"-ERR unknown subcommand 'FOO'. Try FT.CONFIG HELP.\r\n", []string{"FOO", "BAR"}},
 		{"-ERR wrong number of arguments for 'FT.CONFIG|GET' command\r\n", []string{"GET"}},

@@ -180,3 +180,11 @@ func TestListChunksMatchSliceModel(t *testing.T) {
 		}
 	}
 }
+
+func sumListElems(elems [][]byte) int64 {
+	var n int64
+	for _, el := range elems {
+		n += listElemSize(el)
+	}
+	return n
+}

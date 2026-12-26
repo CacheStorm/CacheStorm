@@ -2,7 +2,6 @@ package store
 
 import (
 	"encoding/binary"
-	"strconv"
 )
 
 // Redis stores a stream as a radix tree of listpack nodes. Approximate ("~")
@@ -46,58 +45,6 @@ const (
 	streamNodeOverhead = 160
 )
 
-func lpIntSize(v int64) int {
-	switch {
-	case v >= 0 && v <= 127:
-		return 1
-	case v >= -4096 && v <= 4095:
-		return 2
-	case v >= -32768 && v <= 32767:
-		return 3
-	case v >= -8388608 && v <= 8388607:
-		return 4
-	case v >= -2147483648 && v <= 2147483647:
-		return 5
-	}
-	return 9
-}
-
-func lpBacklenSize(l int) int {
-	switch {
-	case l <= 127:
-		return 1
-	case l < 16383:
-		return 2
-	case l < 2097151:
-		return 3
-	case l < 268435455:
-		return 4
-	}
-	return 5
-}
-
-func lpElem(enc int) int { return enc + lpBacklenSize(enc) }
-
-func lpIntElem(v int64) int { return lpElem(lpIntSize(v)) }
-
-func lpStrElem(s string) int {
-	if len(s) > 0 && len(s) <= 20 {
-		if v, err := strconv.ParseInt(s, 10, 64); err == nil && strconv.FormatInt(v, 10) == s {
-			return lpIntElem(v)
-		}
-	}
-	n := len(s)
-	switch {
-	case n <= 63:
-		return lpElem(1 + n)
-	case n <= 4095:
-		return lpElem(2 + n)
-	}
-	return lpElem(5 + n)
-}
-
-func lpBytesElem(b []byte) int { return lpStrElem(string(b)) }
-
 func sameStreamFields(master []string, pairs []StreamField) bool {
 	if len(master) != len(pairs) {
 		return false
@@ -117,10 +64,10 @@ func (n *streamNode) full(raw int) bool {
 
 func newStreamNode(id StreamID, pairs []StreamField) *streamNode {
 	names := make([]string, len(pairs))
-	size := 7 + lpIntElem(1) + lpIntElem(0) + lpIntElem(int64(len(pairs))) + lpIntElem(0)
+	size := packedHeader + packedIntSize(1) + packedIntSize(0) + packedIntSize(int64(len(pairs))) + packedIntSize(0)
 	for i, p := range pairs {
 		names[i] = p.Name
-		size += lpStrElem(p.Name)
+		size += packedElemSize(p.Name)
 	}
 	return &streamNode{master: id, masterFields: names, bytes: size}
 }
@@ -145,20 +92,20 @@ func (n *streamNode) add(id StreamID, pairs []StreamField) int {
 	if same {
 		flags = streamSameFields
 	}
-	size := lpIntElem(flags) + lpIntElem(int64(id.Ms-n.master.Ms)) + lpIntElem(int64(id.Seq-n.master.Seq))
+	size := packedIntSize(flags) + packedIntSize(int64(id.Ms-n.master.Ms)) + packedIntSize(int64(id.Seq-n.master.Seq))
 	lpCount := int64(len(pairs) + 3)
 	if same {
 		for _, p := range pairs {
-			size += lpBytesElem(p.Value)
+			size += packedElemSize(p.Value)
 		}
 	} else {
-		size += lpIntElem(int64(len(pairs)))
+		size += packedIntSize(int64(len(pairs)))
 		for _, p := range pairs {
-			size += lpStrElem(p.Name) + lpBytesElem(p.Value)
+			size += packedElemSize(p.Name) + packedElemSize(p.Value)
 		}
 		lpCount += int64(len(pairs) + 1)
 	}
-	size += lpIntElem(lpCount)
+	size += packedIntSize(lpCount)
 	n.bytes += size
 	n.total++
 	n.live++

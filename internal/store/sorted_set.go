@@ -12,7 +12,7 @@ import (
 
 // SortedSetValue holds a set of at most zsetSmallMax members packed in one
 // buffer in (score, member) order, like Redis' listpack, and a bigger one as
-// a map of scores with a skiplist for the order, built on first use. The
+// a map of scores with an orderTree, built on first use. The
 // buffer is copy-on-write, so members read from it stay valid.
 type SortedSetValue struct {
 	zl []byte
@@ -24,7 +24,7 @@ type SortedSetValue struct {
 	mu      sync.RWMutex
 	dead    bool
 	size    sizeCounter
-	index   atomic.Pointer[zskiplist]
+	index   atomic.Pointer[orderTree]
 	indexMu sync.Mutex
 	scanCache
 	big bool
@@ -164,12 +164,8 @@ func (v *SortedSetValue) Clone() Value {
 	for k, score := range v.dict {
 		cloned.dict[k] = score
 	}
-	if z := v.index.Load(); z != nil && z.length == len(v.dict) {
-		c := newZskiplist()
-		for x := z.first(); x != nil; x = x.level[0].forward {
-			c.insert(x.score, x.member)
-		}
-		cloned.index.Store(c)
+	if t := v.index.Load(); t != nil && t.count == len(v.dict) {
+		cloned.index.Store(t.clone())
 	}
 	return cloned
 }
@@ -178,14 +174,6 @@ type SortedEntry struct {
 	Member string
 	Score  float64
 }
-
-type sortedEntries []SortedEntry
-
-func (s sortedEntries) Len() int { return len(s) }
-func (s sortedEntries) Less(i, j int) bool {
-	return s[i].Score < s[j].Score || (s[i].Score == s[j].Score && s[i].Member < s[j].Member)
-}
-func (s sortedEntries) Swap(i, j int) { s[i], s[j] = s[j], s[i] }
 
 // All yields every member and its score: in (score, member) order for a
 // small set, in no particular order for a big one. The caller holds the
@@ -207,24 +195,25 @@ func (v *SortedSetValue) All() iter.Seq2[string, float64] {
 	}
 }
 
-// ordered returns the skiplist of a big set, building it from the map when
-// it is missing or out of step. The caller holds the value's lock (a read
-// lock is enough).
-func (v *SortedSetValue) ordered() *zskiplist {
-	if z := v.index.Load(); z != nil && z.length == len(v.dict) {
-		return z
+// ordered returns the order of a big set, building it from the map when it is
+// missing or out of step. The caller holds the value's lock (a read lock is
+// enough).
+func (v *SortedSetValue) ordered() *orderTree {
+	if t := v.index.Load(); t != nil && t.count == len(v.dict) {
+		return t
 	}
 	v.indexMu.Lock()
 	defer v.indexMu.Unlock()
-	if z := v.index.Load(); z != nil && z.length == len(v.dict) {
-		return z
+	if t := v.index.Load(); t != nil && t.count == len(v.dict) {
+		return t
 	}
-	z := newZskiplist()
+	entries := make([]SortedEntry, 0, len(v.dict))
 	for m, score := range v.dict {
-		z.insert(score, m)
+		entries = append(entries, SortedEntry{Member: m, Score: score})
 	}
-	v.index.Store(z)
-	return z
+	t := newOrderTree(entries)
+	v.index.Store(t)
+	return t
 }
 
 func (v *SortedSetValue) smallFind(member string) (zlEntry, bool) {
@@ -268,8 +257,8 @@ func (v *SortedSetValue) Remove(member string) bool {
 		if !exists {
 			return false
 		}
-		if z := v.index.Load(); z != nil {
-			z.delete(score, member)
+		if t := v.index.Load(); t != nil {
+			t.remove(SortedEntry{Member: member, Score: score})
 		}
 		delete(v.dict, member)
 	}
@@ -345,15 +334,15 @@ func (v *SortedSetValue) Put(member string, score float64) bool {
 			return false
 		}
 	} else {
-		z := v.ordered()
+		t := v.ordered()
 		old, exists := v.dict[member]
 		if exists && old == score {
 			return false
 		}
 		if exists {
-			z.delete(old, member)
+			t.remove(SortedEntry{Member: member, Score: old})
 		}
-		z.insert(score, member)
+		t.insert(SortedEntry{Member: member, Score: score})
 		v.dict[member] = score
 		if exists {
 			return false
@@ -366,15 +355,15 @@ func (v *SortedSetValue) Put(member string, score float64) bool {
 
 func (v *SortedSetValue) toDict() {
 	v.dict = make(map[string]float64, v.zn*2)
-	z := newZskiplist()
+	entries := make([]SortedEntry, 0, v.zn)
 	v.zlEach(func(_ int, e zlEntry) bool {
 		m, score := string(v.zl[e.ms:e.me]), v.zlScore(e)
 		v.dict[m] = score
-		z.insert(score, m)
+		entries = append(entries, SortedEntry{Member: m, Score: score})
 		return true
 	})
 	v.zl, v.zn = nil, 0
-	v.index.Store(z)
+	v.index.Store(newOrderTree(entries))
 	v.adj.Store(zsetBaseSize - zsetPackedBase)
 }
 
@@ -396,7 +385,7 @@ func (v *SortedSetValue) Rank(member string, reverse bool) int {
 	if v.dict == nil {
 		r, _ = v.smallPos(score, member)
 	} else {
-		r = v.ordered().rank(score, member) - 1
+		r = v.ordered().rank(SortedEntry{Member: member, Score: score})
 	}
 	if reverse {
 		return v.Card() - 1 - r
@@ -430,17 +419,7 @@ func (v *SortedSetValue) walk(from int, reverse bool, fn func(SortedEntry) bool)
 		})
 		return
 	}
-	x := v.ordered().byRank(from + 1)
-	for x != nil {
-		if !fn(SortedEntry{Member: x.member, Score: x.score}) {
-			return
-		}
-		if reverse {
-			x = x.backward
-		} else {
-			x = x.level[0].forward
-		}
-	}
+	v.ordered().walk(from, reverse, fn)
 }
 
 // at returns the member at 0-based rank i, which is in range.
@@ -456,26 +435,13 @@ func (v *SortedSetValue) at(i int) SortedEntry {
 		})
 		return out
 	}
-	x := v.ordered().byRank(i + 1)
-	return SortedEntry{Member: x.member, Score: x.score}
+	return v.ordered().at(i)
 }
 
 // countBefore returns how many members satisfy before, which holds for a
 // prefix of the order.
 func (v *SortedSetValue) countBefore(before func(score float64, member string) bool) int {
 	if v.dict == nil {
-		if v.Skiplist() {
-			// A set Redis holds as a skiplist answers a search by the
-			// nodes' random levels, which matters when before is not
-			// monotone (a lexicographic bound over mixed scores).
-			z := newZskiplist()
-			v.zlEach(func(_ int, e zlEntry) bool {
-				se := v.zlEntryOf(e)
-				z.insert(se.Score, se.Member)
-				return true
-			})
-			return z.countBefore(func(n *zslNode) bool { return before(n.score, n.member) })
-		}
 		c := 0
 		v.zlEach(func(_ int, e zlEntry) bool {
 			se := v.zlEntryOf(e)
@@ -487,7 +453,7 @@ func (v *SortedSetValue) countBefore(before func(score float64, member string) b
 		})
 		return c
 	}
-	return v.ordered().countBefore(func(n *zslNode) bool { return before(n.score, n.member) })
+	return v.ordered().countBefore(before)
 }
 
 // RangeByRank returns the members at 0-based ranks lo..hi inclusive,
@@ -588,19 +554,6 @@ func (v *SortedSetValue) LexRange(min, max LexBound, reverse bool, offset, limit
 	return v.lexRun(min, max, reverse, offset, limit)
 }
 
-// LexRemoveRange returns the members ZREMRANGEBYLEX removes: LexRange's, but
-// for a skiplist, as in Redis, without the check that the range
-// overlaps the set's first and last members.
-func (v *SortedSetValue) LexRemoveRange(min, max LexBound) []SortedEntry {
-	if !v.Skiplist() {
-		return v.LexRange(min, max, false, 0, -1)
-	}
-	if v.Card() == 0 {
-		return nil
-	}
-	return v.lexRun(min, max, false, 0, -1)
-}
-
 func (v *SortedSetValue) lexRun(min, max LexBound, reverse bool, offset, limit int) []SortedEntry {
 	var out []SortedEntry
 	emit := func(e SortedEntry) bool {
@@ -655,8 +608,7 @@ func (v *SortedSetValue) CountLex(min, max LexBound) int {
 }
 
 // firstNotBelow is the rank of the first member not below min, -1 when
-// there is none: found by search in a skiplist and by a scan in a listpack,
-// as Redis does.
+// there is none. A search and a scan differ only with mixed scores.
 func (v *SortedSetValue) firstNotBelow(min LexBound) int {
 	if v.Skiplist() {
 		return v.countBefore(func(_ float64, m string) bool { return !min.gteMin(m) })

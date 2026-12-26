@@ -16,7 +16,6 @@ import (
 type configOption struct {
 	value *string
 	name  string
-	help  string
 }
 
 func ptr(s string) *string { return &s }
@@ -71,7 +70,7 @@ func ConfigGet(name string) []ConfigOption {
 			if configValues != nil {
 				v = configValues[o.name]
 			}
-			out = append(out, ConfigOption{Name: o.name, Help: o.help, Value: v})
+			out = append(out, ConfigOption{Name: o.name, Help: configHelp[o.name], Value: v})
 		}
 	}
 	return out

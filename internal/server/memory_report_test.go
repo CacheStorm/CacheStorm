@@ -46,7 +46,7 @@ func TestMemoryPeakStatsAndDoctor(t *testing.T) {
 		t.Fatalf("MEMORY STATS keys.count = %+v", got["keys.count"])
 	}
 
-	if doc := string(c.do("MEMORY", "DOCTOR").Bulk); !strings.Contains(doc, "very little memory") {
+	if doc := string(c.do("MEMORY", "DOCTOR").Bulk); !strings.Contains(doc, "too little to tell") {
 		t.Fatalf("MEMORY DOCTOR on an empty instance = %q", doc)
 	}
 

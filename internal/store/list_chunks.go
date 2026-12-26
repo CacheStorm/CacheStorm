@@ -1,9 +1,13 @@
 package store
 
-import "encoding/binary"
+import (
+	"bytes"
+	"encoding/binary"
+	"slices"
+)
 
 // A list keeps its elements packed in chunks of at most listChunkBytes, as
-// Redis' quicklist keeps listpacks. An entry is its length as an uvarint,
+// a linked list of arrays would. An entry is its length as an uvarint,
 // the bytes, and the length again written backwards, so a chunk can be
 // walked from either end.
 //
@@ -298,15 +302,6 @@ func (l *listChunks) all() [][]byte {
 	return out
 }
 
-// rebuild packs elems as the whole list.
-func (l *listChunks) rebuild(elems [][]byte) {
-	var fresh listChunks
-	for _, el := range elems {
-		fresh.pushBack(el)
-	}
-	*l = fresh
-}
-
 // setAt replaces the off-th element of chunk ci in a new buffer for the
 // chunk.
 func (l *listChunks) setAt(ci, off int, el []byte) {
@@ -339,4 +334,98 @@ func (l *listChunks) trim(start, stop int) {
 	for i := 0; i < start; i++ {
 		l.popFront()
 	}
+}
+
+// joinedChunk is a chunk of n entries, which are the parts one after another.
+func joinedChunk(n int, parts ...[]byte) *listChunk {
+	buf := bytes.Join(parts, nil)
+	return &listChunk{buf: buf, hi: len(buf), whi: len(buf), n: n}
+}
+
+// insertAt puts el before element i, or at the end when i is count.
+func (l *listChunks) insertAt(i int, el []byte) {
+	switch i {
+	case 0:
+		l.pushFront(el)
+		return
+	case l.count:
+		l.pushBack(el)
+		return
+	}
+	ci, off := l.locate(i)
+	c := l.chunks[ci]
+	at, _, _, _ := c.entry(off)
+	entry := make([]byte, listEntrySize(len(el)))
+	putListEntry(entry, 0, el)
+	before, after := c.buf[c.lo:at], c.buf[at:c.hi]
+	l.count++
+	if c.live()+len(entry) <= listChunkBytes {
+		l.chunks[ci] = joinedChunk(c.n+1, before, entry, after)
+		return
+	}
+	parts := make([]*listChunk, 0, 3)
+	if off > 0 {
+		parts = append(parts, joinedChunk(off, before))
+	}
+	if len(after)+len(entry) <= listChunkBytes {
+		parts = append(parts, joinedChunk(c.n-off+1, entry, after))
+	} else {
+		parts = append(parts, joinedChunk(1, entry), joinedChunk(c.n-off, after))
+	}
+	l.chunks = slices.Replace(l.chunks, ci, ci+1, parts...)
+}
+
+// removeAt takes out the elements with the ascending indexes idx.
+func (l *listChunks) removeAt(idx []int) {
+	if len(idx) == 0 {
+		return
+	}
+	l.count -= len(idx)
+	kept := l.chunks[:0:0]
+	first := 0
+	for _, c := range l.chunks {
+		in, _ := slices.BinarySearch(idx, first+c.n)
+		if in > 0 {
+			c = c.without(idx[:in], first)
+		}
+		first += c.n + in
+		idx = idx[in:]
+		if k := len(kept) - 1; in > 0 && k >= 0 && kept[k].live()+c.live() <= listChunkBytes {
+			p := kept[k]
+			kept[k] = joinedChunk(p.n+c.n, p.buf[p.lo:p.hi], c.buf[c.lo:c.hi])
+		} else if c.n > 0 {
+			kept = append(kept, c)
+		}
+	}
+	l.chunks = kept
+}
+
+// without is c without the entries of the ascending indexes idx, c's first
+// entry being number first.
+func (c *listChunk) without(idx []int, first int) *listChunk {
+	parts := make([][]byte, 0, len(idx)+1)
+	from, off := c.lo, c.lo
+	for i := 0; len(idx) > 0; i++ {
+		_, _, end := c.entryAt(off)
+		if first+i == idx[0] {
+			parts = append(parts, c.buf[from:off])
+			from = end
+			idx = idx[1:]
+		}
+		off = end
+	}
+	return joinedChunk(c.n-len(parts), append(parts, c.buf[from:c.hi])...)
+}
+
+// slice returns elements [start, end) as slices of the chunks.
+func (l *listChunks) slice(start, end int) [][]byte {
+	out := make([][]byte, 0, max(end-start, 0))
+	if start >= end {
+		return out
+	}
+	l.each(start, false, func(_ int, el []byte) bool {
+		out = append(out, el)
+		return len(out) < end-start
+	})
+	return out
 }

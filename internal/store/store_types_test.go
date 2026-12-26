@@ -278,24 +278,3 @@ func TestStreamValue(t *testing.T) {
 		t.Errorf("size should be positive, got %d", sv.SizeOf())
 	}
 }
-
-func TestSortedEntries(t *testing.T) {
-	entries := sortedEntries{
-		{Member: "a", Score: 3.0},
-		{Member: "b", Score: 1.0},
-		{Member: "c", Score: 2.0},
-	}
-
-	if entries.Len() != 3 {
-		t.Errorf("expected len 3, got %d", entries.Len())
-	}
-
-	if !entries.Less(1, 2) {
-		t.Error("b (1.0) should be less than c (2.0)")
-	}
-
-	entries.Swap(0, 1)
-	if entries[0].Member != "b" {
-		t.Error("swap should work")
-	}
-}

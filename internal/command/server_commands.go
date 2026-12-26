@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math"
+	mrand "math/rand/v2"
 	"sort"
 	"strconv"
 	"strings"
@@ -1367,33 +1368,43 @@ func cmdLASTSAVE(ctx *Context) error {
 	return ctx.WriteInteger(lastSaveTime.Load())
 }
 
+// cmdLOLWUT replies with the version, which clients look for, and with VERSION 5
+// or 6, for which Redis draws something, with a small storm above it.
 func cmdLOLWUT(ctx *Context) error {
-	// Redis 7's own LOLWUT has no art; VERSION 5 and 6 draw one, each
-	// signed with its credit and the version, which clients look for.
-	version := 7
+	var out strings.Builder
 	if ctx.ArgCount() > 1 && strings.EqualFold(ctx.ArgString(0), "VERSION") {
-		if v, err := redisAtoi(ctx.ArgString(1)); err == nil {
-			version = v
+		if v, err := redisAtoi(ctx.ArgString(1)); err == nil && (v == 5 || v == 6) {
+			drawStorm(&out)
 		}
 	}
-	var output strings.Builder
-	switch version {
-	case 5:
-		output.WriteString("\n")
-		for i := 0; i < 6; i++ {
-			output.WriteString("._ \n               .\n")
-		}
-		output.WriteString("\nGeorg Nees - schotter, plotter on paper, 1968. Redis ver. " + infoRedisVersion + "\n")
-	case 6:
-		output.WriteString("\n")
-		for i := 0; i < 4; i++ {
-			output.WriteString(strings.Repeat("\u2588\u2591", 20) + "\n")
-		}
-		output.WriteString("\nDedicated to the 8 bit game developers of past and present.\nOriginal 8 bit image from Plaguemon by hikikomori. Redis ver. " + infoRedisVersion + "\n")
-	default:
-		output.WriteString("Redis ver. " + infoRedisVersion + "\n")
+	out.WriteString("Redis ver. " + infoRedisVersion + "\n")
+	return ctx.WriteVerbatim(out.String())
+}
+
+// drawStorm draws a cloud with a bolt of lightning that finds its own way down
+// through the rain.
+func drawStorm(out *strings.Builder) {
+	const width, height = 40, 10
+	for _, line := range []string{"", "         .-~~~-.", "   .- ~ ~       ~ ~~-._", "  (    CacheStorm      ~-.", "   ~- . _____________ . -~"} {
+		out.WriteString(line + "\n")
 	}
-	return ctx.WriteVerbatim(output.String())
+	bolt := 8 + mrand.IntN(12)
+	for range height {
+		step := mrand.IntN(3) - 1
+		for x := range width {
+			switch {
+			case x == bolt:
+				out.WriteByte("\\|/"[step+1])
+			case mrand.IntN(6) == 0:
+				out.WriteByte('\'')
+			default:
+				out.WriteByte(' ')
+			}
+		}
+		out.WriteByte('\n')
+		bolt = max(bolt-step, 1)
+	}
+	out.WriteByte('\n')
 }
 
 // ShutdownOptions are the modifiers of SHUTDOWN.

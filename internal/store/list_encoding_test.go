@@ -2,6 +2,8 @@ package store
 
 import (
 	"bytes"
+	"math/rand"
+	"strconv"
 	"testing"
 )
 
@@ -20,7 +22,9 @@ func wantListEncoding(t *testing.T, step string, v *ListValue, want string) {
 	}
 }
 
-// The expectations below are Redis 7.4's replies to the same commands.
+// The expectations below are Redis 7.4's replies to the same commands, but for
+// one: Redis keeps the two elements left at the end of r a quicklist, because
+// they are in two of its nodes.
 func TestListEncodingFollowsRedis(t *testing.T) {
 	defer SetListMaxListpackSize(-2)
 
@@ -42,7 +46,7 @@ func TestListEncodingFollowsRedis(t *testing.T) {
 	if got := bytes.Join(r.PopFront(8), []byte(" ")); string(got) != "1 2 x 3 4 5 6 7" {
 		t.Fatalf("LPOP r 8 = %q", got)
 	}
-	wantListEncoding(t, "LPOP r 8", r, "quicklist")
+	wantListEncoding(t, "LPOP r 8", r, "listpack")
 
 	SetListMaxListpackSize(-2)
 	big := &ListValue{}
@@ -65,7 +69,7 @@ func TestListEncodingLargeElementPinsQuicklist(t *testing.T) {
 	wantListEncoding(t, "LREM of the large element", v, "listpack")
 }
 
-func TestLpEntrySize(t *testing.T) {
+func TestPackedElemSize(t *testing.T) {
 	for _, c := range []struct {
 		el   string
 		want int
@@ -75,8 +79,59 @@ func TestLpEntrySize(t *testing.T) {
 		{"007", 5}, {"-0", 4}, {"", 2}, {string(bytes.Repeat([]byte("v"), 63)), 65},
 		{string(bytes.Repeat([]byte("v"), 64)), 67},
 	} {
-		if got := lpEntrySize([]byte(c.el)); got != c.want {
-			t.Errorf("lpEntrySize(%q) = %d, want %d", c.el, got, c.want)
+		if got := packedElemSize([]byte(c.el)); got != c.want {
+			t.Errorf("packedElemSize(%q) = %d, want %d", c.el, got, c.want)
 		}
+	}
+}
+
+// What a list remembers about itself is what counting its elements gives.
+func TestListKeepsItsPackedSize(t *testing.T) {
+	defer SetListMaxListpackSize(-2)
+	seen := map[string]int{}
+	for _, limit := range []int64{-2, -1, 4, 128, 0} {
+		SetListMaxListpackSize(limit)
+		rng := rand.New(rand.NewSource(limit + 9))
+		v := &ListValue{}
+		for step := range 4000 {
+			el := strconv.AppendInt(nil, rng.Int63()>>rng.Intn(63)-rng.Int63n(3000), 10)
+			if rng.Intn(3) == 0 {
+				el = bytes.Repeat([]byte("x"), rng.Intn(1<<rng.Intn(13)))
+			}
+			switch op := rng.Intn(10); {
+			case op < 3:
+				v.PushBack(el, el)
+			case op < 4:
+				v.PushFront(el)
+			case op < 5:
+				v.PopFront(rng.Intn(4))
+			case op < 6:
+				v.PopBack(rng.Intn(4))
+			case v.Len() == 0:
+			case op < 7:
+				v.TryGrow(el)
+				v.SetAt(rng.Intn(v.Len()), el)
+			case op < 8:
+				v.TryGrow(el)
+				v.InsertAt(rng.Intn(v.Len()), el, rng.Intn(2) == 0)
+			case op < 9:
+				v.DeleteAt([]int{rng.Intn(v.Len())})
+			case rng.Intn(20) == 0:
+				v.Trim(v.Len()/4, v.Len()/2)
+			default:
+				v.Rotate(rng.Intn(2) == 0, rng.Intn(2) == 0)
+			}
+			fresh := NewListFrom(v.Elements())
+			if v.packed != fresh.packed || v.Len() != fresh.Len() {
+				t.Fatalf("limit %d step %d: packed %d for %d elements, counted %d for %d", limit, step, v.packed, v.Len(), fresh.packed, fresh.Len())
+			}
+			if v.Encoding() == "listpack" && fresh.Encoding() == "quicklist" && v.packed < listCountedBytes/2 {
+				t.Fatalf("limit %d step %d: a list over the limit is a listpack", limit, step)
+			}
+			seen[v.Encoding()]++
+		}
+	}
+	if seen["listpack"] < 1000 || seen["quicklist"] < 1000 {
+		t.Fatalf("encodings seen: %v", seen)
 	}
 }

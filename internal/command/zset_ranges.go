@@ -216,7 +216,7 @@ func removeStretch(ctx *Context, by zOrder, event string) error {
 	}
 	return zremRange(ctx, ctx.ArgString(0), event, func(z *store.SortedSetValue) []store.SortedEntry {
 		if by == zByLex {
-			return z.LexRemoveRange(stretch.lex.min.store(), stretch.lex.max.store())
+			return z.LexRange(stretch.lex.min.store(), stretch.lex.max.store(), false, 0, -1)
 		}
 		return stretch.of(z)
 	})

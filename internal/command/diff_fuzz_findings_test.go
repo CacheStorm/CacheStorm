@@ -62,17 +62,16 @@ func TestSortConvertsSortedSetsAndParsesBeforeTheTypeCheck(t *testing.T) {
 			t.Fatalf("%v: got %q, want %q", c.args, got, c.want)
 		}
 	}
-	// A skiplist's ZREMRANGEBYLEX skips the overlap check, so with mixed
-	// scores what it removes depends on the nodes' random levels, as in Redis.
-	seen := map[string]bool{}
-	for range 200 {
+	// With mixed scores a range by name has no meaning; what is removed is
+	// what ZRANGEBYLEX shows.
+	for _, r := range [][2]string{{"(b", "(z"}, {"-", "+"}, {"[-3", "[a"}, {"(x", "+"}} {
 		run("DEL", "z")
 		run("ZADD", "z", "1.5", "xyz", "2", "-3")
 		run("SORT", "z", "ALPHA")
-		seen[run("ZREMRANGEBYLEX", "z", "(b", "(z")] = true
-	}
-	if len(seen) != 2 || !seen[":0\r\n"] || !seen[":2\r\n"] {
-		t.Fatalf("ZREMRANGEBYLEX on a skiplist removed %v, want both :0 and :2", seen)
+		shown, _, _ := strings.Cut(run("ZRANGEBYLEX", "z", r[0], r[1]), "\r\n")
+		if got := run("ZREMRANGEBYLEX", "z", r[0], r[1]); got != ":"+shown[1:]+"\r\n" {
+			t.Errorf("ZREMRANGEBYLEX %v = %q, ZRANGEBYLEX shows %s", r, got, shown)
+		}
 	}
 }
 

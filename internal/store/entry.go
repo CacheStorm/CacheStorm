@@ -237,32 +237,29 @@ type ListValue struct {
 	l    listChunks
 	mu   sync.RWMutex
 	size sizeCounter
-	// shape is how Redis would hold the list, for OBJECT ENCODING; nil
-	// until a write needs it (see list_encoding.go), and nil while the
-	// list is a listpack described by lpBytes and lpCount.
-	shape *listShape
-	// lpBytes, when not 0, is the size of the listpack Redis would hold
-	// the list in, and lpCount the number of elements it describes. They
-	// fill the struct's padding, so most lists need no shape allocation.
-	lpBytes uint32
-	lpCount uint16
-	dead    bool
+	// packed is what the elements take packed into one block, and quick
+	// whether the list counts as a quicklist (see list_encoding.go).
+	packed int64
+	quick  bool
+	dead   bool
 }
 
 // NewListFrom returns a list of elems.
 func NewListFrom(elems [][]byte) *ListValue {
 	v := &ListValue{}
 	for _, el := range elems {
-		v.l.pushBack(el)
+		v.AppendLoaded(el)
 	}
 	return v
 }
 
-// AppendLoaded appends el to a list being built, leaving its encoding to
-// be derived from the whole list.
+// AppendLoaded appends el to a list being built.
 func (v *ListValue) AppendLoaded(el []byte) {
 	v.l.pushBack(el)
-	v.size.add(listElemSize(el))
+	v.noteAdded(el)
+	if size, count := listpackLimit(); v.packedSize() > size || int64(v.l.count) > count {
+		v.quick = true
+	}
 }
 
 // Len is the number of elements. The caller holds the value's lock.
@@ -297,26 +294,19 @@ func (v *ListValue) PushFront(items ...[]byte) {
 	if len(items) == 0 {
 		return
 	}
-	s := v.shapeLocked()
-	defer v.settleShapeLocked()
-	s.grow(argBytes(items), len(items))
-	for i := len(items) - 1; i >= 0; i-- {
-		s.push(items[i], true)
-	}
-	v.pushElems(true, items...)
-}
-
-func (v *ListValue) pushElems(front bool, items ...[]byte) {
-	v.size.add(sumListElems(items))
-	if !front {
-		for _, el := range items {
-			v.l.pushBack(el)
-		}
-		return
-	}
+	v.makeRoom(totalLen(items), len(items))
 	for i := len(items) - 1; i >= 0; i-- {
 		v.l.pushFront(items[i])
 	}
+	v.noteAdded(items...)
+}
+
+func totalLen(items [][]byte) int {
+	n := 0
+	for _, el := range items {
+		n += len(el)
+	}
+	return n
 }
 
 // PopFront removes and returns up to n elements from the head. The caller
@@ -326,24 +316,6 @@ func (v *ListValue) PopFront(n int) [][]byte {
 }
 
 func (v *ListValue) pop(n int, front bool) [][]byte {
-	if n <= 0 || v.l.count == 0 {
-		return nil
-	}
-	s := v.shapeLocked()
-	defer v.settleShapeLocked()
-	out := v.popElems(n, front)
-	if front {
-		s.popFront(out)
-	} else {
-		s.popBack(out)
-	}
-	if v.l.count > 0 {
-		s.toListpack(true)
-	}
-	return out
-}
-
-func (v *ListValue) popElems(n int, front bool) [][]byte {
 	n = min(n, v.l.count)
 	if n <= 0 {
 		return nil
@@ -355,8 +327,9 @@ func (v *ListValue) popElems(n int, front bool) [][]byte {
 		} else {
 			out[i] = v.l.popBack()
 		}
+		v.noteRemoved(out[i])
 	}
-	v.size.add(-sumListElems(out))
+	v.settle()
 	return out
 }
 
@@ -395,88 +368,59 @@ func (v *ListValue) SizeOf() int64 {
 	return listBaseSize + n
 }
 
-func sumListElems(elems [][]byte) int64 {
-	var n int64
-	for _, el := range elems {
-		n += listElemSize(el)
-	}
-	return n
-}
-
 // PushBack appends items, as RPUSH does. The caller holds the value's write
 // lock.
 func (v *ListValue) PushBack(items ...[]byte) {
 	if len(items) == 0 {
 		return
 	}
-	s := v.shapeLocked()
-	defer v.settleShapeLocked()
-	s.grow(argBytes(items), len(items))
+	v.makeRoom(totalLen(items), len(items))
 	for _, el := range items {
-		s.push(el, false)
+		v.l.pushBack(el)
 	}
-	v.pushElems(false, items...)
+	v.noteAdded(items...)
 }
 
 // SetAt replaces the element at index i, which must be in range, as LSET
 // does after TryGrow. The caller holds the value's write lock.
 func (v *ListValue) SetAt(i int, el []byte) {
-	s := v.shapeLocked()
-	defer v.settleShapeLocked()
 	ci, off := v.l.locate(i)
 	c := v.l.chunks[ci]
 	_, ds, de, _ := c.entry(off)
-	old := c.elem(ds, de)
-	s.replace(knownElem{&v.l, i, old}, i, el)
-	s.toListpack(true)
+	v.noteRemoved(c.elem(ds, de))
 	v.l.setAt(ci, off, el)
-	v.size.add(int64(len(el)) - int64(len(old)))
+	v.noteAdded(el)
+	v.settle()
 }
-
-// knownElem is a list's elements with element i already looked up.
-type knownElem struct {
-	l   *listChunks
-	i   int
-	old []byte
-}
-
-func (k knownElem) at(i int) []byte {
-	if i == k.i {
-		return k.old
-	}
-	return k.l.at(i)
-}
-
-func (k knownElem) slice(start, end int) [][]byte { return k.l.slice(start, end) }
 
 // Trim keeps only the elements in [start, stop], which must be valid indexes
 // with start <= stop, as LTRIM does. It costs O(removed elements). The caller
 // holds the value's write lock.
 func (v *ListValue) Trim(start, stop int) {
-	s := v.shapeLocked()
-	defer v.settleShapeLocked()
-	front := v.l.slice(0, start)
-	s.popFront(front)
-	removed := sumListElems(front)
-	v.l.each(v.l.count-1, true, func(i int, el []byte) bool {
-		if i <= stop {
-			return false
+	v.l.each(0, false, func(i int, el []byte) bool {
+		if i < start {
+			v.noteRemoved(el)
 		}
-		s.popBack([][]byte{el})
-		removed += listElemSize(el)
-		return true
+		return i < start
 	})
-	s.toListpack(true)
+	v.l.each(v.l.count-1, true, func(i int, el []byte) bool {
+		if i > stop {
+			v.noteRemoved(el)
+		}
+		return i > stop
+	})
 	v.l.trim(start, stop)
-	v.size.add(-removed)
+	v.settle()
 }
 
 // ReplaceElements installs elems as the whole list, for the commands that
 // rebuild it. The caller holds the value's write lock.
 func (v *ListValue) ReplaceElements(elems [][]byte) {
-	v.l.rebuild(elems)
-	v.shape, v.lpBytes = nil, 0
-	v.size.set(sumListElems(elems))
+	v.l, v.packed, v.quick = listChunks{}, 0, false
+	v.size.set(0)
+	for _, el := range elems {
+		v.AppendLoaded(el)
+	}
 }
 func (v *ListValue) String() string {
 	v.mu.RLock()
@@ -494,12 +438,7 @@ func (v *ListValue) String() string {
 func (v *ListValue) Clone() Value {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	cloned := &ListValue{l: v.l.clone()}
-	if v.shape != nil && v.shape.count == v.l.count {
-		cloned.shape = v.shape.clone()
-	}
-	cloned.lpBytes, cloned.lpCount = v.lpBytes, v.lpCount
-	return cloned
+	return &ListValue{l: v.l.clone(), packed: v.packed, quick: v.quick}
 }
 
 type SetValue struct {
