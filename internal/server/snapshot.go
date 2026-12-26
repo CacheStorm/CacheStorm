@@ -91,7 +91,7 @@ func (s *Server) restoreRDBAux(reader *persistence.RDBReader) error {
 	for _, module := range reader.SkippedModuleAux {
 		logger.Warn().Str("module", module).Msg("the RDB holds aux data of a Redis module CacheStorm does not run; it was skipped")
 	}
-	functions := []byte(reader.AuxFields["cachestorm-functions"])
+	functions := []byte(reader.AuxFields[persistence.FunctionsAux])
 	if len(functions) > 0 {
 		if _, err := s.snapshotFunctionCommand([][]byte{[]byte("RESTORE"), functions, []byte("FLUSH")}); err != nil {
 			return fmt.Errorf("restore snapshot functions: %w", err)
@@ -174,6 +174,7 @@ func (s *Server) restoreSearch(payload []byte) error {
 func (s *Server) snapshotFunctionCommand(args [][]byte) ([]byte, error) {
 	var buf bytes.Buffer
 	ctx := command.NewContext("FUNCTION", args, s.Store(), resp.NewWriter(&buf))
+	ctx.Replaying = true
 	if err := s.router.ExecuteSilent(ctx); err != nil {
 		return nil, err
 	}
@@ -320,7 +321,15 @@ func (s *Server) saveSnapshot(background bool) error {
 		finish(err)
 		return fmt.Errorf("ERR snapshot functions: %w", err)
 	}
+	codes, created, err := persistence.SplitLibraries(functions)
+	if err != nil {
+		finish(err)
+		return fmt.Errorf("ERR snapshot functions: %w", err)
+	}
 	aux := map[string]string{}
+	if created {
+		aux[persistence.FunctionsAux] = string(functions)
+	}
 	if searchCmds := s.router.SearchIndexes().Commands(); len(searchCmds) > 0 {
 		aux[snapshotSearchAux] = string(persistence.EncodeCommands(searchCmds))
 	}
@@ -333,7 +342,7 @@ func (s *Server) saveSnapshot(background bool) error {
 	// dataset is encoded, and they are never joined in memory.
 	db0 := s.dbs.DB(0)
 	encoded, _, err := persistence.EncodeRedisRDBParts(replication.DBSource{DBs: s.dbs}, persistence.RedisRDBInfo{
-		Functions:  persistence.FunctionCodes(functions),
+		Functions:  codes,
 		NoEvict:    replication.DBSource{DBs: s.dbs}.NoEvict,
 		Extensions: true,
 		Aux:        aux,

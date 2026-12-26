@@ -642,88 +642,25 @@ func (p *jsonParser) number() (*JNode, error) {
 	return n, nil
 }
 
-// jsonPow10 holds 1e0 to 1e308.
-var jsonPow10 = func() (t [309]float64) {
-	for i := range t {
-		f, err := strconv.ParseFloat("1e"+strconv.Itoa(i), 64)
-		if err != nil {
-			panic(err)
-		}
-		t[i] = f
-	}
-	return t
-}()
-
 // jsonNumber reads a well-formed JSON number and reports whether it is in
-// range. It gives the double that Redis gives, which is not always the
-// nearest one: the leading digits that fit a uint64 are kept, the others
-// only count for the scale, and the result is multiplied or divided by a
-// power of ten.
+// range. A number with a fraction or an exponent, or too large for 64 bits,
+// is the double nearest to it, so what FormatJSONFloat prints reads back as
+// the same double.
 func jsonNumber(text string) (*JNode, bool) {
-	digits, neg := strings.CutPrefix(text, "-")
-	var sig uint64
-	scale := int64(0)
-	full, frac, exponent := false, false, ""
-scan:
-	for i := 0; i < len(digits); i++ {
-		switch c := digits[i]; c {
-		case '.':
-			frac, full = true, false
-		case 'e', 'E':
-			exponent = digits[i+1:]
-			break scan
-		default:
-			const last = math.MaxUint64 / 10
-			full = full || sig > last || sig == last && c-'0' > math.MaxUint64%10
-			if !full {
-				sig = sig*10 + uint64(c-'0')
+	if !strings.ContainsAny(text, ".eE") {
+		if text[0] != '-' {
+			if u, err := strconv.ParseUint(text, 10, 64); err == nil {
+				if u > math.MaxInt64 {
+					return &JNode{Kind: JUint, Uint: u}, true
+				}
+				return &JNode{Kind: JInt, Int: int64(u)}, true
 			}
-			if frac && !full {
-				scale--
-			} else if full && !frac {
-				scale++
-			}
+		} else if i, err := strconv.ParseInt(text, 10, 64); err == nil && i != 0 {
+			return &JNode{Kind: JInt, Int: i}, true
 		}
 	}
-	if !frac && exponent == "" && scale == 0 {
-		switch {
-		case !neg && sig > math.MaxInt64:
-			return &JNode{Kind: JUint, Uint: sig}, true
-		case !neg:
-			return &JNode{Kind: JInt, Int: int64(sig)}, true
-		case sig > 0 && sig <= 1<<63:
-			return &JNode{Kind: JInt, Int: -int64(sig)}, true
-		}
-	}
-	f := float64(sig)
-	if exponent != "" && sig != 0 {
-		// ParseInt stops at the nearest bound when the exponent is too
-		// long, and either bound is far past what a double can hold.
-		e, err := strconv.ParseInt(exponent, 10, 32)
-		if err != nil && !errors.Is(err, strconv.ErrRange) {
-			return nil, false
-		}
-		scale += e
-	}
-	for ; scale < -308 && f != 0; scale += 308 {
-		f /= 1e308
-	}
-	switch {
-	case f == 0:
-	case scale > 308:
-		return nil, false
-	case scale >= 0:
-		f *= jsonPow10[scale]
-	default:
-		f /= jsonPow10[-scale]
-	}
-	if math.IsInf(f, 0) {
-		return nil, false
-	}
-	if neg {
-		f = -f
-	}
-	return &JNode{Kind: JFloat, Float: f}, true
+	f, err := strconv.ParseFloat(text, 64)
+	return &JNode{Kind: JFloat, Float: f}, err == nil
 }
 
 // FormatJSONFloat prints f with the fewest digits that read back as it: in

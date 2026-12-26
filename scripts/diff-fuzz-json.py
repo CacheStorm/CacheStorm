@@ -34,7 +34,7 @@ RESP3 = bool(os.environ.get("FUZZ_RESP3"))
 # all fit a half or single float as that type and rounds arithmetic on it
 # (a precision loss CacheStorm does not copy), so 3.5, 1e3 or -0.0 would
 # make it diverge on purpose.
-SCALARS = ["1", "-2", "0", "3.7", "1e300", "2.5e-3", "120.00000000465661", "9007199254740993.0",
+SCALARS = ["1", "-2", "0", "3.7", "1e300", "2.5e-3", "120.0000000046566", "9007199254740994.0",
            "18446744073709551615", '"x"', '""', '"a\\"b"', '"\\u00e9"', "true", "false", "null"]
 PATHS = ["$", "$.a", "$.b", "$..a", "$.a[0]", "$.a[*]", "$[*]", "$..*", "$.c.d", "$.a[-1]", "$.a[1:3]",
          ".", ".a", "a", ".c.d", "a[0]", "$.missing", "$['a','b']", "$..[0]", "$.a[?(@>1)]",

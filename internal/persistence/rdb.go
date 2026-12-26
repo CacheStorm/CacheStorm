@@ -690,8 +690,8 @@ func (r *RDBReader) readRDB(f io.Reader) error {
 				}
 				continue
 			case 0xFF:
-				if len(r.functions) > 0 {
-					r.AuxFields["cachestorm-functions"] = string(EncodeFunctionDump(r.functions))
+				if r.AuxFields[FunctionsAux] == "" && len(r.functions) > 0 {
+					r.AuxFields[FunctionsAux] = string(EncodeFunctionDump(r.functions))
 				}
 			case rdbOpcodeKeyNoEvict:
 				// Redis 8.12's BLESS NO-EVICT of the next key; no payload.

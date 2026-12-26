@@ -500,7 +500,7 @@ func loadRDBSnapshot(data []byte, staging *store.Databases, replay *command.Rout
 	for _, module := range reader.SkippedModuleAux {
 		logger.Warn().Str("module", module).Msg("the master's RDB holds aux data of a Redis module CacheStorm does not run; it was skipped")
 	}
-	if functions := reader.AuxFields["cachestorm-functions"]; functions != "" {
+	if functions := reader.AuxFields[persistence.FunctionsAux]; functions != "" {
 		ctx := command.NewContext("FUNCTION", [][]byte{[]byte("RESTORE"), []byte(functions), []byte("FLUSH")}, staging.DB(0), nil)
 		ctx.DBs = staging
 		ctx.Replaying = true
@@ -584,10 +584,7 @@ func (m *Manager) loadSnapshot(br *bufio.Reader, replid string, offset int64) er
 
 	staging := m.dbs.NewStaging()
 	staging.BeginAuthoritativeApply()
-	replay := m.router.ForkForReplay(staging.DB(0), []string{
-		"SET", "HSET", "HPEXPIREAT", "RPUSH", "SADD", "SPEXPIREAT", "ZADD", "GEOADD", "JSON.SET", "XGROUP", "XADD", "XSETID", "XCLAIM", "TS.CREATE", "TS.ADD", "ADDTAG", "TAGLINK", "TAGUNLINK", "PEXPIREAT", "SELECT", "FUNCTION", "RESTORE",
-		"FT.CREATE", "FT.ADD", "FT.ALIASADD",
-	})
+	replay := m.router.ForkForReplay(staging.DB(0), persistence.SnapshotCommands())
 	db := 0
 	if rdb != nil {
 		var err error

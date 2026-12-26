@@ -159,13 +159,13 @@ func TestJSON810Writes(t *testing.T) {
 	expect("[[9,[9,1,2,3],[9,4]],[9,5,6]]", "JSON.GET", "t")
 }
 
-// Numbers become the doubles RedisJSON stores, which can be a unit off the
-// nearest ones, and -0 stays a float (8.2 too).
+// Numbers become the nearest doubles, where RedisJSON can be a unit off, and
+// -0 stays a float.
 func TestJSONNumberParsing(t *testing.T) {
 	c := dialRepl(t, startReplServer(t, nil))
 	expect := jsonExpect(t, c)
 	expect("OK", "JSON.SET", "n", "$", "[-0,120.00000000465661,9007199254740993.0,1e-400]")
-	expect("[-0.0,120.0000000046566,9007199254740994.0,0.0]", "JSON.GET", "n")
+	expect("[-0.0,120.00000000465661,9007199254740992.0,0.0]", "JSON.GET", "n")
 	expect("ERR:number out of range at line 1 column 12", "JSON.SET", "n", "$", "1e99999999999")
 }
 

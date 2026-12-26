@@ -1,10 +1,8 @@
 package command
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha1"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -16,6 +14,7 @@ import (
 
 	lua "github.com/cachestorm/cachestorm/third_party/gopherlua"
 
+	"github.com/cachestorm/cachestorm/internal/logger"
 	"github.com/cachestorm/cachestorm/internal/persistence"
 	"github.com/cachestorm/cachestorm/internal/resp"
 	"github.com/cachestorm/cachestorm/internal/store"
@@ -816,6 +815,18 @@ func handleFunctionLoad(ctx *Context, registry *FunctionRegistry) error {
 	return ctx.WriteBulkString(name)
 }
 
+// storedFunctions reports that a FUNCTION command comes from an AOF, a
+// snapshot or a master. A created library that does not build is left out
+// then: versions up to 0.5.1 let its code use os and io, and one such library
+// must not keep the data from loading.
+func storedFunctions(ctx *Context) bool {
+	return ctx.Replaying || ctx.LegacyReplay || ctx.FromMaster
+}
+
+func warnLibraryLeftOut(name string, err error) {
+	logger.Error().Str("library", name).Err(err).Msg("a library made by FUNCTION CREATE does not load and was left out")
+}
+
 func handleFunctionCreate(ctx *Context, registry *FunctionRegistry) error {
 	if ctx.ArgCount() < 3 {
 		return ctx.WriteError(ErrWrongArgCount)
@@ -833,7 +844,16 @@ func handleFunctionCreate(ctx *Context, registry *FunctionRegistry) error {
 	}
 
 	if err := registry.CreateLibrary(libName, code, replace); err != nil {
-		return ctx.WriteError(err)
+		if !storedFunctions(ctx) {
+			return ctx.WriteError(err)
+		}
+		warnLibraryLeftOut(libName, err)
+		registry.mu.Lock()
+		if old := registry.libraries[libName]; old != nil {
+			registry.removeLocked(old)
+		}
+		registry.mu.Unlock()
+		return ctx.WriteOK()
 	}
 
 	lib, _ := registry.GetLibrary(libName)
@@ -846,7 +866,7 @@ func handleFunctionDelete(ctx *Context, registry *FunctionRegistry) error {
 	}
 
 	libName := ctx.ArgString(1)
-	if err := registry.DeleteLibrary(libName); err != nil {
+	if err := registry.DeleteLibrary(libName); err != nil && !storedFunctions(ctx) {
 		return ctx.WriteError(err)
 	}
 
@@ -919,57 +939,18 @@ func handleFunctionList(ctx *Context, registry *FunctionRegistry) error {
 	return ctx.WriteArray(result)
 }
 
-// functionDumpMagic starts the FUNCTION DUMP payload of a registry holding
-// libraries FUNCTION LOAD did not create, which Redis' payload cannot carry:
-// a version byte, then for each library its name, whether it came from
-// FUNCTION LOAD, and its code. Other registries dump in Redis' format.
-const functionDumpMagic = "CSFN\x01"
-
 func handleFunctionDump(ctx *Context, registry *FunctionRegistry) error {
 	return ctx.WriteBulkBytes(registry.DumpPayload())
 }
 
 func (registry *FunctionRegistry) DumpPayload() []byte {
 	libs := registry.ListLibraries("")
-	codes := make([]string, 0, len(libs))
-	for _, lib := range libs {
-		if lib.Loaded {
-			codes = append(codes, lib.Code)
-		}
+	dump := make([]persistence.FunctionLibrary, len(libs))
+	for i, lib := range libs {
+		dump[i] = persistence.FunctionLibrary{Name: lib.Name, Code: lib.Code, Created: !lib.Loaded}
 	}
-	if len(codes) == len(libs) {
-		return persistence.EncodeFunctionDump(codes)
-	}
-	var buf bytes.Buffer
-	buf.WriteString(functionDumpMagic)
-	for _, lib := range libs {
-		writeDumpString(&buf, lib.Name)
-		if lib.Loaded {
-			buf.WriteByte(1)
-		} else {
-			buf.WriteByte(0)
-		}
-		writeDumpString(&buf, lib.Code)
-	}
-	return buf.Bytes()
+	return persistence.EncodeLibraries(dump)
 }
-
-func writeDumpString(buf *bytes.Buffer, s string) {
-	var n [binary.MaxVarintLen64]byte
-	buf.Write(n[:binary.PutUvarint(n[:], uint64(len(s)))])
-	buf.WriteString(s)
-}
-
-func readDumpString(b []byte, pos int) (string, int, bool) {
-	n, w := binary.Uvarint(b[pos:])
-	if w <= 0 || uint64(len(b)-pos-w) < n {
-		return "", 0, false
-	}
-	start := pos + w
-	return string(b[start : start+int(n)]), start + int(n), true
-}
-
-var errFunctionPayload = errors.New("ERR DUMP payload version or checksum are wrong")
 
 func handleFunctionRestore(ctx *Context, registry *FunctionRegistry) error {
 	if ctx.ArgCount() < 2 || ctx.ArgCount() > 3 {
@@ -982,11 +963,7 @@ func handleFunctionRestore(ctx *Context, registry *FunctionRegistry) error {
 			return ctx.WriteError(replyError("ERR Wrong restore policy given, value should be either FLUSH, APPEND or REPLACE."))
 		}
 	}
-	decode := decodeRedisFunctionDump
-	if bytes.HasPrefix(ctx.Args[1], []byte(functionDumpMagic)) {
-		decode = decodeCSFunctionDump
-	}
-	libs, err := decode(ctx.Args[1])
+	libs, err := decodeFunctionDump(ctx.Args[1], storedFunctions(ctx))
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -1020,41 +997,22 @@ func handleFunctionRestore(ctx *Context, registry *FunctionRegistry) error {
 	return ctx.WriteOK()
 }
 
-func decodeRedisFunctionDump(payload []byte) ([]*Library, error) {
-	codes, err := persistence.DecodeFunctionDump(payload)
+func decodeFunctionDump(payload []byte, stored bool) ([]*Library, error) {
+	dump, err := persistence.DecodeLibraries(payload)
 	if err != nil {
 		return nil, err
 	}
-	libs := make([]*Library, 0, len(codes))
-	for _, code := range codes {
-		lib, err := buildLoadedLibrary(code)
-		if err != nil {
-			return nil, err
-		}
-		libs = append(libs, lib)
-	}
-	return libs, nil
-}
-
-func decodeCSFunctionDump(payload []byte) ([]*Library, error) {
-	var libs []*Library
-	for pos := len(functionDumpMagic); pos < len(payload); {
-		name, next, ok := readDumpString(payload, pos)
-		if !ok || next >= len(payload) {
-			return nil, errFunctionPayload
-		}
-		loaded := payload[next] == 1
-		code, after, ok := readDumpString(payload, next+1)
-		if !ok {
-			return nil, errFunctionPayload
-		}
-		pos = after
+	libs := make([]*Library, 0, len(dump))
+	for _, l := range dump {
 		var lib *Library
-		var err error
-		if loaded {
-			lib, err = buildLoadedLibrary(code)
+		if l.Created {
+			lib, err = buildCreatedLibrary(l.Name, l.Code)
+			if err != nil && stored {
+				warnLibraryLeftOut(l.Name, err)
+				continue
+			}
 		} else {
-			lib, err = buildCreatedLibrary(name, code)
+			lib, err = buildLoadedLibrary(l.Code)
 		}
 		if err != nil {
 			return nil, err

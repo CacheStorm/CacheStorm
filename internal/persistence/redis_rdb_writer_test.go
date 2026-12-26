@@ -67,7 +67,7 @@ func TestWriteRedisRDBLoadsBack(t *testing.T) {
 	if r.AuxFields["repl-stream-db"] != "2" || r.AuxFields["repl-offset"] != "7" {
 		t.Fatalf("aux = %v", r.AuxFields)
 	}
-	if codes := FunctionCodes([]byte(r.AuxFields["cachestorm-functions"])); len(codes) != 1 || codes[0] != code {
+	if codes, created, err := SplitLibraries([]byte(r.AuxFields[FunctionsAux])); err != nil || created || len(codes) != 1 || codes[0] != code {
 		t.Fatalf("functions = %q", codes)
 	}
 }

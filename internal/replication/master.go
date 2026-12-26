@@ -325,8 +325,12 @@ func (m *Manager) snapshotFor(r *replica, snap *bytes.Buffer) (string, int64, er
 		}
 		return replid, offset, nil
 	}
+	codes, _, err := persistence.SplitLibraries(functions)
+	if err != nil {
+		return "", 0, err
+	}
 	skipped, err := persistence.WriteRedisRDB(snap, DBSource{DBs: m.dbs}, persistence.RedisRDBInfo{
-		Functions: persistence.FunctionCodes(functions), StreamDB: db, ReplID: replid, Offset: offset,
+		Functions: codes, StreamDB: db, ReplID: replid, Offset: offset,
 		NoEvict: DBSource{DBs: m.dbs}.NoEvict})
 	if skipped > 0 {
 		logger.Warn().Int("keys", skipped).Str("replica", r.addr).Msg("keys Redis has no type for were left out of the RDB")
