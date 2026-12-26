@@ -119,6 +119,16 @@ func HybridVectorNode(field, blob string, k int, isRange bool, radius float64, p
 // some at a time and looks each up in the filter, until k of them passed.
 func (e *scoreEngine) profileKNN(n *qnode, q []float64, limit int) *IterProfile {
 	f := e.idx.Field(n.field)
+	var filter walker
+	if len(n.children) > 0 {
+		filter = e.build(n.children[0], allFields)
+		if filter == nil {
+			return &IterProfile{Type: "EMPTY", Estimate: -1}
+		}
+	}
+	if q == nil {
+		return &IterProfile{Type: "EMPTY", Estimate: -1}
+	}
 	all := make([]Hit, len(e.c.all))
 	for i, d := range e.c.all {
 		all[i].Doc = d
@@ -126,11 +136,7 @@ func (e *scoreEngine) profileKNN(n *qnode, q []float64, limit int) *IterProfile 
 	vectors := f.distances(q, all)
 	p := &IterProfile{Type: "VECTOR", Estimate: -1, Mode: "STANDARD_KNN"}
 	found := min(n.k, len(vectors))
-	if len(n.children) > 0 {
-		filter := e.build(n.children[0], allFields)
-		if filter == nil {
-			return &IterProfile{Type: "EMPTY", Estimate: -1}
-		}
+	if filter != nil {
 		if l, ok := bare(filter).(*listed); !ok || l.label != "WILDCARD" {
 			params, err := ResolveVectorParams(f.Vector, n.vecAttrs, VecHybrid)
 			if err != nil {
@@ -167,11 +173,21 @@ func (e *scoreEngine) profileBatches(n *qnode, vectors []Hit, filter walker, siz
 	total, passing := len(vectors), filter.size()
 	found, seen, count, largest, largestAt := 0, 0, 0, 0, 0
 	for ; found < n.k && seen < total; count++ {
+		rem := total - seen
 		take := size
 		if take == 0 {
-			take = (n.k-found)*total/max(passing, 1) + 1
+			need := n.k - found
+			pEst := max(passing, 1)
+			if need > (math.MaxInt-1)/total {
+				take = rem
+			} else {
+				take = need*total/pEst + 1
+			}
+			if take < 1 {
+				take = 1
+			}
 		}
-		batch := slices.Clone(vectors[seen:min(seen+take, total)])
+		batch := slices.Clone(vectors[seen : seen+min(take, rem)])
 		if take > largest {
 			largest, largestAt = take, count
 		}

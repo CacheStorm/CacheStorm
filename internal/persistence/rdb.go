@@ -189,14 +189,14 @@ func (w *RDBWriter) writeEntry(f io.Writer, key string, entry *store.Entry) erro
 			return fmt.Errorf("unsupported snapshot value %T for key %q", entry.Value, key)
 		}
 	}
-	if len(entry.TagList()) > 0 {
+	if tags := entry.TagList(); len(tags) > 0 {
 		if err := w.writeByte(f, 0xF8); err != nil {
 			return err
 		}
-		if err := w.writeLength(f, len(entry.TagList())); err != nil {
+		if err := w.writeLength(f, len(tags)); err != nil {
 			return err
 		}
-		for _, tag := range entry.TagList() {
+		for _, tag := range tags {
 			if err := w.writeString(f, tag); err != nil {
 				return err
 			}
@@ -594,7 +594,7 @@ func (r *RDBReader) readRDB(f io.Reader) error {
 	}
 
 	r.AuxFields = make(map[string]string)
-	r.redis, r.functions, r.SkippedModuleAux = false, nil, nil
+	r.redis, r.functions, r.SkippedModuleAux, r.pendingNoEvict, r.hashTemplates = false, nil, nil, false, nil
 	decided := false
 
 	// Expiry (unix ms) from a preceding 0xFC/0xFD opcode, and in a Redis
@@ -778,12 +778,16 @@ func (r *RDBReader) readRDB(f io.Reader) error {
 			if err != nil {
 				return err
 			}
-			pendingTags = make([]string, count)
-			for i := range pendingTags {
-				pendingTags[i], err = r.readString(f)
+			if br, ok := f.(*bytes.Reader); ok && count > br.Len() {
+				return fmt.Errorf("RDB tag count %d exceeds remaining input", count)
+			}
+			pendingTags = make([]string, 0, min(count, 1024))
+			for i := 0; i < count; i++ {
+				tag, err := r.readString(f)
 				if err != nil {
 					return err
 				}
+				pendingTags = append(pendingTags, tag)
 			}
 
 		case 0xFC:
@@ -1280,6 +1284,9 @@ func (r *RDBReader) readString(f io.Reader) (string, error) {
 	length, err := r.readLength(f)
 	if err != nil {
 		return "", err
+	}
+	if br, ok := f.(*bytes.Reader); ok && length > br.Len() {
+		return "", fmt.Errorf("RDB string length %d exceeds remaining input", length)
 	}
 
 	buf := make([]byte, length)

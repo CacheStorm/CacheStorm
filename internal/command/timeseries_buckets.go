@@ -89,33 +89,44 @@ func (b *tsBuckets) rows() []tsRow {
 			for lo > 0 && b.samples[lo-1].Timestamp >= bucket {
 				lo--
 			}
-			if !add(bucket, lo, hi) {
+			if !add(bucket, lo, hi) || uint64(bucket)-uint64(first) < uint64(b.q.bucket) {
 				break
 			}
 			hi = lo
-			if bucket -= b.q.bucket; !b.q.empty {
+			if !b.q.empty {
 				if hi == 0 {
 					break
 				}
 				bucket = b.start(b.samples[hi-1].Timestamp)
+			} else {
+				bucket -= b.q.bucket
 			}
 		}
 		return out
 	}
 	for bucket, lo := first, 0; bucket <= last; {
 		hi := lo
-		for hi < n && b.samples[hi].Timestamp-bucket < b.q.bucket {
+		for hi < n && tsWithinBucket(b.samples[hi].Timestamp, bucket, b.q.bucket) {
 			hi++
 		}
-		if !add(bucket, lo, hi) || last-bucket < b.q.bucket {
+		if !add(bucket, lo, hi) || uint64(last)-uint64(bucket) < uint64(b.q.bucket) {
 			break
 		}
 		lo = hi
-		if bucket += b.q.bucket; !b.q.empty {
+		if !b.q.empty {
+			if lo == n {
+				break
+			}
 			bucket = b.start(b.samples[lo].Timestamp)
+		} else {
+			bucket += b.q.bucket
 		}
 	}
 	return out
+}
+
+func tsWithinBucket(ts, bucket, width int64) bool {
+	return ts >= bucket && uint64(ts)-uint64(bucket) < uint64(width)
 }
 
 // row aggregates samples[lo:hi], the ones in a bucket.
@@ -182,7 +193,7 @@ func (b *tsBuckets) younger(i int, through bool) *store.TimeSeriesSample {
 // hasNumber reports whether the bucket that starts at start, and whose first
 // sample is samples[i], has a number.
 func (b *tsBuckets) hasNumber(i int, start int64) bool {
-	for ; i < len(b.samples) && b.samples[i].Timestamp-start < b.q.bucket; i++ {
+	for ; i < len(b.samples) && tsWithinBucket(b.samples[i].Timestamp, start, b.q.bucket); i++ {
 		if !math.IsNaN(b.samples[i].Value) {
 			return true
 		}
@@ -197,7 +208,7 @@ func (b *tsBuckets) hasNumber(i int, start int64) bool {
 // over it.
 func (b *tsBuckets) timeWeighted(bucket int64, lo, hi int) float64 {
 	from, to := max(0, bucket, b.q.from), b.q.to
-	if to-bucket > b.q.bucket {
+	if to >= bucket && uint64(to)-uint64(bucket) > uint64(b.q.bucket) {
 		to = bucket + b.q.bucket
 	}
 	var line []store.TimeSeriesSample

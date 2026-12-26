@@ -820,7 +820,8 @@ func (r *Router) Execute(ctx *Context) error {
 	if r.cluster != nil {
 		// A command refused before routing counts towards no slot.
 		if ctx.ClusterConn != nil {
-			ctx.ClusterConn.beginRouting()
+			inMulti := ctx.Transaction != nil && ctx.Transaction.IsActive()
+			ctx.ClusterConn.beginRouting(ctx.Command, inMulti)
 		}
 	}
 	cmd := ctx.admitted

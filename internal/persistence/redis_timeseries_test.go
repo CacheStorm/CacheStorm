@@ -505,8 +505,73 @@ func TestDecodeTimeSeriesEncver9(t *testing.T) {
 	}
 	ts.RLock()
 	defer ts.RUnlock()
-	samples := ts.Range(math.MinInt64, math.MaxInt64)
+	samples := ts.RangeLocked(math.MinInt64, math.MaxInt64)
 	if len(samples) != 3 || samples[0].Value != 1 || !math.IsNaN(samples[1].Value) || samples[2].Value != 5 {
 		t.Fatalf("samples %+v", samples)
+	}
+}
+
+func TestTimeSeriesRDBNegativeAlignAndStart(t *testing.T) {
+	src := store.NewTimeSeriesValue(0)
+	src.Rules = []store.TSRule{
+		{Dest: "d1", Aggregation: "sum", Bucket: 100, Align: -5},
+		{Dest: "d2", Aggregation: "sum", Bucket: 100, Align: 5},
+	}
+	_, _ = src.Upsert(0, 7, "")
+	src.Rules[0].Feed(0, 7)
+	src.Rules[1].Feed(0, 7)
+	out, _, err := EncodeRedisRDB(entryList{{0, "s", store.NewEntry(src)}}, RedisRDBInfo{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SealRDBChecksum(out); err != nil {
+		t.Fatal(err)
+	}
+	dbs := store.NewDatabases(store.NewStore(), 16)
+	if err := NewRDBReaderForDatabases(dbs).LoadBytes(out); err != nil {
+		t.Fatal(err)
+	}
+	e, ok := dbs.DB(0).Get("s")
+	if !ok {
+		t.Fatal("series lost")
+	}
+	got := e.Value.(*store.TimeSeriesValue)
+	byDest := map[string]store.TSRule{}
+	for _, r := range got.Rules {
+		byDest[r.Dest] = r
+	}
+	if len(got.Rules) != 2 || byDest["d1"].Align != -5 || !byDest["d1"].Started || byDest["d2"].Align != 5 || !byDest["d2"].Started {
+		t.Fatalf("rules = %+v", got.Rules)
+	}
+}
+
+func TestTimeSeriesRDBNaNOnlyOpenBucketNoPhantom(t *testing.T) {
+	nan := math.NaN()
+	for _, agg := range []string{"sum", "last"} {
+		src := store.NewTimeSeriesValue(0)
+		src.Rules = []store.TSRule{{Dest: "d", Aggregation: agg, Bucket: 10}}
+		dst := store.NewTimeSeriesValue(0)
+		dst.SourceKey = "s"
+		_, _ = src.Upsert(15, nan, "")
+		src.Rules[0].Feed(15, nan)
+		out, _, err := EncodeRedisRDB(entryList{{0, "s", store.NewEntry(src)}, {0, "d", store.NewEntry(dst)}}, RedisRDBInfo{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := SealRDBChecksum(out); err != nil {
+			t.Fatal(err)
+		}
+		dbs := store.NewDatabases(store.NewStore(), 16)
+		if err := NewRDBReaderForDatabases(dbs).LoadBytes(out); err != nil {
+			t.Fatal(err)
+		}
+		e, _ := dbs.DB(0).Get("s")
+		got := e.Value.(*store.TimeSeriesValue)
+		if got.Rules[0].Open.Count != 0 {
+			t.Fatalf("%s open bucket count = %d, want 0", agg, got.Rules[0].Open.Count)
+		}
+		if _, _, ok := got.Rules[0].Feed(25, 5); ok {
+			t.Fatalf("%s emitted phantom sample after RDB reload", agg)
+		}
 	}
 }

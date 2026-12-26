@@ -239,7 +239,7 @@ func (r *scriptRun) call(L *lua.LState) (lua.LValue, bool) {
 	if !checkArity(name, len(argv)-1) {
 		return r.rejectCall(L, name, argv[1:], "ERR Wrong number of args calling Redis command from script"), true
 	}
-	if scriptForbidden(name) {
+	if scriptForbidden(name) || r.ctx.Refuses != nil && r.ctx.Refuses(name) {
 		return r.rejectCall(L, name, argv[1:], "ERR This Redis command is not allowed from script"), true
 	}
 	if r.readOnly && (commandHasFlag(name, "write") || replicatedReads[name]) {

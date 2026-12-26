@@ -204,8 +204,15 @@ func distance(a, b *vector, dim uint32) float32 {
 		dot = float32(dotInt8(a.i8, b.i8)) * float32(float32(a.scale/127)*float32(b.scale/127))
 	case a.sign != nil:
 		differ := 0
+		last := len(a.sign) - 1
 		for i, w := range a.sign {
-			differ += bits.OnesCount64(w ^ b.sign[i])
+			x := w ^ b.sign[i]
+			if i == last {
+				if rem := dim & 63; rem != 0 {
+					x &= (uint64(1) << rem) - 1
+				}
+			}
+			differ += bits.OnesCount64(x)
 		}
 		return float32(differ*2) / float32(dim)
 	default:

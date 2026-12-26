@@ -42,7 +42,7 @@ const maxTSRetentionMillis = math.MaxInt64 / int64(time.Millisecond)
 
 // appendRedisTimeSeries writes the series named key. Its source and rules
 // name other keys: crossRefs is false in a DUMP payload, which has neither.
-func appendRedisTimeSeries(w *moduleWriter, key string, v *store.TimeSeriesValue, crossRefs bool) {
+func appendRedisTimeSeries(w *moduleWriter, key string, v *store.TimeSeriesValue, crossRefs bool, encver uint64) {
 	v.RLock()
 	defer v.RUnlock()
 	info := v.Info()
@@ -93,6 +93,9 @@ func appendRedisTimeSeries(w *moduleWriter, key string, v *store.TimeSeriesValue
 			w.sint(r.Start)
 		} else {
 			w.uint(math.MaxUint64)
+		}
+		if encver >= tsEncNaN {
+			w.uint(tsBool(r.Open.Count > 0))
 		}
 		appendTSOpenBucket(w, r)
 	}
@@ -296,10 +299,10 @@ func (d *dumpDecoder) timeSeries(encver uint64) store.Value {
 func (d *dumpDecoder) tsRule(encver uint64) store.TSRule {
 	r := store.TSRule{Dest: d.moduleString(), Bucket: d.moduleTime()}
 	if encver >= tsEncAlignment {
-		r.Align = d.moduleTime()
+		r.Align = int64(d.moduleUint())
 	}
 	agg, start := d.moduleUint(), d.moduleUint()
-	if agg == 0 || agg >= uint64(len(tsAggTypes)) || r.Bucket == 0 || start > math.MaxInt64 && start != math.MaxUint64 {
+	if agg == 0 || agg >= uint64(len(tsAggTypes)) || r.Bucket == 0 {
 		d.err = ErrDumpFormat
 		return r
 	}
@@ -435,9 +438,21 @@ func tsCount(f float64) uint64 {
 // appendTimeSeriesValue appends a series as Redis 8 saves a TSDB-TYPE
 // value: the module value's type, id, data and EOF opcode.
 func appendTimeSeriesValue(out []byte, key string, v *store.TimeSeriesValue, crossRefs bool) []byte {
+	encver := uint64(tsEncVer)
+	if crossRefs {
+		v.RLock()
+		for i := range v.Rules {
+			r := &v.Rules[i]
+			if r.Started && r.Open.Count == 0 && (r.Aggregation == "sum" || r.Aggregation == "last") {
+				encver = tsEncNaN
+				break
+			}
+		}
+		v.RUnlock()
+	}
 	w := &moduleWriter{out: append(out, rdbTypeModule2)}
-	w.out = appendDumpLength(w.out, rdbModuleTimeSeries)
-	appendRedisTimeSeries(w, key, v, crossRefs)
+	w.out = appendDumpLength(w.out, rdbModuleID("TSDB-TYPE", encver))
+	appendRedisTimeSeries(w, key, v, crossRefs, encver)
 	return appendDumpLength(w.out, rdbModuleOpcodeEOF)
 }
 

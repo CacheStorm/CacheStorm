@@ -587,11 +587,17 @@ func (d *dumpDecoder) valueOf(typ byte) store.Value {
 	case rdbOpcodeKeyMeta:
 		// Redis 8.6 key metadata from modules, ahead of the value's type;
 		// CacheStorm keeps none of it.
-		d.skipKeyMeta()
-		if d.err != nil {
-			return nil
+		for typ == rdbOpcodeKeyMeta {
+			d.skipKeyMeta()
+			if d.err != nil {
+				return nil
+			}
+			typ = d.byte()
+			if d.err != nil {
+				return nil
+			}
 		}
-		return d.valueOf(d.byte())
+		return d.valueOf(typ)
 	case dumpTypeStream:
 		data := d.str()
 		if d.err != nil {

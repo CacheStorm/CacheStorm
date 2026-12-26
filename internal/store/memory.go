@@ -179,15 +179,33 @@ func (mt *MemoryTracker) withinLimit(usage int64) bool {
 // limit: the overshoot Redis 8.12 tolerates when eviction could free
 // nothing because every key it sampled was blessed NO-EVICT.
 func (mt *MemoryTracker) TryReserveBlessed(delta int64) bool {
-	ceiling := mt.limit()
-	ceiling += ceiling / 4
+	if delta == 0 {
+		return true
+	}
+	limit := mt.limit()
+	ceiling := int64(math.MaxInt64)
+	if limit > 0 {
+		extra := limit / 4
+		if limit > math.MaxInt64-extra {
+			ceiling = math.MaxInt64
+		} else {
+			ceiling = limit + extra
+		}
+	}
 	for {
 		current := mt.currentUsage.Load()
-		if delta > 0 && current > ceiling-delta {
+		if delta > 0 && current > math.MaxInt64-delta {
 			return false
 		}
-		if mt.currentUsage.CompareAndSwap(current, current+delta) {
-			mt.notePeak(current + delta)
+		if delta < 0 && current < math.MinInt64-delta {
+			return false
+		}
+		next := current + delta
+		if delta > 0 && limit > 0 && next > ceiling {
+			return false
+		}
+		if mt.currentUsage.CompareAndSwap(current, next) {
+			mt.notePeak(next)
 			return true
 		}
 	}

@@ -194,3 +194,49 @@ func TestProducerTableStaysSmall(t *testing.T) {
 		t.Fatalf("again is %v %v", id, ok)
 	}
 }
+
+func TestIDMPDuplicateAfterXSetIDLoweredLastID(t *testing.T) {
+	const now = 1_000_000
+	v := NewStreamValue(0)
+	fields := []StreamField{{Name: "f", Value: []byte("v")}}
+	req := IDMPRequest{PID: "p", IID: "i1"}
+	first, _, dup, err := v.XAddIDMP(StreamAddArgs{}, fields, StreamTrimArgs{Strategy: StreamTrimMaxLen, MaxLen: 0}, now, req)
+	if err != nil || dup || v.Len() != 0 {
+		t.Fatalf("first XADD: id=%v dup=%v err=%v len=%d", first, dup, err, v.Len())
+	}
+	if err := v.SetID(StreamID{Ms: 1}, -1, StreamID{}); err != nil {
+		t.Fatal(err)
+	}
+	got, _, dup, err := v.XAddIDMP(StreamAddArgs{ID: first, IDGiven: true, SeqGiven: true}, fields, StreamTrimArgs{}, now+1, req)
+	if err != nil || !dup || got != first || v.Len() != 0 {
+		t.Fatalf("replicated duplicate after XSETID: id=%v dup=%v err=%v len=%d", got, dup, err, v.Len())
+	}
+}
+
+func TestProducerTableNoHeadOfLineLeak(t *testing.T) {
+	v := NewStreamValue(0)
+	fields := []StreamField{{Name: "f", Value: []byte("v")}}
+	future := StreamID{Ms: 9_000_000_000_000, Seq: 0}
+	if _, _, err := v.XAddTrim(StreamAddArgs{ID: future, IDGiven: true, SeqGiven: true}, fields, StreamTrimArgs{}, 1_000_000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.IDMPRecord("blocker", "i1", future, 1_000_000, false); err != nil {
+		t.Fatal(err)
+	}
+	v.TrimStream(StreamTrimArgs{Strategy: StreamTrimMaxLen, MaxLen: 0})
+	if err := v.SetID(StreamID{Ms: 1}, -1, StreamID{}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2000 {
+		now := uint64(1_000_000 + i*1000)
+		if _, _, _, err := v.XAddIDMP(StreamAddArgs{}, fields, StreamTrimArgs{Strategy: StreamTrimMaxLen, MaxLen: 1}, now, IDMPRequest{PID: fmt.Sprint("p", i), IID: "i"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(v.producers.producers); n > DefaultIDMPDuration+2 {
+		t.Fatalf("%d producers retained behind future blocker", n)
+	}
+	if v.SizeOf() != v.RecountSize() {
+		t.Fatalf("size %d != recounted %d", v.SizeOf(), v.RecountSize())
+	}
+}

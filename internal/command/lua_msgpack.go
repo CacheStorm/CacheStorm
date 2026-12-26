@@ -31,6 +31,9 @@ func openCMsgpack(L *lua.LState) {
 		return 1
 	}))
 	unpack := func(L *lua.LState, limit int, offset int) int {
+		if offset < 0 || limit < 0 {
+			L.RaiseError("Invalid request to unpack with offset of %d and limit of %d.", offset, limit)
+		}
 		s := L.CheckString(1)
 		d := &luaMsgpackDecoder{L: L, b: []byte(s), pos: offset}
 		var values []lua.LValue
@@ -226,18 +229,21 @@ func luaMsgpackDouble(buf *bytes.Buffer, f float64) {
 }
 
 type luaMsgpackDecoder struct {
-	L   *lua.LState
-	b   []byte
-	pos int
+	L     *lua.LState
+	b     []byte
+	pos   int
+	depth int
 }
 
 const (
-	msgpackMissing = "Missing bytes in input."
-	msgpackBad     = "Bad data format in input."
+	msgpackMissing  = "Missing bytes in input."
+	msgpackBad      = "Bad data format in input."
+	msgpackTooDeep  = "Nesting level too deep."
+	msgpackMaxDepth = 4000
 )
 
 func (d *luaMsgpackDecoder) take(n int) ([]byte, string) {
-	if n < 0 || d.pos+n > len(d.b) {
+	if d.pos < 0 || n < 0 || n > len(d.b)-d.pos {
 		return nil, msgpackMissing
 	}
 	out := d.b[d.pos : d.pos+n]
@@ -328,6 +334,11 @@ func (d *luaMsgpackDecoder) str(n int) (lua.LValue, string) {
 }
 
 func (d *luaMsgpackDecoder) array(n int) (lua.LValue, string) {
+	if d.depth >= msgpackMaxDepth {
+		return nil, msgpackTooDeep
+	}
+	d.depth++
+	defer func() { d.depth-- }()
 	tbl := d.L.NewTable()
 	for i := 1; i <= n; i++ {
 		v, err := d.decode()
@@ -340,6 +351,11 @@ func (d *luaMsgpackDecoder) array(n int) (lua.LValue, string) {
 }
 
 func (d *luaMsgpackDecoder) mapN(n int) (lua.LValue, string) {
+	if d.depth >= msgpackMaxDepth {
+		return nil, msgpackTooDeep
+	}
+	d.depth++
+	defer func() { d.depth-- }()
 	tbl := d.L.NewTable()
 	for i := 0; i < n; i++ {
 		k, err := d.decode()

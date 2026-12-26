@@ -177,7 +177,7 @@ func (idx *Index) textFieldBit(name string) uint64 {
 	if f == nil || f.Type != FieldText || f.NoIndex {
 		return 0
 	}
-	return fieldBit(f.pos)
+	return f.bit
 }
 
 // expansion is what a query's terms are joined with.
@@ -269,7 +269,7 @@ func (idx *Index) expand(pn **qnode, by expansion) {
 	if mask != allFields {
 		for i := range idx.Fields {
 			if idx.Fields[i].NoStem {
-				mask &^= fieldBit(i)
+				mask &^= idx.Fields[i].bit
 			}
 		}
 	}
@@ -288,7 +288,7 @@ func (idx *Index) expand(pn **qnode, by expansion) {
 func (idx *Index) stemmable(mask uint64) bool {
 	for i := range idx.Fields {
 		f := &idx.Fields[i]
-		if mask&fieldBit(i) != 0 && f.Type == FieldText && !f.NoStem {
+		if mask&idx.Fields[i].bit != 0 && f.Type == FieldText && !f.NoStem {
 			return true
 		}
 	}
@@ -370,7 +370,7 @@ func (idx *Index) dumpMask(b *strings.Builder, n *qnode) {
 			}
 			name := "n/a"
 			for j := range idx.Fields {
-				if fieldBit(j) == 1<<uint(i) && idx.Fields[j].Type == FieldText {
+				if idx.Fields[j].bit == 1<<uint(i) && idx.Fields[j].Type == FieldText {
 					name = idx.Fields[j].Name
 					break
 				}
@@ -682,7 +682,7 @@ func (idx *Index) suffixMask() uint64 {
 	var m uint64
 	for i := range idx.Fields {
 		if f := &idx.Fields[i]; f.Type == FieldText && f.WithSuffixTrie {
-			m |= fieldBit(i)
+			m |= idx.Fields[i].bit
 		}
 	}
 	return m

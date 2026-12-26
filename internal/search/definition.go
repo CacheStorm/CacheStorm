@@ -219,6 +219,7 @@ func (idx *Index) parseFields(d *Arguments, altered bool) ([]Field, error) {
 		}
 		fields = append(fields, f)
 	}
+	idx.numberTextFields(fields)
 	return fields, nil
 }
 

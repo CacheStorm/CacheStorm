@@ -183,7 +183,7 @@ func (q *query) variables() []string {
 // once per row, as Cypher's MATCH requires.
 func (s *Snapshot) match(q *query) (*matched, error) {
 	m := &matched{vars: q.variables()}
-	used := map[uint64]bool{}
+	used := map[int]map[uint64]bool{}
 	b := binding{}
 	var err error
 	var matchPattern func(pi int) bool
@@ -253,8 +253,13 @@ func (s *Snapshot) match(q *query) (*matched, error) {
 			return matchPattern(pi + 1)
 		}
 		rp, np := p.rels[step], p.nodes[step+1]
+		clauseUsed := used[p.clause]
+		if clauseUsed == nil {
+			clauseUsed = map[uint64]bool{}
+			used[p.clause] = clauseUsed
+		}
 		try := func(e *Edge, other uint64) bool {
-			if used[e.ID] || !typeMatch(rp.types, e.Relation) {
+			if clauseUsed[e.ID] || !typeMatch(rp.types, e.Relation) {
 				return true
 			}
 			if rp.name != "" {
@@ -272,8 +277,8 @@ func (s *Snapshot) match(q *query) (*matched, error) {
 			if !ok {
 				return true
 			}
-			used[e.ID] = true
-			defer delete(used, e.ID)
+			clauseUsed[e.ID] = true
+			defer delete(clauseUsed, e.ID)
 			_, wasBound := b[rp.name]
 			if rp.name != "" && !wasBound {
 				b[rp.name] = e
@@ -825,6 +830,16 @@ func evalBinary(x binExpr, b binding) (any, error) {
 		if l == nil || r == nil {
 			return nil, nil
 		}
+		if isNaNNum(l) || isNaNNum(r) {
+			if isNumber(l) || isNumber(r) {
+				_, lok := toNumber(l)
+				_, rok := toNumber(r)
+				if lok && rok {
+					return false, nil
+				}
+			}
+			return nil, nil
+		}
 		c, ok := compare(l, r)
 		if !ok {
 			return nil, nil
@@ -1036,11 +1051,18 @@ func equal(l, r any) any {
 		if !ok || len(a) != len(b) {
 			return false
 		}
+		sawNull := false
 		for i := range a {
 			eq := equal(a[i], b[i])
-			if eq != true {
-				return eq
+			if eq == false {
+				return false
 			}
+			if eq == nil {
+				sawNull = true
+			}
+		}
+		if sawNull {
+			return nil
 		}
 		return true
 	}
@@ -1049,6 +1071,11 @@ func equal(l, r any) any {
 
 // compare orders two values of comparable kinds: numbers (strings that
 // read as numbers included) or strings.
+func isNaNNum(v any) bool {
+	f, ok := v.(float64)
+	return ok && math.IsNaN(f)
+}
+
 func compare(l, r any) (int, bool) {
 	if isNumber(l) || isNumber(r) {
 		ln, lok := toNumber(l)
@@ -1057,6 +1084,9 @@ func compare(l, r any) (int, bool) {
 			return 0, false
 		}
 		a, b := asFloat(ln), asFloat(rn)
+		if math.IsNaN(a) || math.IsNaN(b) {
+			return 0, false
+		}
 		switch {
 		case a < b:
 			return -1, true
@@ -1089,6 +1119,19 @@ func compare(l, r any) (int, bool) {
 func orderCompare(l, r any) int {
 	if c, ok := compare(l, r); ok {
 		return c
+	}
+	if isNumber(l) && isNumber(r) {
+		aNaN, bNaN := isNaNNum(l), isNaNNum(r)
+		if aNaN || bNaN {
+			switch {
+			case aNaN && bNaN:
+				return 0
+			case aNaN:
+				return 1
+			default:
+				return -1
+			}
+		}
 	}
 	lr, rr := rank(l), rank(r)
 	switch {

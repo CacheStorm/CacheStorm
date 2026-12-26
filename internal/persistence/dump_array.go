@@ -73,7 +73,12 @@ func (d *dumpDecoder) array() store.Value {
 	v := store.NewArrayValue()
 	ar := v.Array()
 	if flag == 1 {
-		ar.InsertIdx, _ = d.length()
+		ins, enc := d.length()
+		if enc {
+			d.err = ErrDumpFormat
+			return nil
+		}
+		ar.InsertIdx = ins
 	}
 	for i := uint64(0); i < count && d.err == nil; i++ {
 		idx, enc := d.length()
@@ -81,7 +86,11 @@ func (d *dumpDecoder) array() store.Value {
 			d.err = ErrDumpFormat
 			return nil
 		}
-		tag, _ := d.length()
+		tag, enc := d.length()
+		if enc {
+			d.err = ErrDumpFormat
+			return nil
+		}
 		var s string
 		switch tag {
 		case arrayTagInt:

@@ -151,6 +151,7 @@ func (s *sessionStore) Valid(token string) bool {
 	if time.Now().After(expiry) {
 		s.mu.Lock()
 		delete(s.tokens, token)
+		delete(s.users, token)
 		s.mu.Unlock()
 		return false
 	}
@@ -462,6 +463,26 @@ func (h *HTTPServer) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 
+		// Try session token from cookie first. A session created by a
+		// username login is bound to that ACL identity and runs with its
+		// command and key rules; shared-password sessions stay user-less
+		// and keep the default-user behaviour. If the bound user was deleted,
+		// refuse the session instead of falling back to the unrestricted user.
+		if cookie, err := r.Cookie("session_token"); err == nil && h.sessions.Valid(cookie.Value) {
+			if username := h.sessions.User(cookie.Value); username != "" {
+				user, ok := command.ACLUserByName(username)
+				if !ok {
+					h.writeError(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+				ctx := context.WithValue(r.Context(), aclIdentityContextKey{}, user)
+				next(w, r.WithContext(context.WithValue(ctx, httpAuthedContextKey{}, true)))
+				return
+			}
+			next(w, r.WithContext(context.WithValue(r.Context(), httpAuthedContextKey{}, true)))
+			return
+		}
+
 		if h.config.Password == "" {
 			if h.config.Protected && h.router.RequirePass() == "" && !isLoopbackAddr(r.RemoteAddr) {
 				h.writeError(w, http.StatusForbidden, protectedModeMessage)
@@ -478,22 +499,6 @@ func (h *HTTPServer) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 			next(w, r)
-			return
-		}
-
-		// Try session token from cookie first. A session created by a
-		// username login is bound to that ACL identity and runs with its
-		// command and key rules; shared-password sessions stay user-less
-		// and keep the default-user behaviour.
-		if cookie, err := r.Cookie("session_token"); err == nil && h.sessions.Valid(cookie.Value) {
-			if username := h.sessions.User(cookie.Value); username != "" {
-				if user, ok := command.ACLUserByName(username); ok {
-					ctx := context.WithValue(r.Context(), aclIdentityContextKey{}, user)
-					next(w, r.WithContext(context.WithValue(ctx, httpAuthedContextKey{}, true)))
-					return
-				}
-			}
-			next(w, r.WithContext(context.WithValue(r.Context(), httpAuthedContextKey{}, true)))
 			return
 		}
 
@@ -927,8 +932,17 @@ func (h *HTTPServer) handleInvalidate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var keys []string
+	var deniedKey string
 	deletedCount := 0
 	if !h.restWrite(w, nil, func() []command.ExecutedCommand {
+		if user != nil {
+			for _, key := range tagIndex.GetKeys(tag) {
+				if !user.CanAccessKey(key) {
+					deniedKey = key
+					return nil
+				}
+			}
+		}
 		keys = tagIndex.Invalidate(tag)
 		var dels []command.ExecutedCommand
 		for _, key := range keys {
@@ -939,6 +953,10 @@ func (h *HTTPServer) handleInvalidate(w http.ResponseWriter, r *http.Request) {
 		}
 		return dels
 	}) {
+		return
+	}
+	if deniedKey != "" {
+		h.writeError(w, http.StatusForbidden, "NOPERM key '"+deniedKey+"' is not allowed for this identity")
 		return
 	}
 
@@ -984,6 +1002,10 @@ func (h *HTTPServer) handleClusterJoin(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	if user := restACLUser(r); user != nil && !user.CanExecuteCommand("CLUSTER") {
+		h.writeError(w, http.StatusForbidden, "NOPERM the 'CLUSTER' command is not allowed for this identity")
+		return
+	}
 	var req struct {
 		Host    string `json:"host"`
 		Port    int    `json:"port"`
@@ -1004,24 +1026,30 @@ func (h *HTTPServer) handleClusterJoin(w http.ResponseWriter, r *http.Request) {
 	h.writeJSON(w, http.StatusOK, map[string]interface{}{"message": "handshake started"})
 }
 
-// httpDangerousCommands are blocked from execution via the HTTP API
+// httpDangerousCommands are blocked from execution via the HTTP API, also when
+// a script it runs calls them.
 var httpDangerousCommands = map[string]bool{
-	"SHUTDOWN":     true,
-	"DEBUG":        true,
-	"FLUSHALL":     true,
-	"FLUSHDB":      true,
-	"REPLICAOF":    true,
-	"SLAVEOF":      true,
-	"CLUSTER":      true,
-	"CONFIG":       true,
-	"BGREWRITEAOF": true,
-	"BGSAVE":       true,
-	"SAVE":         true,
-	"MONITOR":      true,
-	"SYNC":         true,
-	"PSYNC":        true,
-	"ACL":          true,
-	"MODULE":       true,
+	"SHUTDOWN":       true,
+	"DEBUG":          true,
+	"FLUSHALL":       true,
+	"FLUSHDB":        true,
+	"REPLICAOF":      true,
+	"SLAVEOF":        true,
+	"FAILOVER":       true,
+	"SENTINEL":       true,
+	"CLUSTER":        true,
+	"MIGRATE":        true,
+	"SWAPDB":         true,
+	"CONFIG":         true,
+	"BGREWRITEAOF":   true,
+	"BGSAVE":         true,
+	"SAVE":           true,
+	"MONITOR":        true,
+	"SYNC":           true,
+	"PSYNC":          true,
+	"ACL":            true,
+	"MODULE":         true,
+	"RESTORE-ASKING": true,
 }
 
 func (h *HTTPServer) handleExecute(w http.ResponseWriter, r *http.Request) {
@@ -1060,6 +1088,7 @@ func (h *HTTPServer) handleExecute(w http.ResponseWriter, r *http.Request) {
 		Args:    args,
 		Store:   h.db0(),
 		DBs:     h.dbs,
+		Refuses: func(cmd string) bool { return httpDangerousCommands[cmd] },
 	}
 	// Carry the ACL identity authMiddleware resolved (HTTP Basic or a
 	// username login token) so ExecuteHTTP enforces that user's command and

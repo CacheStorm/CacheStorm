@@ -324,7 +324,36 @@ func (s *geoShape) within(o *geoShape) bool {
 			}
 		}
 	}
+	if p, ok := s.interiorPoint(); ok && o.locate(p) != geoInside {
+		return false
+	}
 	return true
+}
+
+func (s *geoShape) interiorPoint() (geoPoint, bool) {
+	for _, r := range s.rings {
+		for i := 0; i+1 < len(r); i++ {
+			a, b := r[i], r[i+1]
+			dx, dy := b.x-a.x, b.y-a.y
+			length := math.Hypot(dx, dy)
+			if length == 0 {
+				continue
+			}
+			m := s.along(a, b, 0.5)
+			nx, ny := -dy/length, dx/length
+			eps := length * 1e-6
+			for range 20 {
+				for _, sign := range []float64{1, -1} {
+					p := geoPoint{m.x + sign*eps*nx, m.y + sign*eps*ny}
+					if s.locate(p) == geoInside {
+						return p, true
+					}
+				}
+				eps *= 0.25
+			}
+		}
+	}
+	return geoPoint{}, false
 }
 
 // geoshapeMatch evaluates a predicate of a document's shape against the

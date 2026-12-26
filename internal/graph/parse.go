@@ -19,8 +19,9 @@ type query struct {
 }
 
 type pattern struct {
-	nodes []nodePat
-	rels  []relPat
+	nodes  []nodePat
+	rels   []relPat
+	clause int
 }
 
 type nodePat struct {
@@ -186,16 +187,19 @@ func parseQuery(src string) (*query, error) {
 		}
 		return nil, p.errorf("a query starts with MATCH")
 	}
+	clause := 0
 	for {
 		pat, err := p.parsePattern()
 		if err != nil {
 			return nil, err
 		}
+		pat.clause = clause
 		q.patterns = append(q.patterns, pat)
 		if p.acceptPunct(",") {
 			continue
 		}
 		if p.acceptKw("MATCH") {
+			clause++
 			continue
 		}
 		break

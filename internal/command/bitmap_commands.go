@@ -77,21 +77,6 @@ func getBitmap(ctx *Context, key string) *BitmapValue {
 	}
 }
 
-// bitmapWrongType reports whether key holds a value that is not a string, so
-// the bitmap readers reply WRONGTYPE instead of treating it as empty.
-func bitmapWrongType(ctx *Context, key string) bool {
-	entry, exists := ctx.Store.Peek(key)
-	if !exists {
-		return false
-	}
-	switch entry.Value.(type) {
-	case *store.StringValue, store.CompactString, *BitmapValue:
-		return false
-	default:
-		return true
-	}
-}
-
 func cmdSETBIT(ctx *Context) error {
 	ctx.writeEffectsHandled = true
 	if ctx.ArgCount() != 3 {
@@ -119,23 +104,18 @@ func cmdGETBIT(ctx *Context) error {
 		return ctx.WriteError(errors.New("ERR bit offset is not an integer or out of range"))
 	}
 
-	if bitmapWrongType(ctx, key) {
-		return ctx.WriteError(store.ErrWrongType)
-	}
-	bm := getBitmap(ctx, key)
-	if bm == nil {
-		return ctx.WriteInteger(0)
-	}
-	bm.mu.RLock()
 	byteIndex := int(offset / 8)
 	bitIndex := uint(7 - offset%8)
-	bit := 0
-	if byteIndex < len(bm.Data) && bm.Data[byteIndex]&(1<<bitIndex) != 0 {
-		bit = 1
+	bit, _, err := readBitmap(ctx, key, func(data []byte) int64 {
+		if byteIndex < len(data) && data[byteIndex]&(1<<bitIndex) != 0 {
+			return 1
+		}
+		return 0
+	})
+	if err != nil {
+		return ctx.WriteError(err)
 	}
-	bm.mu.RUnlock()
-
-	return ctx.WriteInteger(int64(bit))
+	return ctx.WriteInteger(bit)
 }
 
 var errBitArgument = errors.New("ERR The bit argument must be 1 or 0.") //nolint:staticcheck // Redis reply text

@@ -404,6 +404,7 @@ func (s *Store) reapHashFieldsLocked(shard *Shard, key string, entry *Entry, h *
 	h.Unlock()
 	s.fireHashFieldsExpiredLocked(key, fields)
 	if empty {
+		s.tagIndex.RemoveKey(key, entry.TagList())
 		return fields, true, -shard.deleteLocked(key, entry)
 	}
 	delta := rechargeLocked(shard, key, entry)
@@ -413,14 +414,11 @@ func (s *Store) reapHashFieldsLocked(shard *Shard, key string, entry *Entry, h *
 	return fields, false, delta
 }
 
-func (s *Store) finishHashReap(key string, entry *Entry, fields []string, deleted bool, delta int64) {
+func (s *Store) finishHashReap(key string, fields []string, deleted bool, delta int64) {
 	if len(fields) == 0 {
 		return
 	}
 	s.trackMemory(delta)
-	if deleted {
-		s.tagIndex.RemoveKey(key, entry.TagList())
-	}
 	s.TouchKey(key)
 	GlobalMetrics.RecordHashFieldsExpired(int64(len(fields)))
 	s.NotifySubkeys(NotifyHash, "hexpired", key, fields)
@@ -457,7 +455,7 @@ func (s *Store) settleHashFields(shard *Shard, key string, entry *Entry, h *Hash
 	}
 	fields, deleted, delta := s.reapHashFieldsLocked(shard, key, entry, h, now, 0)
 	shard.mu.Unlock()
-	s.finishHashReap(key, entry, fields, deleted, delta)
+	s.finishHashReap(key, fields, deleted, delta)
 	if deleted {
 		return nil, false, false
 	}
@@ -519,7 +517,7 @@ func (s *Store) expireHashFieldsOf(key string, now int64, limit int) int {
 	}
 	fields, deleted, delta := s.reapHashFieldsLocked(shard, key, entry, h, now, limit)
 	shard.mu.Unlock()
-	s.finishHashReap(key, entry, fields, deleted, delta)
+	s.finishHashReap(key, fields, deleted, delta)
 	GlobalMetrics.ExpiredSubkeysActive.Add(int64(len(fields)))
 	return len(fields)
 }

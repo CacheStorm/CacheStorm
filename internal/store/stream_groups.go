@@ -455,7 +455,10 @@ func (v *StreamValue) AutoClaim(groupName, consumerName string, start StreamID, 
 
 	pel := g.sortedPendingLocked()
 	i := sort.Search(len(pel), func(i int) bool { return streamIDOf(pel[i].ID).Compare(start) >= 0 })
-	attempts := count * 10
+	attempts := int64(math.MaxInt64)
+	if count <= math.MaxInt64/10 {
+		attempts = count * 10
+	}
 	_, known := g.Consumers[consumerName]
 	r := StreamAutoClaimResult{ConsumerCreated: !known, LastID: g.LastID}
 	c := g.consumerLocked(consumerName, now)

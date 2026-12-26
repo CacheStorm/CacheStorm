@@ -736,7 +736,7 @@ func (p *queryParser) fieldClause() *qnode {
 		if !p.v2 {
 			mask |= p.idx.textFieldBit(unescape(t.text))
 		} else if f := p.typed(t, FieldText, "TEXT"); f != nil {
-			mask |= fieldBit(f.pos)
+			mask |= f.bit
 		}
 	}
 	n.setMask(mask)

@@ -115,8 +115,7 @@ func (t *producerTable) horizon(nowMS int64) uint64 {
 	return uint64(max(nowMS-t.duration*1000, 0))
 }
 
-// find returns the entry that pid's iid became, if it is remembered.
-func (t *producerTable) find(pid, iid string, nowMS int64) (StreamID, bool) {
+func (t *producerTable) findAny(pid, iid string) (StreamID, bool) {
 	el := t.producers[pid]
 	if el == nil {
 		return StreamID{}, false
@@ -126,8 +125,13 @@ func (t *producerTable) find(pid, iid string, nowMS int64) (StreamID, bool) {
 	if !ok {
 		return StreamID{}, false
 	}
-	id := p.records[pos-p.base].ID
-	return id, id.Ms > t.horizon(nowMS)
+	return p.records[pos-p.base].ID, true
+}
+
+// find returns the entry that pid's iid became, if it is remembered.
+func (t *producerTable) find(pid, iid string, nowMS int64) (StreamID, bool) {
+	id, ok := t.findAny(pid, iid)
+	return id, ok && id.Ms > t.horizon(nowMS)
 }
 
 // record remembers that pid's iid became entry id, in place of the entry it
@@ -167,6 +171,12 @@ func (t *producerTable) record(pid, iid string, id StreamID, nowMS int64) {
 			}
 		}
 		t.dropFirst(p, func(idmpRecord) bool { return int64(len(p.at)) > t.maxSize })
+	}
+	if len(p.at) == 0 {
+		t.recent.Remove(el)
+		delete(t.producers, p.pid)
+		t.bytes -= idmpProducerOverhead + int64(len(p.pid))
+		return
 	}
 	if len(p.records) > 2*len(p.at)+16 {
 		p.compact()
@@ -220,6 +230,10 @@ func (t *producerTable) dropSilent(horizon uint64) {
 		}
 		p := el.Value.(*producer)
 		if p.newest > horizon {
+			if next := el.Next(); next != nil && p.newest > next.Value.(*producer).newest {
+				t.recent.MoveToBack(el)
+				continue
+			}
 			return
 		}
 		t.recent.Remove(el)
@@ -326,6 +340,11 @@ func (v *StreamValue) XAddIDMP(args StreamAddArgs, pairs []StreamField, trim Str
 	defer v.mu.Unlock()
 	if args.IDGiven {
 		id, duplicate = args.ID, args.ID.Compare(v.lastIDLocked()) <= 0
+		if !duplicate && v.producers != nil {
+			if known, ok := v.producers.findAny(req.PID, req.IID); ok && known == args.ID {
+				duplicate = true
+			}
+		}
 	} else if v.producers != nil {
 		id, duplicate = v.producers.find(req.PID, req.IID, int64(nowMS))
 	}

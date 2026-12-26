@@ -181,34 +181,30 @@ func cmdSADDEX(ctx *Context) error {
 	sweepSet(ctx, key, set)
 
 	members := namesOf(a.block)
+	now := setMemberClock(ctx)
 	past := a.timed && a.at <= ctx.commandNow() && ctx.Store.SetMemberExpiryDeletes()
-	if past || a.cond == condXX {
+	if past {
 		set, err = lockSet(ctx, key)
-	} else {
-		set, _, err = lockOrCreate(ctx, key, func() *store.SetValue { return &store.SetValue{} })
-	}
-	if err != nil {
-		return ctx.WriteError(err)
-	}
-	if set == nil {
-		ctx.PropagateAs()
-		return ctx.WriteInteger(0)
-	}
-	if a.cond != condNone {
-		for _, m := range members {
-			if set.Has(m) == (a.cond == condNX) {
-				set.Unlock()
-				ctx.PropagateAs()
-				return ctx.WriteInteger(0)
+		if err != nil {
+			return ctx.WriteError(err)
+		}
+		if set == nil {
+			ctx.PropagateAs()
+			return ctx.WriteInteger(0)
+		}
+		if a.cond != condNone {
+			for _, m := range members {
+				if set.HasLive(m, now) == (a.cond == condNX) {
+					set.Unlock()
+					ctx.PropagateAs()
+					return ctx.WriteInteger(0)
+				}
 			}
 		}
-	}
-
-	s := &setExpiry{set, ctx, key, setMemberClock(ctx)}
-	if past {
+		s := &setExpiry{set, ctx, key, now}
 		var ch expiryChange
 		for _, m := range members {
-			if set.Has(m) {
+			if set.HasLive(m, now) {
 				ch.giveExpiry(ctx, s, m, 0, a.at)
 			}
 		}
@@ -216,26 +212,17 @@ func cmdSADDEX(ctx *Context) error {
 		return ctx.WriteInteger(min(int64(len(ch.removed)), 1))
 	}
 
-	if set.Card() == 0 {
-		set.PrepareAdd(members[0], len(members))
+	changed, err := ctx.Store.ApplySetAddEx(key, members, store.SetAddExOptions{
+		MNX:      a.cond == condNX,
+		MXX:      a.cond == condXX,
+		KeepTTL:  a.extra,
+		ExpireAt: a.at,
+		Now:      now,
+	})
+	if err != nil {
+		ctx.PropagateAs()
+		return ctx.WriteError(err)
 	}
-	if a.timed && !set.HasExpireSupport() {
-		set.ConvertToExpireEncoding()
-	}
-	var changed []string
-	for _, m := range members {
-		there := set.Has(m)
-		if there && (a.extra || set.MemberExpireAt(m) == a.at) {
-			continue
-		}
-		if there {
-			set.SetMemberExpire(m, a.at)
-		} else {
-			set.AddMemberEx(m, a.at)
-		}
-		changed = append(changed, m)
-	}
-	s.unlock(a.timed && len(changed) > 0)
 	if len(changed) == 0 {
 		ctx.PropagateAs()
 		return ctx.WriteInteger(0)
@@ -249,7 +236,6 @@ func cmdSADDEX(ctx *Context) error {
 	case a.extra:
 		options = []string{"KEEPTTL"}
 	}
-	ctx.Store.TouchKey(key)
 	ctx.PropagateAs(ExecutedCommand{Name: "SADDEX", Args: blockArgs(membersBlock, key, members, options...), DB: ctx.DB})
 	return ctx.WriteInteger(1)
 }

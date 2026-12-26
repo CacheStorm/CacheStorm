@@ -596,6 +596,7 @@ func xreadGeneric(ctx *Context, xreadgroup bool) error {
 	}
 	argc := ctx.ArgCount()
 	timeout := int64(-1)
+	var block time.Duration
 	count := int64(0)
 	streamsArg := -1
 	streamsCount := 0
@@ -632,6 +633,11 @@ parse:
 			if t < 0 {
 				return ctx.WriteError(streamReplyError("ERR timeout is negative"))
 			}
+			wait, err := WaitMillis(t)
+			if err != nil {
+				return ctx.WriteError(err)
+			}
+			block = wait
 			timeout = t
 		case strings.EqualFold(o, "COUNT") && moreargs > 0:
 			i++
@@ -900,7 +906,7 @@ parse:
 	// A blocked XREADGROUP must fail once its key or group disappears, and
 	// a deletion sends no write notification, so it rechecks periodically.
 	const groupRecheck = 100 * time.Millisecond
-	deadline := time.Now().Add(time.Duration(timeout) * time.Millisecond)
+	deadline := time.Now().Add(block)
 	for {
 		wait := time.Duration(1) << 62
 		if xreadgroup {
@@ -919,7 +925,11 @@ parse:
 		if xreadgroup && minIdle >= 0 {
 			// Wake when a pending entry becomes claimable, or after
 			// min-idle-time when nothing is pending, as Redis does.
-			at := time.Now().UnixMilli() + minIdle
+			nowMs := time.Now().UnixMilli()
+			at := int64(math.MaxInt64)
+			if minIdle <= math.MaxInt64-nowMs {
+				at = nowMs + minIdle
+			}
 			for _, sp := range specs {
 				if stream, err := lookupStream(ctx, sp.key); err == nil && stream != nil && sp.newOnly {
 					if t, ok := stream.ClaimableAt(groupName, minIdle); ok && t < at {

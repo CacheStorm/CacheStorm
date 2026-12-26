@@ -303,6 +303,13 @@ func (m *Manager) snapshotFor(r *replica, snap *bytes.Buffer) (string, int64, er
 		m.mu.Unlock()
 		return "", 0, fmt.Errorf("server is stopping")
 	}
+	r.mu.Lock()
+	rclosed := r.closed
+	r.mu.Unlock()
+	if rclosed {
+		m.mu.Unlock()
+		return "", 0, fmt.Errorf("replica disconnected")
+	}
 	m.createBacklogLocked()
 	replid, offset := m.replid, m.offset
 	db := m.streamDB

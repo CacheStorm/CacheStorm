@@ -115,22 +115,12 @@ var errArity = errors.New("arity")
 
 // NormalizeSlotRanges is slotRangeArrayNormalizeAndValidate.
 func NormalizeSlotRanges(ranges []cluster.SlotRange) ([]cluster.SlotRange, error) {
-	if len(ranges) == 0 || len(ranges) >= cluster.Slots {
+	if len(ranges) == 0 || len(ranges) > cluster.Slots {
 		return nil, fmt.Errorf("ERR invalid number of slot ranges: %d", len(ranges))
 	}
-	ranges = append([]cluster.SlotRange(nil), ranges...)
-	sort.SliceStable(ranges, func(i, j int) bool { return ranges[i].Start < ranges[j].Start })
-	merged := ranges[:1]
-	for _, r := range ranges[1:] {
-		if last := &merged[len(merged)-1]; last.End+1 == r.Start {
-			last.End = r.End
-		} else {
-			merged = append(merged, r)
-		}
-	}
 	used := make([]bool, cluster.Slots)
-	for _, r := range merged {
-		if r.Start >= cluster.Slots || r.End >= cluster.Slots {
+	for _, r := range ranges {
+		if r.Start < 0 || r.End < 0 || r.Start >= cluster.Slots || r.End >= cluster.Slots {
 			return nil, fmt.Errorf("ERR slot range is out of range: %d-%d", r.Start, r.End)
 		}
 		if r.Start > r.End {
@@ -141,6 +131,16 @@ func NormalizeSlotRanges(ranges []cluster.SlotRange) ([]cluster.SlotRange, error
 				return nil, fmt.Errorf("ERR Slot %d specified multiple times", j)
 			}
 			used[j] = true
+		}
+	}
+	ranges = append([]cluster.SlotRange(nil), ranges...)
+	sort.SliceStable(ranges, func(i, j int) bool { return ranges[i].Start < ranges[j].Start })
+	merged := ranges[:1]
+	for _, r := range ranges[1:] {
+		if last := &merged[len(merged)-1]; last.End+1 == r.Start {
+			last.End = r.End
+		} else {
+			merged = append(merged, r)
 		}
 	}
 	return merged, nil

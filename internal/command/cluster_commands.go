@@ -631,6 +631,7 @@ func cmdMIGRATE(ctx *Context) error {
 		items = append(items, item{key, ttl, payload, tags})
 	}
 	if len(items) == 0 {
+		ctx.PropagateAs()
 		return ctx.WriteSimpleString("NOKEY")
 	}
 

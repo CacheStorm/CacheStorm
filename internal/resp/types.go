@@ -164,7 +164,7 @@ func Queued() *Value {
 
 func (v *Value) String() string {
 	switch v.Type {
-	case TypeSimpleString:
+	case TypeSimpleString, TypeDouble, TypeBigNumber:
 		return v.Str
 	case TypeError:
 		return v.Err
@@ -187,11 +187,11 @@ func (v *Value) String() string {
 	}
 }
 
-// UintValue is an integer reply of an unsigned 64-bit value, as Redis'
-// addReplyUnsignedLongLong sends one beyond the int64 range.
+// UintValue is the reply for an unsigned 64-bit number: an integer, or past
+// what one holds, a big number, which RESP2 clients get as a bulk string.
 func UintValue(n uint64) *Value {
 	if n <= 1<<63-1 {
 		return IntegerValue(int64(n))
 	}
-	return &Value{Type: TypeInteger, Str: strconv.FormatUint(n, 10)}
+	return BigNumberValue(strconv.FormatUint(n, 10))
 }

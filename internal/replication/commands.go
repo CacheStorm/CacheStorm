@@ -73,6 +73,9 @@ func (m *Manager) cmdPSYNC(ctx *command.Context) error {
 		return ctx.WriteError(errors.New("ERR value is not an integer or out of range"))
 	}
 	if ctx.ArgCount() > 2 && strings.EqualFold(ctx.ArgString(2), "FAILOVER") {
+		if ctx.InExec {
+			return ctx.WriteError(errors.New("ERR Command is not allowed inside a transaction"))
+		}
 		// The master hands its role over (FAILOVER): it resumes from this
 		// replica, which becomes a master keeping the stream it shares.
 		m.mu.Lock()
@@ -203,6 +206,10 @@ func (m *Manager) cmdWAIT(ctx *command.Context) error {
 	if ms < 0 {
 		return ctx.WriteError(errors.New("ERR timeout is negative"))
 	}
+	timeout, err := command.WaitMillis(ms)
+	if err != nil {
+		return ctx.WriteError(err)
+	}
 	if m.Role() == RoleReplica {
 		_ = ctx.Writer.WriteError("ERR WAIT cannot be used with replica instances. Please also note that since Redis 4.0 if a replica is configured to be writable (which is not the default) writes to replicas are just local and are not propagated.")
 		return nil
@@ -216,7 +223,7 @@ func (m *Manager) cmdWAIT(ctx *command.Context) error {
 	if num > 1<<31 {
 		num = 1 << 31
 	}
-	return ctx.WriteInteger(int64(m.Wait(int(num), time.Duration(ms)*time.Millisecond, ctx.Done)))
+	return ctx.WriteInteger(int64(m.Wait(int(num), timeout, ctx.Done)))
 }
 
 // Info renders the INFO replication section.

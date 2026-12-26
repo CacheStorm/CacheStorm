@@ -233,7 +233,11 @@ func readExpiry(ctx *Context, arg []byte, unitMS int64, relative bool) (int64, e
 	if v > (store.MaxHashFieldExpireMS-from)/unitMS {
 		return 0, errInvalidExpireIn(strings.ToLower(ctx.Command))
 	}
-	return from + v*unitMS, nil
+	at := from + v*unitMS
+	if at == 0 {
+		at = 1
+	}
+	return at, nil
 }
 
 // blockArgs are the arguments of a recorded command: the key, before, and a

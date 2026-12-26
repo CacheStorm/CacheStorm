@@ -56,6 +56,8 @@ type Field struct {
 	Vector      *VectorSpec
 	path        *store.JSONPath
 	pos         int
+	// bit stands for a TEXT field in a mask of fields; other types have none.
+	bit uint64
 	// alias marks a field named with AS, and undefinedOrder a JSON TEXT
 	// field whose path gives values in no defined order, which SLOP and
 	// INORDER refuse.

@@ -181,10 +181,11 @@ func (s *Subscriber) overLimitLocked(used int64) bool {
 func (s *Subscriber) overflow() {
 	s.dropCount.Add(1)
 	s.overflowOnce.Do(func() {
+		s.mu.Lock()
 		s.overflowed.Store(true)
 		close(s.overflowCh)
-		s.mu.Lock()
 		fn := s.onOverflow
+		s.onOverflow = nil
 		s.mu.Unlock()
 		if fn != nil {
 			go fn()
@@ -196,9 +197,12 @@ func (s *Subscriber) overflow() {
 // subscriber overflows. If it already has, fn runs right away.
 func (s *Subscriber) SetOverflowHandler(fn func()) {
 	s.mu.Lock()
-	s.onOverflow = fn
+	already := s.overflowed.Load()
+	if !already {
+		s.onOverflow = fn
+	}
 	s.mu.Unlock()
-	if fn != nil && s.overflowed.Load() {
+	if fn != nil && already {
 		go fn()
 	}
 }

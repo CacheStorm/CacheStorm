@@ -284,7 +284,7 @@ func (e *scoreEngine) holds(n *qnode, f *Field, d *Document) bool {
 	v := d.field(f.pos)
 	switch n.typ {
 	case qMissing:
-		return len(v.strs) == 0 && len(v.nums) == 0 && v.vec == nil && len(v.raw) == 0
+		return len(v.strs) == 0 && len(v.nums) == 0 && v.vec == nil && v.shape == nil && len(v.raw) == 0
 	case qGeoShape:
 		return f.Type == FieldGeoShape && n.shape != nil && v.shape != nil && geoshapeMatch(n.dist, v.shape, n.shape)
 	case qVector:

@@ -31,7 +31,7 @@ func (idx *Index) NewProjection(names []string, n int) *Projection {
 		case f == nil || f.Name != name:
 			p.read = append(p.read, name)
 		case f.Type == FieldNumeric || f.Sortable && (f.Type == FieldText || f.Type == FieldTag):
-			held = append(held, f.Identifier)
+			held = append(held, f.Name)
 			p.fields = max(p.fields, f.pos+1)
 		default:
 			p.read = append(p.read, f.Identifier)

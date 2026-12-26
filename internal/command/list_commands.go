@@ -452,7 +452,7 @@ func cmdLREM(ctx *Context) error {
 			if bytes.Equal(elem, value) {
 				idx = append(idx, i)
 			}
-			return len(idx) < -count
+			return count == math.MinInt || len(idx) < -count
 		})
 		for i, j := 0, len(idx)-1; i < j; i, j = i+1, j-1 {
 			idx[i], idx[j] = idx[j], idx[i]
@@ -727,6 +727,15 @@ func parseBlockTimeout(arg string) (time.Duration, error) {
 		return blockForever, nil
 	}
 	return time.Duration(ms) * time.Millisecond, nil
+}
+
+// WaitMillis is how long a command told to wait ms milliseconds waits, which
+// must end at a time the clock can show.
+func WaitMillis(ms int64) (time.Duration, error) {
+	if ms > math.MaxInt64-time.Now().UnixMilli() {
+		return 0, errTimeoutOutOfRange
+	}
+	return time.Duration(min(ms, int64(blockForever/time.Millisecond))) * time.Millisecond, nil
 }
 
 // pushToList adds value, popped from a list, at the head (left) or tail of

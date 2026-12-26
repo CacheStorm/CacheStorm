@@ -197,6 +197,10 @@ func cmdClientPause(ctx *Context) error {
 	if ms < 0 {
 		return ctx.WriteError(errors.New("ERR timeout is negative"))
 	}
+	wait, err := WaitMillis(ms)
+	if err != nil {
+		return ctx.WriteError(err)
+	}
 	writesOnly := false
 	if ctx.ArgCount() == 3 {
 		switch strings.ToUpper(ctx.ArgString(2)) {
@@ -208,7 +212,7 @@ func cmdClientPause(ctx *Context) error {
 		}
 	}
 	if h := clientHooksFor(ctx); h != nil {
-		h.Pause(time.Now().Add(time.Duration(ms)*time.Millisecond), writesOnly)
+		h.Pause(time.Now().Add(wait), writesOnly)
 	}
 	return ctx.WriteOK()
 }

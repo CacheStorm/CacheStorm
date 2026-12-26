@@ -15,14 +15,13 @@ func (s *Store) UpdateTags(key string, fn func(tags []string) []string) bool {
 	old := entry.TagList()
 	next := fn(append([]string(nil), old...))
 	entry.SetTags(next)
-	shard.mu.Unlock()
-
 	if removed := tagsMissingFrom(old, next); len(removed) > 0 {
 		s.tagIndex.RemoveTags(key, removed)
 	}
 	if added := tagsMissingFrom(next, old); len(added) > 0 {
 		s.tagIndex.AddTags(key, added)
 	}
+	shard.mu.Unlock()
 	s.Reaccount(key)
 	return true
 }
@@ -116,12 +115,12 @@ func (s *Store) changeKeyTags(key string, tags []string, add bool) (int, bool) {
 		return 0, true
 	}
 	entry.SetTags(next)
-	shard.mu.Unlock()
 	if add {
 		s.tagIndex.AddTags(key, changed)
 	} else {
 		s.tagIndex.RemoveTags(key, changed)
 	}
+	shard.mu.Unlock()
 	s.Reaccount(key)
 	return len(changed), true
 }

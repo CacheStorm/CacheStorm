@@ -77,16 +77,9 @@ func (e *ScriptEngine) createState(keys []string, args []string, guard ScriptCal
 	return e.newState(keys, args, guard, nil)
 }
 
-// newState builds the sandboxed Lua state for one script run. With a
-// scriptRun, redis.call / redis.pcall dispatch through the router with Redis
-// reply and error semantics; without one they use the engine's built-in
-// command subset (the Go API: Eval, EvalSHA, CreateState).
-func (e *ScriptEngine) newState(keys []string, args []string, guard ScriptCallGuard, run *scriptRun) *lua.LState {
-	L := lua.NewState(lua.Options{
-		SkipOpenLibs: true,
-	})
-
-	// Open only safe libraries
+// openScriptLibs opens the libraries a script may use, none of which reach the
+// files or the processes of the machine.
+func openScriptLibs(L *lua.LState) {
 	for _, pair := range []struct {
 		name string
 		fn   lua.LGFunction
@@ -102,12 +95,23 @@ func (e *ScriptEngine) newState(keys []string, args []string, guard ScriptCallGu
 		L.Call(1, 0)
 	}
 
-	// Remove dangerous functions
 	L.SetGlobal("dofile", lua.LNil)
 	L.SetGlobal("loadfile", lua.LNil)
 	L.SetGlobal("require", lua.LNil)
 
 	openRedisLibs(L)
+}
+
+// newState builds the sandboxed Lua state for one script run. With a
+// scriptRun, redis.call / redis.pcall dispatch through the router with Redis
+// reply and error semantics; without one they use the engine's built-in
+// command subset (the Go API: Eval, EvalSHA, CreateState).
+func (e *ScriptEngine) newState(keys []string, args []string, guard ScriptCallGuard, run *scriptRun) *lua.LState {
+	L := lua.NewState(lua.Options{
+		SkipOpenLibs: true,
+	})
+
+	openScriptLibs(L)
 
 	redisTable := L.NewTable()
 	L.SetGlobal("redis", redisTable)

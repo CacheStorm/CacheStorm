@@ -78,6 +78,9 @@ func (s *scriptRun) compatCheck(name string, args [][]byte) {
 // or -1 when they are not all in one: the part that is hashed must not
 // depend on what takes the place of the '*'.
 func patternSlot(pattern string) int {
+	if keyPart, _, ok := strings.Cut(pattern, "->"); ok {
+		pattern = keyPart
+	}
 	star := strings.IndexByte(pattern, '*')
 	if star < 0 {
 		return hashslot.Key(pattern)

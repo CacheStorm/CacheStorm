@@ -460,7 +460,8 @@ func (ix *Index) mend() {
 	for slot := range uint32(len(ix.nodes)) {
 		if !reached[slot] {
 			v := ix.at(slot)
-			near := ix.search(s, &v, []link{ix.enter(&v)}, ix.m, 0, nil, 0)[0]
+			start := link{slot: ix.entry.slot, dist: ix.from(&v, ix.entry.slot)}
+			near := ix.search(s, &v, []link{start}, ix.m, 0, nil, 0)[0]
 			ix.connect(slot, near.slot, near.dist, 0)
 			spread(slot)
 		}

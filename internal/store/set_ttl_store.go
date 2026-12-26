@@ -1,6 +1,9 @@
 package store
 
-import "slices"
+import (
+	"math"
+	"slices"
+)
 
 // scheduleSetMembers lists key in the subkey expiry index when the set v has
 // member expiries. A member is expired once the clock is past its expiry, so
@@ -9,6 +12,98 @@ func scheduleSetMembers(ix *hashExpiryIndex, key string, v *SetValue) {
 	if at := v.NextMemberExpiry(); at != 0 {
 		ix.schedule(key, at+1)
 	}
+}
+
+type SetAddExOptions struct {
+	MNX      bool
+	MXX      bool
+	KeepTTL  bool
+	ExpireAt int64
+	Now      int64
+}
+
+func (s *Store) ApplySetAddEx(key string, members []string, o SetAddExOptions) ([]string, error) {
+	var changed []string
+	err := s.ApplyValuePlan(key, func(value Value) (ValuePlan, error) {
+		changed = nil
+		var set *SetValue
+		if value == nil {
+			if o.MXX {
+				return ValuePlan{}, nil
+			}
+			set = &SetValue{}
+		} else {
+			var ok bool
+			set, ok = value.(*SetValue)
+			if !ok {
+				return ValuePlan{}, ErrWrongType
+			}
+		}
+		set.SizeOf()
+		set.Lock()
+		if o.MNX || o.MXX {
+			for _, m := range members {
+				live := set.HasLive(m, o.Now)
+				if (o.MNX && live) || (o.MXX && !live) {
+					set.Unlock()
+					return ValuePlan{}, nil
+				}
+			}
+		}
+		size := set.SizeOf()
+		seen := make(map[string]struct{}, len(members))
+		for _, m := range members {
+			if _, dup := seen[m]; dup {
+				continue
+			}
+			seen[m] = struct{}{}
+			there := set.Has(m)
+			live := set.HasLive(m, o.Now)
+			if live && (o.KeepTTL || set.MemberExpireAt(m) == o.ExpireAt) {
+				continue
+			}
+			var n int64
+			if !there {
+				n += set.memberCost(m)
+			}
+			if o.ExpireAt > 0 && set.MemberExpireAt(m) == 0 {
+				n += setMemberTTLOverhead
+			}
+			if n > 0 && n > math.MaxInt64-size {
+				set.Unlock()
+				return ValuePlan{}, ErrValueTooLarge
+			}
+			size += n
+			changed = append(changed, m)
+		}
+		if len(changed) == 0 {
+			set.Unlock()
+			return ValuePlan{}, nil
+		}
+		return ValuePlan{Size: size, Apply: func() Value {
+			if set.Card() == 0 {
+				set.PrepareAdd(changed[0], len(changed))
+			}
+			if o.ExpireAt > 0 && !set.HasExpireSupport() {
+				set.ConvertToExpireEncoding()
+			}
+			for _, m := range changed {
+				if set.Has(m) {
+					set.SetMemberExpire(m, o.ExpireAt)
+				} else {
+					set.AddMemberEx(m, o.ExpireAt)
+				}
+			}
+			if o.ExpireAt > 0 {
+				scheduleSetMembers(s.hfe, key, set)
+			}
+			return set
+		}, unlock: set.Unlock}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return changed, nil
 }
 
 // ScheduleSetMemberExpiry queues key for active member expiry after a
@@ -58,7 +153,7 @@ func (s *Store) ReapSetMembers(key string, members []string, now int64) ([]strin
 	}
 	removed, deleted, delta := s.reapSetMembersLocked(shard, key, entry, set, now, members, 0)
 	shard.mu.Unlock()
-	s.finishSetReap(key, entry, removed, deleted, delta, members != nil)
+	s.finishSetReap(key, removed, deleted, delta, members != nil)
 	return removed, deleted
 }
 
@@ -91,6 +186,7 @@ func (s *Store) reapSetMembersLocked(shard *Shard, key string, entry *Entry, set
 	set.Unlock()
 	s.fireSetMembersExpiredLocked(key, removed)
 	if empty {
+		s.tagIndex.RemoveKey(key, entry.TagList())
 		return removed, true, -shard.deleteLocked(key, entry)
 	}
 	delta := rechargeLocked(shard, key, entry)
@@ -102,14 +198,11 @@ func (s *Store) reapSetMembersLocked(shard *Shard, key string, entry *Entry, set
 // counters and the keyspace events. A lookup that removed the last member
 // (one) announces only "del", as in Redis; the other removals announce
 // "sexpired" with the members, then "del".
-func (s *Store) finishSetReap(key string, entry *Entry, removed []string, deleted bool, delta int64, one bool) {
+func (s *Store) finishSetReap(key string, removed []string, deleted bool, delta int64, one bool) {
 	if len(removed) == 0 {
 		return
 	}
 	s.trackMemory(delta)
-	if deleted {
-		s.tagIndex.RemoveKey(key, entry.TagList())
-	}
 	s.TouchKey(key)
 	GlobalMetrics.RecordHashFieldsExpired(int64(len(removed)))
 	if !deleted || !one {
@@ -135,7 +228,7 @@ func (s *Store) expireSetMembersOf(shard *Shard, key string, entry *Entry, set *
 	}
 	removed, deleted, delta := s.reapSetMembersLocked(shard, key, entry, set, now, nil, limit)
 	shard.mu.Unlock()
-	s.finishSetReap(key, entry, removed, deleted, delta, false)
+	s.finishSetReap(key, removed, deleted, delta, false)
 	GlobalMetrics.ExpiredSubkeysActive.Add(int64(len(removed)))
 	return len(removed)
 }

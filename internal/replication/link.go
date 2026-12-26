@@ -109,6 +109,16 @@ func (m *Manager) replicaOf(host string, port int, failover bool) error {
 
 	m.host.LockWrites()
 	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		m.host.UnlockWrites()
+		return errors.New("server is stopping")
+	}
+	if m.link != nil {
+		m.mu.Unlock()
+		m.host.UnlockWrites()
+		return ErrAlreadyConnected
+	}
 	if m.role == RoleMaster {
 		// The server's own stream is the history it brings to the new
 		// master: the stream database is where the master client starts.
@@ -160,6 +170,11 @@ func (m *Manager) Promote() {
 
 	m.host.LockWrites()
 	m.mu.Lock()
+	if m.role == RoleMaster || m.stopped || m.link != nil {
+		m.mu.Unlock()
+		m.host.UnlockWrites()
+		return
+	}
 	if m.linkTx.IsActive() {
 		// The master link stopped inside a transaction: its replicas received
 		// the MULTI and the queued commands, which must not run.

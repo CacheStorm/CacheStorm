@@ -79,7 +79,9 @@ func (m *Manager) cmdFAILOVER(ctx *command.Context) error {
 			if ms <= 0 {
 				return ctx.WriteError(errors.New("ERR FAILOVER timeout must be greater than 0"))
 			}
-			timeout = time.Duration(ms) * time.Millisecond
+			if timeout, err = command.WaitMillis(ms); err != nil {
+				return ctx.WriteError(err)
+			}
 			i++
 		case arg == "FORCE" && !force:
 			force = true
@@ -138,8 +140,13 @@ func (m *Manager) cmdFAILOVER(ctx *command.Context) error {
 			return ctx.WriteError(redisError("ERR FAILOVER target replica is not online."))
 		}
 	}
+	if m.stopped {
+		m.mu.Unlock()
+		return ctx.WriteError(redisError("ERR server is stopping."))
+	}
 	f := &failoverRun{state: failoverWaitSync, abort: make(chan struct{})}
 	m.failover = f
+	m.wg.Add(1)
 	m.mu.Unlock()
 
 	until := time.Now().Add(24 * time.Hour)
@@ -152,6 +159,7 @@ func (m *Manager) cmdFAILOVER(ctx *command.Context) error {
 }
 
 func (m *Manager) runFailover(f *failoverRun, pauser WritePauser, until time.Time, target *replica, timeout time.Duration, force bool) {
+	defer m.wg.Done()
 	// The pause waits for the writes already running, so it cannot run on
 	// the FAILOVER client's own goroutine.
 	pauser.PauseWrites(until)
@@ -172,11 +180,14 @@ func (m *Manager) runFailover(f *failoverRun, pauser WritePauser, until time.Tim
 		defer t.Stop()
 		deadline = t.C
 	}
+	m.mu.Lock()
+	offset := m.offset
+	m.mu.Unlock()
+	m.feedRaw(encodeCommand("REPLCONF", "GETACK", "*"))
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	for {
 		m.mu.Lock()
-		offset := m.offset
 		if target == nil {
 			for r := range m.replicas {
 				if r.online() && r.ackOffset.Load() >= offset {
@@ -195,8 +206,10 @@ func (m *Manager) runFailover(f *failoverRun, pauser WritePauser, until time.Tim
 		if caughtUp {
 			break
 		}
-		m.feedRaw(encodeCommand("REPLCONF", "GETACK", "*"))
 		select {
+		case <-m.stopCh:
+			finish("server is stopping")
+			return
 		case <-f.abort:
 			finish("failover manually aborted")
 			return
@@ -232,6 +245,9 @@ func (m *Manager) runFailover(f *failoverRun, pauser WritePauser, until time.Tim
 			return
 		}
 		select {
+		case <-m.stopCh:
+			finish("server is stopping")
+			return
 		case <-f.abort:
 			m.Promote()
 			finish("failover manually aborted")

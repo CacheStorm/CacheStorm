@@ -326,7 +326,7 @@ func cmdJSONSET(ctx *Context) error {
 	if n < 3 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
-	if !utf8.Valid(ctx.Arg(1)) || !utf8.Valid(ctx.Arg(2)) {
+	if !utf8.Valid(ctx.Arg(1)) {
 		return ctx.WriteError(errJSONNotUTF8)
 	}
 	nx, xx := false, false
@@ -350,6 +350,9 @@ func cmdJSONSET(ctx *Context) error {
 		default:
 			return ctx.WriteError(ErrSyntaxError)
 		}
+	}
+	if !bson && !utf8.Valid(ctx.Arg(2)) {
+		return ctx.WriteError(errJSONNotUTF8)
 	}
 	key := ctx.ArgString(0)
 	jv, err := getJSON(ctx, key)
@@ -833,7 +836,7 @@ func cmdJSONMERGE(ctx *Context) error {
 	if n < 3 {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
-	if !utf8.Valid(ctx.Arg(1)) || !utf8.Valid(ctx.Arg(2)) {
+	if !utf8.Valid(ctx.Arg(1)) {
 		return ctx.WriteError(errJSONNotUTF8)
 	}
 	bson := false
@@ -850,6 +853,9 @@ func cmdJSONMERGE(ctx *Context) error {
 			return ctx.WriteError(err)
 		}
 		bson = f
+	}
+	if !bson && !utf8.Valid(ctx.Arg(2)) {
+		return ctx.WriteError(errJSONNotUTF8)
 	}
 	key := ctx.ArgString(0)
 	jv, err := getJSON(ctx, key)

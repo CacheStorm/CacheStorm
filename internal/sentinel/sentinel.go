@@ -138,29 +138,31 @@ func (s *Sentinel) Start() error {
 		s.stopCh = make(chan struct{})
 	default:
 	}
+	stopCh := s.stopCh
 	s.running.Store(true)
+	s.wg.Add(2)
 	s.mu.Unlock()
 
-	s.wg.Add(1)
-	go s.monitorLoop()
-
-	s.wg.Add(1)
-	go s.gossipLoop()
+	go s.monitorLoop(stopCh)
+	go s.gossipLoop(stopCh)
 
 	logger.Info().Str("id", s.id).Msg("Sentinel started")
 	return nil
 }
 
 func (s *Sentinel) Stop() {
+	s.mu.Lock()
 	if !s.running.CompareAndSwap(true, false) {
+		s.mu.Unlock()
 		return
 	}
 	close(s.stopCh)
+	s.mu.Unlock()
 	s.wg.Wait()
 	logger.Info().Msg("Sentinel stopped")
 }
 
-func (s *Sentinel) monitorLoop() {
+func (s *Sentinel) monitorLoop(stopCh <-chan struct{}) {
 	defer s.wg.Done()
 
 	ticker := time.NewTicker(1 * time.Second)
@@ -168,7 +170,7 @@ func (s *Sentinel) monitorLoop() {
 
 	for {
 		select {
-		case <-s.stopCh:
+		case <-stopCh:
 			return
 		case <-ticker.C:
 			s.checkMasters()
@@ -176,7 +178,7 @@ func (s *Sentinel) monitorLoop() {
 	}
 }
 
-func (s *Sentinel) gossipLoop() {
+func (s *Sentinel) gossipLoop(stopCh <-chan struct{}) {
 	defer s.wg.Done()
 
 	ticker := time.NewTicker(2 * time.Second)
@@ -184,7 +186,7 @@ func (s *Sentinel) gossipLoop() {
 
 	for {
 		select {
-		case <-s.stopCh:
+		case <-stopCh:
 			return
 		case <-ticker.C:
 			s.gossipSentinels()
@@ -307,9 +309,13 @@ func (s *Sentinel) startFailover(name string, master *MasterInfo) {
 		failoverDelay = 5 * time.Second
 	}
 
+	s.mu.RLock()
+	stopCh := s.stopCh
+	s.mu.RUnlock()
+
 	select {
 	case <-time.After(failoverDelay):
-	case <-s.stopCh:
+	case <-stopCh:
 		return
 	}
 

@@ -460,15 +460,29 @@ func (d *dumpDecoder) streamIDMP(v *store.StreamValue) {
 	m := &store.StreamIDMP{Duration: int64(duration), MaxSize: int64(maxSize)}
 	producers := d.count()
 	for i := 0; i < producers && d.err == nil; i++ {
-		p := store.IDMPProducer{PID: d.str()}
+		pid := d.str()
+		if pid == "" {
+			d.err = ErrDumpFormat
+			return
+		}
+		p := store.IDMPProducer{PID: pid}
 		n := d.count()
 		for j := 0; j < n && d.err == nil; j++ {
-			p.Entries = append(p.Entries, store.IDMPEntry{IID: d.str(), ID: d.streamID()})
+			iid := d.str()
+			if iid == "" {
+				d.err = ErrDumpFormat
+				return
+			}
+			p.Entries = append(p.Entries, store.IDMPEntry{IID: iid, ID: d.streamID()})
 		}
 		m.Producers = append(m.Producers, p)
 	}
-	added, _ := d.length()
-	dups, _ := d.length()
+	added, enc3 := d.length()
+	dups, enc4 := d.length()
+	if enc3 || enc4 || added > math.MaxInt64 || dups > math.MaxInt64 {
+		d.err = ErrDumpFormat
+		return
+	}
 	m.Added, m.Duplicates = int64(added), int64(dups)
 	if d.err == nil {
 		v.LoadIDMP(m, time.Now().UnixMilli())

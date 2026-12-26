@@ -14,6 +14,7 @@ type Event struct {
 }
 
 type Webhook struct {
+	mu      sync.RWMutex
 	ID      string
 	URL     string
 	Method  string
@@ -179,7 +180,9 @@ func (em *EventManager) EnableWebhook(id string) bool {
 	defer em.mu.Unlock()
 
 	if wh, ok := em.Webhooks[id]; ok {
+		wh.mu.Lock()
 		wh.Enabled = true
+		wh.mu.Unlock()
 		return true
 	}
 	return false
@@ -190,7 +193,9 @@ func (em *EventManager) DisableWebhook(id string) bool {
 	defer em.mu.Unlock()
 
 	if wh, ok := em.Webhooks[id]; ok {
+		wh.mu.Lock()
 		wh.Enabled = false
+		wh.mu.Unlock()
 		return true
 	}
 	return false
@@ -201,19 +206,28 @@ func (em *EventManager) RecordWebhookHit(id string, success bool) {
 	defer em.mu.Unlock()
 
 	if wh, ok := em.Webhooks[id]; ok {
+		wh.mu.Lock()
 		wh.LastHit = currentTimeMillis()
 		wh.Hits++
 		if !success {
 			wh.Errors++
 		}
+		wh.mu.Unlock()
 	}
 }
 
 func (wh *Webhook) SetHeader(key, value string) {
+	wh.mu.Lock()
+	defer wh.mu.Unlock()
+	if wh.Headers == nil {
+		wh.Headers = make(map[string]string)
+	}
 	wh.Headers[key] = value
 }
 
 func (wh *Webhook) Stats() map[string]interface{} {
+	wh.mu.RLock()
+	defer wh.mu.RUnlock()
 	return map[string]interface{}{
 		"id":       wh.ID,
 		"url":      wh.URL,

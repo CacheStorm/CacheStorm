@@ -140,6 +140,10 @@ type Context struct {
 	CanDefer  bool
 	AfterGate func() error
 
+	// Refuses tells which commands this caller may not run, not from a
+	// script either. nil refuses none.
+	Refuses func(cmd string) bool
+
 	// setTags are the tags SET's TAGS option gives the key.
 	setTags []string
 

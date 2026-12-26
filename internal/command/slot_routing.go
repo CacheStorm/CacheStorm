@@ -75,10 +75,16 @@ func (ctx *Context) commandSlot() int {
 	return ctx.ClusterConn.slot
 }
 
-// beginRouting starts a command on the connection. It uses up an ASKING.
-func (c *ClusterConn) beginRouting() {
+// beginRouting starts a command on the connection. It uses up an ASKING,
+// except on MULTI and commands queued inside a transaction (EXEC/DISCARD/RESET
+// consume it).
+func (c *ClusterConn) beginRouting(cmd string, inMulti bool) {
 	c.slot, c.extraOut = 0, 0
-	c.asked, c.Asking = c.Asking, false
+	c.asked = c.Asking
+	if cmd == "MULTI" || (inMulti && cmd != "EXEC" && cmd != "DISCARD" && cmd != "RESET") {
+		return
+	}
+	c.Asking = false
 }
 
 // keyPlan is how a command's keys are found in its arguments.

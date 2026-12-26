@@ -17,7 +17,7 @@ func phoneticCode(word string) string {
 // phoneticIn reports whether mask holds a PHONETIC field.
 func (idx *Index) phoneticIn(mask uint64) bool {
 	for i := range idx.Fields {
-		if idx.Fields[i].Phonetic && mask&fieldBit(i) != 0 {
+		if idx.Fields[i].Phonetic && mask&idx.Fields[i].bit != 0 {
 			return true
 		}
 	}

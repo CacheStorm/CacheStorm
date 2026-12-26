@@ -1779,6 +1779,10 @@ func cmdWAITAOF(ctx *Context) error {
 	if ms < 0 {
 		return ctx.WriteError(errors.New("ERR timeout is negative"))
 	}
+	timeout, err := WaitMillis(ms)
+	if err != nil {
+		return ctx.WriteError(err)
+	}
 	var hook func(int64, int64, time.Duration, <-chan struct{}) (int64, int64, error)
 	if r := ctx.dispatcher(); r != nil {
 		r.mu.RLock()
@@ -1791,7 +1795,6 @@ func cmdWAITAOF(ctx *Context) error {
 		}
 		return ctx.WriteArray([]*resp.Value{resp.IntegerValue(0), resp.IntegerValue(0)})
 	}
-	timeout := time.Duration(ms) * time.Millisecond
 	if ctx.InExec {
 		timeout = -1
 	}

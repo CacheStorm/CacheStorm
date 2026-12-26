@@ -258,7 +258,11 @@ func (b *Batcher) processBatch(items []BatchItem) {
 
 	results := b.processor.Process(items)
 	for _, r := range results {
-		b.results <- r
+		select {
+		case b.results <- r:
+		case <-b.stopCh:
+			return
+		}
 	}
 }
 

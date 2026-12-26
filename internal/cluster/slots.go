@@ -425,8 +425,12 @@ func (c *Cluster) Reset(hard bool) {
 	}
 	c.flushSlotsLocked(me)
 	c.migrating, c.importing = [Slots]*Node{}, [Slots]*Node{}
+	c.blacklist = nil
+	c.minorityTime = 0
+	c.writableAt = 0
 	if hard {
 		c.currentEpoch, c.lastVoteEpoch, me.ConfigEpoch = 0, 0, 0
+		me.ShardID = NewID()
 		c.renameNodeLocked(me, NewID())
 	}
 	c.updateStateLocked()

@@ -631,9 +631,12 @@ func (r *AOFReader) LoadValidFrom(path string, offset int64) ([]Command, int64, 
 		// under aof-timestamp-enabled.
 		// CacheStorm's own version header is one too.
 		if next, err := br.Peek(1); err == nil && next[0] == '#' {
-			line, err := br.ReadSlice('\n')
+			line, err := br.ReadBytes('\n')
 			if err != nil {
-				break
+				if err == io.EOF {
+					break
+				}
+				return nil, valid, err
 			}
 			header, herr := aofVersionAnnotation(line, valid, r.Version)
 			if herr != nil {
@@ -752,6 +755,8 @@ func (rw *AOFRewriter) Rewrite(aofPath string) error {
 
 	stat, err := f.Stat()
 	if err != nil {
+		f.Close()
+		os.Remove(tempPath)
 		return err
 	}
 	rw.lastSize = stat.Size()

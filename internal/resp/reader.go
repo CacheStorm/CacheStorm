@@ -635,9 +635,19 @@ func (r *Reader) readBulkString() (*Value, error) {
 		return BulkBytes([]byte{}), nil
 	}
 
-	buf := make([]byte, size)
-	if _, err := io.ReadFull(r.rd, buf); err != nil {
-		return nil, err
+	var buf []byte
+	if size > 1<<20 {
+		var b bytes.Buffer
+		b.Grow(1 << 20)
+		if _, err := io.CopyN(&b, r.rd, size); err != nil {
+			return nil, err
+		}
+		buf = b.Bytes()
+	} else {
+		buf = make([]byte, size)
+		if _, err := io.ReadFull(r.rd, buf); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := r.readCRLF(); err != nil {
@@ -696,15 +706,14 @@ func (r *Reader) readArray() (*Value, error) {
 }
 
 func (r *Reader) readLine() ([]byte, error) {
-	line, err := r.rd.ReadBytes('\n')
+	line, err := r.readBoundedLine(true)
 	if err != nil {
 		return nil, err
 	}
-	// Strip trailing \r\n
-	if len(line) >= 2 && line[len(line)-2] == '\r' && bytes.IndexByte(line[:len(line)-2], '\r') < 0 {
-		return line[:len(line)-2], nil
+	if bytes.IndexByte(line, '\r') >= 0 {
+		return nil, ErrInvalidFormat
 	}
-	return nil, ErrInvalidFormat
+	return line, nil
 }
 
 func (r *Reader) readCRLF() error {

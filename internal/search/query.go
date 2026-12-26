@@ -77,7 +77,22 @@ type docField struct {
 	shape *geoShape
 }
 
-func fieldBit(pos int) uint64 { return 1 << (uint(pos) & 63) }
+// numberTextFields gives the TEXT fields among fields their bits, which go on
+// from those of the index's own. Fields past the 64th share bits.
+func (idx *Index) numberTextFields(fields []Field) {
+	texts := 0
+	for i := range idx.Fields {
+		if idx.Fields[i].Type == FieldText {
+			texts++
+		}
+	}
+	for i := range fields {
+		if fields[i].Type == FieldText {
+			fields[i].bit = 1 << (texts & 63)
+			texts++
+		}
+	}
+}
 
 var noField docField
 
@@ -355,7 +370,7 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 			if f.NoIndex || check || full {
 				continue
 			}
-			bit, w, sw := fieldBit(i), termWeight(f.Weight), stemWeight(f.Weight)
+			bit, w, sw := idx.Fields[i].bit, termWeight(f.Weight), stemWeight(f.Weight)
 			// Positions run on across the document's fields; the values of
 			// a multi-value field lie MULTI_TEXT_SLOP apart.
 			gap := uint32(0)
@@ -847,7 +862,7 @@ var errIndexEmpty = &codedErr{"SEARCH_SYNTAX ", "Use `INDEXEMPTY` in field creat
 func (idx *Index) indexEmptyIn(mask uint64) bool {
 	for i := range idx.Fields {
 		f := &idx.Fields[i]
-		if f.Type == FieldText && f.IndexEmpty && mask&fieldBit(i) != 0 {
+		if f.Type == FieldText && f.IndexEmpty && mask&idx.Fields[i].bit != 0 {
 			return true
 		}
 	}
@@ -924,7 +939,7 @@ func (idx *Index) validate(n Node, ordered bool) error {
 // have no defined order.
 func (idx *Index) checkOrder(mask uint64) error {
 	for i := range idx.Fields {
-		if f := &idx.Fields[i]; f.undefinedOrder && mask&fieldBit(i) != 0 {
+		if f := &idx.Fields[i]; f.undefinedOrder && mask&idx.Fields[i].bit != 0 {
 			return CodedError("SEARCH_ORDER_OPTION_BAD ", "slop/inorder are not supported for field with undefined ordering `"+f.Name+"`")
 		}
 	}

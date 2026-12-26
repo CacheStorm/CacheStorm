@@ -1203,7 +1203,7 @@ func tsMultiKeyword(s string) bool {
 // RedisTimeSeries, LATEST's open bucket comes after the samples when the
 // query reaches past the series' newest sample, wherever it starts.
 func (q *tsRangeQuery) samples(ts *store.TimeSeriesValue, open store.TimeSeriesSample, hasOpen bool) []store.TimeSeriesSample {
-	samples := ts.Range(q.from, q.to)
+	samples := ts.RangeLocked(q.from, q.to)
 	last, _ := ts.Last()
 	if hasOpen && q.to > last.Timestamp && open.Timestamp >= q.from && open.Timestamp <= q.to {
 		n := len(samples)

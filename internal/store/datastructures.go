@@ -393,6 +393,9 @@ func NewSlidingWindowCounter(windowSizeMs, limit int64) *SlidingWindowCounter {
 func (swc *SlidingWindowCounter) Increment(key string) (int64, bool) {
 	swc.mu.Lock()
 	defer swc.mu.Unlock()
+	if swc.WindowSize <= 0 {
+		return 0, false
+	}
 
 	now := time.Now().UnixMilli()
 	window := now / swc.WindowSize
@@ -429,6 +432,9 @@ func (swc *SlidingWindowCounter) cleanup(current int64) {
 func (swc *SlidingWindowCounter) Count() int64 {
 	swc.mu.RLock()
 	defer swc.mu.RUnlock()
+	if swc.WindowSize <= 0 {
+		return 0
+	}
 
 	now := time.Now().UnixMilli()
 	window := now / swc.WindowSize

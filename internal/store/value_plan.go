@@ -2,7 +2,6 @@ package store
 
 import (
 	"math"
-	"time"
 )
 
 type ValuePlan struct {
@@ -45,17 +44,19 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 		}
 		if live && !s.clock.loading.Load() && !s.passiveExpiry.Load() {
 			if h, ok := previous.Value.(*HashValue); ok && h.minExpire.Load() != 0 {
-				if now := time.Now().UnixMilli(); h.fieldsDue(now) {
+				if now := s.clock.now(); h.fieldsDue(now) {
 					fields, deleted, delta := s.reapHashFieldsLocked(shard, key, previous, h, now, 0)
 					if deleted {
 						shard.mu.Unlock()
-						s.finishHashReap(key, previous, fields, deleted, delta)
+						s.finishHashReap(key, fields, deleted, delta)
 						continue
 					}
 					s.trackMemory(delta)
 					if len(fields) > 0 {
 						GlobalMetrics.RecordHashFieldsExpired(int64(len(fields)))
+						shard.mu.Unlock()
 						s.NotifySubkeys(NotifyHash, "hexpired", key, fields)
+						continue
 					}
 				}
 			}

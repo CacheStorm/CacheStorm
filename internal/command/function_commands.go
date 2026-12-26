@@ -420,13 +420,18 @@ func buildCreatedLibrary(name string, code string) (*Library, error) {
 		Engine:    "LUA",
 	}
 
-	L := lua.NewState()
+	L := lua.NewState(lua.Options{SkipOpenLibs: true})
 	defer L.Close()
 
 	coll := newFunctionCollector(true)
 	redisTable := L.NewTable()
+	redisTable.RawSetString("register_function", coll.luaFunc(L))
 	L.SetGlobal("redis", redisTable)
-	L.SetField(redisTable, "register_function", coll.luaFunc(L))
+	openScriptLibs(L)
+	shapeScriptGlobals(L)
+	tctx, cancel := context.WithTimeout(context.Background(), luaScriptTimeout)
+	defer cancel()
+	L.SetContext(tctx)
 
 	if err := L.DoString(code); err != nil {
 		return nil, fmt.Errorf("ERR failed to load library: %v", err)

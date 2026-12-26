@@ -9,7 +9,7 @@ var indexingOps [FieldGeoShape + 1]atomic.Int64
 func countIndexingOps(idx *Index, d *Document) {
 	for i := range idx.Fields {
 		f := d.field(i)
-		if len(f.strs) == 0 && len(f.nums) == 0 && f.vec == nil {
+		if len(f.strs) == 0 && len(f.nums) == 0 && f.vec == nil && f.shape == nil {
 			continue
 		}
 		if t := idx.Fields[i].Type; int(t) < len(indexingOps) {

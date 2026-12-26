@@ -21,7 +21,7 @@ func (r *Reader) readMap() (*Value, error) {
 	defer func() { r.depth-- }()
 
 	// The pairs keep the server's order and key types.
-	pairs := make([]*Value, 0, 2*count)
+	pairs := make([]*Value, 0, min(2*count, 1024))
 	for i := uint64(0); i < 2*count; i++ {
 		v, err := r.ReadValue()
 		if err != nil {

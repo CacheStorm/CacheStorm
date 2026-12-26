@@ -191,7 +191,11 @@ func (v *TimeSeriesValue) oldest() int64 {
 	if !ok || v.Retention <= 0 {
 		return math.MinInt64
 	}
-	return last.Timestamp - v.Retention.Milliseconds()
+	ret := v.Retention.Milliseconds()
+	if last.Timestamp < math.MinInt64+ret {
+		return math.MinInt64
+	}
+	return last.Timestamp - ret
 }
 
 // ValidSamples are the samples the retention period covers, oldest first.
@@ -210,6 +214,10 @@ func (v *TimeSeriesValue) ValidSamples() []TimeSeriesSample {
 func (v *TimeSeriesValue) Range(from, to int64) []TimeSeriesSample {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
+	return v.RangeLocked(from, to)
+}
+
+func (v *TimeSeriesValue) RangeLocked(from, to int64) []TimeSeriesSample {
 	i, j := v.span(max(from, v.oldest()), to)
 	return slices.Clone(v.Samples[i:j])
 }
@@ -236,7 +244,7 @@ func (v *TimeSeriesValue) Ignores(ts int64, value float64, policy string) bool {
 	}
 	last, ok := v.Last()
 	return ok && policy == "LAST" && (v.IgnoreMaxTimeDiff != 0 || v.IgnoreMaxValDiff != 0) &&
-		ts >= last.Timestamp && ts-last.Timestamp <= v.IgnoreMaxTimeDiff &&
+		ts >= last.Timestamp && uint64(ts)-uint64(last.Timestamp) <= uint64(max(v.IgnoreMaxTimeDiff, 0)) &&
 		math.Abs(value-last.Value) <= v.IgnoreMaxValDiff
 }
 
@@ -367,11 +375,15 @@ func TSAggregate(agg string, samples []TimeSeriesSample) float64 {
 // TSBucketStart is the start of the bucket ts falls in, buckets being
 // counted from align both ways.
 func TSBucketStart(ts, bucket, align int64) int64 {
-	into := (ts - align) % bucket
-	if into < 0 {
-		into += bucket
+	if ts >= align {
+		into := int64((uint64(ts) - uint64(align)) % uint64(bucket))
+		return ts - into
 	}
-	return ts - into
+	rem := int64((uint64(align) - uint64(ts)) % uint64(bucket))
+	if rem == 0 {
+		return ts
+	}
+	return ts - (bucket - rem)
 }
 
 // FormatTSValue prints a value as replies show it: the fewest digits that

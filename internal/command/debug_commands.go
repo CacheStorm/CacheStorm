@@ -164,6 +164,7 @@ func cmdDebugPopulate(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
+	const maxPopulateSize = 512 * 1024 * 1024
 	prefix := "key"
 	if ctx.ArgCount() > 2 {
 		prefix = ctx.ArgString(2)
@@ -172,6 +173,9 @@ func cmdDebugPopulate(ctx *Context) error {
 	if ctx.ArgCount() > 3 {
 		if size, err = debugPositive(ctx.ArgString(3)); err != nil {
 			return ctx.WriteError(err)
+		}
+		if size > maxPopulateSize {
+			return ctx.WriteError(errors.New("ERR value is out of range"))
 		}
 	}
 	for j := int64(0); j < count; j++ {

@@ -62,25 +62,42 @@ func cmdPFDEBUG(ctx *Context) error {
 		}
 		return ctx.WriteBulkString(text)
 	}
-	state, err := store.DecodeHLL(data)
-	if err != nil {
-		return ctx.WriteError(err)
-	}
+	var state *store.HLLState
 	converted := false
-	if !dense {
-		state.Dense = true
-		next, err := state.Encode(false)
+	err = ctx.Store.ApplyValuePlan(key, func(cur store.Value) (store.ValuePlan, error) {
+		if cur == nil {
+			return store.ValuePlan{}, errors.New("ERR The specified key does not exist")
+		}
+		data, err := hllValueBytes(cur)
 		if err != nil {
-			return ctx.WriteError(err)
+			return store.ValuePlan{}, err
+		}
+		if err := store.ValidateHLL(data); err != nil {
+			return store.ValuePlan{}, err
+		}
+		dense := data[4] == 0
+		decoded, err := store.DecodeHLL(data)
+		if err != nil {
+			return store.ValuePlan{}, err
+		}
+		state = decoded
+		if dense {
+			return store.ValuePlan{}, nil
+		}
+		decoded.Dense = true
+		next, err := decoded.Encode(false)
+		if err != nil {
+			return store.ValuePlan{}, err
 		}
 		copy(next[8:16], data[8:16])
 		next[15] = data[15]
-		if err := ctx.Store.ApplyValuePlan(key, func(store.Value) (store.ValuePlan, error) {
-			return hllStringPlan(next), nil
-		}); err != nil {
-			return ctx.WriteError(err)
-		}
 		converted = true
+		return hllStringPlan(next), nil
+	})
+	if err != nil {
+		return ctx.WriteError(err)
+	}
+	if converted {
 		ctx.PropagateAs(ExecutedCommand{Name: "PFDEBUG", Args: [][]byte{[]byte("TODENSE"), []byte(key)}, DB: ctx.DB})
 	} else {
 		ctx.PropagateAs()

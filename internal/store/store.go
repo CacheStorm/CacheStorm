@@ -278,11 +278,11 @@ func (s *Store) DeleteIfExpired(key string) bool {
 		return false
 	}
 	mem := shard.deleteLocked(key, entry)
+	s.tagIndex.RemoveKey(key, entry.TagList())
 	s.fireExpireLocked(key)
 	shard.mu.Unlock()
 
 	s.trackMemory(-mem)
-	s.tagIndex.RemoveKey(key, entry.TagList())
 	s.TouchKey(key)
 	s.fireExpire(key, entry.Value)
 	GlobalMetrics.RecordExpiration()
@@ -304,6 +304,8 @@ func (s *Store) reapExpired(shard *Shard, key string, entry *Entry) (int64, bool
 		return 0, false
 	}
 	mem := shard.deleteLocked(key, cur)
+	// Before the lock goes: a SET that comes next adds its own tags.
+	s.tagIndex.RemoveKey(key, cur.TagList())
 	s.fireExpireLocked(key)
 	GlobalMetrics.RecordExpiration()
 	return mem, true
@@ -590,7 +592,6 @@ func (s *Store) get(key string, write, touch bool) (*Entry, bool) {
 		}
 		s.trackMemory(-mem)
 		s.DeleteVersion(key) // Clean up version to prevent memory leak
-		s.tagIndex.RemoveKey(key, entry.TagList())
 		s.fireExpire(key, entry.Value)
 		// A lookup of an expired key counts as a miss too (reapExpired
 		// counted the expiration).
@@ -740,10 +741,10 @@ func (s *Store) DeleteIfEmpty(key string, v Value) bool {
 	c.markDeadLocked()
 	c.Unlock()
 	mem := shard.deleteLocked(key, entry)
+	s.tagIndex.RemoveKey(key, entry.TagList())
 	shard.mu.Unlock()
 
 	s.trackMemory(-mem)
-	s.tagIndex.RemoveKey(key, entry.TagList())
 	s.TouchKey(key)
 	return true
 }
@@ -786,26 +787,31 @@ func (s *Store) Delete(key string) bool {
 	idx := s.shardIndex(key)
 	shard := s.shards[idx]
 
-	entry, exists := shard.Get(key)
-	if !exists {
-		return false
-	}
-	if entry.IsExpired() && !s.passiveExpiry.Load() {
-		// As in Redis, an expired key is expired first: DEL and UNLINK do
-		// not count it, and its expiry is what is announced and recorded. A
-		// replica (passive expiry) deletes what its master tells it to.
-		if entry, exists = s.get(key, true, false); !exists {
+	for {
+		shard.mu.Lock()
+		entry, exists := shard.data[key]
+		if !exists {
+			shard.mu.Unlock()
 			return false
 		}
-	}
+		if entry.IsExpired() && !s.passiveExpiry.Load() {
+			shard.mu.Unlock()
+			// As in Redis, an expired key is expired first: DEL and UNLINK do
+			// not count it, and its expiry is what is announced and recorded. A
+			// replica (passive expiry) deletes what its master tells it to.
+			if _, exists = s.get(key, true, false); !exists {
+				return false
+			}
+			continue
+		}
+		mem := shard.deleteLocked(key, entry)
+		s.tagIndex.RemoveKey(key, entry.TagList())
+		shard.mu.Unlock()
 
-	s.tagIndex.RemoveKey(key, entry.TagList())
-	mem, deleted := shard.Delete(key)
-	if deleted {
 		s.trackMemory(-mem)
 		s.TouchKey(key)
+		return true
 	}
-	return deleted
 }
 
 func (s *Store) evictObserved(key string, expected *Entry) bool {
@@ -817,10 +823,10 @@ func (s *Store) evictObserved(key string, expected *Entry) bool {
 		return false
 	}
 	freed := shard.deleteLocked(key, entry)
+	s.tagIndex.RemoveKey(key, entry.TagList())
 	s.fireEvictLocked(key)
 	shard.mu.Unlock()
 	s.trackMemory(-freed)
-	s.tagIndex.RemoveKey(key, entry.TagList())
 	s.TouchKey(key)
 	return true
 }
@@ -1151,14 +1157,6 @@ func (s *Store) Exists(key string) bool {
 		}
 		s.trackMemory(-mem)
 		s.DeleteVersion(key) // Clean up version to prevent memory leak
-		// Drop the tag-index mappings too. This is a removal path like every
-		// other one in Store (Get's lazy expiry, Delete, DeleteIfExpired,
-		// DeleteBatch); omitting it left a stale tag -> key entry pointing at
-		// a key that no longer existed, so TAGKEYS reported a phantom key and
-		// a later INVALIDATE <tag> CASCADE deleted a live key that had been
-		// recreated WITHOUT that tag (Set only reconciles the tags of the
-		// entry currently in the shard, which is by then the new untagged one).
-		s.tagIndex.RemoveKey(key, entry.TagList())
 		// Announce the expiry like every other reaping path. DeleteIfExpired
 		// and Get's inline lazy expiry both call fireExpire, and the store's
 		// event contract wires OnExpire to the plugin dispatchers in
