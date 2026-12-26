@@ -29,9 +29,9 @@ func TestSetAccessKeysX(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			u.Enable()
-			u.AllowCommand("*")
-			u.AllowKey("user:*")
+			if err := acl.ParseACLRule("on +@all ~user:*", u); err != nil {
+				t.Fatal(err)
+			}
 			run := func(args ...string) string {
 				var out bytes.Buffer
 				ctx := NewContext(name, bytesArgs(args...), s, resp.NewWriter(&out))

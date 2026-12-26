@@ -124,10 +124,9 @@ func aclUnitUser(t *testing.T) *acl.User {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := acl.ParseACLRule(">pw -@all +get ~user:*", u); err != nil {
+	if err := acl.ParseACLRule("on >pw -@all +get ~user:*", u); err != nil {
 		t.Fatal(err)
 	}
-	u.Enable()
 	return u
 }
 
@@ -187,10 +186,9 @@ func TestEnforceAclEmptyKeyListDeniesKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := acl.ParseACLRule(">pw +get", u); err != nil {
+	if err := acl.ParseACLRule("on >pw +get", u); err != nil {
 		t.Fatal(err)
 	}
-	u.Enable()
 
 	ctx := aclCtx(t, "GET", "anything:at:all")
 	ctx.ACLUser = u
@@ -254,10 +252,9 @@ func TestEnforceAclChannelRules(t *testing.T) {
 		}
 		// +psubscribe is required too, or PSUBSCRIBE is refused by the COMMAND
 		// check and never reaches the channel check this test exists to exercise.
-		if err := acl.ParseACLRule(">pw -@all +publish +subscribe +psubscribe "+rule, u); err != nil {
+		if err := acl.ParseACLRule("on >pw -@all +publish +subscribe +psubscribe "+rule, u); err != nil {
 			t.Fatal(err)
 		}
-		u.Enable()
 		return u
 	}
 
@@ -313,10 +310,9 @@ func TestEnforceAclAdminCommandsFollowRules(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := acl.ParseACLRule(">pw "+rules, u); err != nil {
+		if err := acl.ParseACLRule("on >pw "+rules, u); err != nil {
 			t.Fatal(err)
 		}
-		u.Enable()
 		return u
 	}
 	refused := func(u *acl.User, cmd string, args ...string) bool {

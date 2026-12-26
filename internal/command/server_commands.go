@@ -1561,23 +1561,12 @@ func cmdACL(ctx *Context) error {
 		for i := 2; i < len(ctx.Args); i++ {
 			ruleParts = append(ruleParts, string(ctx.Args[i]))
 		}
-		if err := acl.ValidateACLRules(ruleParts); err != nil {
+		lost, err := globalACL.SetUser(username, ruleParts)
+		if err != nil {
 			return ctx.WriteError(err)
 		}
-		user, exists := globalACL.GetUser(username)
-		if !exists {
-			var err error
-			user, err = globalACL.CreateUser(username)
-			if err != nil {
-				return ctx.WriteError(err)
-			}
-		}
-		before := user.ChannelRules()
-		if err := acl.ParseACLRules(ruleParts, user); err != nil {
-			return ctx.WriteError(err)
-		}
-		if exists {
-			killDeniedSubscribers(ctx, username, before, user.ChannelRules())
+		if lost != nil {
+			killSubscribers(ctx, username, lost)
 		}
 		return ctx.WriteOK()
 	case "DELUSER":
@@ -1699,6 +1688,10 @@ func aclDryRun(ctx *Context) error {
 	}
 	if arity != 0 && !arityFits(arity, len(argv)) {
 		return ctx.WriteError(arityError(shown))
+	}
+	switch name {
+	case "AUTH", "HELLO", "QUIT", "RESET":
+		return ctx.WriteOK()
 	}
 	args := ctx.Args[3:]
 	denial, item := aclCheck(user, name, args)

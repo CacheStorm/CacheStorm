@@ -621,11 +621,11 @@ func aclShownName(upperCmd string, args [][]byte) string {
 // aclCheck checks whether user may run upperCmd with args, with its keys
 // and channels, across the user's selectors.
 func aclCheck(user *acl.User, upperCmd string, args [][]byte) (acl.Denial, string) {
-	sub := ""
-	if hasSubcommands(upperCmd) && len(args) > 0 {
-		sub = string(args[0])
+	first := ""
+	if len(args) > 0 {
+		first = string(args[0])
 	}
-	return user.Check(upperCmd, sub,
+	return user.Check(upperCmd, first,
 		func() []acl.KeyRef { return aclKeyRefs(upperCmd, args) },
 		func() []acl.ChannelRef { return aclChannelRefs(upperCmd, args) })
 }

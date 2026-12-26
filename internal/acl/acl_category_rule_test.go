@@ -64,14 +64,4 @@ func TestParseACLRuleRejectsUnknownGrantCategory(t *testing.T) {
 	}
 }
 
-// newRuleUser builds a user with the maps initialised, matching what
-// CreateUser produces.
-func newRuleUser() *User {
-	return &User{
-		Enabled: true,
-		Permissions: Permission{
-			AllowedCommands: map[string]bool{},
-			DeniedCommands:  map[string]bool{},
-		},
-	}
-}
+func newRuleUser() *User { return &User{Name: "u"} }

@@ -7,30 +7,28 @@ import (
 
 // `ACL SETUSER default -<command>` must apply the deny rule. NewACL is the
 // constructor behind the command layer's globalACL, and ParseACLRule is the
-// function cmdACL hands the rule to. The default user is the only user whose
-// permission maps are built outside CreateUser, so a specific-command deny
-// used to write into a nil DeniedCommands map and panic.
+// function cmdACL hands the rule to. The default user is built outside
+// CreateUser, and a specific-command deny once panicked for that user.
 func TestParseACLRuleDenyCommandOnDefaultUser(t *testing.T) {
 	a := NewACL()
+	def, _ := a.GetUser("default")
 
-	if err := ParseACLRule("-get", a.DefaultUser); err != nil {
+	if err := ParseACLRule("-get", def); err != nil {
 		t.Fatalf("ParseACLRule(-get) on default user: %v", err)
 	}
-	if a.DefaultUser.CanExecuteCommand("GET") {
+	if def.CanExecuteCommand("GET") {
 		t.Fatal("GET should be denied for the default user after -get")
 	}
-	if got := a.DefaultUser.ToACLString(); !strings.Contains(got, "-get") {
+	if got := def.ToACLString(); !strings.Contains(got, "-get") {
 		t.Fatalf("ToACLString should report the -get deny, got %q", got)
 	}
 	// The deny is specific: an unrelated command stays allowed.
-	if !a.DefaultUser.CanExecuteCommand("SET") {
+	if !def.CanExecuteCommand("SET") {
 		t.Fatal("SET should remain allowed for the default user")
 	}
 }
 
-// Control: a user created by CreateUser already carries a DeniedCommands map,
-// so the same rule was always fine there. The defect was the default user's
-// construction, not the rule parser.
+// Control: the same rule for a user made by CreateUser.
 func TestParseACLRuleDenyCommandOnCreatedUser(t *testing.T) {
 	a := NewACL()
 

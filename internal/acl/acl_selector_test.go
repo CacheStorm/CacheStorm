@@ -69,8 +69,8 @@ func TestSelectorsAllowWhatRootDenies(t *testing.T) {
 	if !reflect.DeepEqual(d.Selectors, []SelectorDescription{{"-@all +set", "~b:*", ""}, {"-@all +del", "%W~c:*", ""}}) {
 		t.Fatalf("selectors %+v", d.Selectors)
 	}
-	if err := ParseACLRules([]string{"clearselectors"}, u); err != nil || len(u.Selectors) != 0 {
-		t.Fatalf("clearselectors: %v, %d left", err, len(u.Selectors))
+	if err := ParseACLRules([]string{"clearselectors"}, u); err != nil || len(u.Describe().Selectors) != 0 {
+		t.Fatalf("clearselectors: %v, %d left", err, len(u.Describe().Selectors))
 	}
 }
 
@@ -87,7 +87,7 @@ func TestStatefulRuleErrorsChangeNothing(t *testing.T) {
 	if u.IsEnabled() {
 		t.Fatal("a failed SETUSER changed the user")
 	}
-	if _, err := MergeSelectorArgs([]string{"(+get", "~a"}); err == nil || err.Error() != "ERR Unmatched parenthesis in acl selector starting at '(+get'." {
+	if _, err := joinSelectors([]string{"(+get", "~a"}); err == nil || err.Error() != "ERR Unmatched parenthesis in acl selector starting at '(+get'." {
 		t.Fatalf("unmatched: %v", err)
 	}
 }

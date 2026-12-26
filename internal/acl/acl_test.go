@@ -1,455 +1,321 @@
 package acl
 
 import (
+	"errors"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 )
 
-func TestNewACL(t *testing.T) {
-	acl := NewACL()
-
-	if acl == nil {
-		t.Fatal("expected ACL")
+func userWith(t *testing.T, rules ...string) *User {
+	t.Helper()
+	u := &User{Name: "u"}
+	if err := ParseACLRules(rules, u); err != nil {
+		t.Fatalf("%q: %v", rules, err)
 	}
+	return u
+}
 
-	if len(acl.Users) != 1 {
-		t.Errorf("expected 1 user, got %d", len(acl.Users))
+func denies(u *User, cmd, first string) bool {
+	denial, _ := u.Check(cmd, first, nil, nil)
+	return denial != Allowed
+}
+
+func TestUsersOfAnACL(t *testing.T) {
+	a := NewACL()
+	if def, ok := a.GetUser("default"); !ok || def.ToACLString() != "user default on nopass sanitize-payload ~* &* +@all" {
+		t.Fatalf("default user %v", def)
 	}
-
-	if _, ok := acl.Users["default"]; !ok {
-		t.Error("expected default user")
+	u, err := a.CreateUser("ann")
+	if err != nil || u.ToACLString() != "user ann off sanitize-payload resetchannels -@all" {
+		t.Fatalf("new user %q, %v", u.ToACLString(), err)
+	}
+	if _, err := a.CreateUser("ann"); err != ErrUserAlreadyExists {
+		t.Fatalf("second CreateUser: %v", err)
+	}
+	if got := a.ListUsers(); !slices.Equal(got, []string{"ann", "default"}) {
+		t.Fatalf("users %q", got)
+	}
+	if err := a.DeleteUser("ann"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := a.GetUser("ann"); ok {
+		t.Fatal("deleted user is still there")
+	}
+	if err := a.DeleteUser("ann"); err != ErrUserNotFound {
+		t.Fatalf("second DeleteUser: %v", err)
+	}
+	if err := a.DeleteUser("default"); err == nil {
+		t.Fatal("the default user was deleted")
 	}
 }
 
-func TestCreateUser(t *testing.T) {
-	acl := NewACL()
-
-	user, err := acl.CreateUser("testuser")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestSetUserIsAllOrNothing(t *testing.T) {
+	a := NewACL()
+	for _, rules := range [][]string{{"on", "bogus"}, {"on", "<nope"}, {"~*", "~a"}, {"(+get"}} {
+		if _, err := a.SetUser("new", rules); err == nil {
+			t.Errorf("%q was accepted", rules)
+		}
 	}
-
-	if user.Name != "testuser" {
-		t.Errorf("expected testuser, got %s", user.Name)
+	if _, ok := a.GetUser("new"); ok {
+		t.Fatal("a refused rule left a new user behind")
 	}
-}
-
-func TestCreateUserAlreadyExists(t *testing.T) {
-	acl := NewACL()
-	acl.CreateUser("testuser")
-
-	_, err := acl.CreateUser("testuser")
-	if err != ErrUserAlreadyExists {
-		t.Errorf("expected ErrUserAlreadyExists, got %v", err)
+	for _, name := range []string{"a b", "a\tb", "a\x00b", "a\n"} {
+		if _, err := a.SetUser(name, nil); err == nil {
+			t.Errorf("user name %q was accepted", name)
+		}
 	}
-}
-
-func TestDeleteUser(t *testing.T) {
-	acl := NewACL()
-	acl.CreateUser("testuser")
-
-	if err := acl.DeleteUser("testuser"); err != nil {
-		t.Errorf("unexpected error: %v", err)
+	if _, err := a.SetUser("new", []string{"on", "+get"}); err != nil {
+		t.Fatal(err)
 	}
-
-	if _, ok := acl.GetUser("testuser"); ok {
-		t.Error("user should be deleted")
+	u, _ := a.GetUser("new")
+	if _, err := a.SetUser("new", []string{"+set", "off", "bogus"}); err == nil || denies(u, "GET", "") || !denies(u, "SET", "") || !u.IsEnabled() {
+		t.Fatalf("a refused rule changed the user: %q, %v", u.ToACLString(), err)
 	}
 }
 
-func TestDeleteDefaultUser(t *testing.T) {
-	acl := NewACL()
-
-	err := acl.DeleteUser("default")
-	if err == nil {
-		t.Error("expected error when deleting default user")
+func TestDeletedUserMayDoNothing(t *testing.T) {
+	a := NewACL()
+	if _, err := a.SetUser("u", []string{"on", "nopass", "+@all", "~*"}); err != nil {
+		t.Fatal(err)
+	}
+	u, err := a.Authenticate("u", "")
+	if err != nil || denies(u, "GET", "") {
+		t.Fatalf("before: %v", err)
+	}
+	if err := a.DeleteUser("u"); err != nil || !denies(u, "GET", "") {
+		t.Fatalf("a deleted user may still run GET (%v)", err)
 	}
 }
 
-func TestDeleteNonExistentUser(t *testing.T) {
-	acl := NewACL()
-
-	err := acl.DeleteUser("nonexistent")
-	if err != ErrUserNotFound {
-		t.Errorf("expected ErrUserNotFound, got %v", err)
+func TestLostChannels(t *testing.T) {
+	a := NewACL()
+	set := func(rules ...string) func(string, bool) bool {
+		t.Helper()
+		lost, err := a.SetUser("u", rules)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return lost
+	}
+	if set("&a*", "&b") != nil {
+		t.Fatal("a new user lost channels")
+	}
+	if set("resetchannels", "&b", "(&a*)") != nil || set("allchannels") != nil {
+		t.Fatal("channels lost though every pattern is still named")
+	}
+	lost := set("reset", "&a?", "&c")
+	if lost == nil || lost("ax", false) || !lost("axx", false) || !lost("a*", true) || lost("a?", true) || !lost("b", false) {
+		t.Fatal("wrong channels lost")
 	}
 }
 
-func TestGetUser(t *testing.T) {
-	acl := NewACL()
-	acl.CreateUser("testuser")
-
-	user, ok := acl.GetUser("testuser")
-	if !ok {
-		t.Error("expected to find user")
+func TestAuthenticate(t *testing.T) {
+	a := NewACL()
+	if _, err := a.SetUser("u", []string{"on", ">one", ">two"}); err != nil {
+		t.Fatal(err)
 	}
-	if user.Name != "testuser" {
-		t.Errorf("expected testuser, got %s", user.Name)
+	check := func(name, password string, want error) {
+		t.Helper()
+		if u, err := a.Authenticate(name, password); err != want || (err == nil) != (u != nil) {
+			t.Errorf("%s/%s: %v, want %v", name, password, err, want)
+		}
 	}
-}
-
-func TestGetUserNotFound(t *testing.T) {
-	acl := NewACL()
-
-	_, ok := acl.GetUser("nonexistent")
-	if ok {
-		t.Error("expected not to find user")
-	}
-}
-
-func TestListUsers(t *testing.T) {
-	acl := NewACL()
-	acl.CreateUser("user1")
-	acl.CreateUser("user2")
-
-	users := acl.ListUsers()
-	if len(users) != 3 {
-		t.Errorf("expected 3 users, got %d", len(users))
-	}
-}
-
-func TestAuthenticateDefaultUser(t *testing.T) {
-	acl := NewACL()
-
-	user, err := acl.Authenticate("default", "")
-	if err != nil {
-		t.Errorf("unexpected error: %v", err)
-	}
-	if user.Name != "default" {
-		t.Errorf("expected default, got %s", user.Name)
-	}
-}
-
-func TestAuthenticateNonExistentUser(t *testing.T) {
-	acl := NewACL()
-
-	_, err := acl.Authenticate("nonexistent", "password")
-	if err != ErrUserNotFound {
-		t.Errorf("expected ErrUserNotFound, got %v", err)
-	}
-}
-
-func TestAuthenticateDisabledUser(t *testing.T) {
-	acl := NewACL()
-	user, _ := acl.CreateUser("testuser")
-
-	user.SetPassword("password")
-	_, err := acl.Authenticate("testuser", "password")
-	if err != ErrUserNotFound {
-		t.Errorf("expected ErrUserNotFound for disabled user, got %v", err)
-	}
-}
-
-func TestUserSetPassword(t *testing.T) {
-	acl := NewACL()
-	user, _ := acl.CreateUser("testuser")
-
-	user.SetPassword("password")
-
-	if user.NoPassword {
-		t.Error("user should not be nopass")
-	}
-
-	if len(user.Passwords) != 1 {
-		t.Errorf("expected 1 password, got %d", len(user.Passwords))
-	}
-}
-
-func TestUserAddPassword(t *testing.T) {
-	user := &User{Permissions: Permission{}}
-
-	user.AddPassword("pass1")
-	user.AddPassword("pass2")
-
-	if len(user.Passwords) != 2 {
-		t.Errorf("expected 2 passwords, got %d", len(user.Passwords))
-	}
-}
-
-func TestUserRemovePasswords(t *testing.T) {
-	user := &User{Permissions: Permission{}}
-	user.SetPassword("password")
-
-	user.RemovePasswords()
-
-	if !user.NoPassword {
-		t.Error("user should be nopass")
-	}
-
-	if len(user.Passwords) != 0 {
-		t.Error("passwords should be empty")
-	}
-}
-
-func TestUserEnableDisable(t *testing.T) {
-	user := &User{Permissions: Permission{}}
-
-	user.Enable()
-	if !user.IsEnabled() {
-		t.Error("user should be enabled")
-	}
-
-	user.Disable()
-	if user.IsEnabled() {
-		t.Error("user should be disabled")
-	}
-}
-
-func TestUserAllowCommand(t *testing.T) {
-	user := &User{Permissions: Permission{
-		AllowedCommands: make(map[string]bool),
-		DeniedCommands:  make(map[string]bool),
-	}}
-
-	user.AllowCommand("GET")
-
-	if !user.CanExecuteCommand("GET") {
-		t.Error("user should be able to execute GET")
-	}
-}
-
-func TestUserAllowAllCommands(t *testing.T) {
-	user := &User{Permissions: Permission{
-		AllowedCommands: make(map[string]bool),
-		DeniedCommands:  make(map[string]bool),
-	}}
-
-	user.AllowCommand("*")
-
-	if !user.CanExecuteCommand("GET") {
-		t.Error("user should be able to execute any command")
-	}
-}
-
-func TestUserDenyCommand(t *testing.T) {
-	user := &User{Permissions: Permission{
-		AllowedCommands: map[string]bool{"*": true},
-		DeniedCommands:  make(map[string]bool),
-	}}
-
-	user.DenyCommand("FLUSHALL")
-
-	if user.CanExecuteCommand("FLUSHALL") {
-		t.Error("user should not be able to execute FLUSHALL")
-	}
-}
-
-func TestUserAllowKey(t *testing.T) {
-	user := &User{Permissions: Permission{}}
-
-	user.AllowKey("user:*")
-
-	if !user.CanAccessKey("user:1") {
-		t.Error("user should access user:1")
-	}
-}
-
-func TestUserAllowAllKeys(t *testing.T) {
-	user := &User{Permissions: Permission{}}
-
-	user.AllowKey("*")
-
-	if !user.CanAccessKey("anykey") {
-		t.Error("user should access any key")
-	}
-}
-
-func TestUserCanAccessChannel(t *testing.T) {
-	user := &User{Permissions: Permission{}}
-
-	user.AllowChannel("news:*")
-
-	if !user.CanAccessChannel("news:updates") {
-		t.Error("user should access channel")
-	}
-}
-
-func TestUserToACLString(t *testing.T) {
-	user := &User{
-		Name:       "testuser",
-		Enabled:    true,
-		NoPassword: true,
-		Permissions: Permission{
-			AllowedCommands: map[string]bool{"*": true},
-			Keys:            rwKeys("*"),
-		},
-	}
-
-	s := user.ToACLString()
-
-	if s == "" {
-		t.Error("expected non-empty ACL string")
-	}
-}
-
-func TestParseACLRule(t *testing.T) {
-	user := &User{Permissions: Permission{
-		AllowedCommands: make(map[string]bool),
-		DeniedCommands:  make(map[string]bool),
-	}}
-
-	err := ParseACLRule("on +@all ~*", user)
-	if err != nil {
-		t.Errorf("unexpected error: %v", err)
-	}
-
-	if !user.IsEnabled() {
-		t.Error("user should be enabled")
-	}
-}
-
-func TestParseACLRuleWithPassword(t *testing.T) {
-	user := &User{Permissions: Permission{}}
-
-	ParseACLRule(">mypass", user)
-
-	if user.NoPassword {
-		t.Error("user should have password")
-	}
-}
-
-func TestMatchKeyPattern(t *testing.T) {
-	tests := []struct {
-		key      string
-		pattern  string
-		expected bool
+	check("default", "anything", nil)
+	check("nobody", "one", ErrUserNotFound)
+	check("u", "one", nil)
+	check("u", "two", nil)
+	check("u", "three", ErrInvalidPassword)
+	check("u", "", ErrInvalidPassword)
+	u, _ := a.GetUser("u")
+	for _, step := range []struct {
+		rule     string
+		password string
+		want     error
 	}{
-		{"test", "test", true},
-		{"test", "*", true},
-		{"user:1", "user:*", true},
-		{"user:1:profile", "user:*:profile", true},
-		{"test", "other", false},
-		{"test", "test?", false},
+		{"<one", "one", ErrInvalidPassword},
+		{"!" + hashPassword("two"), "two", ErrInvalidPassword},
+		{"#" + hashPassword("three"), "three", nil},
+		{"nopass", "x", nil},
+		{">four", "x", ErrInvalidPassword},
+		{"resetpass", "four", ErrInvalidPassword},
+		{"NOPASS", "x", nil},
+		{"off", "x", ErrUserNotFound},
+	} {
+		if err := ParseACLRules([]string{step.rule}, u); err != nil {
+			t.Fatal(err)
+		}
+		check("u", step.password, step.want)
 	}
+	def, _ := a.GetUser("default")
+	def.AddPassword("secret")
+	check("default", "wrong", ErrInvalidPassword)
+	check("default", "secret", nil)
+}
 
-	for _, tt := range tests {
-		result := matchKeyPattern(tt.key, tt.pattern)
-		if result != tt.expected {
-			t.Errorf("matchKeyPattern(%s, %s) = %v, expected %v", tt.key, tt.pattern, result, tt.expected)
+func TestRulesThatAreRefused(t *testing.T) {
+	resolve := func(cmd, sub string) (known, container, subKnown bool) {
+		return cmd == "get" || cmd == "config", cmd == "config", cmd == "config" && sub == "set"
+	}
+	SetCommandResolver(resolve)
+	defer SetCommandResolver(nil)
+	for rule, want := range map[string]string{
+		"bogus": errSyntax, "(on)": errSyntax, "((+get)": errSyntax, "%~a": errSyntax, "%X~a": errSyntax,
+		"%RR~a": errSyntax, "%R": errSyntax, "~a b": errSyntax, "&a\tb": errSyntax,
+		"#abc": errBadHash, "!abc": errBadHash, "#" + strings.Repeat("AB", 32): errBadHash,
+		"<p": errNoSuchPass, "!" + strings.Repeat("ab", 32): errNoSuchPass,
+		"+": errUnknownCmd, "+@": errUnknownCmd, "-@nosuch": errUnknownCmd, "+nosuch": errUnknownCmd,
+		"+|get": errUnknownCmd, "+get|a|b": errUnknownCmd, "-get|a": errUnknownCmd,
+		"+config|no": errUnknownCmd, "+config|no|x": errUnknownCmd, "-config|set|x": errUnknownCmd, "-config|": errUnknownCmd,
+		"+config|": errSyntax, "+get|": errSyntax, "+config|set|x": errFirstArgSub,
+		"(+get))": errUnknownCmd, "(+get ~* ~a)": errAfterAllKeys,
+	} {
+		err := ParseACLRules([]string{"on", rule}, &User{})
+		if err == nil || err.Error() != "ERR Error in ACL SETUSER modifier '"+rule+"': "+want {
+			t.Errorf("%q: %v, want %s", rule, err, want)
+		}
+	}
+	for _, rules := range [][]string{{"~*", "%R~a"}, {"allkeys", "%RW~*"}, {"allkeys", "%X"}} {
+		if err := ParseACLRules(rules, &User{}); err == nil || !strings.HasSuffix(err.Error(), errAfterAllKeys) {
+			t.Errorf("%q: %v", rules, err)
+		}
+	}
+	if err := ParseACLRules([]string{"&*", "&a"}, &User{}); err == nil || !strings.HasSuffix(err.Error(), errAfterAllChans) {
+		t.Errorf("&* &a: %v", err)
+	}
+	userWith(t, "", "()", "( )", "~*", "ALLKEYS", "&*", "allchannels", "+GET|a", "-CONFIG|Set")
+	userWith(t, "%R~*", "%W~*", "~a", "%RW~", "&")
+}
+
+func TestFirstArgumentRules(t *testing.T) {
+	SetCommandResolver(func(cmd, sub string) (known, container, subKnown bool) {
+		return true, cmd == "config", cmd == "config" && sub != "nosuch"
+	})
+	defer SetCommandResolver(nil)
+	for _, tc := range []struct {
+		rules, may, mayNot []string
+	}{
+		{[]string{"+select|0"}, []string{"select 0"}, []string{"select 1", "select ", "get 0"}},
+		{[]string{"+get|Key"}, []string{"get key", "get KEY"}, []string{"get other"}},
+		{[]string{"-@all", "+config", "-config|set"}, []string{"config get", "config "}, []string{"config set", "CONFIG SET"}},
+		{[]string{"+@all", "-config", "+config|get"}, []string{"config get", "get a"}, []string{"config set", "config "}},
+		{[]string{"+select|0", "+select"}, []string{"select 0", "select 1"}, nil},
+		{[]string{"+select|0", "-select"}, nil, []string{"select 0", "select 1"}},
+		{[]string{"+select|0", "-@all"}, nil, []string{"select 0"}},
+	} {
+		u := userWith(t, tc.rules...)
+		for i, lines := range [][]string{tc.may, tc.mayNot} {
+			for _, line := range lines {
+				cmd, first, _ := strings.Cut(line, " ")
+				if denies(u, cmd, first) != (i == 1) {
+					t.Errorf("%q: %q denied is %v", tc.rules, line, i == 0)
+				}
+			}
 		}
 	}
 }
 
-func TestHashPassword(t *testing.T) {
-	hash := hashPassword("password")
-
-	if hash == "" {
-		t.Error("expected non-empty hash")
+func TestKeyAndChannelPatterns(t *testing.T) {
+	u := userWith(t, "on", "~user:*:profile", "~ab?", "%R~r*", "&news.*")
+	for key, want := range map[string]bool{"user:1:profile": true, "user:1": false, "abc": true, "ab": false, "r1": false, "": false} {
+		if u.CanAccessKey(key) != want {
+			t.Errorf("key %q: %v", key, !want)
+		}
 	}
-
-	if hash == "password" {
-		t.Error("hash should not be plaintext")
+	if u := userWith(t, "allkeys"); !u.CanAccessKey("") || !u.CanAccessKey("x") {
+		t.Error("allkeys refused a key")
+	}
+	if u := userWith(t, "allkeys", "resetkeys"); u.CanAccessKey("x") {
+		t.Error("resetkeys kept a key")
+	}
+	for _, tc := range []struct{ key, pattern string }{{"abc", "abc***"}, {"", "*"}, {"a*c", `a\*c`}, {"b", "[a-c]"}} {
+		if !matchKeyPattern(tc.key, tc.pattern) {
+			t.Errorf("%q does not match %q", tc.key, tc.pattern)
+		}
 	}
 }
 
-func TestAuthenticateWithPassword(t *testing.T) {
-	acl := NewACL()
-	user, _ := acl.CreateUser("testuser")
-	user.SetPassword("mypassword")
-	user.Enable()
+func TestCheckReportsTheClosestSelector(t *testing.T) {
+	refs := func(names ...string) func() []KeyRef {
+		calls := 0
+		return func() []KeyRef {
+			if calls++; calls > 1 {
+				t.Error("the keys were asked for twice")
+			}
+			out := make([]KeyRef, len(names))
+			for i, n := range names {
+				out[i] = KeyRef{Name: n, Flags: KeyRead}
+			}
+			return out
+		}
+	}
+	channel := func() []ChannelRef { return []ChannelRef{{Name: "ch"}} }
+	for _, tc := range []struct {
+		rules []string
+		keys  []string
+		want  Denial
+		item  string
+	}{
+		{[]string{"-mget", "(+mget ~a)"}, []string{"a", "b"}, DeniedKey, "b"},
+		{[]string{"+mget", "~a", "~b", "(+mget ~a)"}, []string{"a", "b", "c"}, DeniedKey, "c"},
+		{[]string{"+mget", "(+mget ~a)", "(-@all)"}, []string{"a", "b"}, DeniedKey, "b"},
+		{[]string{"+mget", "~a", "(+mget)"}, []string{"a"}, DeniedChannel, "ch"},
+		{[]string{"+mget", "(+mget ~* &c*)"}, []string{"a"}, Allowed, ""},
+	} {
+		denial, item := userWith(t, tc.rules...).Check("mget", "", refs(tc.keys...), channel)
+		if denial != tc.want || item != tc.item {
+			t.Errorf("%q: %v %q, want %v %q", tc.rules, denial, item, tc.want, tc.item)
+		}
+	}
+	unused := func() []KeyRef { t.Error("keys asked for without need"); return nil }
+	userWith(t, "+get", "allkeys").Check("GET", "", unused, nil)
+	userWith(t).Check("GET", "", unused, nil)
+}
 
-	authUser, err := acl.Authenticate("testuser", "mypassword")
+func TestACLStringMakesTheUserAgain(t *testing.T) {
+	u := userWith(t, "on", ">p", "skip-sanitize-payload", "~a", "%R~b", "%W~c*", "&ch", "+get|x", "-set", "(+@all allkeys)", "(~k allchannels)", "()")
+	line := u.ToACLString()
+	parts := strings.Fields(line)
+	if again := userWith(t, parts[2:]...).ToACLString(); again != line {
+		t.Fatalf("%q\nmakes %q", line, again)
+	}
+}
+
+// Run with -race: a user is checked while the rules change, and every check
+// sees the rules of one SETUSER.
+func TestCheckWhileRulesChange(t *testing.T) {
+	a := NewACL()
+	even, odd := []string{"reset", "+get", "~a"}, []string{"reset", "+set", "~a"}
+	if _, err := a.SetUser("u", even); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := a.GetUser("u")
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if s := u.ToACLString(); !strings.HasSuffix(s, " +get") && !strings.HasSuffix(s, " +set") {
+					t.Errorf("half a rule list: %q", s)
+					return
+				}
+			}
+		})
+	}
+	var err error
+	for i := range 500 {
+		_, e := a.SetUser("u", [][]string{even, odd}[i%2])
+		err = errors.Join(err, e)
+	}
+	close(done)
+	wg.Wait()
 	if err != nil {
-		t.Errorf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if authUser.Name != "testuser" {
-		t.Errorf("expected testuser, got %s", authUser.Name)
-	}
-}
-
-func TestAuthenticateInvalidPassword(t *testing.T) {
-	acl := NewACL()
-	user, _ := acl.CreateUser("testuser")
-	user.SetPassword("mypassword")
-	user.Enable()
-
-	_, err := acl.Authenticate("testuser", "wrongpassword")
-	if err != ErrInvalidPassword {
-		t.Errorf("expected ErrInvalidPassword, got %v", err)
-	}
-}
-
-func TestCanExecuteCommandDeniedAll(t *testing.T) {
-	user := &User{Permissions: Permission{
-		AllowedCommands: make(map[string]bool),
-		DeniedCommands:  map[string]bool{"*": true},
-	}}
-
-	if user.CanExecuteCommand("GET") {
-		t.Error("user should not execute any command")
-	}
-}
-
-func TestCanExecuteCommandDeniedAllButAllowed(t *testing.T) {
-	user := &User{Permissions: Permission{
-		AllowedCommands: map[string]bool{"GET": true},
-		DeniedCommands:  map[string]bool{"*": true},
-	}}
-
-	if !user.CanExecuteCommand("GET") {
-		t.Error("user should execute GET")
-	}
-
-	if user.CanExecuteCommand("SET") {
-		t.Error("user should not execute SET")
-	}
-}
-
-func TestIsNoPassword(t *testing.T) {
-	user := &User{NoPassword: true}
-
-	if !user.IsNoPassword() {
-		t.Error("user should be nopass")
-	}
-}
-
-func TestParseACLRuleOff(t *testing.T) {
-	user := &User{Enabled: true, Permissions: Permission{}}
-
-	ParseACLRule("off", user)
-
-	if user.IsEnabled() {
-		t.Error("user should be disabled")
-	}
-}
-
-func TestParseACLRuleNopass(t *testing.T) {
-	user := &User{Permissions: Permission{}}
-	user.SetPassword("password")
-
-	ParseACLRule("nopass", user)
-
-	if !user.NoPassword {
-		t.Error("user should be nopass")
-	}
-}
-
-func TestParseACLRuleDenyCommand(t *testing.T) {
-	user := &User{Permissions: Permission{
-		AllowedCommands: map[string]bool{"*": true},
-		DeniedCommands:  make(map[string]bool),
-	}}
-
-	ParseACLRule("-FLUSHALL", user)
-
-	if user.CanExecuteCommand("FLUSHALL") {
-		t.Error("user should not execute FLUSHALL")
-	}
-}
-
-func TestParseACLRuleAllowChannel(t *testing.T) {
-	user := &User{Permissions: Permission{}}
-
-	ParseACLRule("&news:*", user)
-
-	if len(user.Permissions.AllowedChannels) != 1 {
-		t.Error("expected 1 allowed channel")
-	}
-}
-
-func rwKeys(patterns ...string) []KeyPattern {
-	out := make([]KeyPattern, len(patterns))
-	for i, p := range patterns {
-		out[i] = KeyPattern{Pattern: p, Flags: KeyReadWrite}
-	}
-	return out
 }

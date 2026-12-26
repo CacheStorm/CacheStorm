@@ -1,6 +1,7 @@
 package server
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -87,4 +88,51 @@ func TestACLKillsClients(t *testing.T) {
 	if got := c.str("PING"); got != "PONG" {
 		t.Fatalf("PING after another user was deleted = %s", got)
 	}
+}
+
+// Deleting the user whose name is empty closed every client.
+func TestDeletingTheUserWithoutANameKeepsClients(t *testing.T) {
+	s := startReplServer(t, nil)
+	admin, other := dialRepl(t, s), dialRepl(t, s)
+	other.do("PING")
+	admin.do("ACL", "SETUSER", "", "on", "nopass", "+@all", "~*")
+	nameless := dialRepl(t, s)
+	nameless.do("AUTH", "", "x")
+	if got := str(nameless.do("SET", "k", "v")); got != "OK" {
+		t.Fatalf("SET as the user without a name: %v", got)
+	}
+	if got := admin.do("ACL", "DELUSER", ""); got.Int != 1 {
+		t.Fatalf("ACL DELUSER = %v", got)
+	}
+	if got := str(other.do("PING")); got != "PONG" {
+		t.Fatalf("another client got %v", got)
+	}
+	if got := str(nameless.do("GET", "k")); !strings.Contains(got, "NOPERM") {
+		t.Fatalf("GET as the deleted user: %v", got)
+	}
+}
+
+// Checked against Redis 8.12.0.
+func TestACLRulesOverTheWire(t *testing.T) {
+	s := startReplServer(t, nil)
+	c := dialRepl(t, s)
+	defer c.do("ACL", "DELUSER", "w")
+	is := func(want string, cmd ...string) {
+		t.Helper()
+		if got := str(c.do(cmd...)); !strings.Contains(got, want) {
+			t.Errorf("%q = %v, want %s", cmd, got, want)
+		}
+	}
+	is("does not exist", "ACL", "SETUSER", "w", "on", "<p")
+	is("not found", "ACL", "DRYRUN", "w", "GET", "a")
+	is("OK", "ACL", "SETUSER", "w", "on", "nopass", "+select|0", "+get|a", "~*")
+	is("OK", "ACL", "DRYRUN", "w", "SELECT", "0")
+	is("no permissions to run the 'select' command", "ACL", "DRYRUN", "w", "SELECT", "1")
+	is("OK", "ACL", "DRYRUN", "w", "AUTH", "x")
+	is("OK", "AUTH", "w", "x")
+	is("<null>", "GET", "a")
+	is("NOPERM", "GET", "b")
+	is("OK", "SELECT", "0")
+	is("NOPERM", "SELECT", "1")
+	is("OK", "AUTH", "default", "")
 }
