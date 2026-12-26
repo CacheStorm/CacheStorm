@@ -34,7 +34,7 @@ func cmdDEBUG(ctx *Context) error {
 	n := ctx.ArgCount()
 	switch {
 	case subCmd == "HELP" && n == 1:
-		return ctx.WriteArray(helpReply(debugHelp))
+		return ctx.WriteArray(helpReply("debug"))
 	case subCmd == "SLEEP" && n == 2:
 		return cmdDebugSleep(ctx)
 	case subCmd == "OBJECT" && n == 2:
@@ -73,38 +73,6 @@ func cmdDEBUG(ctx *Context) error {
 }
 
 // debugHelp is Redis' DEBUG HELP text for the subcommands this server has.
-const debugHelp = `DEBUG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:
-DIGEST
-    Output a hex signature representing the current DB content.
-DIGEST-VALUE <key> [<key> ...]
-    Output a hex signature of the values of all the specified keys.
-ERROR <string>
-    Return a Redis protocol error with <string> as message. Useful for clients
-    unit tests to simulate Redis errors.
-LOG <message>
-    Write <message> to the server log.
-OBJECT <key>
-    Show low level info about ` + "`key`" + ` and associated value.
-POPULATE <count> [<prefix>] [<size>]
-    Create <count> string keys named key:<num>. If <prefix> is specified then
-    it is used instead of the 'key' prefix. These are not propagated to
-    replicas. Cluster slots are not respected so keys not belonging to the
-    current node can be created in cluster mode.
-PROTOCOL <type>
-    Reply with a test value of the specified type. <type> can be: string,
-    integer, double, bignum, null, array, set, map, attrib, push, verbatim,
-    true, false.
-SET-ACTIVE-EXPIRE <0|1>
-    Setting it to 0 disables expiring keys (and hash-fields) in background 
-    when they are not accessed (otherwise the Redis behavior). Setting it
-    to 1 reenables back the default.
-SLEEP <seconds>
-    Stop the server for <seconds>. Decimals allowed.
-STRUCTSIZE
-    Return the size of different Redis core C structures.
-HELP
-    Print this help.`
-
 // cAtoi is C's atoi: optional blanks and sign, then digits up to the
 // first other byte; no digits is 0.
 func cAtoi(b []byte) int64 {
@@ -368,22 +336,6 @@ var errObjectFreqNoLFU = errors.New("ERR An LFU maxmemory policy is not selected
 var errObjectIdleTimeLFU = errors.New("ERR An LFU maxmemory policy is selected, idle time not tracked. " + //nolint:staticcheck // Redis reply text
 	"Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.")
 
-const objectHelp = `OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:
-ENCODING <key>
-    Return the kind of internal representation used in order to store the value
-    associated with a <key>.
-FREQ <key>
-    Return the access frequency index of the <key>. The returned integer is
-    proportional to the logarithm of the recent access frequency of the key.
-IDLETIME <key>
-    Return the idle time of the <key>, that is the approximated number of
-    seconds elapsed since the last access to the key.
-REFCOUNT <key>
-    Return the number of references of the value associated with the specified
-    <key>.
-HELP
-    Print this help.`
-
 func cmdOBJECT(ctx *Context) error {
 	if ctx.ArgCount() < 1 {
 		return ctx.WriteError(arityError("object"))
@@ -392,7 +344,7 @@ func cmdOBJECT(ctx *Context) error {
 		return nil
 	}
 	if strings.EqualFold(ctx.ArgString(0), "HELP") {
-		return ctx.WriteArray(helpReply(objectHelp))
+		return ctx.WriteArray(helpReply("object"))
 	}
 
 	subCmd := strings.ToUpper(ctx.ArgString(0))
@@ -456,7 +408,7 @@ func cmdMEMORY(ctx *Context) error {
 		debug.FreeOSMemory()
 		return ctx.WriteOK()
 	default:
-		return ctx.WriteArray(helpReply(memoryHelp))
+		return ctx.WriteArray(helpReply("memory"))
 	}
 }
 

@@ -174,8 +174,8 @@ func TestDebugSubcommandsMatchRedis(t *testing.T) {
 			t.Fatalf("%v = %q, want %q", tc.args, got, tc.want)
 		}
 	}
-	if v := c.do("DEBUG", "HELP"); len(v.Array) == 0 || v.Array[0].Str != "DEBUG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:" ||
-		v.Array[len(v.Array)-1].Str != "    Print this help." {
+	if v := c.do("DEBUG", "HELP"); len(v.Array) == 0 || v.Array[0].Str != "DEBUG subcommands:" ||
+		v.Array[len(v.Array)-1].Str != "    Lists the subcommands of DEBUG." {
 		t.Fatalf("DEBUG HELP = %s", str(v))
 	}
 

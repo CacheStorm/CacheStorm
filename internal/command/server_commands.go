@@ -174,7 +174,7 @@ func cmdCOMMAND(ctx *Context) error {
 	case "LIST":
 		return cmdCommandList(ctx)
 	default:
-		return ctx.WriteArray(helpReply(commandHelp))
+		return ctx.WriteArray(helpReply("command"))
 	}
 }
 
@@ -827,7 +827,7 @@ func cmdCLIENT(ctx *Context) error {
 		}
 		return ctx.WriteInteger(-1)
 	default:
-		return ctx.WriteArray(helpReply(clientHelp))
+		return ctx.WriteArray(helpReply("client"))
 	}
 }
 
@@ -1350,7 +1350,7 @@ func cmdSLOWLOG(ctx *Context) error {
 		store.GlobalSlowLog.Clear()
 		return ctx.WriteOK()
 	default:
-		return ctx.WriteArray(helpReply(slowlogHelp))
+		return ctx.WriteArray(helpReply("slowlog"))
 	}
 }
 
@@ -1633,7 +1633,7 @@ func cmdACL(ctx *Context) error {
 		}
 		return ctx.WriteBulkString(generatePassword(bits))
 	case "HELP":
-		return ctx.WriteArray(helpReply(aclHelp))
+		return ctx.WriteArray(helpReply("acl"))
 	default:
 		return ctx.WriteError(errUnknownSubcommand(ctx.ArgString(0), "ACL"))
 	}

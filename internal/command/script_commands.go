@@ -240,6 +240,8 @@ func cmdSCRIPT(ctx *Context) error {
 		}
 		return killScript(ctx, true)
 
+	case "HELP":
+		return ctx.WriteArray(helpReply("script"))
 	default:
 		return ctx.WriteError(replyError("ERR unknown subcommand '" + ctx.ArgString(0) + "'. Try SCRIPT HELP."))
 	}

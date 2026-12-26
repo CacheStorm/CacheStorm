@@ -59,7 +59,7 @@ func TestHOTKEYS(t *testing.T) {
 	}
 	expect("OK", "HOTKEYS", "RESET")
 	expect("<null>", "HOTKEYS", "GET")
-	if !strings.HasPrefix(c.str("HOTKEYS", "HELP"), "[HOTKEYS <subcommand>") {
+	if !strings.HasPrefix(c.str("HOTKEYS", "HELP"), "[HOTKEYS subcommands:") {
 		t.Fatalf("HOTKEYS HELP: %s", c.str("HOTKEYS", "HELP"))
 	}
 	expect("ERR:ERR wrong number of arguments for 'hotkeys|get' command", "HOTKEYS", "GET", "x")

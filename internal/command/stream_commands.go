@@ -1192,43 +1192,6 @@ func cmdXTRIM(ctx *Context) error {
 	return ctx.WriteInteger(trimmed)
 }
 
-const xinfoHelp = `XINFO <subcommand> [<arg> [value] [opt] ...]. Subcommands are:
-CONSUMERS <key> <groupname>
-    Show consumers of <groupname>.
-GROUPS <key>
-    Show the stream consumer groups.
-STREAM <key> [FULL [COUNT <count>]
-    Show information about the stream.
-HELP
-    Print this help.`
-
-const xgroupHelp = `XGROUP <subcommand> [<arg> [value] [opt] ...]. Subcommands are:
-CREATE <key> <groupname> <id|$> [option]
-    Create a new consumer group. Options are:
-    * MKSTREAM
-      Create the empty stream if it does not exist.
-    * ENTRIESREAD entries_read
-      Set the group's entries_read counter (internal use).
-CREATECONSUMER <key> <groupname> <consumer>
-    Create a new consumer in the specified group.
-DELCONSUMER <key> <groupname> <consumer>
-    Remove the specified consumer.
-DESTROY <key> <groupname>
-    Remove the specified group.
-SETID <key> <groupname> <id|$> [ENTRIESREAD entries_read]
-    Set the current group ID and entries_read counter.
-HELP
-    Print this help.`
-
-func helpReply(text string) []*resp.Value {
-	lines := strings.Split(text, "\n")
-	out := make([]*resp.Value, 0, len(lines))
-	for _, l := range lines {
-		out = append(out, resp.SimpleString(l))
-	}
-	return out
-}
-
 // checkSubcommandArity enforces the Redis arity of a container subcommand;
 // arity counts the command and subcommand names, negative is a minimum.
 func checkSubcommandArity(ctx *Context, cmd, sub string, arity int) bool {
@@ -1254,7 +1217,7 @@ func cmdXINFO(ctx *Context) error {
 		return nil
 	}
 	if strings.EqualFold(sub, "HELP") {
-		return ctx.WriteArray(helpReply(xinfoHelp))
+		return ctx.WriteArray(helpReply("xinfo"))
 	}
 	key := ctx.ArgString(1)
 	stream, err := lookupStream(ctx, key)
@@ -1439,7 +1402,7 @@ func cmdXGROUP(ctx *Context) error {
 		return nil
 	}
 	if upper == "HELP" {
-		return ctx.WriteArray(helpReply(xgroupHelp))
+		return ctx.WriteArray(helpReply("xgroup"))
 	}
 
 	argc := ctx.ArgCount() + 1

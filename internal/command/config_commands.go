@@ -119,21 +119,9 @@ func cmdCONFIG(ctx *Context) error {
 		}
 		return ctx.WriteOK()
 	default:
-		return ctx.WriteArray(helpReply(configHelp))
+		return ctx.WriteArray(helpReply("config"))
 	}
 }
-
-const configHelp = `CONFIG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:
-GET <pattern>
-    Return parameters matching the glob-like <pattern> and their values.
-SET <directive> <value>
-    Set the configuration <directive> to <value>.
-RESETSTAT
-    Reset statistics reported by the INFO command.
-REWRITE
-    Rewrite the configuration file.
-HELP
-    Print this help.`
 
 // ConfigSetError is a CONFIG SET failure for the parameter name, worded as
 // Redis words it.

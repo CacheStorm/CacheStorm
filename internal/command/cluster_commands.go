@@ -100,69 +100,6 @@ var clusterSubcommandArity = map[string]int{
 	"SLOTS": 2, "MIGRATION": -4, "SYNCSLOTS": -3,
 }
 
-var clusterHelp = []string{
-	"CLUSTER <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
-	"COUNTKEYSINSLOT <slot>",
-	"    Return the number of keys in <slot>.",
-	"GETKEYSINSLOT <slot> <count>",
-	"    Return key names stored by current node in a slot.",
-	"INFO",
-	"    Return information about the cluster.",
-	"KEYSLOT <key>",
-	"    Return the hash slot for <key>.",
-	"MYID",
-	"    Return the node id.",
-	"MYSHARDID",
-	"    Return the node's shard id.",
-	"NODES",
-	"    Return cluster configuration seen by node. Output format:",
-	"    <id> <ip:port@bus-port[,hostname]> <flags> <master> <pings> <pongs> <epoch> <link> <slot> ...",
-	"REPLICAS <node-id>",
-	"    Return <node-id> replicas.",
-	"SLOTS",
-	"    Return information about slots range mappings. Each range is made of:",
-	"    start, end, master and replicas IP addresses, ports and ids",
-	"SLOT-STATS",
-	"    Return an array of slot usage statistics for slots assigned to the current node.",
-	"SHARDS",
-	"    Return information about slot range mappings and the nodes associated with them.",
-	"ADDSLOTS <slot> [<slot> ...]",
-	"    Assign slots to current node.",
-	"ADDSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]",
-	"    Assign slots which are between <start-slot> and <end-slot> to current node.",
-	"BUMPEPOCH",
-	"    Advance the cluster config epoch.",
-	"COUNT-FAILURE-REPORTS <node-id>",
-	"    Return number of failure reports for <node-id>.",
-	"DELSLOTS <slot> [<slot> ...]",
-	"    Delete slots information from current node.",
-	"DELSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]",
-	"    Delete slots information which are between <start-slot> and <end-slot> from current node.",
-	"FAILOVER [FORCE|TAKEOVER]",
-	"    Promote current replica node to being a master.",
-	"FORGET <node-id>",
-	"    Remove a node from the cluster.",
-	"FLUSHSLOTS",
-	"    Delete current node own slots information.",
-	"MEET <ip> <port> [<bus-port>]",
-	"    Connect nodes into a working cluster.",
-	"REPLICATE <node-id>",
-	"    Configure current node as replica to <node-id>.",
-	"RESET [HARD|SOFT]",
-	"    Reset current node (default: soft).",
-	"SET-CONFIG-EPOCH <epoch>",
-	"    Set config epoch of current node.",
-	"SETSLOT <slot> (IMPORTING <node-id>|MIGRATING <node-id>|STABLE|NODE <node-id>)",
-	"    Set slot state.",
-	"SAVECONFIG",
-	"    Force saving cluster configuration on disk.",
-	"LINKS",
-	"    Return information about all network links between this node and its peers.",
-	"    Output format is an array where each array element is a map containing attributes of a link",
-	"HELP",
-	"    Print this help.",
-}
-
 var errInvalidSlot = errors.New("ERR Invalid or out of range slot")
 
 // parseSlotArg is Redis' getSlotOrReply.
@@ -190,11 +127,7 @@ func cmdCLUSTER(ctx *Context) error {
 	args := ctx.Args[1:]
 	switch sub {
 	case "HELP":
-		out := make([]*resp.Value, len(clusterHelp))
-		for i, l := range clusterHelp {
-			out[i] = resp.SimpleString(l)
-		}
-		return ctx.WriteArray(out)
+		return ctx.WriteArray(helpReply("cluster"))
 	case "INFO":
 		info := c.Info()
 		if ctl := ctx.slotMigration(); ctl != nil {

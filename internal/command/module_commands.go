@@ -27,7 +27,7 @@ func cmdMODULE(ctx *Context) error {
 	case "UNLOAD":
 		return handleModuleUnload(ctx, registry)
 	case "HELP":
-		return ctx.WriteArray(helpReply(moduleHelp))
+		return ctx.WriteArray(helpReply("module"))
 	default:
 		return ctx.WriteError(errors.New("ERR MODULE command not allowed. If the enable-module-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server.")) //nolint:staticcheck // Redis reply text
 	}

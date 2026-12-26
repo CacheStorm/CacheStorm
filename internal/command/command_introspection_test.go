@@ -64,7 +64,7 @@ func TestCommandIntrospectionReplies(t *testing.T) {
 			t.Errorf("%v (resp3=%v):\n got %q\nwant %q", tc.args, tc.resp3, got, tc.want)
 		}
 	}
-	if got := introspectionRun(t, false, "COMMAND", "DOCS", "get"); !strings.HasPrefix(got, "*2\r\n$3\r\nget\r\n*10\r\n$7\r\nsummary\r\n$34\r\nReturns the string value of a key.") {
+	if got := introspectionRun(t, false, "COMMAND", "DOCS", "get"); !strings.HasPrefix(got, "*2\r\n$3\r\nget\r\n*10\r\n$7\r\nsummary\r\n$15\r\nReads a string.\r\n") {
 		t.Errorf("COMMAND DOCS get: %q", got)
 	}
 }
@@ -82,6 +82,84 @@ func TestCommandMetaCoversRedisTable(t *testing.T) {
 	for sub := range redisSubcommandCategories {
 		if redisCommandMeta(sub) == nil {
 			t.Fatalf("subcommand %s missing", sub)
+		}
+	}
+}
+
+func TestCommandDocsAreOurOwnWords(t *testing.T) {
+	var check func(name string, docs *resp.Value)
+	check = func(name string, docs *resp.Value) {
+		if commandSummary(name) != docsText(docs, "summary") {
+			t.Errorf("%s: summary %q", name, docsText(docs, "summary"))
+		}
+		if pairsField(docs, "history") != nil {
+			t.Errorf("%s has a history", name)
+		}
+		if formula := docsText(docs, "complexity"); formula != "" && (!strings.HasPrefix(formula, "O(") || !strings.HasSuffix(formula, ")")) {
+			t.Errorf("%s: complexity %q is more than a formula", name, formula)
+		}
+		if pairsField(docs, "deprecated_since") != nil && docsText(docs, "replaced_by") == "" && moduleCommand(name) == nil {
+			t.Errorf("%s is deprecated and names no replacement", name)
+		}
+		if subs := pairsField(docs, "subcommands"); subs != nil {
+			for i := 0; i+1 < len(subs.Array); i += 2 {
+				check(string(subs.Array[i].Bulk), subs.Array[i+1])
+			}
+		}
+	}
+	for name := range redisCommandDocsRESP3 {
+		if commandSummary(name) == "" {
+			t.Errorf("%s has no summary", name)
+		}
+		check(name, redisCommandMeta(name).docs)
+	}
+	for name, raw := range redisModuleCommands {
+		if docs := moduleCommand(name).docs; docs != nil {
+			check(name, docs)
+		}
+		if strings.Contains(raw.docs, "$7\r\nsummary\r\n") {
+			t.Errorf("%s: the table holds a summary", name)
+		}
+	}
+	for name, raw := range redisCommandDocsRESP3 {
+		if strings.Contains(raw, "$7\r\nsummary\r\n") || strings.Contains(raw, "$7\r\nhistory\r\n") {
+			t.Errorf("%s: the table holds a summary or a history", name)
+		}
+	}
+}
+
+func docsText(docs *resp.Value, key string) string {
+	if v := pairsField(docs, key); v != nil {
+		return string(v.Bulk)
+	}
+	return ""
+}
+
+func TestHelpDescribesEverySubcommand(t *testing.T) {
+	for container, lines := range subcommandSyntax {
+		listed := map[string]bool{"help": true}
+		for _, syntax := range lines {
+			sub, _, _ := strings.Cut(strings.ToLower(syntax), " ")
+			listed[sub] = true
+			if commandSummary(container+"|"+sub) == "" {
+				t.Errorf("%s %s has no summary", container, sub)
+			}
+		}
+		if subs := pairsField(redisCommandMeta(container).docs, "subcommands"); subs != nil {
+			for i := 0; i < len(subs.Array); i += 2 {
+				_, sub, _ := strings.Cut(string(subs.Array[i].Bulk), "|")
+				if !listed[sub] && sub != "slaves" && sub != "syncslots" {
+					t.Errorf("%s HELP leaves out %s", container, sub)
+				}
+			}
+		}
+		if got := helpReply(container); len(got) != 2*len(lines)+3 || got[len(got)-2].Str != "HELP" {
+			t.Errorf("%s HELP has %d lines", container, len(got))
+		}
+	}
+	for _, container := range []string{"CLIENT", "COMMAND", "CONFIG"} {
+		if got := introspectionRun(t, false, container, "HELP"); !strings.Contains(got, "\r\n+"+container+" subcommands:\r\n") {
+			t.Errorf("%s HELP = %q", container, got)
 		}
 	}
 }

@@ -781,6 +781,8 @@ func cmdFUNCTION(ctx *Context) error {
 		return handleFunctionFlush(ctx, registry)
 	case "KILL":
 		return killScript(ctx, false)
+	case "HELP":
+		return ctx.WriteArray(helpReply("function"))
 	default:
 		return ctx.WriteError(replyError("ERR unknown subcommand '" + ctx.ArgString(0) + "'. Try FUNCTION HELP."))
 	}

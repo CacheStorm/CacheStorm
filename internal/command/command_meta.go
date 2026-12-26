@@ -92,13 +92,13 @@ func loadCommandMeta() {
 		}
 	}
 	for name, raw := range redisCommandDocsRESP3 {
-		docs, _ := decodeRESP3(raw)
+		facts, _ := decodeRESP3(raw)
 		m := commandMetaTable[name]
 		if m == nil {
 			continue
 		}
-		m.docs = docs
-		if subDocs := pairsField(docs, "subcommands"); subDocs != nil {
+		m.docs = describeCommand(name, facts)
+		if subDocs := pairsField(m.docs, "subcommands"); subDocs != nil {
 			for i := 0; i+1 < len(subDocs.Array); i += 2 {
 				if sub := commandMetaTable[string(subDocs.Array[i].Bulk)]; sub != nil {
 					sub.docs = subDocs.Array[i+1]
@@ -243,136 +243,4 @@ func decodeRESP3(s string) (*resp.Value, string) {
 		return resp.ArrayValue(items), rest
 	}
 	return resp.NullValue(), rest
-}
-
-// commandKeyRef is one key COMMAND GETKEYS reports, with its key-spec flags.
-type commandKeyRef struct {
-	name  string
-	flags []string
-}
-
-// keysFromSpecs finds the keys of argv (command name first) with the
-// command's key specs, as Redis' getKeysUsingKeySpecs does. ok is false when
-// a spec cannot be applied (an incomplete spec, a bad key count), so the
-// caller falls back to the command's own key extraction.
-func keysFromSpecs(m *commandMeta, argv []string) (keys []commandKeyRef, ok bool) {
-	return keysFromSpecsMode(m, argv, false)
-}
-
-// keysFromSpecsPartial is keysFromSpecs that skips the specs it cannot
-// apply and keeps the keys of incomplete ones, as Redis'
-// GET_KEYSPEC_RETURN_PARTIAL does.
-func keysFromSpecsPartial(m *commandMeta, argv []string) []commandKeyRef {
-	keys, _ := keysFromSpecsMode(m, argv, true)
-	return keys
-}
-
-func keysFromSpecsMode(m *commandMeta, argv []string, partial bool) (keys []commandKeyRef, ok bool) {
-	argc := len(argv)
-	for i := range m.keySpecs {
-		spec := &m.keySpecs[i]
-		if spec.hasFlag("not_key") {
-			continue
-		}
-		if spec.hasFlag("variable_flags") && !partial {
-			return nil, false
-		}
-		first := 0
-		switch spec.bsType {
-		case "index":
-			first = spec.bsIndex
-		case "keyword":
-			start, end := spec.bsStartFrom, argc-1
-			if start <= 0 {
-				start, end = argc+spec.bsStartFrom, 0
-			}
-			for j := start; j != end; {
-				if j >= argc || j < 1 {
-					break
-				}
-				if strings.EqualFold(argv[j], spec.bsKeyword) {
-					first = j + 1
-					break
-				}
-				if start <= end {
-					j++
-				} else {
-					j--
-				}
-			}
-			if first == 0 {
-				continue
-			}
-		default:
-			if partial {
-				continue
-			}
-			return nil, false
-		}
-		var last, step int
-		switch spec.fkType {
-		case "range":
-			step = spec.keyStep
-			switch {
-			case spec.lastKey >= 0:
-				last = first + spec.lastKey
-			case spec.limit == 0:
-				last = argc + spec.lastKey
-			default:
-				last = first + ((argc-first)/spec.limit + spec.lastKey)
-			}
-		case "keynum":
-			step = spec.keyStep
-			if spec.keyNumIdx >= argc-first {
-				if partial {
-					continue
-				}
-				return nil, false
-			}
-			n, err := strconv.ParseInt(argv[first+spec.keyNumIdx], 10, 64)
-			if err != nil || n < 0 || n > int64(argc) {
-				if partial {
-					continue
-				}
-				return nil, false
-			}
-			if step < 1 {
-				step = 1
-			}
-			first += spec.firstKey
-			last = first + (int(n)-1)*step
-		default:
-			if partial {
-				continue
-			}
-			return nil, false
-		}
-		if last >= argc || last < first || first >= argc {
-			if partial || (spec.fkType == "keynum" && last == first-step) {
-				continue
-			}
-			return nil, false
-		}
-		if step < 1 {
-			step = 1
-		}
-		for j := first; j <= last; j += step {
-			keys = append(keys, commandKeyRef{name: argv[j], flags: spec.flags})
-		}
-		if spec.hasFlag("incomplete") && !partial {
-			return nil, false
-		}
-	}
-	return keys, true
-}
-
-// commandHasKeys reports whether a command has a key spec for a real key, as
-// Redis' doesCommandHaveKeys does.
-func commandHasKeys(m *commandMeta) bool {
-	for i := range m.keySpecs {
-		if !m.keySpecs[i].hasFlag("not_key") {
-			return true
-		}
-	}
-	return false
 }

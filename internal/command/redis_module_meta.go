@@ -43,7 +43,7 @@ func moduleCommand(name string) *moduleCommandMeta {
 			if info == nil || len(info.Array) < 7 {
 				continue
 			}
-			m := &moduleCommandMeta{info: info, docs: docs, name: string(info.Array[0].Bulk), module: d.module}
+			m := &moduleCommandMeta{info: info, docs: describeCommand(key, docs), name: string(info.Array[0].Bulk), module: d.module}
 			for _, c := range info.Array[6].Array {
 				m.categories = append(m.categories, strings.TrimPrefix(c.Str, "@"))
 			}

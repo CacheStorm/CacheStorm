@@ -451,7 +451,7 @@ func writtenKeys(cmd string, args [][]byte) []string {
 	}
 	refs, ok := keysFromSpecs(meta, argv)
 	if !ok {
-		refs = fallbackCommandKeys(meta, argv)
+		refs = keysFromArguments(argv)
 	}
 	if len(refs) == 0 {
 		return aclKeysForCommand(cmd, args)

@@ -359,7 +359,7 @@ func cmdCommandGetKeys(ctx *Context, withFlags bool) error {
 		var specOK bool
 		keys, specOK = keysFromSpecs(meta, argv)
 		if !specOK {
-			keys = fallbackCommandKeys(meta, argv)
+			keys = keysFromArguments(argv)
 		}
 		if len(keys) == 0 && !meta.hasFlag("no_mandatory_keys") {
 			return ctx.WriteError(errors.New("ERR Invalid arguments specified for command"))
@@ -402,115 +402,6 @@ func arityFits(arity, n int) bool {
 	}
 	return n >= -arity
 }
-
-// fallbackCommandKeys finds the keys of a command whose key specs cannot be
-// applied to argv, as Redis' getkeys procedures do: SET and BITFIELD flag
-// their key by the options given, and the other movable-key commands use
-// CacheStorm's key extraction with the flags of the matching key spec.
-func fallbackCommandKeys(meta *commandMeta, argv []string) []commandKeyRef {
-	switch meta.name {
-	case "set":
-		for _, a := range argv[3:] {
-			if strings.EqualFold(a, "GET") {
-				return []commandKeyRef{{name: argv[1], flags: []string{"RW", "access", "update"}}}
-			}
-		}
-		return []commandKeyRef{{name: argv[1], flags: []string{"OW", "update"}}}
-	case "bitfield":
-		readonly := true
-	loop:
-		for i := 2; i < len(argv); i++ {
-			rem := len(argv) - i - 1
-			switch op := strings.ToLower(argv[i]); {
-			case op == "get" && rem >= 2:
-				i += 2
-			case (op == "set" || op == "incrby") && rem >= 3:
-				readonly = false
-				break loop
-			case op == "overflow" && rem >= 1:
-				i++
-			default:
-				readonly = false
-				break loop
-			}
-		}
-		if readonly {
-			return []commandKeyRef{{name: argv[1], flags: []string{"RO", "access"}}}
-		}
-		return []commandKeyRef{{name: argv[1], flags: []string{"RW", "access", "update"}}}
-	}
-	args := make([][]byte, len(argv)-1)
-	for i, a := range argv[1:] {
-		args[i] = []byte(a)
-	}
-	var names []string
-	switch meta.name {
-	case "sort", "sort_ro":
-		names = append([]string{argv[1]}, storeKeyAfter(args[1:])...)
-	case "georadius", "georadiusbymember":
-		names = []string{argv[1]}
-		if stores := storeKeyAfter(args[1:]); len(stores) > 0 {
-			names = append(names, stores[len(stores)-1])
-		}
-	default:
-		names = CommandKeys(argv[0], args)
-	}
-	// The first key takes the flags of the first key spec, later ones those
-	// of the last: the destination of SORT and GEORADIUS STORE, and the
-	// same flags for every key of XREAD and MIGRATE.
-	var firstFlags, restFlags []string
-	for i := range meta.keySpecs {
-		if meta.keySpecs[i].hasFlag("not_key") {
-			continue
-		}
-		fl := withoutFlag(meta.keySpecs[i].flags, "incomplete")
-		if firstFlags == nil {
-			firstFlags = fl
-		}
-		restFlags = fl
-	}
-	keys := make([]commandKeyRef, 0, len(names))
-	for i, n := range names {
-		flags := restFlags
-		if i == 0 {
-			flags = firstFlags
-		}
-		keys = append(keys, commandKeyRef{name: n, flags: flags})
-	}
-	return keys
-}
-
-func withoutFlag(flags []string, drop string) []string {
-	out := make([]string, 0, len(flags))
-	for _, f := range flags {
-		if f != drop {
-			out = append(out, f)
-		}
-	}
-	return out
-}
-
-const commandHelp = `COMMAND <subcommand> [<arg> [value] [opt] ...]. Subcommands are:
-(no subcommand)
-    Return details about all Redis commands.
-COUNT
-    Return the total number of commands in this Redis server.
-LIST
-    Return a list of all commands in this Redis server.
-INFO [<command-name> ...]
-    Return details about multiple Redis commands.
-    If no command names are given, documentation details for all
-    commands are returned.
-DOCS [<command-name> ...]
-    Return documentation details about multiple Redis commands.
-    If no command names are given, documentation details for all
-    commands are returned.
-GETKEYS <full-command>
-    Return the keys from a full Redis command.
-GETKEYSANDFLAGS <full-command>
-    Return the keys and the access flags from a full Redis command.
-HELP
-    Print this help.`
 
 // checkRedisSubcommand answers a container command's subcommand the way
 // Redis does before running it: an unknown subcommand and a wrong argument

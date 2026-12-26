@@ -860,7 +860,7 @@ func writeCase(b *strings.Builder, r CaseResult) {
 		fmt.Fprintf(b, "%s %s\n", mark, stepString(s.Step))
 		if !s.Match {
 			fmt.Fprintf(b, "     redis:  %s\n     cstorm: %s\n", s.Redis.Display(), s.CS.Display())
-		} else if !s.Step.SendOnly {
+		} else if !s.Step.SendOnly && s.Step.Norm != NormKind {
 			fmt.Fprintf(b, "     both:   %s\n", s.Redis.Display())
 		}
 	}

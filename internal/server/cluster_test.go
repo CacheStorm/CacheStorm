@@ -150,7 +150,7 @@ func TestClusterSingleNode(t *testing.T) {
 	if got := c.str("CLUSTER", "COUNT-FAILURE-REPORTS", id); got != "0" {
 		t.Fatalf("COUNT-FAILURE-REPORTS: %s", got)
 	}
-	if got := c.str("CLUSTER", "HELP"); !strings.HasPrefix(got, "[CLUSTER <subcommand> [<arg> [value] [opt] ...]. Subcommands are: COUNTKEYSINSLOT <slot>") {
+	if got := c.str("CLUSTER", "HELP"); !strings.HasPrefix(got, "[CLUSTER subcommands: ADDSLOTS slot") {
 		t.Fatalf("CLUSTER HELP: %s", got)
 	}
 

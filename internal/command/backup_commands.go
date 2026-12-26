@@ -40,29 +40,13 @@ func RegisterBackupCommands(router *Router) {
 	router.Register(&CommandDef{Name: "BACKUP", Handler: cmdBACKUP})
 }
 
-const backupHelp = `BACKUP <subcommand> [<arg> [value] [opt] ...]. Subcommands are:
-START
-    Start a new backup into the configured 'backupdirname'.
-SEAL
-    Freeze the current backup (BASE + INCR + manifest).
-ABORT
-    Cancel a backup that has not been sealed yet.
-CLEANUP
-    Remove a sealed backup's files and return to idle.
-STATUS
-    Report the current backup state.
-LIST
-    List the immutable files pinned so far.
-HELP
-    Return this help.`
-
 func cmdBACKUP(ctx *Context) error {
 	if !checkRedisSubcommand(ctx, "backup", nil) {
 		return nil
 	}
 	sub := strings.ToUpper(ctx.ArgString(0))
 	if sub == "HELP" {
-		return ctx.WriteArray(helpReply(backupHelp))
+		return ctx.WriteArray(helpReply("backup"))
 	}
 	b := ctx.dispatcher().backupController()
 	if b == nil {
