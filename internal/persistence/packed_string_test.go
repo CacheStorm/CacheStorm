@@ -31,24 +31,24 @@ func TestLZFRoundTrips(t *testing.T) {
 	compressed := 0
 	for _, in := range inputs {
 		out := make([]byte, len(in)+len(in)/16+64)
-		n := lzfCompress(out, in)
+		n := packLZF(out, in)
 		if n == 0 {
 			t.Fatalf("%d bytes did not fit a generous buffer", len(in))
 		}
-		got, err := decodeDumpLZF(out[:n], len(in))
+		got, err := unpackLZF(out[:n], len(in))
 		if err != nil || !bytes.Equal(got, in) {
 			t.Fatalf("%d bytes did not round trip: %v", len(in), err)
 		}
 		// A tight limit either fits or reports 0, never writes past it.
 		limit := len(in) - 4
 		tight := make([]byte, limit, limit+8)
-		if n := lzfCompress(tight, in); n > 0 {
+		if n := packLZF(tight, in); n > 0 {
 			compressed++
-			if got, err := decodeDumpLZF(tight[:n], len(in)); err != nil || !bytes.Equal(got, in) {
+			if got, err := unpackLZF(tight[:n], len(in)); err != nil || !bytes.Equal(got, in) {
 				t.Fatalf("%d bytes under a tight limit did not round trip: %v", len(in), err)
 			}
 		}
-		if n := lzfCompress(tight[:limit], in); n > limit {
+		if n := packLZF(tight[:limit], in); n > limit {
 			t.Fatalf("wrote %d bytes into %d", n, limit)
 		}
 	}
@@ -60,7 +60,7 @@ func TestLZFRoundTrips(t *testing.T) {
 func TestLZFCompressesText(t *testing.T) {
 	in := []byte(strings.Repeat(`{"user":"alice","roles":["admin","dev"],"active":true}`, 20))
 	out := make([]byte, len(in))
-	n := lzfCompress(out, in)
+	n := packLZF(out, in)
 	if n == 0 || n > len(in)/5 {
 		t.Fatalf("%d bytes of repeated JSON compressed to %d", len(in), n)
 	}
@@ -112,6 +112,69 @@ func TestDumpOfCompressibleValuesRestores(t *testing.T) {
 		again, _ := EncodeDump(back)
 		if !bytes.Equal(payload, again) {
 			t.Fatalf("%T changed through DUMP and RESTORE", v)
+		}
+	}
+}
+
+func TestLZFSameBytesEveryTime(t *testing.T) {
+	rng := rand.New(rand.NewPCG(5, 6))
+	text := []byte(strings.Repeat("one two three four ", 30))
+	first := make([]byte, len(text))
+	n := packLZF(first, text)
+	noise := make([]byte, 20000)
+	for range 50 {
+		for i := range noise {
+			noise[i] = byte(rng.IntN(1 + rng.IntN(255)))
+		}
+		packLZF(make([]byte, len(noise)), noise)
+		again := make([]byte, len(text))
+		if m := packLZF(again, text); !bytes.Equal(first[:n], again[:m]) {
+			t.Fatal("other strings compressed before change what a string compresses to")
+		}
+	}
+}
+
+func TestLZFFindsTextAfterNoise(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 8))
+	in := make([]byte, 200000)
+	for i := range in {
+		in[i] = byte(rng.Uint32())
+	}
+	in = append(in, bytes.Repeat([]byte("some text that repeats, "), 1000)...)
+	out := make([]byte, len(in)+len(in)/32+1)
+	n := packLZF(out, in)
+	if n == 0 || n > 200000+200000/32+1500 {
+		t.Fatalf("compressed to %d", n)
+	}
+	if got, err := unpackLZF(out[:n], len(in)); err != nil || !bytes.Equal(got, in) {
+		t.Fatal("did not round trip", err)
+	}
+}
+
+func TestLZFRefusesDamagedInput(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		size int
+	}{
+		{"\x02ab", 3}, {"\x02abc", 2}, {"\x02abc", 4}, {"\x20", 3}, {"\x20\x00", 3},
+		{"\x00a\x20\x01", 4}, {"\x00a\xe0", 10}, {"\x00a\xe0\x01", 11}, {"\x00a\x20\x00", 3}, {"", 1}, {"\x00a", 1 << 30},
+	} {
+		if got, err := unpackLZF([]byte(c.in), c.size); err == nil {
+			t.Errorf("%q for %d bytes gives %q", c.in, c.size, got)
+		}
+	}
+	if got, err := unpackLZF([]byte("\x00a\xe0\x01\x00"), 11); err != nil || string(got) != "aaaaaaaaaaa" {
+		t.Errorf("a copy of its own output gives %q, %v", got, err)
+	}
+	rng := rand.New(rand.NewPCG(9, 9))
+	for range 100000 {
+		b := make([]byte, rng.IntN(30))
+		for i := range b {
+			b[i] = byte(rng.IntN(256))
+		}
+		size := rng.IntN(600)
+		if got, err := unpackLZF(b, size); err == nil && len(got) != size {
+			t.Fatalf("%x gives %d bytes, not %d", b, len(got), size)
 		}
 	}
 }

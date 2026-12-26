@@ -315,7 +315,7 @@ func (d *dumpDecoder) raw() (_ []byte, owned bool) {
 			return nil, false
 		}
 		input := d.take(int(compressed))
-		result, err := decodeDumpLZF(input, int(size))
+		result, err := unpackLZF(input, int(size))
 		if err != nil {
 			d.err = err
 			return nil, false
@@ -326,55 +326,6 @@ func (d *dumpDecoder) raw() (_ []byte, owned bool) {
 		d.err = ErrDumpFormat
 	}
 	return nil, false
-}
-
-// unsafeString is b as a string sharing its bytes, which must not change.
-func unsafeString(b []byte) string {
-	if len(b) == 0 {
-		return ""
-	}
-	return unsafe.String(&b[0], len(b))
-}
-func decodeDumpLZF(input []byte, size int) ([]byte, error) {
-	out := make([]byte, 0, min(size, len(input)*4+16))
-	for pos := 0; pos < len(input); {
-		ctrl := int(input[pos])
-		pos++
-		if ctrl < 32 {
-			n := ctrl + 1
-			if n > len(input)-pos || n > size-len(out) {
-				return nil, ErrDumpFormat
-			}
-			out = append(out, input[pos:pos+n]...)
-			pos += n
-			continue
-		}
-		length := ctrl >> 5
-		offset := (ctrl & 31) << 8
-		if length == 7 {
-			if pos >= len(input) {
-				return nil, ErrDumpFormat
-			}
-			length += int(input[pos])
-			pos++
-		}
-		if pos >= len(input) {
-			return nil, ErrDumpFormat
-		}
-		offset += int(input[pos]) + 1
-		pos++
-		length += 2
-		if offset > len(out) || length > size-len(out) {
-			return nil, ErrDumpFormat
-		}
-		for i := 0; i < length; i++ {
-			out = append(out, out[len(out)-offset])
-		}
-	}
-	if len(out) != size {
-		return nil, ErrDumpFormat
-	}
-	return out, nil
 }
 
 // maxRDBVersion is the newest RDB format CacheStorm reads: Redis 8.12's.
@@ -689,4 +640,12 @@ func (d *dumpDecoder) valueOf(typ byte) store.Value {
 		}
 		return v
 	}
+}
+
+// unsafeString is b as a string sharing its bytes, which must not change.
+func unsafeString(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(&b[0], len(b))
 }

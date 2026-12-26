@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -47,8 +48,8 @@ type configParam struct {
 	applyText func(v string)
 	// get gives the value of a parameter another command also sets.
 	get func() string
-	// strict reads an integer as Redis' string2ll does, as module
-	// parameters are read: no sign but '-' and no leading zeros.
+	// strict takes an integer only as it would be written out: no sign but
+	// '-' and no leading zeros. Module parameters are read so.
 	strict bool
 	// checkInt validates a cfgInt value beyond its range.
 	checkInt func(v int64) string
@@ -343,7 +344,7 @@ func (c *Config) setParamLocked(name, value string, p *configParam) error {
 		}
 		n, shown = v, strconv.FormatInt(v, 10)
 	case cfgMemory:
-		v, ok := redisMemtoull(value)
+		v, ok := parseMemory(value)
 		if !ok {
 			return ConfigSetError(name, "argument must be a memory value")
 		}
@@ -384,36 +385,27 @@ func (c *Config) setParamLocked(name, value string, p *configParam) error {
 	return nil
 }
 
-// redisMemtoull parses a memory value as Redis' memtoull does: a
-// non-negative integer with an optional b, k, kb, m, mb, g or gb unit.
-func redisMemtoull(s string) (uint64, bool) {
-	lower := strings.ToLower(s)
-	mul := uint64(1)
-	for _, u := range []struct {
-		suffix string
-		mul    uint64
-	}{{"gb", 1 << 30}, {"mb", 1 << 20}, {"kb", 1 << 10}, {"g", 1e9}, {"m", 1e6}, {"k", 1e3}, {"b", 1}} {
-		if strings.HasSuffix(lower, u.suffix) {
-			lower, mul = strings.TrimSuffix(lower, u.suffix), u.mul
-			break
-		}
-	}
-	if lower == "" || lower[0] == '-' || lower[0] == '+' {
+// memoryUnits are the endings a memory value may have, in any case.
+var memoryUnits = map[string]uint64{
+	"": 1, "b": 1,
+	"k": 1000, "kb": 1 << 10,
+	"m": 1000 * 1000, "mb": 1 << 20,
+	"g": 1000 * 1000 * 1000, "gb": 1 << 30,
+}
+
+// parseMemory reads a number of bytes: decimal digits and one of memoryUnits.
+// What 64 bits cannot hold gives the most they can.
+func parseMemory(s string) (uint64, bool) {
+	number := strings.TrimRight(s, "bBkKmMgG")
+	unit, known := memoryUnits[strings.ToLower(s[len(number):])]
+	n, err := strconv.ParseUint(number, 10, 64)
+	if !known || err != nil && !errors.Is(err, strconv.ErrRange) {
 		return 0, false
 	}
-	v, err := strconv.ParseUint(lower, 10, 64)
-	if err != nil {
-		// strtoull saturates.
-		var numErr *strconv.NumError
-		if !errors.As(err, &numErr) || numErr.Err != strconv.ErrRange {
-			return 0, false
-		}
-		v = math.MaxUint64
-	}
-	if v > math.MaxUint64/mul {
+	if n > math.MaxUint64/unit {
 		return math.MaxUint64, true
 	}
-	return v * mul, true
+	return n * unit, true
 }
 
 // ValidateConfigParam checks value for the CONFIG parameter name as CONFIG
@@ -439,7 +431,7 @@ func ValidateConfigParam(name, value string) error {
 	return nil
 }
 
-// Redis 8.12's cluster-slot-stats-enabled flags.
+// What cluster-slot-stats-enabled turns on.
 const (
 	slotStatsCPU = 1 << iota
 	slotStatsNet
@@ -447,41 +439,38 @@ const (
 	slotStatsAll = slotStatsCPU | slotStatsNet | slotStatsMem
 )
 
-var slotStatsNames = []struct {
-	name string
-	bits int32
-}{{"no", 0}, {"yes", slotStatsAll}, {"cpu", slotStatsCPU}, {"net", slotStatsNet}, {"mem", slotStatsMem}}
+// slotStatsParts names each part, in the order CONFIG GET lists them.
+var slotStatsParts = []string{"cpu", "net", "mem"}
 
-// parseSlotStatsEnabled reads cluster-slot-stats-enabled as Redis 8.12 reads
-// a multi-argument enum: names separated by single spaces, ORed together.
+// parseSlotStatsEnabled reads "yes", "no" and names of parts, with one space
+// between them, as everything they turn on together.
 func parseSlotStatsEnabled(value string) (int32, bool) {
-	var v int32
-	for _, word := range strings.Split(value, " ") {
-		matched := false
-		for _, n := range slotStatsNames {
-			if strings.EqualFold(word, n.name) {
-				v |= n.bits
-				matched = true
-			}
-		}
-		if !matched {
+	on := 0
+	for word := range strings.SplitSeq(strings.ToLower(value), " ") {
+		switch part := slices.Index(slotStatsParts, word); {
+		case part >= 0:
+			on |= 1 << part
+		case word == "yes":
+			on = slotStatsAll
+		case word != "no":
 			return 0, false
 		}
 	}
-	return v, true
+	return int32(on), true
 }
 
-// slotStatsEnabledName is Redis' configEnumGetName for the flags v.
+// slotStatsEnabledName is the shortest value that turns on the parts in v.
 func slotStatsEnabledName(v int32) string {
+	switch v {
+	case 0:
+		return "no"
+	case slotStatsAll:
+		return "yes"
+	}
 	var names []string
-	unmatched := v
-	for _, n := range slotStatsNames {
-		if v == n.bits {
-			return n.name
-		}
-		if n.bits != 0 && unmatched&n.bits == n.bits {
-			names = append(names, n.name)
-			unmatched &^= n.bits
+	for i, name := range slotStatsParts {
+		if v&(1<<i) != 0 {
+			names = append(names, name)
 		}
 	}
 	return strings.Join(names, " ")
@@ -508,9 +497,9 @@ func applyKeyMemoryHistograms(v string) {
 	updateMemoryTracking()
 }
 
-// updateMemoryTracking is Redis' updateMemoryTrackingEnabled. Redis 8.12
-// refuses to start tracking at runtime; CacheStorm counts the keys it already
-// holds when it starts.
+// updateMemoryTracking keeps count of the memory of keys while a setting needs
+// it. Redis 8.12 can only start that with the server; CacheStorm counts the
+// keys it already holds.
 func updateMemoryTracking() {
 	store.SetMemoryTracking(keyMemoryHistograms.Load() || slotStatsFlags.Load()&slotStatsMem != 0)
 }
@@ -620,7 +609,7 @@ func checkMaxmemoryClients(name, value string) (string, error) {
 		}
 		return strconv.FormatInt(v, 10) + "%", nil
 	}
-	v, ok := redisMemtoull(value)
+	v, ok := parseMemory(value)
 	if !ok {
 		return "", ConfigSetError(name, "argument must be a memory or percent value")
 	}
@@ -711,8 +700,8 @@ func checkOutputBufferLimit(name, value string) (string, error) {
 		default:
 			return "", ConfigSetError(name, "Invalid client class specified in buffer limit configuration.")
 		}
-		hard, okH := redisMemtoull(fields[i+1])
-		soft, okS := redisMemtoull(fields[i+2])
+		hard, okH := parseMemory(fields[i+1])
+		soft, okS := parseMemory(fields[i+2])
 		secs, err := strconv.ParseInt(fields[i+3], 10, 64)
 		if !okH || !okS || err != nil || secs < 0 {
 			return "", ConfigSetError(name, "Error in hard, soft or soft_seconds setting in buffer limit configuration.")
@@ -727,8 +716,8 @@ func checkOutputBufferLimit(name, value string) (string, error) {
 	return strings.Join(out, " "), nil
 }
 
-// The array-* configs' checks, Redis' isValidArraySliceSize,
-// isValidArraySparseKmax and isValidArraySparseKmin.
+// What the array-* parameters need beyond their ranges: a power of two, and
+// kmin below kmax unless that is zero.
 func checkArraySliceSize(v int64) string {
 	if v&(v-1) != 0 {
 		return "array-slice-size must be a power of two"

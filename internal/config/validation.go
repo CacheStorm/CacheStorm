@@ -188,6 +188,9 @@ func ParseMemorySize(s string) (int64, error) {
 		{"mb", 1024 * 1024},
 		{"kb", 1024},
 		{"b", 1},
+		{"g", 1000 * 1000 * 1000},
+		{"m", 1000 * 1000},
+		{"k", 1000},
 	}
 
 	for _, sf := range suffixes {

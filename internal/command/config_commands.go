@@ -503,7 +503,7 @@ func (c *Config) setLocked(ctx *Context, param, value string) error {
 	case "hash-max-listpack-entries", "hash-max-listpack-value", "set-max-intset-entries", "zset-max-listpack-entries":
 		var v int64
 		if param == "hash-max-listpack-value" {
-			u, ok := redisMemtoull(value)
+			u, ok := parseMemory(value)
 			if !ok {
 				return ConfigSetError(param, "argument must be a memory value")
 			}

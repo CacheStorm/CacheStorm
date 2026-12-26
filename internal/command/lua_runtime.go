@@ -116,8 +116,8 @@ func raiseLuaErr(L *lua.LState, msg string) {
 	L.Error(luaErrTable(L, msg), 0)
 }
 
-// luaErrorText formats msg the way Redis' luaPushErrorBuff does: "-CODE msg"
-// keeps its code, anything else gets the generic ERR code.
+// luaErrorText is the text of the error reply a script makes from msg:
+// "-CODE msg" keeps its code, anything else gets the code ERR.
 func luaErrorText(msg string) string {
 	if strings.HasPrefix(msg, "-") {
 		if sp := strings.IndexByte(msg, ' '); sp >= 0 {
@@ -129,7 +129,7 @@ func luaErrorText(msg string) string {
 }
 
 // formatLuaNumber renders a redis.call number argument the way Redis 7.4
-// does (fpconv_dtoa): the shortest round-trip form, integers in plain digits.
+// does: the shortest round-trip form, integers in plain digits.
 func formatLuaNumber(n float64) string {
 	if n == math.Trunc(n) && math.Abs(n) < 1e21 {
 		return strconv.FormatFloat(n, 'f', -1, 64)
@@ -283,7 +283,7 @@ func (r *scriptRun) call(L *lua.LState) (lua.LValue, bool) {
 var replicatedReads = map[string]bool{"PFCOUNT": true, "PUBLISH": true, "SPUBLISH": true}
 
 // rejectCall refuses a redis.call before the command runs: the error is
-// counted now, and the command's rejected calls, as Redis' scriptCall does.
+// counted now, and so is the command's rejected call.
 func (r *scriptRun) rejectCall(L *lua.LState, name string, argv []string, msg string) *lua.LTable {
 	args := make([][]byte, len(argv))
 	for i, a := range argv {
@@ -520,8 +520,8 @@ func luaToResp(v lua.LValue, name string, depth int, resp3 bool) *resp.Value {
 	}
 }
 
-// formatReplyDouble formats a double reply as Redis' addReplyDouble does: the
-// shortest text that reads back as the same value, and inf, -inf or nan.
+// formatReplyDouble is the text of a double reply: the shortest one that reads
+// back as the same value, and inf, -inf or nan.
 func formatReplyDouble(f float64) string {
 	switch {
 	case math.IsInf(f, 1):
@@ -534,8 +534,8 @@ func formatReplyDouble(f float64) string {
 	return strconv.FormatFloat(f, 'g', -1, 64)
 }
 
-// luaNumberToInt truncates like Redis' (long long) cast; a value out of range
-// (or NaN) gives what that cast yields on x86-64, the minimum int64.
+// luaNumberToInt drops the fraction. A value out of range, or NaN, gives the
+// smallest int64, as Redis answers on x86-64.
 func luaNumberToInt(f float64) int64 {
 	if math.IsNaN(f) || f >= math.MaxInt64 || f < math.MinInt64 {
 		return math.MinInt64
@@ -560,9 +560,9 @@ func luaErrReply(tbl *lua.LTable, name string) *resp.Value {
 	return v
 }
 
-// errHandler is the message handler for the script's protected call. Like
-// Redis' __redis__err__handler it turns a plain error into {err='ERR ...'}
-// and records the script line the error was raised on.
+// errHandler is the message handler for the script's protected call. It
+// turns a plain error into {err='ERR ...'} and records the script line the
+// error was raised on.
 func (r *scriptRun) errHandler(L *lua.LState) *lua.LFunction {
 	return L.NewFunction(func(L *lua.LState) int {
 		obj := L.Get(1)

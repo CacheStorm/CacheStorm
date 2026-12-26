@@ -391,3 +391,11 @@ func TestParseMemorySizeTib(t *testing.T) {
 		t.Errorf("expected %d, got %d", int64(1024*1024*1024*1024), result)
 	}
 }
+
+func TestParseMemorySizeDecimalUnits(t *testing.T) {
+	for s, want := range map[string]int64{"2k": 2000, "100M": 100_000_000, "3g": 3_000_000_000} {
+		if n, err := ParseMemorySize(s); err != nil || n != want {
+			t.Errorf("ParseMemorySize(%q) = %d, %v, want %d", s, n, err, want)
+		}
+	}
+}
