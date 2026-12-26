@@ -653,7 +653,7 @@ func cmdGRANTCHECK(ctx *Context) error {
 		return ctx.WriteError(ErrWrongArgCount)
 	}
 	user, resource, action := ctx.ArgString(0), ctx.ArgString(1), ctx.ArgString(2)
-	for _, id := range markedKeys(ctx, grantMarker) {
+	for _, id := range everyMarkedKey(ctx, grantMarker) {
 		r, err := readMarked(ctx, id, grantMarker)
 		if err != nil || r == nil || r[grantMarker] != user || r["resource"] != resource {
 			continue

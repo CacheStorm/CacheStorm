@@ -1357,15 +1357,11 @@ func matchingSeries(ctx *Context, filters []tsFilter) ([]string, map[string]*sto
 // read.
 func seriesReadable(ctx *Context, keys []string) error {
 	for _, key := range keys {
-		if !mayReadSeries(ctx, key) {
+		if !mayRead(ctx, key) {
 			return errTSNotAllowed
 		}
 	}
 	return nil
-}
-
-func mayReadSeries(ctx *Context, key string) bool {
-	return ctx.ACLUser == nil || ctx.ACLUser.CanReadKey(key)
 }
 
 // labelsReply is the labels part of TS.MGET and TS.MRANGE.
@@ -2005,7 +2001,7 @@ func cmdTSQUERYLABELS(ctx *Context) error {
 	}
 	found := make(map[string]struct{})
 	for _, key := range keys {
-		if !mayReadSeries(ctx, key) {
+		if !mayRead(ctx, key) {
 			continue
 		}
 		ts := series[key]

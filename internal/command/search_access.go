@@ -50,3 +50,13 @@ func coversPrefixes(ctx *Context, prefixes []string, flags uint8) bool {
 	}
 	return true
 }
+
+// mayRead is for a command that finds its keys itself, by a label or by what
+// they hold, where the router had none to check.
+func mayRead(ctx *Context, key string) bool {
+	return ctx.ACLUser == nil || ctx.ACLUser.CanReadKey(key)
+}
+
+func mayReadWrite(ctx *Context, key string) bool {
+	return ctx.ACLUser == nil || ctx.ACLUser.CanAccessKey(key)
+}

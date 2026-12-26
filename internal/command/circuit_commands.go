@@ -266,7 +266,7 @@ func cmdCIRCUITLIST(ctx *Context) error {
 	}
 	var out []*resp.Value
 	_ = ctx.Store.ForEachLive(func(key string, e *store.Entry) error { //nolint:errcheck // the callback never fails
-		if c, err := circuitOf(e); err == nil {
+		if c, err := circuitOf(e); err == nil && mayRead(ctx, key) {
 			out = append(out, resp.BulkString(key), resp.BulkString(c.state))
 		}
 		return nil

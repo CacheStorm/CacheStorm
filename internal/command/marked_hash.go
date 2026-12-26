@@ -1,6 +1,7 @@
 package command
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/cachestorm/cachestorm/internal/store"
@@ -82,8 +83,12 @@ func deleteMarkedFields(ctx *Context, key, marker string, fields ...string) int 
 }
 
 // markedKeys returns the keys of the selected database holding a hash
-// carrying marker, sorted.
+// carrying marker, sorted: those the ACL user may read.
 func markedKeys(ctx *Context, marker string) []string {
+	return slices.DeleteFunc(everyMarkedKey(ctx, marker), func(key string) bool { return !mayRead(ctx, key) })
+}
+
+func everyMarkedKey(ctx *Context, marker string) []string {
 	var keys []string
 	_ = ctx.Store.ForEachLive(func(key string, e *store.Entry) error { //nolint:errcheck // the callback never fails
 		if h, ok := e.Value.(*store.HashValue); ok {

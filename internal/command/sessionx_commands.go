@@ -173,7 +173,7 @@ func cmdSESSIONXLIST(ctx *Context) error {
 			h.RLock()
 			marked := isSessionX(h)
 			h.RUnlock()
-			if marked {
+			if marked && mayRead(ctx, key) {
 				ids = append(ids, key)
 			}
 		}

@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/cachestorm/cachestorm/internal/acl"
 	"github.com/cachestorm/cachestorm/internal/resp"
 	"github.com/cachestorm/cachestorm/internal/store"
 )
@@ -35,7 +36,7 @@ func cmdCacheBulkGet(ctx *Context) error {
 	results := make([]*resp.Value, 0)
 
 	for _, key := range keys {
-		if matchPattern(key, pattern) {
+		if matchPattern(key, pattern) && mayRead(ctx, key) {
 			entry, exists := ctx.Store.Get(key)
 			if exists {
 				var value []byte
@@ -82,7 +83,7 @@ func deleteMatching(ctx *Context, pattern string, limit int64) int64 {
 		if limit > 0 && int64(len(deleted)) >= limit {
 			break
 		}
-		if matchPattern(key, pattern) && ctx.Store.Delete(key) {
+		if matchPattern(key, pattern) && mayReadWrite(ctx, key) && ctx.Store.Delete(key) {
 			deleted = append(deleted, key)
 		}
 	}
@@ -169,7 +170,7 @@ func cmdCacheExport(ctx *Context) error {
 
 	results := make([]*resp.Value, 0)
 	for _, key := range keys {
-		if matchPattern(key, pattern) {
+		if matchPattern(key, pattern) && mayRead(ctx, key) {
 			entry, exists := ctx.Store.Get(key)
 			if exists {
 				entryData := []*resp.Value{
@@ -252,7 +253,7 @@ func cmdCacheClear(ctx *Context) error {
 	if ctx.ArgCount() != 1 {
 		return ctx.WriteError(ErrWrongArgCount)
 	}
-	if ctx.ArgString(0) != "*" {
+	if ctx.ArgString(0) != "*" || !coversPrefixes(ctx, []string{""}, acl.KeyReadWrite) {
 		return ctx.WriteInteger(deleteMatching(ctx, ctx.ArgString(0), 0))
 	}
 	deleted := ctx.Store.KeyCount()

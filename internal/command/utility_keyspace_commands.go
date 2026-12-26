@@ -499,6 +499,9 @@ func cmdCOUNTERRESETALL(ctx *Context) error {
 	}
 	var cmds []ExecutedCommand
 	for _, key := range markedKeys(ctx, counterMarker) {
+		if !mayReadWrite(ctx, key) {
+			continue
+		}
 		args := [][]byte{[]byte(counterMarker), []byte("0")}
 		if _, err := ctx.Store.ApplyHashPairs(key, false, args); err != nil {
 			continue

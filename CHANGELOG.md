@@ -7,11 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.5.2] - 2026-12-26
+## [0.5.2] - 2026-12-27
 
 Highlights: a security fix, so upgrading is recommended for everyone; search, JSON, time series and the probabilistic types follow Redis 8.12; the code that had been ported from Redis and its modules is replaced by CacheStorm's own; and writes to one hot key are 20-30% faster than in 0.5.1.
 
-- **Security**: in every release from 0.1.0 to 0.5.1, whoever may call `FUNCTION CREATE` could run programs and read files on the server. Also fixed: a script sent to the HTTP API's `/api/execute` could call commands the API refuses. ACL key rules did not hold for search and time series queries, nor all ACL rules in a transaction: a user confined to some keys could read others (see Fixed). Until you upgrade, take `FUNCTION` away from users you do not trust (`ACL SETUSER <user> -function`) and do not expose the server without a password.
+- **Security**: in every release from 0.1.0 to 0.5.1, whoever may call `FUNCTION CREATE` could run programs and read files on the server. Also fixed: a script sent to the HTTP API's `/api/execute` could call commands the API refuses. ACL key rules did not hold for search and time series queries nor for extension commands that list keys (`APIKEY.LIST`, `SESSION.LIST`, `CONFIG.LIST` ...), nor all ACL rules in a transaction: a user confined to some keys could read others (see Fixed). Until you upgrade, take `FUNCTION` away from users you do not trust (`ACL SETUSER <user> -function`) and do not expose the server without a password.
 - **Data**: a replica can synchronize with a master that holds arrays, streams with `IDMP` or messages given back by `XNACK`; functions are no longer lost at a restart from a snapshot; and a key no longer loses its tags when it is written as its previous value expires.
 
 ### Upgrading from 0.5.1
@@ -20,6 +20,7 @@ Highlights: a security fix, so upgrading is recommended for everyone; search, JS
 - Functions, and scripts with a `#!lua` line, that do not declare `no-writes` are refused by read-only replicas, `EVAL_RO` and `EVALSHA_RO`.
 - A user with ACL key rules needs read permission on all keys under an index's prefixes to use the index: give `~doc:*`, or `%R~doc:*`, for an index with the prefix `doc:`.
 - In a cluster, a suggestion dictionary (`FT.SUGADD`) that was written to a node that does not serve its key's slot is not found any more; build it again.
+- A user with ACL key rules gets only the keys they may read from `APIKEY.LIST`, `SESSION.LIST` and the other `LIST` commands. API keys, `SESSIONX` sessions and grants have generated names, so a user who lists them needs `%R~*`.
 - A transaction with a command the ACL refuses fails at `EXEC` with `EXECABORT`, where the commands that were allowed used to run.
 - The errors of `FT.*` commands have RediSearch 8.12's codes and words; check clients that compare their text.
 
@@ -195,6 +196,7 @@ Highlights: a security fix, so upgrading is recommended for everyone; search, JS
   - `TS.MGET`, `TS.MRANGE` and `TS.MREVRANGE` are refused when a series they match may not be read, and `TS.QUERYLABELS` leaves such series out;
   - `FT.SUGADD`, `FT.SUGGET`, `FT.SUGDEL` and `FT.SUGLEN` check the permission for their key. In a cluster they are now answered with `MOVED` by a node that does not serve the key's slot, and ran there before;
   - the patterns of `SORT ... BY` and `GET` must be covered as a whole: `~a?` let `GET a*` read `a123`.
+- **Security: extension commands that walk the keyspace passed over ACL key rules.** For a user confined to some keys, `CONFIG.LIST` and `COUNTER.GETALL` showed every namespace's settings and every counter, `APIKEY.LIST`, `SESSION.LIST` and `SESSIONX.LIST` every API key and session id, the other `LIST` commands every name, and `COUNTER.RESETALL` set every counter to 0. They now act on the keys the user may read (`COUNTER.RESETALL`: read and write). `CACHE.BULKGET`, `CACHE.EXPORT`, `CACHE.BULKDEL` and `CACHE.CLEAR` checked their pattern as if it were a key, so `~a?` let `a*` read and delete `a123`; they now check each key.
 - The commands of the modules that only read a key (`JSON.GET`, `BF.EXISTS`, `TS.RANGE`, ...) need read permission alone; they asked for writing too, so a `%R~` user could not run them. `HOTKEYS GET`, `START`, `STOP` and `RESET` are in the ACL categories `@admin` and `@dangerous`.
 - A key written by `FT.ADD`, `FT.DEL` or `FT.SUGADD` invalidates the clients that track it (`CLIENT TRACKING`).
 - **Security: ACL rules in transactions.** A command the ACL refuses inside `MULTI` now makes `EXEC` fail with `EXECABORT`, as in Redis; the rest of the transaction ran without it. `EXEC` checks each queued command again and answers `NOPERM` for those the user may no longer run, so permissions taken away after a command was queued hold for it. A refused `EXEC` discards the transaction, and `ACL LOG` gives the context `multi` for all of these.

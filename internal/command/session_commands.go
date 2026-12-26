@@ -304,7 +304,7 @@ func sessionKeys(ctx *Context) []string {
 			h.RLock()
 			_, marked := h.Get(sessionMarker)
 			h.RUnlock()
-			if marked {
+			if marked && mayRead(ctx, key) {
 				ids = append(ids, key)
 			}
 		}
