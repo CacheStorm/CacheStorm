@@ -247,8 +247,8 @@ func TestDebugSetActiveExpire(t *testing.T) {
 	eventually(t, 5*time.Second, "active expiry to remove c", func() bool { return c.str("DBSIZE") == "0" })
 }
 
-// SET with an expiry already past stores nothing, as Redis 8.8's
-// setGenericCommand: a key that was there is deleted, announced as "del"
+// SET with an expiry already past stores nothing, as in Redis 8.8:
+// a key that was there is deleted, announced as "del"
 // and propagated as DEL; a missing key stays missing without an event. Both
 // count in expired_keys. A replica and an AOF restart agree.
 func TestSetWithPastExpiryStoresNothing(t *testing.T) {

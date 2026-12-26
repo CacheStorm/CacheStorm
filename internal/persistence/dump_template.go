@@ -23,8 +23,7 @@ const (
 
 var errCorruptTemplate = errors.New("corrupt hash template")
 
-// templateFieldsLess orders field names as Redis' sdscmplen: by length,
-// then bytes. A template's fields are strictly in that order.
+// templateFieldsLess orders field names by length, then bytes. A template's fields are strictly in that order.
 func templateFieldsLess(a, b string) bool {
 	if len(a) != len(b) {
 		return len(a) < len(b)

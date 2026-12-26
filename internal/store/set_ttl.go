@@ -246,16 +246,15 @@ func (v *SetValue) ConvertToExpireEncoding() {
 	v.invalidateScan()
 }
 
-// lpexInsertAt is the position of a member expiring at at (0 for never) in
-// a listpackex's order: before the first member that has no expiry or one
-// at or after at, or at the end for a member without one. The member is
+// placeFor is where a member that expires at at, 0 for never, goes in the order
+// of a small set: before the first that does not expire sooner. The member is
 // not in the order.
-func (v *SetValue) lpexInsertAt(t *setMemberTTLs, at int64) int {
+func (v *SetValue) placeFor(t *setMemberTTLs, at int64) int {
 	if at == 0 {
 		return len(v.order)
 	}
 	for i, m := range v.order {
-		if cur := t.get(m); cur == 0 || cur >= at {
+		if other := t.get(m); other == 0 || other >= at {
 			return i
 		}
 	}
@@ -311,7 +310,7 @@ func (v *SetValue) SetMemberExpire(member string, at int64) bool {
 	if v.enc == setEncListpackEx {
 		v.lpexRemoveOrder(member)
 		v.putTTL(t, member, at)
-		i := v.lpexInsertAt(t, at)
+		i := v.placeFor(t, at)
 		v.order = slices.Insert(v.order, i, member)
 		v.invalidateScan()
 		return true
@@ -342,7 +341,7 @@ func (v *SetValue) AddMemberEx(member string, at int64) bool {
 			v.dict[member] = struct{}{}
 			v.size.add(setMemberSize(member))
 			v.putTTL(t, member, at)
-			v.order = slices.Insert(v.order, v.lpexInsertAt(t, at), member)
+			v.order = slices.Insert(v.order, v.placeFor(t, at), member)
 			v.invalidateScan()
 			return true
 		}

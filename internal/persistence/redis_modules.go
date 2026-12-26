@@ -52,7 +52,7 @@ func (w *moduleWriter) uint(n uint64) {
 	w.out = appendDumpLength(appendDumpLength(w.out, rdbModuleOpcodeUInt), n)
 }
 
-// sint writes a signed item as RedisModule_SaveSigned does: as unsigned.
+// sint writes a signed item in the two's complement of an unsigned one.
 func (w *moduleWriter) sint(n int64) { w.uint(uint64(n)) }
 
 func (w *moduleWriter) double(f float64) {

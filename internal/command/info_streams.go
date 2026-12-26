@@ -18,14 +18,9 @@ var streamDistribNames = [3]string{
 	"stream_distrib_cgroups_consumers",
 }
 
-// streamDistribBin is Redis' bin of a value: 0 for 0, otherwise
-// floor(log2(value)) + 1, as the keysizes histograms bin.
-func streamDistribBin(v int) int {
-	if v <= 0 {
-		return 0
-	}
-	return bits.Len(uint(v))
-}
+// streamDistribBin is the bin of a value in a histogram: 0 for 0, 1 for 1, 2 for
+// 2 and 3, 3 for 4 to 7 and so on.
+func streamDistribBin(v int) int { return bits.Len(uint(v)) }
 
 // streamsInfo is Redis 8.12's INFO Streams section. It is empty unless
 // stream-stats is on; then each database with streams gets base-2

@@ -2,7 +2,7 @@ package store
 
 import "testing"
 
-func TestStreamRaxNodes(t *testing.T) {
+func TestStreamRadixNodes(t *testing.T) {
 	ids := func(list ...StreamID) []*streamNode {
 		out := make([]*streamNode, len(list))
 		for i, id := range list {
@@ -21,7 +21,7 @@ func TestStreamRaxNodes(t *testing.T) {
 		{"seq differs in the last byte", ids(StreamID{1, 0}, StreamID{1, 5}), 4},
 		{"nested branch", ids(StreamID{1, 0}, StreamID{2, 0}, StreamID{256, 0}), 9},
 	} {
-		if got := streamRaxNodes(tc.nodes); got != tc.want {
+		if got := streamRadixNodes(tc.nodes); got != tc.want {
 			t.Errorf("%s: %d nodes, want %d", tc.name, got, tc.want)
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/cachestorm/cachestorm/internal/resp"
@@ -36,56 +37,27 @@ var (
 	errArrayLimit         = errors.New("ERR LIMIT must be positive")
 )
 
-// parseArrayIndex is getArrayIndexFromObject: string2ull, which falls back
-// to strtoull (leading blanks, '+', leading zeros, and a negative wrapping
-// around), refusing 2^64-1 unless allowMax.
+// parseArrayIndex reads an index of an array. Besides plain digits it takes
+// blanks, a + and zeros in front. A negative number as one writes it is refused,
+// but in any other spelling (-09, or below the 64-bit integers) it counts back
+// from 2^64, as in Redis. The highest index, 2^64-1, is only for allowMax.
 func parseArrayIndex(s string, allowMax bool) (uint64, bool) {
-	if v, ok := parseRedisInt([]byte(s)); ok {
-		if v < 0 {
-			return 0, false
-		}
-		return uint64(v), true
-	}
-	if i := strings.IndexByte(s, 0); i >= 0 {
-		s = s[:i]
-	}
-	v, ok := cStrtoull(s)
-	if !ok || (v == math.MaxUint64 && !allowMax) {
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil && n < 0 && strconv.FormatInt(n, 10) == s {
 		return 0, false
 	}
-	return v, true
-}
-
-// cStrtoull is strtoull(s, &end, 10) required to consume all of s.
-func cStrtoull(s string) (uint64, bool) {
-	i := 0
-	for i < len(s) && (s[i] == ' ' || (s[i] >= '\t' && s[i] <= '\r')) {
-		i++
+	digits := strings.TrimLeft(s, " \t\n\v\f\r")
+	negative := strings.HasPrefix(digits, "-")
+	if negative || strings.HasPrefix(digits, "+") {
+		digits = digits[1:]
 	}
-	neg := false
-	if i < len(s) && (s[i] == '+' || s[i] == '-') {
-		neg = s[i] == '-'
-		i++
-	}
-	if i == len(s) {
+	n, err := strconv.ParseUint(digits, 10, 64)
+	if err != nil {
 		return 0, false
 	}
-	var v uint64
-	for ; i < len(s); i++ {
-		c := s[i]
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-		d := uint64(c - '0')
-		if v > (math.MaxUint64-d)/10 {
-			return 0, false
-		}
-		v = v*10 + d
+	if negative {
+		n = -n
 	}
-	if neg {
-		v = -v
-	}
-	return v, true
+	return n, allowMax || n != math.MaxUint64
 }
 
 func arrayIndexArg(ctx *Context, i int) (uint64, error) {

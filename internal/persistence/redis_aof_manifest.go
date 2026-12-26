@@ -36,7 +36,7 @@ func ReadRedisAOFManifest(dir, filename string) (*RedisAOF, error) {
 		if text == "" || text[0] == '#' {
 			continue
 		}
-		fields, err := splitRedisArgs(text)
+		fields, err := splitWords(text)
 		if err != nil || len(fields)%2 != 0 {
 			return nil, fmt.Errorf("AOF manifest %s line %d: invalid format", path, line)
 		}
@@ -72,94 +72,6 @@ func ReadRedisAOFManifest(dir, filename string) (*RedisAOF, error) {
 		return nil, fmt.Errorf("AOF manifest %s names no files", path)
 	}
 	return aof, nil
-}
-
-// splitRedisArgs splits a line as Redis' sdssplitargs does: words separated
-// by spaces, a word in double quotes taking \n, \r, \t, \b, \a, \xHH and
-// backslash escapes, one in single quotes only \'.
-func splitRedisArgs(line string) ([]string, error) {
-	var out []string
-	for i := 0; ; {
-		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
-			i++
-		}
-		if i == len(line) {
-			return out, nil
-		}
-		var word strings.Builder
-		switch line[i] {
-		case '"':
-			i++
-			for {
-				if i >= len(line) {
-					return nil, errors.New("unbalanced quotes")
-				}
-				c := line[i]
-				if c == '"' {
-					i++
-					break
-				}
-				if c == '\\' && i+1 < len(line) {
-					i++
-					switch e := line[i]; e {
-					case 'n':
-						c = '\n'
-					case 'r':
-						c = '\r'
-					case 't':
-						c = '\t'
-					case 'b':
-						c = '\b'
-					case 'a':
-						c = '\a'
-					case 'x':
-						if i+2 < len(line) {
-							if v, err := strconv.ParseUint(line[i+1:i+3], 16, 8); err == nil {
-								c = byte(v)
-								i += 2
-								break
-							}
-						}
-						c = 'x'
-					default:
-						c = e
-					}
-				}
-				word.WriteByte(c)
-				i++
-			}
-		case '\'':
-			i++
-			for {
-				if i >= len(line) {
-					return nil, errors.New("unbalanced quotes")
-				}
-				c := line[i]
-				if c == '\'' {
-					i++
-					break
-				}
-				if c == '\\' && i+1 < len(line) && line[i+1] == '\'' {
-					i++
-					c = '\''
-				}
-				word.WriteByte(c)
-				i++
-			}
-		default:
-			for i < len(line) && line[i] != ' ' && line[i] != '\t' {
-				word.WriteByte(line[i])
-				i++
-			}
-			out = append(out, word.String())
-			continue
-		}
-		// A closing quote must be followed by a space or the end.
-		if i < len(line) && line[i] != ' ' && line[i] != '\t' {
-			return nil, errors.New("closing quote must be followed by a space")
-		}
-		out = append(out, word.String())
-	}
 }
 
 // IsRDBFile reports whether the file at path starts with an RDB header.

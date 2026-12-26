@@ -34,35 +34,6 @@ func (m *monitors) remove(id int64) {
 	m.mu.Unlock()
 }
 
-// appendRepr appends s quoted the way Redis' sdscatrepr does.
-func appendRepr(b []byte, s []byte) []byte {
-	b = append(b, '"')
-	for _, ch := range s {
-		switch ch {
-		case '\\', '"':
-			b = append(b, '\\', ch)
-		case '\n':
-			b = append(b, '\\', 'n')
-		case '\r':
-			b = append(b, '\\', 'r')
-		case '\t':
-			b = append(b, '\\', 't')
-		case '\a':
-			b = append(b, '\\', 'a')
-		case '\b':
-			b = append(b, '\\', 'b')
-		default:
-			if ch < 0x20 || ch > 0x7e {
-				const hex = "0123456789abcdef"
-				b = append(b, '\\', 'x', hex[ch>>4], hex[ch&0xf])
-			} else {
-				b = append(b, ch)
-			}
-		}
-	}
-	return append(b, '"')
-}
-
 // feedMonitors sends one MONITOR line for a command c is about to run.
 func (s *Server) feedMonitors(c *Connection, db int, raw string, cmd string, args [][]byte) {
 	if s == nil || s.monitor.count.Load() == 0 || !command.MonitorVisible(cmd) {
@@ -96,10 +67,10 @@ func (s *Server) feedMonitorLine(skip int64, db int, addr, raw string, args [][]
 	line = append(line, ' ')
 	line = append(line, addr...)
 	line = append(line, ']', ' ')
-	line = appendRepr(line, []byte(raw))
+	line = appendQuoted(line, []byte(raw))
 	for _, a := range args {
 		line = append(line, ' ')
-		line = appendRepr(line, a)
+		line = appendQuoted(line, a)
 	}
 	line = append(line, '\r', '\n')
 	s.monitor.mu.Lock()
