@@ -903,18 +903,24 @@ func RejectedReply(cmd, msg string) string {
 	return msg
 }
 
-// reject answers a command refused before it runs: the transaction in
-// progress fails at EXEC, or is discarded when the refused command is EXEC.
+// reject answers a command refused before it runs.
 func reject(ctx *Context, msg string) error {
-	if ctx.Transaction != nil && ctx.Transaction.IsActive() {
-		if ctx.Command == "EXEC" {
-			ctx.Transaction.Clear()
-			ctx.Transaction.ClearWatch()
-		} else {
-			ctx.Transaction.Abort()
-		}
-	}
+	failTransaction(ctx)
 	return ctx.Writer.WriteError(RejectedReply(ctx.Command, msg))
+}
+
+// failTransaction makes the transaction a refused command was sent in fail
+// at EXEC, or discards it when the refused command is EXEC.
+func failTransaction(ctx *Context) {
+	if ctx.Transaction == nil || !ctx.Transaction.IsActive() {
+		return
+	}
+	if ctx.Command == "EXEC" {
+		ctx.Transaction.Clear()
+		ctx.Transaction.ClearWatch()
+	} else {
+		ctx.Transaction.Abort()
+	}
 }
 
 // isTransactionControl reports whether cmd runs immediately even inside

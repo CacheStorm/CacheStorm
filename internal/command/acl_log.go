@@ -36,7 +36,7 @@ func aclLogContext(ctx *Context) string {
 	switch {
 	case ctx.InScript:
 		return "lua"
-	case ctx.InExec:
+	case ctx.InExec, ctx.Transaction != nil && ctx.Transaction.IsActive():
 		return "multi"
 	default:
 		return "toplevel"

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-26
+
+Highlights: a security fix, so upgrading is recommended for everyone; search, JSON, time series and the probabilistic types follow Redis 8.12; the code that had been ported from Redis and its modules is replaced by CacheStorm's own; and writes to one hot key are 20-30% faster than in 0.5.1.
+
+- **Security**: in every release from 0.1.0 to 0.5.1, whoever may call `FUNCTION CREATE` could run programs and read files on the server. Also fixed: a script sent to the HTTP API's `/api/execute` could call commands the API refuses. ACL rules now also hold for a whole transaction (see Fixed). Until you upgrade, take `FUNCTION` away from users you do not trust (`ACL SETUSER <user> -function`) and do not expose the server without a password.
+- **Data**: a replica can synchronize with a master that holds arrays, streams with `IDMP` or messages given back by `XNACK`; functions are no longer lost at a restart from a snapshot; and a key no longer loses its tags when it is written as its previous value expires.
+
+### Upgrading from 0.5.1
+- AOF and RDB files of 0.5.1 load, and a replica of this version synchronizes with a master of 0.5.1. Upgrade the replicas before their master; the nodes of a cluster can be upgraded one at a time.
+- If you use `FUNCTION CREATE`: a snapshot written by 0.5.1 while such a library existed holds no functions at all. Without an AOF, load your functions again after the upgrade. A library whose code uses `os` or `io` while it loads is left out, with an error in the log.
+- Functions, and scripts with a `#!lua` line, that do not declare `no-writes` are refused by read-only replicas, `EVAL_RO` and `EVALSHA_RO`.
+- A transaction with a command the ACL refuses fails at `EXEC` with `EXECABORT`, where the commands that were allowed used to run.
+- The errors of `FT.*` commands have RediSearch 8.12's codes and words; check clients that compare their text.
+
 ### Changed
 - **Code that followed other projects' source is being replaced by CacheStorm's own.** Done so far:
   - **Arrays** (`internal/sparsearray`) are a trie over the index's bits with 64-slot leaves that hold only the slots in use, in place of the port of Redis' sparse array. Elements scattered one in sixteen take 39 bytes of heap each (267 before), indexes spread over the whole range 105 (18,656 before), and scans of scattered arrays are about six times faster. Reading a filled run one index at a time takes 15 ns where it took 5, and setting scattered elements about a third longer. `ARINFO` keeps its fields, which describe this structure: `slices` are windows of `array-slice-size` indexes with an element in them, `dense-slices` those with more than `array-sparse-kmax`, `super-dir-entries` is always 0. The `array-*` configs no longer change how arrays are stored. DUMP, RDB and AOF formats are unchanged.
@@ -174,6 +188,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `MIGRATE` with a timeout of more than 292 years, which Redis takes, failed.
 - **Security: `FUNCTION CREATE` ran the library's code with every Lua library**, so whoever may call it could run programs and read files on the server (`os.execute`, `io.open`). Every release since 0.1.0 is affected. The code now has what scripts have, and five seconds. `FUNCTION LOAD`, `EVAL` and `FCALL` were not affected.
+- **Security: ACL rules in transactions.** A command the ACL refuses inside `MULTI` now makes `EXEC` fail with `EXECABORT`, as in Redis; the rest of the transaction ran without it. `EXEC` checks each queued command again and answers `NOPERM` for those the user may no longer run, so permissions taken away after a command was queued hold for it. A refused `EXEC` discards the transaction, and `ACL LOG` gives the context `multi` for all of these.
 - **A replica could never synchronize** with a master that held an array, a stream with `IDMP` entries or settings, or a stream with messages given back by `XNACK`: it refused the commands these are sent as and started over for ever. Since 0.4.0.
 - **Functions were lost at a restart from a snapshot**, those of `FUNCTION LOAD` too, when a library made by `FUNCTION CREATE` existed: the RDB then held no library at all. A replica that is a Redis got none either; it now gets the loaded ones.
 - A library made by `FUNCTION CREATE` that does not load any more, such as one that uses `os` while it loads, is left out with an error in the log when it comes from an AOF, a snapshot or a master, so that the data loads.
@@ -1631,7 +1646,8 @@ Highlights: the commands and data types Redis 8.0 to 8.10 added (vector sets, th
 
 ---
 
-[Unreleased]: https://github.com/cachestorm/cachestorm/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/cachestorm/cachestorm/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/cachestorm/cachestorm/compare/v0.5.1...v0.5.2
 [0.3.0]: https://github.com/cachestorm/cachestorm/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/cachestorm/cachestorm/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/cachestorm/cachestorm/compare/v0.2.2...v0.2.3

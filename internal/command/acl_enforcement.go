@@ -594,18 +594,50 @@ func enforceACL(ctx *Context, upperCmd string) bool {
 	case acl.DeniedCommand:
 		shown := aclShownName(upperCmd, ctx.Args)
 		recordACLDenial(ctx, "command", shown, user.Name)
-		_ = ctx.Writer.WriteError("NOPERM User " + user.Name + " has no permissions to run the '" + shown + "' command")
+		failTransaction(ctx)
+		_ = ctx.Writer.WriteError(RejectedReply(ctx.Command, "NOPERM User "+user.Name+" has no permissions to run the '"+shown+"' command"))
 		return true
 	case acl.DeniedKey:
 		recordACLDenial(ctx, "key", item, user.Name)
-		_ = ctx.Writer.WriteError("NOPERM No permissions to access a key")
+		failTransaction(ctx)
+		_ = ctx.Writer.WriteError(RejectedReply(ctx.Command, "NOPERM No permissions to access a key"))
 		return true
 	case acl.DeniedChannel:
 		recordACLDenial(ctx, "channel", item, user.Name)
-		_ = ctx.Writer.WriteError("NOPERM No permissions to access a channel")
+		failTransaction(ctx)
+		_ = ctx.Writer.WriteError(RejectedReply(ctx.Command, "NOPERM No permissions to access a channel"))
 		return true
 	}
 	return false
+}
+
+// queuedDenial checks a queued command again as EXEC runs it: the user's
+// permissions may have changed since it was queued. It returns the error that
+// takes the command's place in the reply, or "" when the command may run.
+func queuedDenial(ctx *Context, qc queuedCommand) string {
+	user, name := ctx.ACLUser, strings.ToUpper(qc.cmd)
+	if user == nil || aclBypassCommands[name] {
+		return ""
+	}
+	denial, item := aclCheck(user, name, qc.args)
+	var reason, why string
+	switch denial {
+	case acl.DeniedCommand:
+		reason, item, why = "command", aclShownName(name, qc.args), "no permission to execute the command or subcommand"
+	case acl.DeniedKey:
+		reason, why = "key", "no permission to touch the specified keys"
+	case acl.DeniedChannel:
+		reason, why = "channel", "no permission to access one of the channels used as arguments"
+	default:
+		return ""
+	}
+	inExec := *ctx
+	inExec.InExec = true
+	recordACLDenial(&inExec, reason, item, user.Name)
+	msg := "NOPERM ACLs rules changed between the moment the transaction was accumulated and the EXEC call. " +
+		"This command is no longer allowed for the following reason: " + why
+	countErrorReply(msg)
+	return msg
 }
 
 // aclShownName is the command name a NOPERM reply shows: "cmd" or

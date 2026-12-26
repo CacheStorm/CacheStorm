@@ -281,6 +281,10 @@ func cmdEXEC(ctx *Context) error {
 	var wakes []func()
 	ctx.wakeAfter = &wakes
 	for _, qc := range queued {
+		if msg := queuedDenial(ctx, qc); msg != "" {
+			results = append(results, resp.ErrorValue(msg))
+			continue
+		}
 		result, recorded := runQueuedCommand(ctx, qc)
 		results = append(results, result)
 		executed = append(executed, recorded...)
