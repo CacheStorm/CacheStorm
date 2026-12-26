@@ -2,6 +2,8 @@ package store
 
 import (
 	"bytes"
+	"math/rand"
+	"strconv"
 	"sync"
 	"testing"
 )
@@ -62,6 +64,34 @@ func TestHLLMalformedSparseAndLegacySerialization(t *testing.T) {
 	legacy.Registers[0] = 64
 	if _, err := legacy.RedisStringBytes(); err == nil {
 		t.Fatal("unrepresentable register silently truncated")
+	}
+}
+
+// Adding to the sparse encoding, in calls of any size, gives the registers of
+// the unpacked model, and changes none of the strings it was given.
+func TestSparseHLLAgreesWithRegisters(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	for range 30 {
+		data, model := NewSparseHLL(), &HLLState{}
+		for range 60 {
+			var elements [][]byte
+			want := false
+			for range r.Intn(12) {
+				e := []byte(strconv.Itoa(r.Intn(3000)))
+				elements = append(elements, e)
+				want = model.Add(e) || want
+			}
+			before := bytes.Clone(data)
+			next, changed, err := AddSparseHLL(data, elements)
+			if err != nil || changed != want || !bytes.Equal(data, before) {
+				t.Fatalf("changed = %v, want %v, err = %v, input kept: %v", changed, want, err, bytes.Equal(data, before))
+			}
+			data = next
+		}
+		got, err := DecodeHLL(data)
+		if err != nil || got.Dense || got.Registers != model.Registers || got.Count() != model.Count() {
+			t.Fatalf("the sparse registers differ from the model (err %v)", err)
+		}
 	}
 }
 

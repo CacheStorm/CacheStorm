@@ -60,7 +60,7 @@ func cmdPFDEBUG(ctx *Context) error {
 		if err != nil {
 			return ctx.WriteError(err)
 		}
-		return ctx.WriteSimpleString(text)
+		return ctx.WriteBulkString(text)
 	}
 	state, err := store.DecodeHLL(data)
 	if err != nil {
