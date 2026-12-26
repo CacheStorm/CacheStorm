@@ -67,7 +67,7 @@ func redisCommandMeta(name string) *commandMeta {
 	return commandMetaTable[strings.ToLower(name)]
 }
 
-// lookupRedisCommandMeta resolves argv the way Redis' lookupCommand does: a
+// lookupRedisCommandMeta finds the command argv names: a
 // container command with a further argument resolves to that subcommand, or
 // to nil when it has no such subcommand.
 func lookupRedisCommandMeta(argv []string) *commandMeta {

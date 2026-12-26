@@ -214,9 +214,9 @@ func TestMatchPattern(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		result := matchPattern(tt.s, tt.pattern)
+		result := MatchPattern(tt.s, tt.pattern)
 		if result != tt.match {
-			t.Errorf("matchPattern(%q, %q) = %v, expected %v", tt.s, tt.pattern, result, tt.match)
+			t.Errorf("MatchPattern(%q, %q) = %v, expected %v", tt.s, tt.pattern, result, tt.match)
 		}
 	}
 }

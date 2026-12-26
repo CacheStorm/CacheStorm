@@ -323,128 +323,10 @@ func cmdTIME(ctx *Context) error {
 	})
 }
 
-func cmdEXPIRE(ctx *Context) error {
-	return expireGeneric(ctx, ctx.commandNow(), true, "expire")
-}
-
-func cmdPEXPIRE(ctx *Context) error {
-	return expireGeneric(ctx, ctx.commandNow(), false, "pexpire")
-}
-
-func cmdEXPIREAT(ctx *Context) error {
-	return expireGeneric(ctx, 0, true, "expireat")
-}
-
-func cmdPEXPIREAT(ctx *Context) error {
-	return expireGeneric(ctx, 0, false, "pexpireat")
-}
-
 const (
 	maxExpireAtSeconds = 9223372036    // MaxInt64 / time.Second
 	maxExpireAtMillis  = 9223372036854 // MaxInt64 / time.Millisecond
 )
-
-const (
-	expireFlagNX = 1 << iota
-	expireFlagXX
-	expireFlagGT
-	expireFlagLT
-)
-
-// parseExpireFlags is Redis' parseExtendedExpireArgumentsOrReply.
-func parseExpireFlags(args [][]byte) (int, error) {
-	flags := 0
-	for _, a := range args {
-		switch strings.ToUpper(string(a)) {
-		case "NX":
-			flags |= expireFlagNX
-		case "XX":
-			flags |= expireFlagXX
-		case "GT":
-			flags |= expireFlagGT
-		case "LT":
-			flags |= expireFlagLT
-		default:
-			return 0, errors.New("ERR Unsupported option " + string(a))
-		}
-	}
-	if flags&expireFlagNX != 0 && flags&(expireFlagXX|expireFlagGT|expireFlagLT) != 0 {
-		return 0, errors.New("ERR NX and XX, GT or LT options at the same time are not compatible")
-	}
-	if flags&expireFlagGT != 0 && flags&expireFlagLT != 0 {
-		return 0, errors.New("ERR GT and LT options at the same time are not compatible")
-	}
-	return flags, nil
-}
-
-// expireGeneric is Redis' expireGenericCommand: the instant is computed in
-// milliseconds with overflow checks, NX/XX/GT/LT compare it against the
-// current expiry (no expiry counts as infinite), and an instant that is not
-// in the future deletes the key.
-func expireGeneric(ctx *Context, basetimeMs int64, seconds bool, cmd string) error {
-	if ctx.ArgCount() < 2 {
-		return ctx.WriteError(ErrWrongArgCount)
-	}
-	key := ctx.ArgString(0)
-	flags, err := parseExpireFlags(ctx.Args[2:])
-	if err != nil {
-		return ctx.WriteError(err)
-	}
-	when, ok := parseRedisInt(ctx.Arg(1))
-	if !ok {
-		return ctx.WriteError(ErrNotInteger)
-	}
-	if seconds {
-		if when > math.MaxInt64/1000 || when < math.MinInt64/1000 {
-			return ctx.WriteError(errInvalidExpireIn(cmd))
-		}
-		when *= 1000
-	}
-	if when > math.MaxInt64-basetimeMs {
-		return ctx.WriteError(errInvalidExpireIn(cmd))
-	}
-	when += basetimeMs
-
-	entry, exists := ctx.Store.Get(key)
-	if !exists {
-		ctx.PropagateAs()
-		return ctx.WriteInteger(0)
-	}
-	if flags != 0 {
-		current := entry.ExpiresAt.Load()
-		volatile := current != 0
-		if flags&expireFlagNX != 0 && volatile {
-			ctx.PropagateAs()
-			return ctx.WriteInteger(0)
-		}
-		if flags&expireFlagXX != 0 && !volatile {
-			ctx.PropagateAs()
-			return ctx.WriteInteger(0)
-		}
-		if flags&expireFlagGT != 0 && (!volatile || when <= current) {
-			ctx.PropagateAs()
-			return ctx.WriteInteger(0)
-		}
-		if flags&expireFlagLT != 0 && volatile && when >= current {
-			ctx.PropagateAs()
-			return ctx.WriteInteger(0)
-		}
-	}
-
-	if when <= ctx.nowMS() && !ctx.Replaying {
-		ctx.Store.Delete(key)
-		ctx.propagateDelete(key)
-		ctx.notify(store.NotifyGeneric, "del", key)
-		return ctx.WriteInteger(1)
-	}
-	if ctx.Store.SetExpiresAt(key, when) {
-		ctx.propagateExpiry(key, when)
-		ctx.notify(store.NotifyGeneric, "expire", key)
-		return ctx.WriteInteger(1)
-	}
-	ctx.PropagateAs()
-	return ctx.WriteInteger(0)
-}
 
 func cmdTTL(ctx *Context) error {
 	if ctx.ArgCount() != 1 {
@@ -603,8 +485,7 @@ func cmdRANDOMKEY(ctx *Context) error {
 	return ctx.WriteBulkString(key)
 }
 
-// matchPattern is Redis' glob matcher (stringmatchlen): *, ?, [abc], [a-z],
-// [^a] and backslash escapes.
+// matchPattern reports whether s matches a glob pattern.
 func matchPattern(s, pattern string) bool {
 	return store.MatchPattern(s, pattern)
 }
@@ -1832,8 +1713,8 @@ func aclDryRun(ctx *Context) error {
 	return ctx.WriteOK()
 }
 
-// generatePassword returns a random password of bits bits as Redis' ACL
-// GENPASS does: (bits+3)/4 lowercase hex digits.
+// generatePassword returns a random password of bits bits for ACL
+// GENPASS: a lowercase hex digit for every four bits, or part of them.
 func generatePassword(bits int) string {
 	buf := make([]byte, (bits+7)/8)
 	if _, err := rand.Read(buf); err != nil {

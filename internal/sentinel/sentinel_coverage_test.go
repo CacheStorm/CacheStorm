@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/cachestorm/cachestorm/internal/store"
 )
 
 // --- Tests for checkODown ---
@@ -845,7 +847,7 @@ func TestMatchPattern_Comprehensive(t *testing.T) {
 	}{
 		// wildcard all
 		{"anything", "*", true},
-		{"", "*", true},
+		{"", "*", false},
 		// exact match
 		{"hello", "hello", true},
 		{"hello", "world", false},
@@ -868,9 +870,9 @@ func TestMatchPattern_Comprehensive(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(fmt.Sprintf("%s_%s", tt.s, tt.pattern), func(t *testing.T) {
-			result := matchPattern(tt.s, tt.pattern)
+			result := store.MatchPattern(tt.s, tt.pattern)
 			if result != tt.expect {
-				t.Errorf("matchPattern(%q, %q) = %v, expected %v", tt.s, tt.pattern, result, tt.expect)
+				t.Errorf("store.MatchPattern(%q, %q) = %v, expected %v", tt.s, tt.pattern, result, tt.expect)
 			}
 		})
 	}

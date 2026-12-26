@@ -28,7 +28,7 @@ var subscriberID atomic.Int64
 
 type Context struct {
 	// timeSnapshot is the unix millisecond the commands of a transaction or
-	// script all see, as Redis' commandTimeSnapshot: set when the first of
+	// script all see, set when the first of
 	// them runs.
 	timeSnapshot int64
 	// profiled, when FT.PROFILE sets it, is given FT.AGGREGATE's flow.
@@ -308,7 +308,7 @@ func ResetConnectionContext(ctx *Context, cmd string, args [][]byte, s *store.St
 func (ctx *Context) SetCommandTime(ms int64) { ctx.timeSnapshot = ms }
 
 // commandNow fixes the command's time at the clock's, unless a transaction
-// or script fixed it, and returns it: Redis' commandTimeSnapshot, for a
+// or script fixed it, and returns it, for a
 // command that computes an expiry from the time and then checks whether it
 // has passed. Read twice, the clock could tick between, and a PX 1 would
 // count as already expired. The Context is the command's own, so the time
@@ -649,7 +649,7 @@ func (ctx *Context) pairFields(pairs [][]byte) []string {
 	return fields
 }
 
-// replaceKey stores value at key as Redis' setKey does: replacing a live key
+// replaceKey stores value at key: replacing a live key
 // announces "overwritten", and "type_changed" when the type differs.
 func (ctx *Context) replaceKey(key string, value store.Value, opts store.SetOptions) error {
 	if !ctx.Store.Notifying(store.NotifyOverwritten | store.NotifyTypeChanged) {

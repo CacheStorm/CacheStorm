@@ -294,7 +294,7 @@ func TestMatchPatternRedisGlob(t *testing.T) {
 		{"abc*", "abc", true},
 	}
 	for _, c := range cases {
-		if got := matchPattern(c.s, c.pattern); got != c.want {
+		if got := MatchPattern(c.s, c.pattern); got != c.want {
 			t.Errorf("match(%q, %q) = %v, want %v", c.pattern, c.s, got, c.want)
 		}
 	}

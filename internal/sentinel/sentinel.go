@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cachestorm/cachestorm/internal/logger"
+	"github.com/cachestorm/cachestorm/internal/store"
 )
 
 type MasterState int
@@ -708,7 +709,7 @@ func (s *Sentinel) Reset(pattern string) int {
 
 	count := 0
 	for name := range s.masters {
-		if matchPattern(name, pattern) {
+		if store.MatchPattern(name, pattern) {
 			delete(s.masters, name)
 			delete(s.sentinels, name)
 			count++
@@ -737,22 +738,6 @@ func (s *Sentinel) Info() map[string]interface{} {
 		"down_after_ms": s.downAfter.Milliseconds(),
 		"quorum":        s.quorum,
 	}
-}
-
-func matchPattern(s, pattern string) bool {
-	if pattern == "*" {
-		return true
-	}
-	if strings.HasPrefix(pattern, "*") && strings.HasSuffix(pattern, "*") {
-		return strings.Contains(s, pattern[1:len(pattern)-1])
-	}
-	if strings.HasPrefix(pattern, "*") {
-		return strings.HasSuffix(s, pattern[1:])
-	}
-	if strings.HasSuffix(pattern, "*") {
-		return strings.HasPrefix(s, pattern[:len(pattern)-1])
-	}
-	return s == pattern
 }
 
 func (s *Sentinel) Serve(ctx context.Context, port int) error {

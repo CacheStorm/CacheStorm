@@ -274,7 +274,7 @@ func cmdSPOP(ctx *Context) error {
 		return ctx.WriteSet(members)
 	}
 
-	if remaining := set.Card() - count; remaining*spopMoveStrategyMul <= count {
+	if remaining := set.Card() - count; remaining*spopRebuildRatio <= count {
 		return spopKeepRemaining(ctx, key, set, remaining)
 	}
 
@@ -296,12 +296,13 @@ func cmdSPOP(ctx *Context) error {
 	return ctx.WriteSet(members)
 }
 
-// spopMoveStrategyMul is Redis' SPOP_MOVE_STRATEGY_MUL: SPOP pops the
-// members it returns one by one unless it keeps at most a fifth of that many.
-const spopMoveStrategyMul = 5
+// spopRebuildRatio says when SPOP rebuilds the set from the members it keeps:
+// when it returns at least that many times more. Otherwise it takes out the
+// returned ones one by one. Which way is taken shows in the order of a
+// listpack, so the number is the same as in Redis.
+const spopRebuildRatio = 5
 
-// spopKeepRemaining is the third strategy of Redis' SPOP with a count: it
-// picks the remaining members at random, rebuilds the set from them and
+// spopKeepRemaining is SPOP of nearly all members: it picks the remaining members at random, rebuilds the set from them and
 // returns the rest in the old set's order. A listpack keeps its order.
 // The caller holds set's write lock, which this releases.
 func spopKeepRemaining(ctx *Context, key string, set *store.SetValue, remaining int) error {

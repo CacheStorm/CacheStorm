@@ -209,7 +209,7 @@ func (s *Store) moveSetMember(srcKey, dstKey, member string) (bool, error) {
 		}
 		// The member moves with its expiry, which replaces the one of a
 		// member already in the destination; a member without one makes
-		// the destination's member persistent (Redis' smoveCommand).
+		// the destination's member persistent.
 		srcAt := src.MemberExpireAt(member)
 		dstAt := dst.MemberExpireAt(member)
 		expireChanged, persisted := false, false

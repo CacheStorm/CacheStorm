@@ -63,7 +63,7 @@ func (s *Server) openCluster() error {
 	return nil
 }
 
-// verifyClusterData is Redis' verifyClusterConfigWithData: keys may live
+// verifyClusterData checks the loaded keys against the slot map: keys may live
 // only in database 0, and a slot holding keys that no node serves becomes
 // this node's.
 func (s *Server) verifyClusterData() error {
@@ -209,8 +209,7 @@ func (s *Server) stopClusterBus() {
 	}
 }
 
-// dropSlotKeys deletes the keys of a slot another node took over, as Redis'
-// delKeysInSlot does, and records the deletions in the AOF and the
+// dropSlotKeys deletes the keys of a slot another node took over, and records the deletions in the AOF and the
 // replication stream. It holds the write gate so the deletions are ordered
 // with every other write and its propagation.
 func (s *Server) dropSlotKeys(slot int) {

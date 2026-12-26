@@ -23,6 +23,10 @@ inlines the leaves, so it reports one node per entry fewer); the fuzzer does
 not compare that field. SORT reads an empty string or one with a leading
 space as a number, as 7.4 does; Redis 8.4 refuses it.
 
+A module command (VADD, VREM, JSON.SET, TS.ADD, ...) that fails or changes
+nothing still breaks a WATCH on its key in Redis, so a later EXEC answers nil
+there and runs in CacheStorm (seed 97006 shows it).
+
 SET with an EXAT/PXAT already past follows Redis 8.8: it stores nothing,
 deleting a key that was there ("del"). Redis 8.2 stores the key as expired
 ("set", "expire", and "expired" later), so FUZZ_NOTIFY against 8.2 differs

@@ -74,7 +74,7 @@ func cmdHIMPORT(ctx *Context) error {
 	}
 }
 
-// himportFieldCmp orders fields as Redis' sdscmplen: by length, then bytes.
+// himportFieldCmp orders fields by length, then bytes.
 func himportFieldCmp(a, b string) int {
 	if len(a) != len(b) {
 		if len(a) < len(b) {
@@ -109,7 +109,7 @@ func himportPrepare(ctx *Context, tx *Transaction) error {
 }
 
 // himportSet is HIMPORT SET key fieldset value...: it replaces key with a
-// hash of the fieldset's fields, as Redis' setKey does (the key loses its
+// hash of the fieldset's fields (the key loses its
 // TTL), and goes to replicas and the AOF as RESTORE ... REPLACE, as Redis
 // sends it.
 func himportSet(ctx *Context, tx *Transaction) error {

@@ -366,7 +366,7 @@ func keysizesInfo(ctx *Context) string {
 }
 
 // notifyKeyMisses publishes the keymiss event for every key a read-only
-// command names that does not exist, as Redis' lookupKeyRead does.
+// command names that does not exist.
 func notifyKeyMisses(ctx *Context) {
 	spec, ok := redisCommandSpecs[ctx.Command]
 	if !ok || !hasFlag(spec.Flags, "readonly") {
@@ -384,8 +384,8 @@ func isWriteCommand(cmd string) bool {
 	return writeFlagged[cmd]
 }
 
-// signalWrittenKeys wakes clients blocked on the keys a write command named,
-// as Redis' signalKeyAsReady does. The push commands notify on their own, but
+// signalWrittenKeys wakes clients blocked on the keys a write command named.
+// The push commands notify on their own, but
 // other writers that can fill a list or sorted set (LMOVE and RPOPLPUSH into
 // a new destination, SORT ... STORE, ZUNIONSTORE, RESTORE, ...) did not, so a
 // client blocked on the destination slept through the data. A write with no
@@ -408,7 +408,7 @@ func signalWrittenKeys(ctx *Context) {
 // modify a value in place never pass through Store.Set, so this is what makes
 // every write visible to WATCH.
 //
-// Like Redis' signalModifiedKey it leaves the keys alone when the command
+// It leaves the keys alone when the command
 // changed nothing: it failed, declared that it propagates nothing, or found
 // a key absent and left it so (before records which keys existed).
 func touchWrittenKeys(ctx *Context, before []bool, failed bool) {

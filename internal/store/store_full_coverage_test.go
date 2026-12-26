@@ -408,9 +408,9 @@ func TestMatchPattern_EdgeCases(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		got := matchPattern(tt.s, tt.pattern)
+		got := MatchPattern(tt.s, tt.pattern)
 		if got != tt.want {
-			t.Errorf("matchPattern(%q, %q) = %v, want %v", tt.s, tt.pattern, got, tt.want)
+			t.Errorf("MatchPattern(%q, %q) = %v, want %v", tt.s, tt.pattern, got, tt.want)
 		}
 	}
 }
@@ -2057,15 +2057,15 @@ func TestPubSub_SubscribeMaxChannels(t *testing.T) {
 // pubsub.go:279 - matchPattern: trailing * after match
 func TestMatchPattern_TrailingStar(t *testing.T) {
 	// Pattern where starIdx is used for backtracking and pattern ends with non-*
-	if matchPattern("abc", "a*d") {
+	if MatchPattern("abc", "a*d") {
 		t.Fatal("expected false")
 	}
 	// Pattern with consecutive stars at end
-	if !matchPattern("abc", "a***") {
+	if !MatchPattern("abc", "a***") {
 		t.Fatal("expected true")
 	}
 	// Trailing stars after full match
-	if !matchPattern("abc", "abc***") {
+	if !MatchPattern("abc", "abc***") {
 		t.Fatal("expected true")
 	}
 }

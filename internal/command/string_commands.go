@@ -44,8 +44,7 @@ func stringValueOf(v store.Value) ([]byte, bool) {
 	return nil, false
 }
 
-// growString returns cur with room for n bytes, to be appended to. Like
-// Redis' sds it grows a string APPEND or SETRANGE extends by doubling it, up
+// growString returns cur with room for n bytes, to be appended to. It grows a string APPEND or SETRANGE extends by doubling it, up
 // to a megabyte at a time, so a string built by repeated appends costs
 // linear time; it appends in place only to a buffer such a command made, as
 // the bytes past a published string's length are then nobody else's.
@@ -150,7 +149,7 @@ func splitSetTags(args [][]byte) (rest [][]byte, tags []string, err error) {
 	return args, nil, nil
 }
 
-// setGeneric is Redis' setGenericCommand: with GET the old value (which must
+// setGeneric is SET and the commands like it: with GET the old value (which must
 // be a string) is the reply whether or not the write happens, and an NX/XX
 // abort otherwise replies nil. An expire instant that already passed stores
 // nothing, as in Redis 8.8: a key that was there is deleted ("del", DEL
@@ -827,8 +826,7 @@ func cmdINCRBYFLOAT(ctx *Context) error {
 // exponent bounds in hash_commands.go) reproduces its parsing and addition
 // exactly, so results such as 0.1+0.2 come out as Redis prints them.
 
-// parseIncrByFloatArg mirrors Redis' string2ld (strtold) as INCRBYFLOAT
-// applies it: no leading space, no trailing garbage, NaN rejected, and
+// parseIncrByFloatArg reads a number for INCRBYFLOAT: no leading space, no trailing garbage, NaN rejected, and
 // out-of-range values rejected.
 func parseIncrByFloatArg(b []byte) (*big.Float, bool) {
 	if len(b) == 0 || len(b) >= 5*1024 {
@@ -861,8 +859,8 @@ func parseIncrByFloatArg(b []byte) (*big.Float, bool) {
 	return f, true
 }
 
-// addLongDouble adds two long doubles and formats the sum the way Redis'
-// ld2string(LD_STR_HUMAN) does: "%.17Lf" with trailing zeros (and a bare
+// addLongDouble adds two long doubles and formats the sum with
+// 17 decimals, with trailing zeros (and a bare
 // trailing dot) removed, and "-0" printed as "0". It reports false when the
 // sum is NaN or infinite.
 func addLongDouble(x, y *big.Float) (string, bool) {

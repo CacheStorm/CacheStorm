@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cachestorm/cachestorm/internal/store"
 )
 
 func TestNewSentinel(t *testing.T) {
@@ -306,9 +308,9 @@ func TestMatchPattern(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		result := matchPattern(tt.s, tt.pattern)
+		result := store.MatchPattern(tt.s, tt.pattern)
 		if result != tt.expect {
-			t.Errorf("matchPattern(%s, %s) = %v, expected %v", tt.s, tt.pattern, result, tt.expect)
+			t.Errorf("store.MatchPattern(%s, %s) = %v, expected %v", tt.s, tt.pattern, result, tt.expect)
 		}
 	}
 }

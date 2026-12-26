@@ -39,7 +39,7 @@ type trackedClient struct {
 
 // tracker implements Redis client-side caching: it remembers which clients
 // read which keys and sends each of them an invalidation message when one of
-// those keys changes, then forgets the pair, as Redis' tracking table does.
+// those keys changes, then forgets the pair.
 // BCAST clients are told about every change to a key under their prefixes.
 type tracker struct {
 	mu      sync.Mutex
@@ -106,8 +106,8 @@ func (t *tracker) enable(s *Server, id int64, opts command.TrackingOptions) erro
 			return errors.New("ERR The client ID you want redirect to does not exist")
 		}
 	}
-	// Redis' checks, in its order, against the options and the client's
-	// current tracking state.
+	// The options against each other and against the client's current
+	// tracking state. The order decides which error is seen.
 	tc := t.clients[id]
 	if len(opts.Prefixes) > 0 && !opts.BCast {
 		return errors.New("ERR PREFIX option requires BCAST mode to be enabled")
@@ -157,8 +157,8 @@ func (t *tracker) enable(s *Server, id int64, opts command.TrackingOptions) erro
 	return nil
 }
 
-// prefixCollision is Redis' checkPrefixCollisionsOrReply: no two prefixes
-// of a client may be one a prefix of the other.
+// prefixCollision refuses prefixes of which one begins with another, or with
+// one the client has: a key would be reported twice.
 func prefixCollision(tc *trackedClient, prefixes []string) error {
 	overlap := func(a, b string) bool { return strings.HasPrefix(a, b) || strings.HasPrefix(b, a) }
 	for i, p := range prefixes {

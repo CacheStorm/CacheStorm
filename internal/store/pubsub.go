@@ -556,7 +556,7 @@ func (ps *PubSub) Publish(channel string, message []byte) int {
 	}
 
 	for pattern, subs := range ps.patterns {
-		if len(subs) == 0 || !matchPattern(channel, pattern) {
+		if len(subs) == 0 || !MatchPattern(channel, pattern) {
 			continue
 		}
 		frame := buildFrame(kwPMessage, []byte(pattern), []byte(channel), message)
@@ -594,7 +594,7 @@ func (ps *PubSub) listNames(idx map[string]map[*Subscriber]struct{}, pattern str
 		if len(subs) == 0 {
 			continue
 		}
-		if pattern == "" || matchPattern(ch, pattern) {
+		if pattern == "" || MatchPattern(ch, pattern) {
 			names = append(names, ch)
 		}
 	}
@@ -660,109 +660,4 @@ func (ps *PubSub) RemoveSubscriber(sub *Subscriber) {
 	ps.unsubscribe(kindPattern, sub, nil)
 	ps.unsubscribe(kindShard, sub, nil)
 	delete(ps.subscribers, sub)
-}
-
-// matchPattern reports whether s matches the glob pattern with Redis's
-// stringmatchlen semantics: *, ?, [abc], [a-z], [^a] and backslash escapes.
-func matchPattern(s, pattern string) bool {
-	skip := false
-	return stringMatch(pattern, s, &skip, 0)
-}
-
-// MatchPattern exposes the Redis glob matcher used by Pub/Sub.
-func MatchPattern(s, pattern string) bool {
-	return matchPattern(s, pattern)
-}
-
-func stringMatch(p, s string, skipLonger *bool, nesting int) bool {
-	if nesting > 1000 {
-		return false
-	}
-	for len(p) > 0 && len(s) > 0 {
-		switch p[0] {
-		case '*':
-			for len(p) > 1 && p[1] == '*' {
-				p = p[1:]
-			}
-			if len(p) == 1 {
-				return true
-			}
-			for len(s) > 0 {
-				if stringMatch(p[1:], s, skipLonger, nesting+1) {
-					return true
-				}
-				if *skipLonger {
-					return false
-				}
-				s = s[1:]
-			}
-			*skipLonger = true
-			return false
-		case '?':
-			s = s[1:]
-		case '[':
-			p = p[1:]
-			not := len(p) > 0 && p[0] == '^'
-			if not {
-				p = p[1:]
-			}
-			match := false
-			for {
-				if len(p) == 0 {
-					// Unterminated class: step back so the shared
-					// advance below lands on the end of the pattern.
-					p = "]"
-					break
-				}
-				if p[0] == '\\' && len(p) >= 2 {
-					p = p[1:]
-					if p[0] == s[0] {
-						match = true
-					}
-				} else if p[0] == ']' {
-					break
-				} else if len(p) >= 3 && p[1] == '-' {
-					start, end := p[0], p[2]
-					if start > end {
-						start, end = end, start
-					}
-					if s[0] >= start && s[0] <= end {
-						match = true
-					}
-					p = p[2:]
-				} else if p[0] == s[0] {
-					match = true
-				}
-				p = p[1:]
-			}
-			if not {
-				match = !match
-			}
-			if !match {
-				return false
-			}
-			s = s[1:]
-		case '\\':
-			if len(p) >= 2 {
-				p = p[1:]
-			}
-			if p[0] != s[0] {
-				return false
-			}
-			s = s[1:]
-		default:
-			if p[0] != s[0] {
-				return false
-			}
-			s = s[1:]
-		}
-		p = p[1:]
-		if len(s) == 0 {
-			for len(p) > 0 && p[0] == '*' {
-				p = p[1:]
-			}
-			break
-		}
-	}
-	return len(p) == 0 && len(s) == 0
 }
