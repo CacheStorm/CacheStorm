@@ -130,7 +130,7 @@ func prepareBitmapValue(value store.Value, prepare func([]byte) (store.ValuePlan
 }
 
 // markRawString gives a string the raw encoding, as Redis' bit writes do
-// before they look at a bit (dbUnshareStringValue), so a write that changes
+// before they look at a bit, so a write that changes
 // nothing still leaves an embstr or int string raw. The value is not
 // otherwise touched: no event, no WATCH invalidation.
 func markRawString(v store.Value) {

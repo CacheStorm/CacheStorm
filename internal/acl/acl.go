@@ -1139,37 +1139,35 @@ func (u *User) ChannelRules() ChannelRules {
 	return out
 }
 
-// UpcomingChannels is Redis' getUpcomingChannelList: when the new rules
-// allow every channel the old ones did (a selector allows all channels, or
-// each old channel pattern is among the new ones), kept is true; otherwise
-// it returns every new channel pattern, against which the subscriptions
-// made under the old rules are checked.
-func UpcomingChannels(old, updated ChannelRules) (upcoming []string, kept bool) {
-	for _, s := range updated {
-		if hasPattern(s, "*") {
-			return nil, true
-		}
-	}
-	for _, s := range updated {
-		upcoming = append(upcoming, s...)
-	}
-	for _, s := range old {
-		if hasPattern(s, "*") {
-			return upcoming, false
-		}
-		for _, ch := range s {
-			if !hasPattern(upcoming, ch) {
-				return upcoming, false
-			}
-		}
-	}
-	return nil, true
-}
-
 // ChannelAllowedBy is Redis' ACLCheckChannelAgainstList: a pattern
 // subscription must equal a channel pattern of the list, a channel must
 // match one.
 func ChannelAllowedBy(list []string, channel string, isPattern bool) bool {
 	p := Permission{AllowedChannels: list}
 	return p.channelAllowed(channel, isPattern)
+}
+
+// UpcomingChannels compares the channels a user had with those new rules give.
+// kept is true when nothing is lost: the new rules name every pattern the old
+// ones did, or all channels. Otherwise upcoming is the patterns of the new
+// rules, for the subscriptions made under the old ones to be checked against.
+func UpcomingChannels(old, updated ChannelRules) (upcoming []string, kept bool) {
+	given := map[string]bool{}
+	for _, patterns := range updated {
+		upcoming = append(upcoming, patterns...)
+		for _, pattern := range patterns {
+			given[pattern] = true
+		}
+	}
+	if given["*"] {
+		return nil, true
+	}
+	for _, patterns := range old {
+		for _, pattern := range patterns {
+			if !given[pattern] {
+				return upcoming, false
+			}
+		}
+	}
+	return nil, true
 }

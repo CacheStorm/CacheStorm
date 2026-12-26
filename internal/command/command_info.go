@@ -502,8 +502,7 @@ func aclResolveCommand(cmd, sub string) (known, container, subKnown bool) {
 	return known, container, subKnown
 }
 
-// aclCategoryOrder is the order of Redis' ACLCommandCategories table, which
-// ACL CAT lists.
+// aclCategoryOrder is the order ACL CAT lists the categories in.
 var aclCategoryOrder = []string{"keyspace", "read", "write", "set", "sortedset", "list", "hash", "string", "array", "bitmap",
 	"hyperloglog", "geo", "stream", "pubsub", "admin", "fast", "slow", "blocking", "dangerous", "connection",
 	"transaction", "scripting"}

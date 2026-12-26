@@ -613,8 +613,8 @@ func cmdFTSEARCH(ctx *Context) error {
 	}
 	jsonSorted := steps != nil
 	if req.sortBy != "" && idx.JSON && !jsonSorted {
-		// A JSON document's sort value is RediSearch's RSValue for it,
-		// compared as RSValue_Cmp compares; a missing value sorts last.
+		// A JSON document's sort value keeps its type, and CompareJSONSort
+		// says how two compare; a missing value sorts last.
 		for i := range hits {
 			h := &hits[i]
 			if v, ok := yieldValue(h.yields, req.sortBy); ok {
@@ -793,7 +793,7 @@ func cmdFTSEARCH(ctx *Context) error {
 			add("score", v)
 		}
 		if req.withPayloads {
-			if p, ok := h.doc.Payload(); ok {
+			if p, ok := h.doc.Payload(); ok && p != "" {
 				add("payload", resp.BulkString(p))
 			} else {
 				add("payload", resp.NullBulkString())
@@ -1395,7 +1395,7 @@ func cmdFTDICTDUMP(ctx *Context) error {
 	return ctx.WriteArray(out)
 }
 
-// argIndex is RMUtil_ArgExists: the first argument from start that equals
+// argIndex is the first argument from start that equals
 // name, ignoring case, or 0.
 func argIndex(ctx *Context, name string, start int) int {
 	for i := max(start, 1); i <= ctx.ArgCount(); i++ {
@@ -1732,159 +1732,6 @@ func explainQuery(ctx *Context) (string, error) {
 		return "", err
 	}
 	return idx.Explain(query, ctx.Store), nil
-}
-
-// cmdFTADD is RediSearch's FT.ADD (and FT.SAFEADD) index docId score
-// [REPLACE] [PARTIAL] [NOCREATE] [IF expr] [LANGUAGE l] [PAYLOAD p] FIELDS
-// field value ...: the document is written as a hash at docId, with the
-// score (unless 1), language and payload as __score, __language and
-// __payload, which the index's rule takes from then on. REPLACE writes over
-// a document (PARTIAL keeps its other fields), IF only when the expression
-// holds for it (NOADD otherwise), NOCREATE only when it exists. As
-// RediSearch 8.12's document_add.c, errors and all.
-func cmdFTADD(ctx *Context) error {
-	if ctx.ArgCount() < 3 {
-		return ctx.WriteError(arityError(ctx.Command))
-	}
-	manager := searchIndexesFor(ctx)
-	idx, ok := manager.Get(ctx.ArgString(0))
-	if !ok {
-		return ctx.WriteError(errNoSuchIndex(ctx.ArgString(0)))
-	}
-	addArgs := func(msg string) error { return search.CodedError("SEARCH_ADD_ARGS ", msg) }
-	scoreStr := ctx.ArgString(2)
-	score, ok := search.ParseNumber(scoreStr)
-	if !ok {
-		return ctx.WriteError(addArgs("Could not parse document score"))
-	}
-	if score < 0 || score > 1 {
-		return ctx.WriteError(addArgs("Score must be between 0 and 1"))
-	}
-	var replace, partial, nocreate bool
-	var language, payload, cond *string
-	fieldsAt := -1
-	for i := 3; i < ctx.ArgCount() && fieldsAt < 0; i++ {
-		word := ctx.ArgString(i)
-		switch strings.ToUpper(word) {
-		case "REPLACE":
-			replace = true
-		case "PARTIAL":
-			partial = true
-		case "NOCREATE":
-			nocreate = true
-		case "PAYLOAD", "LANGUAGE", "IF":
-			if i+1 >= ctx.ArgCount() {
-				return ctx.WriteError(addArgs("Parsing error for document option " + strings.ToUpper(word) + ": " + string(search.ArgMissing)))
-			}
-			i++
-			v := ctx.ArgString(i)
-			switch strings.ToUpper(word) {
-			case "PAYLOAD":
-				payload = &v
-			case "LANGUAGE":
-				language = &v
-			default:
-				cond = &v
-			}
-		case "FIELDS":
-			if (ctx.ArgCount()-i-1)%2 != 0 {
-				return ctx.WriteError(addArgs("Fields must be specified in FIELD VALUE pairs"))
-			}
-			fieldsAt = i + 1
-		default:
-			return ctx.WriteError(addArgs("Unknown keyword `" + word + "` provided"))
-		}
-	}
-	if fieldsAt < 0 {
-		return ctx.WriteError(addArgs("No field list found"))
-	}
-	if language != nil && !search.KnownLanguage(*language) {
-		return ctx.WriteError(addArgs("Unsupported language"))
-	}
-	key := ctx.ArgString(1)
-	exists := false
-	if entry, found := ctx.Store.Peek(key); found {
-		if entry.Value.Type() != store.DataTypeHash {
-			return ctx.WriteError(search.CodedError("SEARCH_REDIS_KEY_TYPE_BAD ", "Invalid Redis key"))
-		}
-		exists = true
-	}
-	switch {
-	case !exists && nocreate:
-		return ctx.WriteError(search.CodedError("SEARCH_DOC_NOT_FOUND ", "Document does not exist"))
-	case exists && !replace:
-		return ctx.WriteError(search.CodedError("SEARCH_DOCUMENT_EXISTS ", "Document already exists"))
-	}
-	if exists && cond != nil {
-		added, err := ftAddCondition(ctx, idx, key, *cond)
-		if err != nil {
-			return ctx.WriteError(err)
-		}
-		if !added {
-			return ctx.WriteSimpleString("NOADD")
-		}
-	}
-	if exists && !partial {
-		ctx.Store.Delete(key)
-	}
-	pairs := append([][]byte(nil), ctx.Args[fieldsAt:]...)
-	if score != 1 || partial {
-		pairs = append(pairs, []byte("__score"), []byte(scoreStr))
-	}
-	if language != nil {
-		pairs = append(pairs, []byte("__language"), []byte(*language))
-	}
-	if payload != nil {
-		pairs = append(pairs, []byte("__payload"), []byte(*payload))
-	}
-	if patched := idx.WithAddFields(score != 1 || partial, language != nil, payload != nil); patched != nil {
-		manager.Replace(patched)
-	}
-	if _, err := ctx.Store.ApplyHashPairs(key, false, pairs); err != nil {
-		return ctx.WriteError(err)
-	}
-	touchSearchKey(ctx, key)
-	return ctx.WriteOK()
-}
-
-// ftAddCondition evaluates FT.ADD's IF expression on the document at key,
-// as Document_EvalExpression does: it reads the schema's fields only, and
-// a value the document lacks makes it false.
-func ftAddCondition(ctx *Context, idx *search.Index, key, cond string) (bool, error) {
-	expr, err := search.ParseExpr(cond)
-	if err != nil {
-		return false, err
-	}
-	var names []string
-	err = expr.Lookup(func(name string) error {
-		if idx.Field(name) == nil {
-			return search.CodedError("SEARCH_PROP_NOT_FOUND ", "Property not loaded nor in pipeline: `"+name+"`")
-		}
-		names = append(names, name)
-		return nil
-	})
-	if err != nil {
-		return false, err
-	}
-	entry, ok := ctx.Store.Peek(key)
-	if !ok {
-		return false, nil
-	}
-	doc, ok := idx.Load(key, entry, true)
-	if !ok {
-		return false, nil
-	}
-	row := idx.NewRow(doc)
-	row.Load(names)
-	state := &search.EvalState{}
-	keep, ok := expr.Keep(row, state)
-	if !ok {
-		if err := state.Err(); err != nil && !strings.HasPrefix(err.Error(), "Could not find the value") {
-			return false, err
-		}
-		return false, nil
-	}
-	return keep, nil
 }
 
 func cmdFTDEL(ctx *Context) error {

@@ -1,6 +1,7 @@
 package command
 
 import (
+	"math/bits"
 	"os"
 	"runtime"
 	"runtime/metrics"
@@ -76,23 +77,6 @@ func (w *infoWriter) field(name, value string) {
 func (w *infoWriter) int(name string, v int64) { w.field(name, strconv.FormatInt(v, 10)) }
 
 func (w *infoWriter) end() { w.sb.WriteString("\r\n") }
-
-// humanBytes formats n as Redis' bytesToHuman does.
-func humanBytes(n int64) string {
-	f := float64(n)
-	switch {
-	case n < 1024:
-		return strconv.FormatInt(n, 10) + "B"
-	case n < 1<<20:
-		return strconv.FormatFloat(f/(1<<10), 'f', 2, 64) + "K"
-	case n < 1<<30:
-		return strconv.FormatFloat(f/(1<<20), 'f', 2, 64) + "M"
-	case n < 1<<40:
-		return strconv.FormatFloat(f/(1<<30), 'f', 2, 64) + "G"
-	default:
-		return strconv.FormatFloat(f/(1<<40), 'f', 2, 64) + "T"
-	}
-}
 
 func infoServer(w *infoWriter, st *ServerStatus, port int, mode string) {
 	uptime := int64(time.Since(st.Started) / time.Second)
@@ -466,4 +450,15 @@ func (m memoryFigures) fragmentation() float64 {
 		return 0
 	}
 	return float64(m.rss) / float64(m.used)
+}
+
+// humanBytes writes a number of bytes in the largest unit it fills, from K for
+// 1024 to P, with two decimals.
+func humanBytes(n int64) string {
+	const units = "KMGTP"
+	unit := (bits.Len64(uint64(n)) - 1) / 10
+	if n < 1024 || unit > len(units) {
+		return strconv.FormatInt(n, 10) + "B"
+	}
+	return strconv.FormatFloat(float64(n)/float64(int64(1)<<(10*unit)), 'f', 2, 64) + units[unit-1:unit]
 }

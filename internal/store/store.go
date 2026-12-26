@@ -474,7 +474,7 @@ func (s *Store) TouchAllWatched() {
 }
 
 // TouchWatchedPresent bumps the watched keys of this store that exist in it
-// or in other, as Redis' touchAllWatchedKeysInDb does on SWAPDB: a watched
+// or in other, as SWAPDB does: a watched
 // key missing from both databases is not changed by the swap.
 func (s *Store) TouchWatchedPresent(other *Store) {
 	s.watch.Load().touchIf(func(k string) bool { return s.Exists(k) || other.Exists(k) })
@@ -536,7 +536,7 @@ func (s *Store) GetBytes(key []byte) (*Entry, bool) {
 }
 
 // Peek is Get without recording an access, for the commands Redis looks keys
-// up for with LOOKUP_NOTOUCH (TYPE, TTL and its kin, OBJECT).
+// up without touching them for (TYPE, TTL and its kin, OBJECT).
 func (s *Store) Peek(key string) (*Entry, bool) {
 	return s.get(key, false, false)
 }

@@ -109,8 +109,7 @@ func (d *Databases) Existing(index int) *Store {
 // Swap exchanges the contents of databases a and b: a connection that has
 // selected a sees b's keys from its next command on. The WATCH registrations
 // stay with their database index, as in Redis, and a watched key that
-// exists in either database is touched, as Redis' touchAllWatchedKeysInDb
-// does on SWAPDB.
+// exists in either database is touched.
 func (d *Databases) Swap(a, b int) error {
 	if !d.Valid(a) || !d.Valid(b) {
 		return ErrDBIndexOutOfRange

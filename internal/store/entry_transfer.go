@@ -128,7 +128,7 @@ func (s *Store) Transfer(srcKey string, dst *Store, dstKey string, options Trans
 			*options.Replaced = previous.Value.Type()
 		}
 		entry := source.rehome()
-		// Like Redis' dbAdd, a key that arrives under a new name starts its
+		// A key that arrives under a new name starts its
 		// access history afresh.
 		entry.access.Store(newAccess(nowUnix()))
 		entry.SetTags(append([]string(nil), source.TagList()...))

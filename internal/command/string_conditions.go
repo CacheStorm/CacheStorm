@@ -18,7 +18,7 @@ const digestHexLen = 16
 
 var errDigestLength = errors.New("ERR must be exactly 16 hexadecimal characters")
 
-// stringDigest is Redis' stringDigest: the value's XXH3 hash as 16 lower
+// stringDigest is what DIGEST replies: the value's XXH3 hash as 16 lower
 // case hex digits.
 func stringDigest(b []byte) string {
 	s := strconv.FormatUint(xxh3.Hash64(b), 16)

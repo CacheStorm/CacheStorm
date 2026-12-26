@@ -5,8 +5,7 @@ import (
 	"testing"
 )
 
-// FT.ADD and its alias FT.SAFEADD as RediSearch 8.12 runs them
-// (document_add.c): the score as Redis reads a double, options and their
+// FT.ADD and its alias FT.SAFEADD as RediSearch 8.12 runs them: the score as Redis reads a double, options and their
 // errors in its order, the key's type, NOCREATE, REPLACE [PARTIAL], an IF
 // expression over the document's schema fields (NOADD when false or when
 // a value is missing), and __score, __language and __payload written
@@ -72,4 +71,22 @@ func TestFTGetIgnoresKeysOutsideTheIndex(t *testing.T) {
 	h.expect(":1\r\n", "HSET", "d:1", "t", "a")
 	h.expect("$-1\r\n", "FT.GET", "i", "e:1")
 	h.expect("*2\r\n$1\r\nt\r\n$1\r\na\r\n", "FT.GET", "i", "d:1")
+}
+
+// A field the schema renames may be named either way in IF: an AOF holds the
+// commands as they were sent.
+func TestFTAddConditionTakesBothNamesOfAField(t *testing.T) {
+	h := newSearchHarness(t)
+	h.expect("+OK\r\n", "FT.CREATE", "i", "SCHEMA", "n", "AS", "m", "NUMERIC")
+	h.expect(":1\r\n", "HSET", "d", "n", "5")
+	h.expect("+OK\r\n", "FT.ADD", "i", "d", "1", "REPLACE", "IF", "@n==5", "FIELDS", "n", "6")
+	h.expect("+NOADD\r\n", "FT.ADD", "i", "d", "1", "REPLACE", "IF", "@m==5", "FIELDS", "n", "7")
+}
+
+// An empty payload is none (Redis 8.12).
+func TestFTSearchEmptyPayload(t *testing.T) {
+	h := newSearchHarness(t)
+	h.expect("+OK\r\n", "FT.CREATE", "i", "PAYLOAD_FIELD", "p", "SCHEMA", "t", "TEXT")
+	h.expect(":2\r\n", "HSET", "d", "t", "x", "p", "")
+	h.expect("*3\r\n:1\r\n$1\r\nd\r\n$-1\r\n", "FT.SEARCH", "i", "x", "WITHPAYLOADS", "NOCONTENT")
 }

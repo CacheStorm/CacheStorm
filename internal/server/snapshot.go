@@ -399,7 +399,7 @@ func (s *Server) currentSaveRules() []saveRule {
 const saveRetryDelay = 5 * time.Second
 
 // saveDue reports whether a save rule asks for a snapshot now, after dirty
-// writes, as Redis' serverCron decides.
+// writes.
 func (s *Server) saveDue(now time.Time, dirty int64) bool {
 	rules := s.currentSaveRules()
 	if len(rules) == 0 {
@@ -435,7 +435,7 @@ func (s *Server) startSnapshotLoop() {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		// The rules are checked ten times a second, as Redis' serverCron
+		// The rules are checked ten times a second, as Redis
 		// does at its default hz, or at each rule's own pace when that is
 		// finer. Without rules the timer stays stopped until CONFIG SET save
 		// sets some.

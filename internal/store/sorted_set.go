@@ -589,7 +589,7 @@ func (v *SortedSetValue) LexRange(min, max LexBound, reverse bool, offset, limit
 }
 
 // LexRemoveRange returns the members ZREMRANGEBYLEX removes: LexRange's, but
-// a skiplist, as Redis' zslDeleteRangeByLex, skips the check that the range
+// for a skiplist, as in Redis, without the check that the range
 // overlaps the set's first and last members.
 func (v *SortedSetValue) LexRemoveRange(min, max LexBound) []SortedEntry {
 	if !v.Skiplist() {

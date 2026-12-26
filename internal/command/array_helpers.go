@@ -30,7 +30,7 @@ func ldFromFloat(d float64) ldNum {
 }
 
 // arrayNumber is how AROP reads an array value: an integer, a double kept
-// inline, or else the string as Redis' string2ll and string2ld read it.
+// inline, or else the string as Redis reads a number.
 func arrayNumber(s string) (n ldNum, i int64, isInt, ok bool) {
 	kind, iv, fv := store.ClassifyArrayValue(s)
 	switch kind {

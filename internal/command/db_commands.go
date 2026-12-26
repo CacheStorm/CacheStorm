@@ -59,8 +59,8 @@ func parseDBIndex(arg string) (int, bool) {
 	return int(n), true
 }
 
-// errDBIndexNotInt is getIntFromObjectOrReply's reply: an integer outside
-// int's range is reported differently from a non-integer.
+// errDBIndexNotInt is the reply to a database number that is none: an integer
+// outside int's range is reported differently from a non-integer.
 func errDBIndexNotInt(arg string) error {
 	if _, err := redisAtoi64(arg); err == nil {
 		return errors.New("ERR value is out of range, value must between -2147483648 and 2147483647")

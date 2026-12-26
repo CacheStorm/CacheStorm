@@ -23,7 +23,7 @@ var searchQueryStats struct {
 const searchVersion = "8.12.1"
 
 // countSearchQueryError counts a refused query by its reply's code, as
-// RediSearch 8.12's QueryErrorsGlobalStats_UpdateError does: a syntax
+// RediSearch 8.12 does: a syntax
 // error, or an argument one (SEARCH_PARSE_ARGS, SEARCH_ARG_UNRECOGNIZED);
 // no other code counts.
 func countSearchQueryError(ctx *Context, err error) {

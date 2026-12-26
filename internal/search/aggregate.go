@@ -404,7 +404,7 @@ func jsonMatches(idx *Index, doc *Document, name string) ([]*store.JNode, bool) 
 		if f.Sortable {
 			// The sorting vector holds a path's single value as it is, an
 			// array or several values as RediSearch's pair of the first
-			// value and the matches (JSON_LoadDocumentField).
+			// value and the matches.
 			ms := f.path.Eval(doc.JSON)
 			if len(ms) == 1 && ms[0].Node.Kind != store.JArray {
 				return nil, false
@@ -429,7 +429,7 @@ func jsonMatches(idx *Index, doc *Document, name string) ([]*store.JNode, bool) 
 	return out, true
 }
 
-// JSON sort value kinds, as RediSearch's RSValue types.
+// JSON sort value kinds.
 const (
 	JSONSortNum = iota
 	JSONSortStr
@@ -563,8 +563,7 @@ func (idx *Index) fieldByName(name string) *Field {
 	return nil
 }
 
-// CompareJSONSort is RediSearch 8.12's RSValue_Cmp with an error status:
-// numbers compare as numbers (a NaN equal to any), strings as bytes, a
+// CompareJSONSort orders two sort values as RediSearch 8.12 does: numbers compare as numbers (a NaN equal to any), strings as bytes, a
 // null below all, a pair by its first value; a number against a string
 // reads the string as Rust parses an f64 and fails when it cannot, and a
 // string against a pair compares with the empty string.

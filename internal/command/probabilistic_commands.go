@@ -142,8 +142,8 @@ func parseFloatArg(b []byte) (float64, bool) {
 	return v, err == nil && !math.IsNaN(v)
 }
 
-// parseIntArg parses an integer as RedisModule_StringToLongLong does,
-// which refuses "+1", "01" and "-0".
+// parseIntArg parses an integer as Redis reads them,
+// refusing "+1", "01" and "-0".
 func parseIntArg(b []byte) (int64, bool) {
 	return parseRedisInt(b)
 }

@@ -1754,8 +1754,6 @@ func cmdWAITAOF(ctx *Context) error {
 	if ctx.ArgCount() != 3 {
 		return ctx.WriteError(arityError("waitaof"))
 	}
-	// getRangeLongFromObjectOrReply(0, 1), then
-	// getPositiveLongFromObjectOrReply.
 	numLocal, err := redisAtoi64(ctx.ArgString(0))
 	if err != nil {
 		return ctx.WriteError(ErrNotInteger)

@@ -709,32 +709,24 @@ var (
 // "block until data arrives".
 const blockForever = time.Duration(1) << 62
 
-// parseBlockTimeout parses a blocking command's timeout in seconds the way
-// Redis' getTimeoutFromObjectOrReply does: fractional seconds are rounded up
-// to whole milliseconds and 0 waits without a deadline.
+// parseBlockTimeout reads how many seconds a blocking command waits, 0 being
+// for ever. Part of a millisecond counts as a whole one.
 func parseBlockTimeout(arg string) (time.Duration, error) {
-	sec, err := strconv.ParseFloat(cFloat(arg), 64)
-	if (err != nil && !errors.Is(err, strconv.ErrRange)) || math.IsNaN(sec) {
+	seconds, ok := parseLongDouble(arg)
+	if !ok {
 		return 0, errTimeoutNotFloat
 	}
-	ms := sec * 1000
-	if ms > math.MaxInt64 {
+	f, _ := seconds.Float64()
+	ms := math.Ceil(f * 1000)
+	switch {
+	case ms >= math.MaxInt64:
 		return 0, errTimeoutOutOfRange
-	}
-	tval := math.Ceil(ms)
-	if tval < 0 {
+	case ms < 0:
 		return 0, errTimeoutNegative
-	}
-	if tval == 0 {
+	case ms == 0 || ms >= float64(blockForever/time.Millisecond):
 		return blockForever, nil
 	}
-	if tval > float64(math.MaxInt64-time.Now().UnixMilli()) {
-		return 0, errTimeoutOutOfRange
-	}
-	if tval > float64(blockForever/time.Millisecond) {
-		return blockForever, nil
-	}
-	return time.Duration(tval) * time.Millisecond, nil
+	return time.Duration(ms) * time.Millisecond, nil
 }
 
 // pushToList adds value, popped from a list, at the head (left) or tail of

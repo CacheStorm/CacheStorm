@@ -147,8 +147,7 @@ func cmdFTSUGADD(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	// RedisModule_StringToDouble: Redis' string2d, which refuses an
-	// overflow, NaN and spaces.
+	// An overflow, NaN and spaces are refused.
 	score, ok := search.ParseNumber(ctx.ArgString(2))
 	if !ok {
 		return ctx.WriteError(errors.New("ERR invalid score"))

@@ -20,7 +20,7 @@ const (
 	arrayTagSmallString = 3
 )
 
-// appendDumpArray appends an array as Redis 8.8's rdbSaveObject saves it:
+// appendDumpArray appends an array as Redis 8.8 lays it out:
 // the element count, the insert cursor (0, or 1 and the cursor), then each
 // element in index order with its index, tag and value.
 func appendDumpArray(out []byte, v *store.ArrayValue) ([]byte, error) {
@@ -58,8 +58,7 @@ func appendDumpArray(out []byte, v *store.ArrayValue) ([]byte, error) {
 	return out, nil
 }
 
-// array reads an array as Redis 8.8's rdbLoadObject does, refusing what
-// it reports as corrupt.
+// array reads an array and refuses one Redis 8.8 calls corrupt.
 func (d *dumpDecoder) array() store.Value {
 	count, enc := d.length()
 	if d.err != nil || enc || count == 0 {

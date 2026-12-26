@@ -79,7 +79,7 @@ type AOFWriter struct {
 	handed   atomic.Int64
 	// synced counts the appended bytes fsynced; under appendfsync always
 	// WriteOut fsyncs before replies go out, so one fsync covers every
-	// write a batch of replies acknowledges, as Redis' beforeSleep does.
+	// write a batch of replies acknowledges.
 	synced atomic.Int64
 	always atomic.Bool
 }

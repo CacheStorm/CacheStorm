@@ -170,7 +170,7 @@ func (b *backupManager) Seal() error {
 }
 
 // expireSealed removes a sealed backup once backup-sealed-ttl seconds have
-// passed since it was sealed, as Redis' backupCron does.
+// passed since it was sealed.
 func (b *backupManager) expireSealed(files *persistence.Backup) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()

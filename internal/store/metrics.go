@@ -454,7 +454,8 @@ func (sl *SlowLog) SetEntryLimits(maxArgc, maxString int64) {
 }
 
 // slowLogArgs copies cmd and args, the arguments after the command name,
-// trimmed as Redis' slowlogCreateEntry trims them.
+// trimmed to the entry limits: the last word kept tells how many are left
+// out, and the end of a long one how many bytes.
 func (sl *SlowLog) slowLogArgs(cmd string, args [][]byte) (string, [][]byte) {
 	maxArgc, maxString := sl.maxArgc.Load(), sl.maxString.Load()
 	if maxArgc == 0 {

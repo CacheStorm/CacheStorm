@@ -47,8 +47,8 @@ func EncodeDump(value store.Value) ([]byte, error) {
 // encoding the caller drops.
 func appendDumpValue(out []byte, value store.Value) ([]byte, uint16, error) {
 	version := uint16(11)
-	// Redis' own types' strings are saved as rdbSaveRawString saves them;
-	// a module value's are plain.
+	// The strings of the core types may be saved as integers or
+	// compressed; a module value's are plain.
 	str := func(s string) { out = appendRDBRawString(out, s) }
 	bytesStr := func(b []byte) { out = appendRDBRawString(out, b) }
 	plain := func(b []byte) { out = appendDumpLength(out, uint64(len(b))); out = append(out, b...) }

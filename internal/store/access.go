@@ -86,8 +86,7 @@ func (e *Entry) Touch() {
 }
 
 // inheritAccess gives an entry replacing prev under the same key prev's LFU
-// counter, as Redis' dbSetValue keeps the old object's, counting the lookup
-// that found prev.
+// counter, the lookup that found prev counted.
 func (e *Entry) inheritAccess(prev *Entry) {
 	e.access.Store(prev.access.Load())
 	e.Touch()

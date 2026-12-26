@@ -369,7 +369,7 @@ func (m *Manager) FeedHashFieldDeletes(s *store.Store, key string, fields []stri
 }
 
 // FeedSetMemberDeletes streams the expiry of set members as one SREM per
-// member, as Redis' propagateSetMemberDeletion.
+// member.
 func (m *Manager) FeedSetMemberDeletes(s *store.Store, key string, members []string) {
 	m.feedSubkeyDeletes(s, "SREM", key, members)
 }

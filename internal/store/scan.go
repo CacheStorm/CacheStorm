@@ -25,7 +25,8 @@ func (s *Store) EachInShard(idx int, fn func(key string, e *Entry)) {
 }
 
 // randomKeyWindow is how many consecutive keys of a shard RandomKey draws
-// one from, as Redis' dictGetFairRandomKey samples a few keys.
+// one from: a key behind a gap in the map is then not picked much more often
+// than its neighbours.
 const randomKeyWindow = 16
 
 // RandomKey returns a random unexpired key, or false when there is none. It

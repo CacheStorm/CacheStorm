@@ -1,7 +1,6 @@
 package command
 
 import (
-	"math/bits"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,108 +13,12 @@ import (
 )
 
 // Redis' per-command statistics: INFO commandstats, errorstats and
-// latencystats, and LATENCY HISTOGRAM. Latencies go into an HdrHistogram
-// laid out like the one Redis keeps per command: 1 ns to 1 s, two
-// significant digits.
+// latencystats, and LATENCY HISTOGRAM.
 const (
-	histSubBucketHalfMag = 7
-	histSubBucketHalf    = 1 << histSubBucketHalfMag
-	histSubBucketMask    = 2*histSubBucketHalf - 1
-	histBuckets          = 23
-	histCountsLen        = (histBuckets + 1) * histSubBucketHalf
-	histMinValue         = 1
-	histMaxValue         = 1_000_000_000
 	// errorStatsLimit is how many distinct error codes are tracked, as in
 	// Redis.
 	errorStatsLimit = 128
 )
-
-type latencyHistogram struct {
-	total  atomic.Int64
-	counts [histCountsLen]atomic.Int64
-}
-
-func histIndex(v int64) int {
-	pow2ceiling := 64 - bits.LeadingZeros64(uint64(v)|histSubBucketMask)
-	bucket := pow2ceiling - (histSubBucketHalfMag + 1)
-	sub := int(v >> uint(bucket))
-	return (bucket+1)<<histSubBucketHalfMag + sub - histSubBucketHalf
-}
-
-func histValueAt(idx int) int64 {
-	bucket := idx>>histSubBucketHalfMag - 1
-	sub := int64(idx&(histSubBucketHalf-1)) + histSubBucketHalf
-	if bucket < 0 {
-		sub -= histSubBucketHalf
-		bucket = 0
-	}
-	return sub << uint(bucket)
-}
-
-// histHighestEquivalent is the largest value counted in the same slot as v.
-func histHighestEquivalent(v int64) int64 {
-	pow2ceiling := 64 - bits.LeadingZeros64(uint64(v)|histSubBucketMask)
-	bucket := pow2ceiling - (histSubBucketHalfMag + 1)
-	sub := v >> uint(bucket)
-	size := int64(1) << uint(bucket)
-	if sub >= 2*histSubBucketHalf {
-		size <<= 1
-	}
-	return sub<<uint(bucket) + size - 1
-}
-
-func (h *latencyHistogram) record(ns int64) {
-	ns = min(max(ns, histMinValue), histMaxValue)
-	h.counts[histIndex(ns)].Add(1)
-	h.total.Add(1)
-}
-
-// percentile is hdr_value_at_percentile.
-func (h *latencyHistogram) percentile(p float64) int64 {
-	want := max(int64(min(p, 100)/100*float64(h.total.Load())+0.5), 1)
-	var seen int64
-	for i := range h.counts {
-		seen += h.counts[i].Load()
-		if seen >= want {
-			v := histValueAt(i)
-			if p == 0 {
-				return v
-			}
-			return histHighestEquivalent(v)
-		}
-	}
-	return 0
-}
-
-// cdf is the reply LATENCY HISTOGRAM gives for one command: the cumulative
-// counts at power-of-two microsecond steps, as Redis' fillCommandCDF walks
-// its histogram with a logarithmic iterator starting at 1024 ns.
-func (h *latencyHistogram) cdf() *resp.Value {
-	total := h.total.Load()
-	var points []*resp.Value
-	var cumulative, previous int64
-	i := 0
-	for level := int64(1024); ; level *= 2 {
-		idx := histIndex(level)
-		if idx >= histCountsLen {
-			break
-		}
-		for ; i <= idx; i++ {
-			cumulative += h.counts[i].Load()
-		}
-		if cumulative > previous {
-			points = append(points, resp.IntegerValue(histHighestEquivalent(level)/1000), resp.IntegerValue(cumulative))
-		}
-		previous = cumulative
-		if cumulative >= total {
-			break
-		}
-	}
-	return resp.PairsValue([]*resp.Value{
-		resp.BulkString("calls"), resp.IntegerValue(total),
-		resp.BulkString("histogram_usec"), resp.PairsValue(points),
-	})
-}
 
 type commandStat struct {
 	name     string
