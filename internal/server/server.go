@@ -305,7 +305,7 @@ type Server struct {
 	gate       writeGate
 	snapshotMu sync.Mutex
 	backup     *backupManager
-	asm        *asmManager
+	slotMoves  *slotMover
 	// fanout sends the cluster-wide tag commands to the other masters.
 	fanout            *tagFanout
 	snapshotWG        sync.WaitGroup
@@ -390,7 +390,7 @@ func New(cfg *config.Config) (result *Server, retErr error) {
 		aofRewriteTook: -1,
 	}
 	s.backup = newBackupManager(s)
-	s.asm = newASMManager(s)
+	s.slotMoves = newSlotMover(s)
 
 	s.dataLease = lease
 	if lease != nil {
@@ -844,7 +844,7 @@ func (s *Server) Start(_ context.Context) (retErr error) {
 		return fmt.Errorf("cluster: %w", err)
 	}
 	if s.router.Cluster() != nil {
-		go s.asm.run(s.stopCh)
+		go s.slotMoves.run(s.stopCh)
 	}
 	defer func() {
 		if !startupComplete {
@@ -1095,7 +1095,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	s.stopping.Store(true)
 	close(s.stopCh)
 	s.backup.stop()
-	s.asm.stop()
+	s.slotMoves.stop()
 	if s.fanout != nil {
 		s.fanout.close()
 	}

@@ -240,7 +240,7 @@ func (f *tagFanout) dial(addr, secret string) (*fanoutConn, error) {
 
 func (f *tagFanout) exchange(fc *fanoutConn, cmd string, args [][]byte) (*resp.Value, error) {
 	_ = fc.conn.SetDeadline(time.Now().Add(f.timeout()))
-	if _, err := fc.conn.Write(asmAppendCommand(nil, []byte(cmd), args)); err != nil {
+	if _, err := fc.conn.Write(appendCommand(nil, cmd, args)); err != nil {
 		return nil, err
 	}
 	v, err := fc.rd.ReadValue()

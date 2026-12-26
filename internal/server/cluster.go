@@ -49,7 +49,7 @@ func (s *Server) openCluster() error {
 	}
 	s.store.EnableSlotIndex()
 	s.router.SetCluster(c)
-	s.router.SetSlotMigrationController(s.asm)
+	s.router.SetSlotMigrationController(s.slotMoves)
 	s.fanout = newTagFanout(s, cc.TagFanoutTimeout)
 	s.router.SetTagFanout(s.fanout)
 	c.SetTagDigest(func() uint64 { return s.dbs.DB(0).GetTagIndex().Digest() }, s.fanout.digestDiffers)
@@ -158,7 +158,7 @@ func (s *Server) announceCluster() error {
 		Publish:       func(channel string, msg []byte) { ps.Publish(channel, msg) },
 		KeysInSlot:    s.store.CountKeysInSlot,
 		DelKeysInSlot: s.dropSlotKeys,
-		SlotsLost:     s.asm.slotsLost,
+		SlotsLost:     s.slotMoves.slotsLost,
 		SetMaster:     s.clusterSetMaster,
 		ReplOffset: func() int64 {
 			_, off := s.repl.ReplID()
