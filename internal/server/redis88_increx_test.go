@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// Redis 8.8's INCREX, with the replies of its t_string.c.
+// Redis 8.8's INCREX, with its replies.
 func TestINCREX(t *testing.T) {
 	s := startReplServerCfg(t, replTestConfig(t, nil))
 	c := dialRepl(t, s)

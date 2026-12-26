@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// Redis 8.10's LMOVEM and BLMOVEM, with the replies of its t_list.c.
+// Redis 8.10's LMOVEM and BLMOVEM, with its replies.
 func TestLMOVEM(t *testing.T) {
 	s := startReplServerCfg(t, replTestConfig(t, nil))
 	c := dialRepl(t, s)

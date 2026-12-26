@@ -7,7 +7,7 @@ import "testing"
 // implicitly as LOAD does (an array serialized, a null as null); a
 // SORTABLE array is a pair compared by its first value; from dialect 3
 // every value is a pair, which groups, computes and sorts as its first
-// value. Values compare as RSValue_Cmp does, failing on a number against a
+// value. Comparing values fails on a number against a
 // string that reads as none (the first failed comparison of RediSearch's
 // sorter, in index order, names the string; a pair holding a null prints
 // as C's "(null)").

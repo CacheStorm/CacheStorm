@@ -11,7 +11,7 @@ import "testing"
 // an APPLY copy (a reference), by its serialized matches; before dialect
 // 3 a row replies the first value, a null first value as null. Functions
 // take a trio for neither a string nor a number: string arguments fail
-// on it (RSValueType 7), it tests false, to_str() and upper() read its
+// on it, it tests false, to_str() and upper() read its
 // first value, and geodistance() finds no point. The replies are Redis
 // 8.12's.
 func TestSearchJSONPairsAsRediSearch812(t *testing.T) {

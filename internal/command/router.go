@@ -101,8 +101,8 @@ type commandSpec struct {
 
 // arityError is the Redis reply for a call with the wrong number of
 // arguments.
-// arityError is Redis' addReplyErrorArity: a module command is named as
-// its module registered it (VCARD, FT.SEARCH, json.set), a core one in
+// arityError tells of a wrong number of arguments. As in Redis, a module
+// command is named as its module registered it (VCARD, FT.SEARCH, json.set), a core one in
 // lower case.
 func arityError(cmd string) error {
 	name := strings.ToLower(cmd)

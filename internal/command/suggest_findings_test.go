@@ -4,7 +4,7 @@ import "testing"
 
 // FT.SUGADD and FT.SUGGET read their arguments, and suggestions with
 // infinite and NaN scores order, as RediSearch 8.2 does; a module's doubles
-// are replied as Redis' addReplyDouble formats them (the replies are Redis
+// are written as Redis writes them (the replies are Redis
 // 8.2's). TRIM is left out: when it trims, Redis 8.2 frees memory it does
 // not own and crashes later.
 func TestSuggestFindings(t *testing.T) {
@@ -47,7 +47,7 @@ func TestSuggestFindings(t *testing.T) {
 	h.expect(":0\r\n", "FT.SUGDEL", "n", "hez")
 	h.expect("*8\r\n$2\r\nhe\r\n$10\r\n2147483648\r\n$3\r\nhey\r\n$17\r\n3.535533905029297\r\n$4\r\nhelp\r\n$20\r\n5.773502562078647e-5\r\n$3\r\nhex\r\n$4\r\n-inf\r\n", "FT.SUGGET", "n", "he", "WITHSCORES", "MAX", "10")
 	h.expect("*8\r\n$2\r\nhe\r\n$3\r\nnan\r\n$3\r\nhey\r\n$17\r\n2.886751413345337\r\n$4\r\nhelp\r\n$20\r\n4.999999873689376e-5\r\n$3\r\nhex\r\n$4\r\n-inf\r\n", "FT.SUGGET", "n", "h", "FUZZY", "WITHSCORES", "MAX", "10")
-	// a module's doubles are replied as addReplyDouble formats them: integral values below 2^62 in full
+	// integral values below 2^62 in full
 	h.expect("+OK\r\n", "TDIGEST.CREATE", "t")
 	h.expect("$3\r\nnan\r\n", "TDIGEST.MAX", "t")
 	h.expect("+OK\r\n", "TDIGEST.ADD", "t", "1e17", "123456789012345678", "-5e18", "1e300")

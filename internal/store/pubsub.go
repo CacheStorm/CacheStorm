@@ -414,8 +414,8 @@ func (s *Subscriber) SetOwner(user string) {
 }
 
 // ClientsOwning returns the clients holding a subscription made by user for
-// which denied reports true (any such subscription when denied is nil), as
-// Redis' ACL checks find the clients to disconnect when a user is deleted or
+// which denied reports true (any such subscription when denied is nil), to
+// find the clients to disconnect when a user is deleted or
 // loses channels. pattern marks a PSUBSCRIBE pattern.
 func (ps *PubSub) ClientsOwning(user string, denied func(name string, pattern bool) bool) []int64 {
 	ps.mu.Lock()

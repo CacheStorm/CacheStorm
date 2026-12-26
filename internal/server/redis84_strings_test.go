@@ -8,7 +8,7 @@ import (
 )
 
 // Redis 8.4's DIGEST, DELEX, MSETEX and SET's IFEQ, IFNE, IFDEQ and IFDNE,
-// with the replies of Redis 8.10.3's t_string.c and db.c.
+// with the replies of Redis 8.10.3.
 func TestRedis84StringCommands(t *testing.T) {
 	s := startReplServerCfg(t, replTestConfig(t, nil))
 	c := dialRepl(t, s)

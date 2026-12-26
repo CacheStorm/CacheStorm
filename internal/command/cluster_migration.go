@@ -3,7 +3,6 @@ package command
 import (
 	"errors"
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -89,70 +88,74 @@ func SlotMigrationSettings() (maxLag, pauseTimeout, drainTimeout, maxArchived in
 	return asmHandoffMaxLagBytes.Load(), asmWritePauseTimeout.Load(), asmSyncBufferDrainLimit.Load(), asmMaxArchivedTasks.Load()
 }
 
-// ParseSlotRanges is Redis' parseSlotRangesOrReply: start and end slot
-// pairs, sorted with adjacent ranges merged, none given twice.
+// errArity stands for the caller's own wrong number of arguments error.
+var errArity = errors.New("arity")
+
+// ParseSlotRanges reads the first and last slots of ranges and returns the
+// same slots as NormalizeSlotRanges does.
 func ParseSlotRanges(args [][]byte) ([]cluster.SlotRange, error) {
-	if len(args) < 2 || len(args)%2 != 0 {
+	if len(args) == 0 || len(args)%2 != 0 {
 		return nil, errArity
 	}
+	var ends [2]int
 	ranges := make([]cluster.SlotRange, 0, len(args)/2)
-	for i := 0; i < len(args); i += 2 {
-		start, err := parseSlotArg(string(args[i]))
+	for i, arg := range args {
+		slot, err := parseSlotArg(string(arg))
 		if err != nil {
 			return nil, err
 		}
-		end, err := parseSlotArg(string(args[i+1]))
-		if err != nil {
-			return nil, err
+		if ends[i%2] = slot; i%2 == 1 {
+			ranges = append(ranges, cluster.SlotRange{Start: ends[0], End: ends[1]})
 		}
-		ranges = append(ranges, cluster.SlotRange{Start: start, End: end})
 	}
 	return NormalizeSlotRanges(ranges)
 }
 
-// errArity stands for the caller's own wrong number of arguments error.
-var errArity = errors.New("arity")
-
-// NormalizeSlotRanges is slotRangeArrayNormalizeAndValidate.
+// NormalizeSlotRanges returns the slots of ranges, none of which may be named
+// twice, as the fewest ranges in ascending order.
 func NormalizeSlotRanges(ranges []cluster.SlotRange) ([]cluster.SlotRange, error) {
-	if len(ranges) == 0 || len(ranges) > cluster.Slots {
-		return nil, fmt.Errorf("ERR invalid number of slot ranges: %d", len(ranges))
+	if len(ranges) == 0 {
+		return nil, errors.New("ERR invalid number of slot ranges: 0")
 	}
-	used := make([]bool, cluster.Slots)
+	var named [cluster.Slots + 1]bool // the last one is never set
 	for _, r := range ranges {
-		if r.Start < 0 || r.End < 0 || r.Start >= cluster.Slots || r.End >= cluster.Slots {
+		if min(r.Start, r.End) < 0 || max(r.Start, r.End) >= cluster.Slots {
 			return nil, fmt.Errorf("ERR slot range is out of range: %d-%d", r.Start, r.End)
 		}
 		if r.Start > r.End {
 			return nil, fmt.Errorf("ERR start slot number %d is greater than end slot number %d", r.Start, r.End)
 		}
-		for j := r.Start; j <= r.End; j++ {
-			if used[j] {
-				return nil, fmt.Errorf("ERR Slot %d specified multiple times", j)
+		for slot := r.Start; slot <= r.End; slot++ {
+			if named[slot] {
+				return nil, fmt.Errorf("ERR Slot %d specified multiple times", slot)
 			}
-			used[j] = true
+			named[slot] = true
 		}
 	}
-	ranges = append([]cluster.SlotRange(nil), ranges...)
-	sort.SliceStable(ranges, func(i, j int) bool { return ranges[i].Start < ranges[j].Start })
-	merged := ranges[:1]
-	for _, r := range ranges[1:] {
-		if last := &merged[len(merged)-1]; last.End+1 == r.Start {
-			last.End = r.End
-		} else {
-			merged = append(merged, r)
+	var out []cluster.SlotRange
+	first := -1
+	for slot, is := range &named {
+		switch {
+		case is && first < 0:
+			first = slot
+		case !is && first >= 0:
+			out = append(out, cluster.SlotRange{Start: first, End: slot - 1})
+			first = -1
 		}
 	}
-	return merged, nil
+	return out, nil
 }
 
-// SlotRangesString is slotRangeArrayToString: "0-100 200-300".
+// SlotRangesString writes ranges as "0-100 200-300".
 func SlotRangesString(ranges []cluster.SlotRange) string {
-	parts := make([]string, len(ranges))
+	var b strings.Builder
 	for i, r := range ranges {
-		parts[i] = strconv.Itoa(r.Start) + "-" + strconv.Itoa(r.End)
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		fmt.Fprintf(&b, "%d-%d", r.Start, r.End)
 	}
-	return strings.Join(parts, " ")
+	return b.String()
 }
 
 // clusterMigration is CLUSTER MIGRATION IMPORT | CANCEL | STATUS.

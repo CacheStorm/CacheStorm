@@ -35,8 +35,7 @@ func drainEvents(t *testing.T, sub *replClient) []string {
 	}
 }
 
-// The digests are Redis 8.2.11's for the same data (debug.c's
-// xorObjectDigest and computeDatasetDigest, vset.c's VectorSetDigest), so a
+// The digests are Redis 8.2.11's for the same data, so a
 // CacheStorm master and a Redis replica, or the other way round, can be
 // compared with DEBUG DIGEST.
 func TestDebugDigestMatchesRedis(t *testing.T) {

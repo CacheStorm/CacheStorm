@@ -110,9 +110,8 @@ func redisPcall(L *lua.LState) int {
 	return results + 1
 }
 
-// protectGlobals makes reading an undefined global an error and, as Redis'
-// luaSetTableProtectionRecursively does, every table reachable from the
-// globals readonly, except KEYS and ARGV.
+// protectGlobals makes reading an undefined global an error and, as in
+// Redis, every table reachable from the globals readonly, except KEYS and ARGV.
 func protectGlobals(L *lua.LState) {
 	globals := L.Get(lua.GlobalsIndex).(*lua.LTable)
 	mt := L.NewTable()

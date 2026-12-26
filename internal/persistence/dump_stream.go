@@ -305,7 +305,7 @@ func (d *dumpDecoder) rawID() store.StreamID {
 	return store.StreamID{Ms: binary.BigEndian.Uint64(b), Seq: binary.BigEndian.Uint64(b[8:])}
 }
 
-// stream reads Redis' stream encodings, as rdbLoadObject does: the listpack
+// stream reads Redis' stream encodings: the listpack
 // nodes, the stream's IDs and counters (estimated for the first version),
 // and the consumer groups, whose pending entries are given to the consumers
 // that list them.

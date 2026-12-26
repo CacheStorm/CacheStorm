@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// Redis 8.10's SUNIONCARD and SDIFFCARD, with the replies of its t_set.c.
+// Redis 8.10's SUNIONCARD and SDIFFCARD, with its replies.
 func TestSetUnionDiffCard(t *testing.T) {
 	s := startReplServerCfg(t, replTestConfig(t, nil))
 	c := dialRepl(t, s)

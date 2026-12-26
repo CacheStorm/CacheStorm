@@ -6,87 +6,101 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/cachestorm/cachestorm/internal/resp"
 )
 
-// MIGRATE keeps its connection to each target open for reuse, as Redis'
-// migrateGetSocket does: an idle connection is closed after
-// migrateConnIdle, and at most migrateConnMax are kept.
+// tagSupport tells whether a target's RESTORE takes CacheStorm's TAGS.
+type tagSupport uint8
+
 const (
-	migrateConnIdle = 10 * time.Second
-	migrateConnMax  = 64
+	tagsUnknown tagSupport = iota
+	tagsTaken
+	tagsRefused
 )
 
-type migrateConn struct {
-	conn    net.Conn
-	db      int64
-	lastUse time.Time
-	// restoreTags is 1 when the target's RESTORE takes the TAGS option, -1
-	// when it does not, and 0 until it is asked.
-	restoreTags int8
+// linkTarget is where a link goes and who it logged in as: nobody gets a
+// link that another login opened.
+type linkTarget struct {
+	addr, login string
+	tls         *tls.Config
 }
 
-var migrateConns = struct {
-	sync.Mutex
-	m map[string]*migrateConn
-}{m: make(map[string]*migrateConn)}
+// A migrateLink is a connection to a target of MIGRATE.
+type migrateLink struct {
+	to      linkTarget
+	conn    net.Conn
+	replies *resp.Reader
+	// db is the database the target has selected, if selected.
+	db       int64
+	selected bool
+	tags     tagSupport
+	// answered and failed are of the MIGRATE that uses the link: whether
+	// the target answered anything, and the error that broke the link.
+	answered bool
+	failed   error
+	expiry   *time.Timer
+}
 
-// migrateGetConn returns a connection to addr, the cached one if there is
-// one (cached is then true). The connection belongs to the caller until it
-// hands it back with migratePutConn or closes it.
-func migrateGetConn(addr string, timeout time.Duration, cfg *tls.Config) (mc *migrateConn, cached bool, err error) {
-	migrateConns.Lock()
-	if mc = migrateConns.m[addr]; mc != nil {
-		delete(migrateConns.m, addr)
+// linkPool keeps one idle link to each target for the next MIGRATE, as
+// moving a slot takes many.
+type linkPool struct {
+	mu   sync.Mutex
+	idle map[linkTarget]*migrateLink
+}
+
+const (
+	linkIdleTime = 10 * time.Second
+	maxIdleLinks = 64
+)
+
+var migrateLinks = linkPool{idle: map[linkTarget]*migrateLink{}}
+
+// open returns a link to the target, and whether it was used before.
+func (p *linkPool) open(to linkTarget, timeout time.Duration) (*migrateLink, bool, error) {
+	p.mu.Lock()
+	l := p.idle[to]
+	delete(p.idle, to)
+	p.mu.Unlock()
+	if l != nil {
+		l.expiry.Stop()
+		l.answered = false
+		return l, true, nil
 	}
-	migrateConns.Unlock()
-	if mc != nil {
-		return mc, true, nil
-	}
+	dialer := &net.Dialer{Timeout: timeout}
 	var conn net.Conn
-	if cfg != nil {
-		conn, err = tls.DialWithDialer(&net.Dialer{Timeout: timeout}, "tcp", addr, cfg)
+	var err error
+	if to.tls != nil {
+		conn, err = tls.DialWithDialer(dialer, "tcp", to.addr, to.tls)
 	} else {
-		conn, err = net.DialTimeout("tcp", addr, timeout)
+		conn, err = dialer.Dial("tcp", to.addr)
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	return &migrateConn{conn: conn, db: -1}, false, nil
+	return &migrateLink{to: to, conn: conn, replies: resp.NewReader(conn)}, false, nil
 }
 
-// migratePutConn caches mc for the next MIGRATE to addr and closes it once
-// it has been idle for migrateConnIdle.
-func migratePutConn(addr string, mc *migrateConn) {
-	migrateConns.Lock()
-	mc.lastUse = time.Now()
-	if old := migrateConns.m[addr]; old != nil || len(migrateConns.m) >= migrateConnMax {
-		migrateConns.Unlock()
-		_ = mc.conn.Close()
+// park keeps l for the next MIGRATE to its target, for a while.
+func (p *linkPool) park(l *migrateLink) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.idle[l.to] != nil || len(p.idle) >= maxIdleLinks {
+		l.conn.Close()
 		return
 	}
-	migrateConns.m[addr] = mc
-	used := mc.lastUse
-	migrateConns.Unlock()
-	time.AfterFunc(migrateConnIdle, func() {
-		migrateConns.Lock()
-		if cur := migrateConns.m[addr]; cur == mc && mc.lastUse.Equal(used) {
-			delete(migrateConns.m, addr)
-			migrateConns.Unlock()
-			_ = mc.conn.Close()
-			return
+	p.idle[l.to] = l
+	l.expiry = time.AfterFunc(linkIdleTime, func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.idle[l.to] == l {
+			delete(p.idle, l.to)
+			l.conn.Close()
 		}
-		migrateConns.Unlock()
 	})
 }
 
-// migrateCachedConns is the number of cached MIGRATE connections.
-func migrateCachedConns() int {
-	migrateConns.Lock()
-	defer migrateConns.Unlock()
-	return len(migrateConns.m)
-}
-
 func isTimeout(err error) bool {
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
+	var n net.Error
+	return errors.As(err, &n) && n.Timeout()
 }

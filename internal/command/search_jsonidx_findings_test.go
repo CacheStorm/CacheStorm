@@ -8,9 +8,9 @@ import "testing"
 // A JSON value a field's type cannot hold fails the document (a number
 // for TEXT or TAG, a string or boolean for NUMERIC, an object, an array
 // of other types, an empty array of a SORTABLE field), as RediSearch's
-// JSON_LoadDocumentField refuses it. A SORTBY's field comes in the reply
+// loading the document refuses it. A SORTBY's field comes in the reply
 // before the document, as RediSearch's sorter loaded it; values sort as
-// RediSearch's RSValues compare (a SORTABLE array by its first value,
+// RediSearch's values compare (a SORTABLE array by its first value,
 // below the strings it is compared with as text; a null below all, a
 // missing value last); LOAD reads the first match before dialect 3 (an
 // array serialized, a null as null).

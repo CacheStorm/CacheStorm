@@ -16,7 +16,7 @@ func argsHarness(t *testing.T) *cursorHarness {
 	return h
 }
 
-// FT.SEARCH's arguments are read as RediSearch's AREQ_Compile reads them:
+// FT.SEARCH's arguments are read as Redis 8.12 reads them:
 // the query's options, then the options any place takes, then the steps;
 // numbers as C's strtoll and strtod read them, FILTER's bounds as
 // fast_float does; the first malformed argument is the reply, before the

@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// Redis 8.6's HOTKEYS session, with the replies of its hotkeys.c, next to
+// Redis 8.6's HOTKEYS session, with its replies, next to
 // CacheStorm's older HOTKEYS [count].
 func TestHOTKEYS(t *testing.T) {
 	s := startReplServerCfg(t, replTestConfig(t, nil))
