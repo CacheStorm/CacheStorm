@@ -143,7 +143,7 @@ func (v *SetValue) memberCost(member string) int64 {
 	if v.dict != nil {
 		return setMemberSize(member)
 	}
-	if _, ok := redisSetInt(member); ok && v.enc == setEncIntset {
+	if _, ok := setInteger(member); ok && v.enc == setEncIntset {
 		return setIntsetElem
 	}
 	if int64(len(member)) > setMaxListpackValue.Load() || int64(v.Card()) >= min(setMaxListpackEntries.Load(), setLpMax) {

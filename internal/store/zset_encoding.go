@@ -40,8 +40,8 @@ func (v *SortedSetValue) Skiplist() bool {
 	return v.big || int64(v.Card()) > zsetListpackEntries.Load()
 }
 
-// ConvertToSkiplist makes the set a skiplist, as Redis' zsetConvert. The
-// caller holds the value's write lock.
+// ConvertToSkiplist makes the set a skiplist. The caller holds the value's
+// write lock.
 func (v *SortedSetValue) ConvertToSkiplist() {
 	v.big = true
 	if v.dict == nil {
@@ -49,16 +49,11 @@ func (v *SortedSetValue) ConvertToSkiplist() {
 	}
 }
 
-// NoteAdd is ZADD's zsetTypeCreate and zsetTypeMaybeConvert: a command adding
-// n members makes the set a skiplist when they could not all fit a listpack,
-// whatever it ends up adding, and so does a member of maxLen bytes, which
-// ZADD counts only when it creates the set. The caller holds the value's
-// write lock.
+// NoteAdd is called before a command adds n members, though some of them may
+// be there already: it makes the set a skiplist when that many are too many
+// for a listpack, or when one of maxLen bytes is too long. ZADD gives the
+// length only for a new set. The caller holds the value's write lock.
 func (v *SortedSetValue) NoteAdd(n, maxLen int) {
-	v.noteAddLocked(n, maxLen)
-}
-
-func (v *SortedSetValue) noteAddLocked(n, maxLen int) {
 	if int64(n) > zsetListpackEntries.Load() || int64(maxLen) > zsetListpackValue.Load() {
 		v.ConvertToSkiplist()
 	}

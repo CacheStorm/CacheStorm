@@ -505,7 +505,7 @@ func (v *ListValue) Clone() Value {
 type SetValue struct {
 	// dict holds a set in the hashtable form; a set Redis would hold as an
 	// intset or listpack, and small enough, is in lp instead: the packed
-	// intset bytes (see set_intset.go) or the listpack (see set_order.go).
+	// intset bytes (see set_intset.go) or the listpack (see set_forms.go).
 	dict map[string]struct{}
 	lp   []byte
 	// order is, for an intset, listpack or listpackex kept in dict, its

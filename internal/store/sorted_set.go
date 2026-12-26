@@ -313,7 +313,7 @@ func (v *SortedSetValue) Score(member string) float64 {
 func (v *SortedSetValue) Add(member string, score float64) bool {
 	added := v.Put(member, score)
 	if added {
-		v.noteAddLocked(v.Card(), len(member))
+		v.NoteAdd(v.Card(), len(member))
 	}
 	return added
 }
