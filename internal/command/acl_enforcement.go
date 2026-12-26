@@ -1,6 +1,7 @@
 package command
 
 import (
+	"slices"
 	"strings"
 	"sync"
 
@@ -509,8 +510,9 @@ func keyShapeOf(cmd string) keyShape {
 		shape = keyShapeMSET
 	case aclAllArgsCommands[cmd]:
 		shape = keyShapeAll
-	case aclNoKeyCommands[cmd], strings.HasPrefix(cmd, "FT."):
-		// A search index is named by its first argument, which is no key.
+	case aclNoKeyCommands[cmd], strings.HasPrefix(cmd, "FT.") && !strings.HasPrefix(cmd, "FT.SUG"):
+		// A search index is named by its first argument, which is no key. The
+		// dictionaries of FT.SUGADD are keys.
 		shape = keyShapeNone
 	default:
 		if spec, ok := redisCommandSpecs[cmd]; ok {
@@ -700,8 +702,13 @@ func aclKeyRefs(upperCmd string, args [][]byte) []acl.KeyRef {
 			out = append(out, acl.KeyRef{Name: k, Flags: acl.KeyWrite})
 		}
 	}
-	// Keys the specs could not place, or SORT's BY and GET patterns, need
-	// both permissions.
+	if upperCmd == "SORT" || upperCmd == "SORT_RO" {
+		for _, k := range sortLookupKeys(args) {
+			out = append(out, acl.KeyRef{Name: k, Flags: acl.KeyRead, Pattern: true})
+		}
+	}
+	needs := moduleKeyAccess(upperCmd, argv)
+	// Keys the specs could not place need both permissions.
 	for _, k := range aclKeysForCommand(upperCmd, args) {
 		found := false
 		for _, r := range out {
@@ -711,8 +718,44 @@ func aclKeyRefs(upperCmd string, args [][]byte) []acl.KeyRef {
 			}
 		}
 		if !found {
-			out = append(out, acl.KeyRef{Name: k, Flags: acl.KeyReadWrite})
+			flags := needs[k]
+			if flags == 0 {
+				flags = acl.KeyReadWrite
+			}
+			out = append(out, acl.KeyRef{Name: k, Flags: flags})
 		}
+	}
+	return out
+}
+
+// moduleKeyAccess returns the access a module's command needs of its keys. The
+// modules say of most keys only that they are read (RO) or changed (RW), for
+// which Redis asks no permission; here the first needs reading and the second
+// both.
+func moduleKeyAccess(upperCmd string, argv []string) map[string]uint8 {
+	if upperCmd == "TS.CREATERULE" || upperCmd == "TS.DELETERULE" {
+		// Said to read the source, whose list of rules they change.
+		return nil
+	}
+	m := moduleCommand(upperCmd)
+	if m == nil || len(m.keySpecs) == 0 {
+		return nil
+	}
+	refs, ok := keysFromSpecs(&commandMeta{keySpecs: m.keySpecs}, argv)
+	if !ok {
+		return nil
+	}
+	out := make(map[string]uint8, len(refs))
+	for _, r := range refs {
+		flags := aclKeyFlags(r.flags)
+		switch {
+		case flags != 0:
+		case slices.Contains(r.flags, "RO"):
+			flags = acl.KeyRead
+		default:
+			flags = acl.KeyReadWrite
+		}
+		out[r.name] |= flags
 	}
 	return out
 }

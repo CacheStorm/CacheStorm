@@ -10,8 +10,9 @@ import (
 // The commands of the modules Redis 8 bundles are described as Redis 8.12
 // describes them (redis_module_commands.go): their names (FT.* in capitals,
 // the others in lower case), arity, flags and ACL categories such as
-// @search and @json. Only COMMAND and ACL read these; the keys a command
-// touches still come from CacheStorm's own tables.
+// @search and @json. Only COMMAND and ACL read these: which keys a
+// command touches comes from CacheStorm's own tables, what it does to them
+// from the key specifications here.
 
 type moduleCommandData struct {
 	module string
@@ -25,6 +26,7 @@ type moduleCommandMeta struct {
 	name       string
 	module     string
 	categories []string
+	keySpecs   []keySpec
 }
 
 var (
@@ -46,6 +48,11 @@ func moduleCommand(name string) *moduleCommandMeta {
 			m := &moduleCommandMeta{info: info, docs: describeCommand(key, docs), name: string(info.Array[0].Bulk), module: d.module}
 			for _, c := range info.Array[6].Array {
 				m.categories = append(m.categories, strings.TrimPrefix(c.Str, "@"))
+			}
+			if len(info.Array) > 8 {
+				for _, s := range info.Array[8].Array {
+					m.keySpecs = append(m.keySpecs, parseKeySpec(s))
+				}
 			}
 			moduleMetaTable[key] = m
 		}

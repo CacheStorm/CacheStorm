@@ -11,13 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Highlights: a security fix, so upgrading is recommended for everyone; search, JSON, time series and the probabilistic types follow Redis 8.12; the code that had been ported from Redis and its modules is replaced by CacheStorm's own; and writes to one hot key are 20-30% faster than in 0.5.1.
 
-- **Security**: in every release from 0.1.0 to 0.5.1, whoever may call `FUNCTION CREATE` could run programs and read files on the server. Also fixed: a script sent to the HTTP API's `/api/execute` could call commands the API refuses. ACL rules now also hold for a whole transaction (see Fixed). Until you upgrade, take `FUNCTION` away from users you do not trust (`ACL SETUSER <user> -function`) and do not expose the server without a password.
+- **Security**: in every release from 0.1.0 to 0.5.1, whoever may call `FUNCTION CREATE` could run programs and read files on the server. Also fixed: a script sent to the HTTP API's `/api/execute` could call commands the API refuses. ACL key rules did not hold for search and time series queries, nor all ACL rules in a transaction: a user confined to some keys could read others (see Fixed). Until you upgrade, take `FUNCTION` away from users you do not trust (`ACL SETUSER <user> -function`) and do not expose the server without a password.
 - **Data**: a replica can synchronize with a master that holds arrays, streams with `IDMP` or messages given back by `XNACK`; functions are no longer lost at a restart from a snapshot; and a key no longer loses its tags when it is written as its previous value expires.
 
 ### Upgrading from 0.5.1
 - AOF and RDB files of 0.5.1 load, and a replica of this version synchronizes with a master of 0.5.1. Upgrade the replicas before their master; the nodes of a cluster can be upgraded one at a time.
 - If you use `FUNCTION CREATE`: a snapshot written by 0.5.1 while such a library existed holds no functions at all. Without an AOF, load your functions again after the upgrade. A library whose code uses `os` or `io` while it loads is left out, with an error in the log.
 - Functions, and scripts with a `#!lua` line, that do not declare `no-writes` are refused by read-only replicas, `EVAL_RO` and `EVALSHA_RO`.
+- A user with ACL key rules needs read permission on all keys under an index's prefixes to use the index: give `~doc:*`, or `%R~doc:*`, for an index with the prefix `doc:`.
+- In a cluster, a suggestion dictionary (`FT.SUGADD`) that was written to a node that does not serve its key's slot is not found any more; build it again.
 - A transaction with a command the ACL refuses fails at `EXEC` with `EXECABORT`, where the commands that were allowed used to run.
 - The errors of `FT.*` commands have RediSearch 8.12's codes and words; check clients that compare their text.
 
@@ -188,6 +190,13 @@ Highlights: a security fix, so upgrading is recommended for everyone; search, JS
 ### Fixed
 - `MIGRATE` with a timeout of more than 292 years, which Redis takes, failed.
 - **Security: `FUNCTION CREATE` ran the library's code with every Lua library**, so whoever may call it could run programs and read files on the server (`os.execute`, `io.open`). Every release since 0.1.0 is affected. The code now has what scripts have, and five seconds. `FUNCTION LOAD`, `EVAL` and `FCALL` were not affected.
+- **Security: ACL key rules did not hold for queries.** A user confined to some keys could read the others through a search index or a time series filter. As in Redis 8.12:
+  - every `FT.*` command that names an index needs read permission on all keys under each of the index's prefixes (`~doc:*` for the prefix `doc:`, `~*` for an index without one), and is refused with `NOPERM` otherwise. This also holds for `FT.ALIASDEL` and the `_IFX` and `_IFNX` forms, which Redis lets pass, and for a cursor read under another index's name; deleting the documents with the index (`FT.DROPINDEX ... DD`, `FT.DROP`) needs write permission too;
+  - `TS.MGET`, `TS.MRANGE` and `TS.MREVRANGE` are refused when a series they match may not be read, and `TS.QUERYLABELS` leaves such series out;
+  - `FT.SUGADD`, `FT.SUGGET`, `FT.SUGDEL` and `FT.SUGLEN` check the permission for their key. In a cluster they are now answered with `MOVED` by a node that does not serve the key's slot, and ran there before;
+  - the patterns of `SORT ... BY` and `GET` must be covered as a whole: `~a?` let `GET a*` read `a123`.
+- The commands of the modules that only read a key (`JSON.GET`, `BF.EXISTS`, `TS.RANGE`, ...) need read permission alone; they asked for writing too, so a `%R~` user could not run them. `HOTKEYS GET`, `START`, `STOP` and `RESET` are in the ACL categories `@admin` and `@dangerous`.
+- A key written by `FT.ADD`, `FT.DEL` or `FT.SUGADD` invalidates the clients that track it (`CLIENT TRACKING`).
 - **Security: ACL rules in transactions.** A command the ACL refuses inside `MULTI` now makes `EXEC` fail with `EXECABORT`, as in Redis; the rest of the transaction ran without it. `EXEC` checks each queued command again and answers `NOPERM` for those the user may no longer run, so permissions taken away after a command was queued hold for it. A refused `EXEC` discards the transaction, and `ACL LOG` gives the context `multi` for all of these.
 - **A replica could never synchronize** with a master that held an array, a stream with `IDMP` entries or settings, or a stream with messages given back by `XNACK`: it refused the commands these are sent as and started over for ever. Since 0.4.0.
 - **Functions were lost at a restart from a snapshot**, those of `FUNCTION LOAD` too, when a library made by `FUNCTION CREATE` existed: the RDB then held no library at all. A replica that is a Redis got none either; it now gets the loaded ones.

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cachestorm/cachestorm/internal/acl"
 	"github.com/cachestorm/cachestorm/internal/fpconv"
 	"github.com/cachestorm/cachestorm/internal/resp"
 	"github.com/cachestorm/cachestorm/internal/search"
@@ -41,7 +42,7 @@ func RegisterSearchCommands(router *Router) {
 		case "FT.SEARCH", "FT.AGGREGATE", "FT.PROFILE", "FT.CURSOR", "FT.SPELLCHECK", "FT.HYBRID":
 			handler = countSearchQuery(name, handler)
 		}
-		router.Register(&CommandDef{Name: name, Handler: handler})
+		router.Register(&CommandDef{Name: name, Handler: guardIndex(name, handler)})
 	}
 }
 
@@ -176,6 +177,9 @@ func cmdFTDROPINDEX(ctx *Context) error {
 		}
 	}
 	if delDocs {
+		if !coversPrefixes(ctx, idx.Prefixes, acl.KeyWrite) {
+			return ctx.WriteError(errIndexNotAllowed)
+		}
 		for _, doc := range indexDocuments(ctx, idx, nil) {
 			ctx.Store.Delete(doc.Key)
 		}
@@ -1276,6 +1280,9 @@ func cmdFTCURSOR(ctx *Context) error {
 	}
 	notFound := func() error {
 		return ctx.WriteError(fmt.Errorf("Cursor not found, id: %d", cid)) //nolint:staticcheck // RediSearch's reply text
+	}
+	if !coversPrefixes(ctx, manager.CursorPrefixes(uint64(cid)), acl.KeyRead) {
+		return ctx.WriteError(errIndexNotAllowed)
 	}
 	switch sub {
 	case "READ":

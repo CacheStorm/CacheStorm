@@ -445,6 +445,8 @@ ACL LOAD
 ACL SAVE
 ```
 
+Key rules also hold for commands that reach keys they do not name. An `FT.*` command on an index needs read permission on all keys under each of the index's prefixes, given by one pattern per prefix (`%R~doc:*` for the prefix `doc:`); `FT.DROPINDEX ... DD` needs write permission too. `TS.MGET`, `TS.MRANGE` and `TS.MREVRANGE` are refused when a series they match may not be read, and `SORT`'s `BY` and `GET` patterns must be covered as a whole. As in Redis, `KEYS`, `SCAN`, `RANDOMKEY` and `TS.QUERYINDEX` show the names of all keys, so refuse them (`-keys -scan -randomkey -ts.queryindex`) to users who may not see those.
+
 Redis 8's module parameters are there too: `search-*` (the RediSearch settings `FT.CONFIG` reads and writes, kept in step with it), `ts-*` (RedisTimeSeries: the retention, chunk size, duplicate policy, encoding and ignore thresholds new series take, and `ts-compaction-policy`, whose rules `TS.ADD` and `TS.INCRBY` give the series they create) and `bf-*`/`cf-*` (RedisBloom: the error rate, capacity, bucket size, iterations and expansions of the filters `BF.ADD` and `CF.ADD` create), with Redis 8.12's defaults, ranges and errors; and RedisJSON 8.12's `json-auto-create-deep-paths` and `json-legacy-rdb-depth-limit` (`yes`/`no`, default `no`; see [JSON Commands](#json-commands)).
 
 ---

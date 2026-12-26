@@ -89,6 +89,16 @@ func (s *selector) allowsKey(key string, flags uint8) bool {
 	})
 }
 
+func (s *selector) allows(k KeyRef) bool {
+	prefix, _, open := strings.Cut(k.Name, "*")
+	if !k.Pattern || !open {
+		return s.allowsKey(k.Name, k.Flags)
+	}
+	return s.coversPrefix(prefix, k.Flags) || slices.ContainsFunc(s.keys, func(g keyGrant) bool {
+		return g.flags&k.Flags == k.Flags && g.pattern == k.Name
+	})
+}
+
 // allowsChannel is for a channel, which has to match a pattern, or for the
 // pattern of a PSUBSCRIBE, which has to be one of them: whether one pattern
 // covers another is not worked out.
@@ -110,6 +120,9 @@ func matchKeyPattern(key, pattern string) bool {
 type KeyRef struct {
 	Name  string
 	Flags uint8
+	// Pattern is for a name whose first * stands for text the command puts
+	// there, as in SORT's BY and GET.
+	Pattern bool
 }
 
 // ChannelRef is a channel a command names, or the pattern of a PSUBSCRIBE.
@@ -169,7 +182,7 @@ func (r *request) check(s *selector) (denial Denial, at int, item string) {
 			r.keyRefs, r.haveKeys = r.keys(), true
 		}
 		for i, k := range r.keyRefs {
-			if !s.allowsKey(k.Name, k.Flags) {
+			if !s.allows(k) {
 				return DeniedKey, i, k.Name
 			}
 		}
@@ -201,6 +214,44 @@ func (u *User) CanExecuteCommand(cmd string) bool {
 // CanAccessKey reports whether the user may both read and write key.
 func (u *User) CanAccessKey(key string) bool {
 	return u.policy().any(func(s *selector) bool { return s.allowsKey(key, KeyReadWrite) })
+}
+
+// CanReadKey reports whether the user may read key.
+func (u *User) CanReadKey(key string) bool {
+	return u.policy().any(func(s *selector) bool { return s.allowsKey(key, KeyRead) })
+}
+
+// CoversPrefix reports whether the user has all of flags on every key that
+// begins with prefix, by one pattern: one that matches the prefix itself and
+// ends in a *, which takes whatever follows.
+func (u *User) CoversPrefix(prefix string, flags uint8) bool {
+	return u.policy().any(func(s *selector) bool { return s.coversPrefix(prefix, flags) })
+}
+
+func (s *selector) coversPrefix(prefix string, flags uint8) bool {
+	return s.everyKey || slices.ContainsFunc(s.keys, func(g keyGrant) bool {
+		return g.flags&flags == flags && endsInStar(g.pattern) && matchKeyPattern(prefix, g.pattern)
+	})
+}
+
+// endsInStar reports whether the last character of pattern is a * that is
+// neither escaped nor part of a [class].
+func endsInStar(pattern string) bool {
+	star, class := false, false
+	for i := 0; i < len(pattern); i++ {
+		star = false
+		switch c := pattern[i]; {
+		case c == '\\':
+			i++
+		case class:
+			class = c != ']'
+		case c == '[':
+			class = true
+		case c == '*':
+			star = true
+		}
+	}
+	return star
 }
 
 // lostChannels returns whether p refuses a subscription that before allowed,

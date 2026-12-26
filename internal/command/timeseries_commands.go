@@ -26,6 +26,7 @@ var (
 	errTSNotTSDB          = errors.New("ERR TSDB: the key is not a TSDB key")
 	errTSWrongType        = errors.New("ERR WRONGTYPE Operation against a key holding the wrong kind of value")
 	errTSMatcher          = errors.New("ERR TSDB: please provide at least one matcher")
+	errTSNotAllowed       = errors.New("NOPERM TSDB: current user doesn't have read permission to one or more keys that match the specified filter") //nolint:staticcheck // RedisTimeSeries' reply text
 	errTSFilter           = errors.New("ERR TSDB: failed parsing labels")
 	errTSRetention        = errors.New("ERR TSDB: Couldn't parse RETENTION")
 	errTSRetentionValue   = errors.New("TSDB: Couldn't parse RETENTION")
@@ -1352,6 +1353,21 @@ func matchingSeries(ctx *Context, filters []tsFilter) ([]string, map[string]*sto
 	return keys, series, err
 }
 
+// seriesReadable refuses a query that matched a series the ACL user may not
+// read.
+func seriesReadable(ctx *Context, keys []string) error {
+	for _, key := range keys {
+		if !mayReadSeries(ctx, key) {
+			return errTSNotAllowed
+		}
+	}
+	return nil
+}
+
+func mayReadSeries(ctx *Context, key string) bool {
+	return ctx.ACLUser == nil || ctx.ACLUser.CanReadKey(key)
+}
+
 // labelsReply is the labels part of TS.MGET and TS.MRANGE.
 func labelsReply(resp3 bool, ts *store.TimeSeriesValue, all bool, selected []string) *resp.Value {
 	ts.RLock()
@@ -1418,6 +1434,9 @@ func cmdTSMGET(ctx *Context) error {
 		filters = append(filters, f)
 	}
 	keys, series, err := matchingSeries(ctx, filters)
+	if err == nil {
+		err = seriesReadable(ctx, keys)
+	}
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -1448,6 +1467,9 @@ func tsMRange(ctx *Context, rev bool) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 	keys, series, err := matchingSeries(ctx, q.filters)
+	if err == nil {
+		err = seriesReadable(ctx, keys)
+	}
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -1983,6 +2005,9 @@ func cmdTSQUERYLABELS(ctx *Context) error {
 	}
 	found := make(map[string]struct{})
 	for _, key := range keys {
+		if !mayReadSeries(ctx, key) {
+			continue
+		}
 		ts := series[key]
 		ts.RLock()
 		for _, kv := range ts.LabelList() {

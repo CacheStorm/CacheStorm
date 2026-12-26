@@ -25,6 +25,7 @@ type Cursor struct {
 	Chunk    int
 	State    any
 	owner    *cacheSet
+	prefixes []string
 	maxIdle  time.Duration
 	deadline time.Time
 	idle     bool
@@ -91,9 +92,20 @@ func (m *IndexManager) ReserveCursor(idx *Index, maxIdle time.Duration, state an
 	for cl.cursors[id] != nil {
 		id = uint64(rand.Uint32()&0x7fffffff|1) + 1
 	}
-	c := &Cursor{ID: id, State: state, owner: idx.cacheSet, maxIdle: maxIdle}
+	c := &Cursor{ID: id, State: state, owner: idx.cacheSet, prefixes: idx.Prefixes, maxIdle: maxIdle}
 	cl.cursors[id] = c
 	return c, nil
+}
+
+// CursorPrefixes returns the key prefixes of the index the cursor reads.
+func (m *IndexManager) CursorPrefixes(id uint64) []string {
+	cl := m.cursorList()
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	if c := cl.cursors[id]; c != nil {
+		return c.prefixes
+	}
+	return nil
 }
 
 func (cl *cursorList) active(owner *cacheSet) int {
