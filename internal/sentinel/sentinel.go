@@ -33,7 +33,7 @@ type Sentinel struct {
 	sentinels     map[string][]*SentinelPeer
 	running       atomic.Bool
 	stopCh        chan struct{}
-	wg            sync.WaitGroup
+	wg            *sync.WaitGroup
 	downAfter     time.Duration
 	parallelSyncs int
 	failoverTime  time.Duration
@@ -140,11 +140,15 @@ func (s *Sentinel) Start() error {
 	}
 	stopCh := s.stopCh
 	s.running.Store(true)
-	s.wg.Add(2)
+	// Each run has its own group: a Stop still waiting for the last run must
+	// not wait for the loops of the next.
+	s.wg = new(sync.WaitGroup)
+	wg := s.wg
+	wg.Add(2)
 	s.mu.Unlock()
 
-	go s.monitorLoop(stopCh)
-	go s.gossipLoop(stopCh)
+	go s.monitorLoop(stopCh, wg)
+	go s.gossipLoop(stopCh, wg)
 
 	logger.Info().Str("id", s.id).Msg("Sentinel started")
 	return nil
@@ -157,13 +161,14 @@ func (s *Sentinel) Stop() {
 		return
 	}
 	close(s.stopCh)
+	wg := s.wg
 	s.mu.Unlock()
-	s.wg.Wait()
+	wg.Wait()
 	logger.Info().Msg("Sentinel stopped")
 }
 
-func (s *Sentinel) monitorLoop(stopCh <-chan struct{}) {
-	defer s.wg.Done()
+func (s *Sentinel) monitorLoop(stopCh <-chan struct{}, wg *sync.WaitGroup) {
+	defer wg.Done()
 
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
@@ -178,8 +183,8 @@ func (s *Sentinel) monitorLoop(stopCh <-chan struct{}) {
 	}
 }
 
-func (s *Sentinel) gossipLoop(stopCh <-chan struct{}) {
-	defer s.wg.Done()
+func (s *Sentinel) gossipLoop(stopCh <-chan struct{}, wg *sync.WaitGroup) {
+	defer wg.Done()
 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
