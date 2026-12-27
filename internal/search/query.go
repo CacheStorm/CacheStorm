@@ -980,11 +980,6 @@ type Stats struct {
 	total uint64
 	// score is the documents' score, the index's default score.
 	score float64
-	// vectors are the query vectors of a query's vector ranges.
-	vectors map[*qnode][]float64
-	// noTagScore leaves tags out of scores, as RediSearch 8.10's tag
-	// readers do when they skip rich results (FT.HYBRID's text subquery).
-	noTagScore bool
 }
 
 func (s *Stats) add(d *Document, sign int) {

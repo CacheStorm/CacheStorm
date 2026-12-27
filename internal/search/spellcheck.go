@@ -117,10 +117,8 @@ func (m *IndexManager) SpellCheck(idx *Index, st *store.Store, n Node, distance 
 	}
 	m.mu.RUnlock()
 
-	c := idx.cache(st)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.syncLocked(idx, st)
+	c, done := idx.reading(st)
+	defer done()
 	s.cache = c
 	if !full && len(c.docs) > 0 {
 		s.divisor = float64(len(c.docs))

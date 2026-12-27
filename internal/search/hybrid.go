@@ -105,19 +105,15 @@ func (idx *Index) HybridFilterEmpty(st *store.Store, filter Node, opts QueryOpti
 			if f == nil {
 				return true
 			}
-			c := idx.cache(st)
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			c.syncLocked(idx, st)
+			c, done := idx.reading(st)
+			defer done()
 			lo, hi, any := c.values[f.pos].bounds()
 			return !any || hi < n.lo || lo > n.hi
 		case n.typ == qToken:
 			// A term no stem expanded (a number) whose reader the index
 			// cannot open.
-			c := idx.cache(st)
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			c.syncLocked(idx, st)
+			c, done := idx.reading(st)
+			defer done()
 			var mask uint64
 			if p := c.terms[n.str]; p != nil {
 				for i, d := range p.docs {
@@ -181,10 +177,8 @@ func (idx *Index) VectorCount(st *store.Store, field string) int {
 
 // vectorCount is how many documents hold a vector in the field.
 func (idx *Index) vectorCount(st *store.Store, f *Field) int {
-	c := idx.cache(st)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.syncLocked(idx, st)
+	c, done := idx.reading(st)
+	defer done()
 	n := 0
 	for _, d := range c.docs {
 		if d.field(f.pos).vec != nil {

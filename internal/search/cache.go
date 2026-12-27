@@ -18,7 +18,9 @@ import (
 // document whose key changed in any other way is caught when a query
 // returns it (Fresh).
 type docCache struct {
-	mu         sync.Mutex
+	// mu is held shared by the queries, which change nothing here, and alone
+	// to bring the cache up to date.
+	mu         sync.RWMutex
 	generation uint64
 	docs       map[string]*Document
 	// dirty has its own lock, taken last: Touch is called from store hooks
@@ -399,26 +401,47 @@ func (idx *Index) OpenEmpty(st *store.Store) {
 	c.generation = st.Generation()
 }
 
-func (idx *Index) Open(st *store.Store) {
-	c := idx.cache(st)
+// reading returns st's cache, up to date with the writes made before the call,
+// for a query to read until it calls done.
+func (idx *Index) reading(st *store.Store) (c *docCache, done func()) {
+	c = idx.cache(st)
+	c.mu.RLock()
+	if c.current(st) {
+		return c, c.mu.RUnlock
+	}
+	c.mu.RUnlock()
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.syncLocked(idx, st)
+	c.mu.Unlock()
+	// What another query brings in before the lock is held again is newer yet.
+	c.mu.RLock()
+	return c, c.mu.RUnlock
+}
+
+// current reports whether nothing was written since the last sync.
+func (c *docCache) current(st *store.Store) bool {
+	c.dirtyMu.Lock()
+	defer c.dirtyMu.Unlock()
+	return c.built && !c.overflowed && len(c.dirty) == 0 && len(c.renames) == 0 && len(c.condLost) == 0 && c.generation == st.Generation()
+}
+
+func (idx *Index) Open(st *store.Store) {
+	_, done := idx.reading(st)
+	done()
 }
 
 // Documents returns the index's documents in st, in document id order,
 // and their corpus statistics. The caller must not change them.
 func (idx *Index) Documents(st *store.Store) ([]*Document, *Stats) {
-	c := idx.cache(st)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.syncLocked(idx, st)
+	c, done := idx.reading(st)
+	defer done()
 	docs := make([]*Document, 0, len(c.docs))
 	for _, d := range c.docs {
 		docs = append(docs, d)
 	}
 	SortByID(docs)
-	return docs, c.stats
+	stats := *c.stats
+	return docs, &stats
 }
 
 // SortByID orders documents by id.
@@ -698,10 +721,8 @@ func (idx *Index) search(st *store.Store, n Node, opts QueryOptions, keep int, d
 	if err := idx.checkVectors(st, n, opts, qs); err != nil {
 		return nil, 0, err
 	}
-	c := idx.cache(st)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.syncLocked(idx, st)
+	c, done := idx.reading(st)
+	defer done()
 	root := n
 	var knn *qnode
 	if n.typ == qVector && n.knn {
@@ -720,9 +741,8 @@ func (idx *Index) search(st *store.Store, n Node, opts QueryOptions, keep int, d
 			hits[i].Doc = d
 		}
 	} else {
-		c.stats.vectors, c.stats.noTagScore = qs, opts.NoTagScore
-		defer func() { c.stats.vectors, c.stats.noTagScore = nil, false }()
-		e := newScoreEngine(idx, c, c.stats)
+		e := newScoreEngine(idx, c, qs)
+		e.noTagScore = opts.NoTagScore
 		if knn == nil && keep >= 0 {
 			if best, total, ok := e.best(root, opts, keep); ok {
 				return best, total, nil
@@ -735,10 +755,9 @@ func (idx *Index) search(st *store.Store, n Node, opts QueryOptions, keep int, d
 		hits = e.hits(root, opts)
 	}
 	if knn != nil {
-		c.stats.vectors, c.stats.noTagScore = nil, false
 		hits = idx.knn(knn, qs[knn], hits)
 		if root == nil {
-			newScoreEngine(idx, c, c.stats).rateNearest(hits, opts)
+			newScoreEngine(idx, c, nil).rateNearest(hits, opts)
 		}
 	}
 	total := len(hits)
@@ -775,7 +794,7 @@ func (e *scoreEngine) hit(w walker, d *Document, scorer string, opts QueryOption
 	if opts.MatchedTerms {
 		h.Terms = found.terms(nil)
 	}
-	if len(e.stats.vectors) > 0 {
+	if len(e.vectors) > 0 {
 		h.Yields = e.rangeYields(found, d, nil)
 	}
 	return h
@@ -904,10 +923,8 @@ func (idx *Index) Content(st *store.Store, key string) *Document {
 // Summary returns the number of documents, distinct terms and term
 // postings of the index in st, for FT.INFO.
 func (idx *Index) Summary(st *store.Store) (docs, terms, records int) {
-	c := idx.cache(st)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.syncLocked(idx, st)
+	c, done := idx.reading(st)
+	defer done()
 	for _, list := range c.terms {
 		records += len(list.docs)
 	}
@@ -944,10 +961,8 @@ type IndexInfo struct {
 
 // Info returns idx's figures in st.
 func (idx *Index) Info(st *store.Store) IndexInfo {
-	c := idx.cache(st)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.syncLocked(idx, st)
+	c, done := idx.reading(st)
+	defer done()
 	in := IndexInfo{Docs: len(c.docs), Terms: len(c.terms), Bytes: c.bytes.Load(), MaxDocID: c.maxDocID}
 	for _, list := range c.terms {
 		in.TextRecords += len(list.docs)
@@ -984,10 +999,8 @@ func (idx *Index) Info(st *store.Store) IndexInfo {
 
 // taggedFields are the positions of the TAG fields that hold a value in st.
 func (idx *Index) taggedFields(st *store.Store) map[int]bool {
-	c := idx.cache(st)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.syncLocked(idx, st)
+	c, done := idx.reading(st)
+	defer done()
 	out := make(map[int]bool)
 	for pos, vals := range c.tags {
 		if len(vals) > 0 {
@@ -999,10 +1012,8 @@ func (idx *Index) taggedFields(st *store.Store) map[int]bool {
 
 // TagValues returns the distinct values of a TAG field in st, sorted.
 func (idx *Index) TagValues(st *store.Store, f *Field) []string {
-	c := idx.cache(st)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.syncLocked(idx, st)
+	c, done := idx.reading(st)
+	defer done()
 	out := make([]string, 0, len(c.tags[f.pos]))
 	for t := range c.tags[f.pos] {
 		if t != "" {
@@ -1048,10 +1059,8 @@ func (idx *Index) MemoryUsage() int64 {
 // Current reports, for each document, whether its key still holds it in
 // st: a write or a delete since the query read it makes it stale.
 func (idx *Index) Current(st *store.Store, docs []*Document) []bool {
-	c := idx.cache(st)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.syncLocked(idx, st)
+	c, done := idx.reading(st)
+	defer done()
 	out := make([]bool, len(docs))
 	for i, d := range docs {
 		now := c.docs[d.Key]

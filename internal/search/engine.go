@@ -13,6 +13,11 @@ type scoreEngine struct {
 	idx   *Index
 	c     *docCache
 	stats *Stats
+	// vectors are the query vectors of the query's vector ranges.
+	vectors map[*qnode][]float64
+	// noTagScore leaves tags out of scores, as RediSearch 8.10's tag
+	// readers do when they skip rich results (FT.HYBRID's text subquery).
+	noTagScore bool
 	// profile counts the seeks of each walker, for FT.PROFILE.
 	profile bool
 	// payload is the query's PAYLOAD, which HAMMING compares.
@@ -25,8 +30,8 @@ type scoreEngine struct {
 	near, last []int
 }
 
-func newScoreEngine(idx *Index, c *docCache, stats *Stats) *scoreEngine {
-	return &scoreEngine{idx: idx, c: c, stats: stats}
+func newScoreEngine(idx *Index, c *docCache, vectors map[*qnode][]float64) *scoreEngine {
+	return &scoreEngine{idx: idx, c: c, stats: c.stats, vectors: vectors}
 }
 
 // ready returns w, counted when the query is profiled.
@@ -146,7 +151,7 @@ func (e *scoreEngine) tagged(f *Field, value string, weight float64) walker {
 		return nil
 	}
 	found := match{kind: matchTerm, isTag: true, term: value, weight: weight, freq: 1, idf: e.stats.idf(len(docs)), holders: len(docs)}
-	if e.stats.noTagScore {
+	if e.noTagScore {
 		found.freq = 0
 	}
 	return e.ready(&listed{docs: docs, label: "TAG", name: value, found: found})
@@ -327,7 +332,7 @@ func (e *scoreEngine) holds(n *qnode, f *Field, d *Document) bool {
 	case qGeoShape:
 		return f.Type == FieldGeoShape && n.shape != nil && v.shape != nil && geoshapeMatch(n.dist, v.shape, n.shape)
 	case qVector:
-		return f.Vector != nil && e.stats.vectors != nil && v.vec != nil && f.Vector.distance(v.vec, e.stats.vectors[n]) <= n.radius
+		return f.Vector != nil && e.vectors != nil && v.vec != nil && f.Vector.distance(v.vec, e.vectors[n]) <= n.radius
 	}
 	return false
 }

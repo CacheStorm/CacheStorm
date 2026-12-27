@@ -82,17 +82,13 @@ func (idx *Index) Profile(st *store.Store, n Node, opts QueryOptions, limit int)
 	if n == nil || idx.checkVectors(st, n, opts, qs) != nil {
 		return &IterProfile{Type: "EMPTY", Estimate: -1}
 	}
-	c := idx.cache(st)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.syncLocked(idx, st)
+	c, done := idx.reading(st)
+	defer done()
 	if err := c.fillTerms(idx, n); err != nil {
 		// The search that ran the query first has failed with it.
 		return &IterProfile{Type: "EMPTY", Estimate: -1}
 	}
-	c.stats.vectors = qs
-	defer func() { c.stats.vectors = nil }()
-	e := newScoreEngine(idx, c, c.stats)
+	e := newScoreEngine(idx, c, qs)
 	e.profile = true
 	if n.typ == qVector && n.knn {
 		return e.profileKNN(n, qs[n], limit)

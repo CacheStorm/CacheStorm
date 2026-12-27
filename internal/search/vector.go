@@ -428,7 +428,7 @@ func (e *scoreEngine) rangeYields(m *match, d *Document, out [][2]string) [][2]s
 	}
 	if n := m.vector; n != nil && n.yield != "" {
 		f := e.idx.Field(n.field)
-		distance := f.Vector.distance(d.field(f.pos).vec, e.stats.vectors[n])
+		distance := f.Vector.distance(d.field(f.pos).vec, e.vectors[n])
 		out = append(out, [2]string{n.yield, FormatDistance(distance)})
 	}
 	for _, c := range m.children {

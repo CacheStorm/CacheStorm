@@ -69,16 +69,12 @@ func (idx *Index) Highlighter(st *store.Store, n Node, opts QueryOptions, doc *D
 		}
 		n = n.children[0]
 	}
-	c := idx.cache(st)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.syncLocked(idx, st)
+	c, done := idx.reading(st)
+	defer done()
 	if c.fillTerms(idx, n) != nil {
 		return h
 	}
-	c.stats.vectors = vectors
-	defer func() { c.stats.vectors = nil }()
-	e := newScoreEngine(idx, c, c.stats)
+	e := newScoreEngine(idx, c, vectors)
 	it := e.build(n, allFields)
 	if it == nil {
 		return h
