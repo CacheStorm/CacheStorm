@@ -39,7 +39,7 @@ func (v *ListValue) makeRoom(bytes, n int) {
 		return
 	}
 	size, count := listpackLimit()
-	v.quick = v.packedSize()+int64(bytes) > size || int64(v.l.count+n) > count
+	v.quick = v.packedSize()+int64(bytes) > size || int64(v.l.len()+n) > count
 }
 
 func (v *ListValue) packedSize() int64 { return packedHeader + v.packed }
@@ -63,7 +63,7 @@ func (v *ListValue) settle() {
 		return
 	}
 	size, count := listpackLimit()
-	v.quick = v.packedSize() > size/2 || int64(v.l.count) > count/2
+	v.quick = v.packedSize() > size/2 || int64(v.l.len()) > count/2
 }
 
 // Encoding is the list's OBJECT ENCODING. The caller holds the value's lock, at

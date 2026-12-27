@@ -20,11 +20,13 @@ import (
 const listChunkBytes = 4096
 
 type listChunk struct {
-	buf []byte
-	// lo and hi bound the live entries; wlo and whi the bytes ever written.
-	lo, hi   int
-	wlo, whi int
-	n        int
+	// buf[lo:] are the live entries; the capacity after them is room to
+	// append in unless backUsed, and the bytes before lo room to prepend in
+	// unless frontUsed: entries popped from that end were written there.
+	buf                 []byte
+	lo                  int
+	n                   int32
+	frontUsed, backUsed bool
 }
 
 func uvarintLen(x int) int {
@@ -84,146 +86,233 @@ func (c *listChunk) entryBefore(end int) (start, ds, de int) {
 
 func (c *listChunk) elem(ds, de int) []byte { return c.buf[ds:de:de] }
 
-func (c *listChunk) live() int { return c.hi - c.lo }
+func (c *listChunk) live() int { return len(c.buf) - c.lo }
 
-// newListChunk returns a chunk with room for need bytes, placed at the
-// front of its buffer for appending or at the back for prepending.
-func newListChunk(need int, front bool) *listChunk {
-	size := need
-	if size < listChunkBytes {
-		size = max(min(2*need, listChunkBytes), 32)
-	}
-	c := &listChunk{buf: make([]byte, size)}
+// newListChunk returns a chunk for the entries old, with room for more bytes
+// after them, or before them with front.
+func newListChunk(old []byte, n int32, more int, front bool) listChunk {
+	buf := slices.Grow([]byte(nil), len(old)+more)
+	c := listChunk{n: n}
 	if front {
-		c.lo, c.hi, c.wlo, c.whi = size, size, size, size
+		buf = buf[:cap(buf)]
+		c.lo = len(buf) - len(old)
+	} else {
+		buf = buf[:len(old)]
 	}
+	copy(buf[c.lo:], old)
+	c.buf = buf
 	return c
 }
 
-// grown is c in a new buffer with room for need more bytes after its live
-// entries (or before them, with front).
-func (c *listChunk) grown(need int, front bool) *listChunk {
-	// A quarter more than needed: amortised constant copying, with less
-	// slack than doubling would leave in every small list.
-	live := c.live()
-	size := max(min((live+need)*5/4+16, listChunkBytes), live+need)
-	nc := &listChunk{buf: make([]byte, size), n: c.n}
-	if front {
-		nc.lo = size - live
+// listRoom is the room to make for an entry of need bytes in a chunk that
+// holds live bytes, when entries of batch bytes, it included, are coming. A
+// chunk that grows gets a little more than it needs, which keeps the copying
+// constant for an element; one that is filled in one go fits.
+func listRoom(live, need, batch int) int {
+	room := batch
+	if live > 0 {
+		share := 8
+		if live >= 512 {
+			share = 4
+		}
+		room = max(room, need+(live+need)/share)
 	}
-	nc.hi = nc.lo + live
-	copy(nc.buf[nc.lo:], c.buf[c.lo:c.hi])
-	nc.wlo, nc.whi = nc.lo, nc.hi
-	return nc
+	return max(min(room, listChunkBytes-live), need)
 }
 
-// listChunks is the element storage of a ListValue.
+// listChunks is the element storage of a ListValue. A list of one chunk, as
+// most are, has it in one; more holds the chunks of a longer list, which has
+// nothing in one.
 type listChunks struct {
+	one  listChunk
+	more *listRun
+}
+
+type listRun struct {
 	chunks []*listChunk
 	count  int
 }
 
-func (l *listChunks) pushBack(el []byte) {
-	need := listEntrySize(len(el))
-	var c *listChunk
-	if k := len(l.chunks); k > 0 {
-		c = l.chunks[k-1]
-		if c.live()+need > listChunkBytes && c.n > 0 {
-			c = nil
-		} else if c.hi != c.whi || c.hi+need > len(c.buf) {
-			c = c.grown(need, false)
-			l.chunks[k-1] = c
-		}
+func (l *listChunks) len() int {
+	if l.more != nil {
+		return l.more.count
 	}
-	if c == nil {
-		c = newListChunk(need, false)
-		l.chunks = append(l.chunks, c)
-	}
-	putListEntry(c.buf, c.hi, el)
-	c.hi += need
-	c.whi = c.hi
-	c.n++
-	l.count++
+	return int(l.one.n)
 }
 
-func (l *listChunks) pushFront(el []byte) {
+// size is the number of chunks.
+func (l *listChunks) size() int {
+	switch {
+	case l.more != nil:
+		return len(l.more.chunks)
+	case l.one.n > 0:
+		return 1
+	}
+	return 0
+}
+
+func (l *listChunks) chunk(i int) *listChunk {
+	if l.more != nil {
+		return l.more.chunks[i]
+	}
+	return &l.one
+}
+
+// run returns the chunks as a run, which it makes for a list of one chunk.
+func (l *listChunks) run() *listRun {
+	if l.more == nil {
+		l.more = &listRun{}
+		if l.one.n > 0 {
+			first := l.one
+			l.more.chunks, l.more.count = []*listChunk{&first}, int(first.n)
+		}
+		l.one = listChunk{}
+	}
+	return l.more
+}
+
+// shrink drops the run of a list that has come down to one chunk or none.
+func (l *listChunks) shrink() {
+	if l.more == nil || len(l.more.chunks) > 1 {
+		return
+	}
+	chunks := l.more.chunks
+	l.one, l.more = listChunk{}, nil
+	if len(chunks) == 1 {
+		l.one = *chunks[0]
+	}
+}
+
+func (l *listChunks) noteCount(d int) {
+	if l.more != nil {
+		l.more.count += d
+	}
+}
+
+// pushBack appends el, the first of elements whose entries take batch bytes.
+func (l *listChunks) pushBack(el []byte, batch int) {
 	need := listEntrySize(len(el))
 	var c *listChunk
-	if len(l.chunks) > 0 {
-		c = l.chunks[0]
-		if c.live()+need > listChunkBytes && c.n > 0 {
-			c = nil
-		} else if c.lo != c.wlo || c.lo < need {
-			c = c.grown(need, true)
-			l.chunks[0] = c
-		}
+	if l.more != nil {
+		c = l.more.chunks[len(l.more.chunks)-1]
+		l.more.count++
+	} else if l.one.n > 0 {
+		c = &l.one
 	}
-	if c == nil {
-		c = newListChunk(need, true)
-		l.chunks = append(l.chunks, nil)
-		copy(l.chunks[1:], l.chunks)
-		l.chunks[0] = c
+	switch {
+	case c != nil && !c.backUsed && len(c.buf)+need <= min(cap(c.buf), c.lo+listChunkBytes):
+	case c == nil:
+		l.one = newListChunk(nil, 0, listRoom(0, need, batch), false)
+		c = &l.one
+	case c.live()+need > listChunkBytes:
+		nc := newListChunk(nil, 0, listRoom(0, need, max(batch, min(2*need, listChunkBytes))), false)
+		if l.more == nil {
+			l.run().count++
+		}
+		l.more.chunks = append(l.more.chunks, &nc)
+		c = &nc
+	default:
+		*c = newListChunk(c.buf[c.lo:], c.n, listRoom(c.live(), need, batch), false)
+	}
+	end := len(c.buf)
+	c.buf = c.buf[:end+need]
+	putListEntry(c.buf, end, el)
+	c.n++
+}
+
+// pushFront prepends el, the first of elements whose entries take batch bytes.
+func (l *listChunks) pushFront(el []byte, batch int) {
+	need := listEntrySize(len(el))
+	var c *listChunk
+	if l.size() > 0 {
+		c = l.chunk(0)
+	}
+	switch {
+	case c == nil:
+		l.one = newListChunk(nil, 0, listRoom(0, need, batch), true)
+		c = &l.one
+	case c.live()+need > listChunkBytes:
+		nc := newListChunk(nil, 0, listRoom(0, need, max(batch, min(2*need, listChunkBytes))), true)
+		r := l.run()
+		r.chunks = slices.Insert(r.chunks, 0, &nc)
+		c = &nc
+	case c.frontUsed || c.lo < need:
+		*c = newListChunk(c.buf[c.lo:], c.n, listRoom(c.live(), need, batch), true)
 	}
 	c.lo -= need
 	putListEntry(c.buf, c.lo, el)
-	c.wlo = c.lo
 	c.n++
-	l.count++
+	l.noteCount(1)
 }
 
 func (l *listChunks) popFront() []byte {
-	c := l.chunks[0]
+	c := l.chunk(0)
 	ds, de, end := c.entryAt(c.lo)
 	el := c.elem(ds, de)
-	c.lo = end
+	c.lo, c.frontUsed = end, true
 	c.n--
-	l.count--
+	l.noteCount(-1)
 	if c.n == 0 {
-		l.chunks[0] = nil
-		l.chunks = l.chunks[1:]
+		l.dropChunk(0)
 	}
 	return el
 }
 
 func (l *listChunks) popBack() []byte {
-	k := len(l.chunks) - 1
-	c := l.chunks[k]
-	start, ds, de := c.entryBefore(c.hi)
+	k := l.size() - 1
+	c := l.chunk(k)
+	start, ds, de := c.entryBefore(len(c.buf))
 	el := c.elem(ds, de)
-	c.hi = start
+	c.buf, c.backUsed = c.buf[:start], true
 	c.n--
-	l.count--
+	l.noteCount(-1)
 	if c.n == 0 {
-		l.chunks[k] = nil
-		l.chunks = l.chunks[:k]
+		l.dropChunk(k)
 	}
 	return el
 }
 
+// dropChunk takes out the first or the last chunk.
+func (l *listChunks) dropChunk(i int) {
+	if l.more == nil {
+		l.one = listChunk{}
+		return
+	}
+	r := l.more
+	r.chunks[i] = nil
+	if i == 0 {
+		r.chunks = r.chunks[1:]
+	} else {
+		r.chunks = r.chunks[:i]
+	}
+	l.shrink()
+}
+
 // locate returns the chunk holding element i and i's offset in it.
 func (l *listChunks) locate(i int) (int, int) {
-	if i < l.count/2 {
-		for ci, c := range l.chunks {
-			if i < c.n {
+	if i < l.len()/2 {
+		for ci := range l.size() {
+			n := int(l.chunk(ci).n)
+			if i < n {
 				return ci, i
 			}
-			i -= c.n
+			i -= n
 		}
 	}
-	j := l.count - 1 - i
-	for ci := len(l.chunks) - 1; ci >= 0; ci-- {
-		c := l.chunks[ci]
-		if j < c.n {
-			return ci, c.n - 1 - j
+	j := l.len() - 1 - i
+	for ci := l.size() - 1; ci >= 0; ci-- {
+		n := int(l.chunk(ci).n)
+		if j < n {
+			return ci, n - 1 - j
 		}
-		j -= c.n
+		j -= n
 	}
 	return -1, -1
 }
 
 // entry returns the bounds of the off-th entry of chunk c.
 func (c *listChunk) entry(off int) (start, ds, de, end int) {
-	if off < c.n/2 {
+	if off < int(c.n)/2 {
 		start = c.lo
 		for {
 			ds, de, end = c.entryAt(start)
@@ -234,8 +323,8 @@ func (c *listChunk) entry(off int) (start, ds, de, end int) {
 			off--
 		}
 	}
-	end = c.hi
-	for j := c.n - 1; ; j-- {
+	end = len(c.buf)
+	for j := int(c.n) - 1; ; j-- {
 		start, ds, de = c.entryBefore(end)
 		if j == off {
 			return start, ds, de, end
@@ -246,7 +335,7 @@ func (c *listChunk) entry(off int) (start, ds, de, end int) {
 
 func (l *listChunks) at(i int) []byte {
 	ci, off := l.locate(i)
-	c := l.chunks[ci]
+	c := l.chunk(ci)
 	_, ds, de, _ := c.entry(off)
 	return c.elem(ds, de)
 }
@@ -254,14 +343,14 @@ func (l *listChunks) at(i int) []byte {
 // each calls fn on elements from index from on, or backwards with
 // reverse, until fn returns false.
 func (l *listChunks) each(from int, reverse bool, fn func(i int, el []byte) bool) {
-	if from < 0 || from >= l.count {
+	if from < 0 || from >= l.len() {
 		return
 	}
 	ci, off := l.locate(from)
 	i := from
 	if reverse {
 		for ; ci >= 0; ci-- {
-			c := l.chunks[ci]
+			c := l.chunk(ci)
 			_, _, _, end := c.entry(off)
 			for k := off; k >= 0; k-- {
 				start, ds, de := c.entryBefore(end)
@@ -272,15 +361,15 @@ func (l *listChunks) each(from int, reverse bool, fn func(i int, el []byte) bool
 				end = start
 			}
 			if ci > 0 {
-				off = l.chunks[ci-1].n - 1
+				off = int(l.chunk(ci-1).n) - 1
 			}
 		}
 		return
 	}
-	for ; ci < len(l.chunks); ci++ {
-		c := l.chunks[ci]
+	for ; ci < l.size(); ci++ {
+		c := l.chunk(ci)
 		start, _, _, _ := c.entry(off)
-		for k := off; k < c.n; k++ {
+		for k := off; k < int(c.n); k++ {
 			ds, de, end := c.entryAt(start)
 			if !fn(i, c.elem(ds, de)) {
 				return
@@ -294,7 +383,7 @@ func (l *listChunks) each(from int, reverse bool, fn func(i int, el []byte) bool
 
 // all returns the elements as slices of the chunks.
 func (l *listChunks) all() [][]byte {
-	out := make([][]byte, 0, l.count)
+	out := make([][]byte, 0, l.len())
 	l.each(0, false, func(_ int, el []byte) bool {
 		out = append(out, el)
 		return true
@@ -305,30 +394,29 @@ func (l *listChunks) all() [][]byte {
 // setAt replaces the off-th element of chunk ci in a new buffer for the
 // chunk.
 func (l *listChunks) setAt(ci, off int, el []byte) {
-	c := l.chunks[ci]
+	c := l.chunk(ci)
 	start, _, _, end := c.entry(off)
 	need := listEntrySize(len(el))
-	nc := &listChunk{buf: make([]byte, c.live()-(end-start)+need), n: c.n}
-	w := copy(nc.buf, c.buf[c.lo:start])
-	putListEntry(nc.buf, w, el)
-	w += need
-	w += copy(nc.buf[w:], c.buf[end:c.hi])
-	nc.hi, nc.whi = w, w
-	l.chunks[ci] = nc
+	entry := make([]byte, need)
+	putListEntry(entry, 0, el)
+	*c = joinedChunk(int(c.n), c.buf[c.lo:start], entry, c.buf[end:])
 }
 
 func (l *listChunks) clone() listChunks {
-	c := listChunks{count: l.count, chunks: make([]*listChunk, len(l.chunks))}
-	for i, ch := range l.chunks {
-		buf := append([]byte(nil), ch.buf[ch.lo:ch.hi]...)
-		c.chunks[i] = &listChunk{buf: buf, hi: len(buf), whi: len(buf), n: ch.n}
+	if l.more == nil {
+		return listChunks{one: joinedChunk(int(l.one.n), l.one.buf[l.one.lo:])}
 	}
-	return c
+	r := &listRun{count: l.more.count, chunks: make([]*listChunk, len(l.more.chunks))}
+	for i, ch := range l.more.chunks {
+		c := joinedChunk(int(ch.n), ch.buf[ch.lo:])
+		r.chunks[i] = &c
+	}
+	return listChunks{more: r}
 }
 
 // trim keeps elements [start, stop], valid indexes with start <= stop.
 func (l *listChunks) trim(start, stop int) {
-	for i := l.count - 1; i > stop; i-- {
+	for i := l.len() - 1; i > stop; i-- {
 		l.popBack()
 	}
 	for i := 0; i < start; i++ {
@@ -337,42 +425,52 @@ func (l *listChunks) trim(start, stop int) {
 }
 
 // joinedChunk is a chunk of n entries, which are the parts one after another.
-func joinedChunk(n int, parts ...[]byte) *listChunk {
-	buf := bytes.Join(parts, nil)
-	return &listChunk{buf: buf, hi: len(buf), whi: len(buf), n: n}
+func joinedChunk(n int, parts ...[]byte) listChunk {
+	return listChunk{buf: bytes.Join(parts, nil), n: int32(n)}
 }
 
 // insertAt puts el before element i, or at the end when i is count.
 func (l *listChunks) insertAt(i int, el []byte) {
 	switch i {
 	case 0:
-		l.pushFront(el)
+		l.pushFront(el, 0)
 		return
-	case l.count:
-		l.pushBack(el)
+	case l.len():
+		l.pushBack(el, 0)
 		return
 	}
 	ci, off := l.locate(i)
-	c := l.chunks[ci]
+	c := l.chunk(ci)
 	at, _, _, _ := c.entry(off)
 	entry := make([]byte, listEntrySize(len(el)))
 	putListEntry(entry, 0, el)
-	before, after := c.buf[c.lo:at], c.buf[at:c.hi]
-	l.count++
+	before, after := c.buf[c.lo:at], c.buf[at:]
+	l.noteCount(1)
 	if c.live()+len(entry) <= listChunkBytes {
-		l.chunks[ci] = joinedChunk(c.n+1, before, entry, after)
+		*c = joinedChunk(int(c.n)+1, before, entry, after)
 		return
 	}
-	parts := make([]*listChunk, 0, 3)
+	var parts []*listChunk
+	add := func(n int, entries ...[]byte) {
+		nc := joinedChunk(n, entries...)
+		parts = append(parts, &nc)
+	}
+	rest := int(c.n) - off
 	if off > 0 {
-		parts = append(parts, joinedChunk(off, before))
+		add(off, before)
 	}
 	if len(after)+len(entry) <= listChunkBytes {
-		parts = append(parts, joinedChunk(c.n-off+1, entry, after))
+		add(rest+1, entry, after)
 	} else {
-		parts = append(parts, joinedChunk(1, entry), joinedChunk(c.n-off, after))
+		add(1, entry)
+		add(rest, after)
 	}
-	l.chunks = slices.Replace(l.chunks, ci, ci+1, parts...)
+	solo := l.more == nil
+	r := l.run()
+	r.chunks = slices.Replace(r.chunks, ci, ci+1, parts...)
+	if solo {
+		r.count++
+	}
 }
 
 // removeAt takes out the elements with the ascending indexes idx.
@@ -380,29 +478,41 @@ func (l *listChunks) removeAt(idx []int) {
 	if len(idx) == 0 {
 		return
 	}
-	l.count -= len(idx)
-	kept := l.chunks[:0:0]
-	first := 0
-	for _, c := range l.chunks {
-		in, _ := slices.BinarySearch(idx, first+c.n)
-		if in > 0 {
-			c = c.without(idx[:in], first)
+	if l.more == nil {
+		l.one = l.one.without(idx, 0)
+		if l.one.n == 0 {
+			l.one = listChunk{}
 		}
-		first += c.n + in
+		return
+	}
+	r := l.more
+	r.count -= len(idx)
+	kept := make([]*listChunk, 0, len(r.chunks))
+	first := 0
+	for _, c := range r.chunks {
+		n := int(c.n)
+		in, _ := slices.BinarySearch(idx, first+n)
+		if in > 0 {
+			nc := c.without(idx[:in], first)
+			c = &nc
+		}
+		first += n
 		idx = idx[in:]
 		if k := len(kept) - 1; in > 0 && k >= 0 && kept[k].live()+c.live() <= listChunkBytes {
 			p := kept[k]
-			kept[k] = joinedChunk(p.n+c.n, p.buf[p.lo:p.hi], c.buf[c.lo:c.hi])
+			nc := joinedChunk(int(p.n+c.n), p.buf[p.lo:], c.buf[c.lo:])
+			kept[k] = &nc
 		} else if c.n > 0 {
 			kept = append(kept, c)
 		}
 	}
-	l.chunks = kept
+	r.chunks = kept
+	l.shrink()
 }
 
 // without is c without the entries of the ascending indexes idx, c's first
 // entry being number first.
-func (c *listChunk) without(idx []int, first int) *listChunk {
+func (c *listChunk) without(idx []int, first int) listChunk {
 	parts := make([][]byte, 0, len(idx)+1)
 	from, off := c.lo, c.lo
 	for i := 0; len(idx) > 0; i++ {
@@ -414,7 +524,7 @@ func (c *listChunk) without(idx []int, first int) *listChunk {
 		}
 		off = end
 	}
-	return joinedChunk(c.n-len(parts), append(parts, c.buf[from:c.hi])...)
+	return joinedChunk(int(c.n)-len(parts), append(parts, c.buf[from:])...)
 }
 
 // slice returns elements [start, end) as slices of the chunks.

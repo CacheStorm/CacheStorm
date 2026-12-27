@@ -119,7 +119,7 @@ func TestHashFieldTTLHeapStaysBounded(t *testing.T) {
 	for i := 1; i <= 10000; i++ {
 		h.SetFieldExpireAt("a", int64(1_000_000+i))
 	}
-	n := len(h.ttl.heap)
+	n := len(h.ttl.Load().heap)
 	h.Unlock()
 	if n > 64 {
 		t.Fatalf("heap holds %d entries for one field", n)

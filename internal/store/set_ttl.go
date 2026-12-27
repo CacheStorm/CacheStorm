@@ -232,7 +232,7 @@ func (v *SetValue) ConvertToExpireEncoding() {
 			fits = false
 		}
 		if fits {
-			if v.dict == nil || len(v.order) != len(v.dict) {
+			if v.dict == nil || len(v.order()) != len(v.dict) {
 				v.toDict()
 			}
 			v.enc = setEncListpackEx
@@ -251,19 +251,19 @@ func (v *SetValue) ConvertToExpireEncoding() {
 // not in the order.
 func (v *SetValue) placeFor(t *setMemberTTLs, at int64) int {
 	if at == 0 {
-		return len(v.order)
+		return len(v.order())
 	}
-	for i, m := range v.order {
+	for i, m := range v.order() {
 		if other := t.get(m); other == 0 || other >= at {
 			return i
 		}
 	}
-	return len(v.order)
+	return len(v.order())
 }
 
 func (v *SetValue) lpexRemoveOrder(member string) {
-	if i := slices.Index(v.order, member); i >= 0 {
-		v.order = slices.Delete(v.order, i, i+1)
+	if i := slices.Index(v.order(), member); i >= 0 {
+		v.setOrder(slices.Delete(v.order(), i, i+1))
 	}
 }
 
@@ -311,7 +311,7 @@ func (v *SetValue) SetMemberExpire(member string, at int64) bool {
 		v.lpexRemoveOrder(member)
 		v.putTTL(t, member, at)
 		i := v.placeFor(t, at)
-		v.order = slices.Insert(v.order, i, member)
+		v.setOrder(slices.Insert(v.order(), i, member))
 		v.invalidateScan()
 		return true
 	}
@@ -337,11 +337,11 @@ func (v *SetValue) AddMemberEx(member string, at int64) bool {
 	}
 	t := v.ttl.Load()
 	if v.enc == setEncListpackEx {
-		if int64(len(v.order)) < setMaxListpackEntries.Load() && int64(len(member)) <= setMaxListpackValue.Load() {
+		if int64(len(v.order())) < setMaxListpackEntries.Load() && int64(len(member)) <= setMaxListpackValue.Load() {
 			v.dict[member] = struct{}{}
 			v.size.add(setMemberSize(member))
 			v.putTTL(t, member, at)
-			v.order = slices.Insert(v.order, v.placeFor(t, at), member)
+			v.setOrder(slices.Insert(v.order(), v.placeFor(t, at), member))
 			v.invalidateScan()
 			return true
 		}
@@ -402,7 +402,7 @@ func (v *SetValue) ExpireDue(now int64, limit int) []string {
 	var due []string
 	if v.enc == setEncListpackEx {
 		// The members are ordered by expiry, so the expired ones lead.
-		for _, m := range v.order {
+		for _, m := range v.order() {
 			at := t.get(m)
 			if at == 0 || at >= now || (limit > 0 && len(due) >= limit) {
 				break
@@ -475,7 +475,7 @@ func NewLoadedSetWithTTLs(members []string, ats []int64, listpackEx bool) *SetVa
 		for i, m := range members {
 			m = strings.Clone(m)
 			v.dict[m] = struct{}{}
-			v.order = append(v.order, m)
+			v.setOrder(append(v.order(), m))
 			if ats[i] != 0 {
 				t.put(m, ats[i])
 			}

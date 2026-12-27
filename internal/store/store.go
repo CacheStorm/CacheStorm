@@ -529,7 +529,7 @@ func (s *Store) GetBytes(key []byte) (*Entry, bool) {
 	if entry.IsExpired() {
 		return s.get(string(key), false, true)
 	}
-	if h, isHash := entry.Value.(*HashValue); isHash && h.minExpire.Load() != 0 {
+	if h, isHash := entry.Value.(*HashValue); isHash && h.HasFieldTTLs() {
 		return s.get(string(key), false, true)
 	}
 	entry.Touch()
@@ -599,7 +599,7 @@ func (s *Store) get(key string, write, touch bool) (*Entry, bool) {
 		return nil, false
 	}
 
-	if h, ok := entry.Value.(*HashValue); ok && h.minExpire.Load() != 0 {
+	if h, ok := entry.Value.(*HashValue); ok && h.HasFieldTTLs() {
 		settled, live, retry := s.settleHashFields(shard, key, entry, h, write)
 		if retry {
 			return s.get(key, write, touch)
@@ -1166,7 +1166,7 @@ func (s *Store) Exists(key string) bool {
 		return false
 	}
 
-	if h, ok := entry.Value.(*HashValue); ok && h.minExpire.Load() != 0 {
+	if h, ok := entry.Value.(*HashValue); ok && h.HasFieldTTLs() {
 		_, live, retry := s.settleHashFields(shard, key, entry, h, false)
 		if retry {
 			return s.Exists(key)

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"iter"
@@ -16,19 +17,24 @@ import (
 // buffer is copy-on-write, so members read from it stay valid.
 type SortedSetValue struct {
 	zl []byte
-	zn int
 	// adj corrects size, counted at the map form's rates, to the form the
 	// set is in.
-	adj     atomic.Int64
-	dict    map[string]float64
-	mu      sync.RWMutex
-	dead    bool
-	size    sizeCounter
-	index   atomic.Pointer[orderTree]
-	indexMu sync.Mutex
-	scanCache
-	big bool
+	adj   atomic.Int64
+	dict  map[string]float64
+	mu    sync.RWMutex
+	size  sizeCounter
+	index atomic.Pointer[orderTree]
+	collectionExtras
+	// The small fields share one word: zl's member count, whether the set
+	// is a skiplist, and whether it was deleted.
+	zn   int32
+	big  bool
+	dead bool
 }
+
+// orderBuilds keeps the readers of a big set from each building its order. The
+// sets share the locks, which are seldom taken.
+var orderBuilds [64]sync.Mutex
 
 // zsetSmallMax is the most members the packed form holds: its lookups are
 // linear, as a listpack's are, and zsetSmallBytes bounds what a change
@@ -39,21 +45,48 @@ const (
 )
 
 // zlEntry locates a member in the packed buffer: an uvarint length, the
-// member, and its score as 8 little-endian bytes.
+// member, and its score. A score that is an integer of at most 2^53 is an
+// uvarint, its zigzag form plus one; another one is a zero byte and the score's
+// 8 bytes, little-endian.
 type zlEntry struct {
 	start, ms, me, end int
 }
 
+// zlMaxInteger bounds the scores held as integers: a float64 holds all the
+// integers up to it.
+const zlMaxInteger = 1 << 53
+
 func (v *SortedSetValue) zlAt(off int) zlEntry {
-	n, k := binary.Uvarint(v.zl[off:])
-	e := zlEntry{start: off, ms: off + k}
-	e.me = e.ms + int(n)
-	e.end = e.me + 8
+	e := zlEntry{start: off}
+	if n := v.zl[off]; n < 0x80 {
+		e.ms = off + 1
+		e.me = e.ms + int(n)
+	} else {
+		n, k := binary.Uvarint(v.zl[off:])
+		e.ms = off + k
+		e.me = e.ms + int(n)
+	}
+	e.end = e.me + 1
+	if v.zl[e.me] == 0 {
+		e.end += 8
+	} else {
+		for v.zl[e.end-1] >= 0x80 {
+			e.end++
+		}
+	}
 	return e
 }
 
 func (v *SortedSetValue) zlScore(e zlEntry) float64 {
-	return math.Float64frombits(binary.LittleEndian.Uint64(v.zl[e.me:e.end]))
+	z := uint64(v.zl[e.me])
+	switch {
+	case z == 0:
+		return math.Float64frombits(binary.LittleEndian.Uint64(v.zl[e.me+1 : e.end]))
+	case z >= 0x80:
+		z, _ = binary.Uvarint(v.zl[e.me:e.end])
+	}
+	z--
+	return float64(int64(z>>1) ^ -int64(z&1))
 }
 
 func (v *SortedSetValue) zlEntryOf(e zlEntry) SortedEntry {
@@ -82,16 +115,21 @@ func (v *SortedSetValue) zlSplice(from, to int, ins []byte) {
 	v.zl = append(buf, v.zl[to:]...)
 }
 
-func zlEncode(member string, score float64) []byte {
+// zlAppend appends the entry of a member to buf.
+func zlAppend(buf []byte, member string, score float64) []byte {
 	if score == 0 {
 		// A listpack keeps a zero score as the integer 0, so -0 loses its
 		// sign there, and keeps losing it once the set converts.
 		score = 0
 	}
-	buf := make([]byte, 0, binary.MaxVarintLen32+len(member)+8)
 	buf = binary.AppendUvarint(buf, uint64(len(member)))
 	buf = append(buf, member...)
-	return binary.LittleEndian.AppendUint64(buf, math.Float64bits(score))
+	if score >= -zlMaxInteger && score <= zlMaxInteger {
+		if n := int64(score); float64(n) == score {
+			return binary.AppendUvarint(buf, uint64(n<<1^n>>63)+1)
+		}
+	}
+	return binary.LittleEndian.AppendUint64(append(buf, 0), math.Float64bits(score))
 }
 
 // NewSortedSet returns an empty sorted set sized for n members.
@@ -202,8 +240,9 @@ func (v *SortedSetValue) ordered() *orderTree {
 	if t := v.index.Load(); t != nil && t.count == len(v.dict) {
 		return t
 	}
-	v.indexMu.Lock()
-	defer v.indexMu.Unlock()
+	mu := &orderBuilds[uintptr(unsafe.Pointer(v))>>7%uintptr(len(orderBuilds))]
+	mu.Lock()
+	defer mu.Unlock()
 	if t := v.index.Load(); t != nil && t.count == len(v.dict) {
 		return t
 	}
@@ -217,29 +256,27 @@ func (v *SortedSetValue) ordered() *orderTree {
 }
 
 func (v *SortedSetValue) smallFind(member string) (zlEntry, bool) {
-	var found zlEntry
-	ok := false
-	v.zlEach(func(_ int, e zlEntry) bool {
+	for off := 0; off < len(v.zl); {
+		e := v.zlAt(off)
 		if e.me-e.ms == len(member) && string(v.zl[e.ms:e.me]) == member {
-			found, ok = e, true
-			return false
+			return e, true
 		}
-		return true
-	})
-	return found, ok
+		off = e.end
+	}
+	return zlEntry{}, false
 }
 
 // smallPos is the rank and offset where (score, member) goes in the buffer.
 func (v *SortedSetValue) smallPos(score float64, member string) (int, int) {
-	rank, off := v.zn, len(v.zl)
-	v.zlEach(func(i int, e zlEntry) bool {
+	rank, off := 0, 0
+	for off < len(v.zl) {
+		e := v.zlAt(off)
 		s := v.zlScore(e)
 		if s > score || (s == score && string(v.zl[e.ms:e.me]) >= member) {
-			rank, off = i, e.start
-			return false
+			break
 		}
-		return true
-	})
+		rank, off = rank+1, e.end
+	}
 	return rank, off
 }
 
@@ -251,7 +288,7 @@ func (v *SortedSetValue) Remove(member string) bool {
 		}
 		v.zlSplice(e.start, e.end, nil)
 		v.zn--
-		v.adj.Add(zsetMemberOverhd - zsetPackedOverhd)
+		v.adj.Add(zsetMemberSize(member) - int64(e.end-e.start))
 	} else {
 		score, exists := v.dict[member]
 		if !exists {
@@ -310,22 +347,31 @@ func (v *SortedSetValue) Add(member string, score float64) bool {
 // Put is Add for a set being built, which leaves the encoding to the caller.
 func (v *SortedSetValue) Put(member string, score float64) bool {
 	if v.dict == nil {
+		before := len(v.zl)
 		e, exists := v.smallFind(member)
 		if exists {
 			if v.zlScore(e) == score {
 				return false
 			}
-			v.zlSplice(e.start, e.end, nil)
-			v.zn--
 		} else if v.zn >= zsetSmallMax {
 			v.toDict()
 			return v.Put(member, score)
 		}
 		_, off := v.smallPos(score, member)
-		v.zlSplice(off, off, zlEncode(member, score))
-		v.zn++
+		var room [96]byte
+		entry := zlAppend(room[:0], member, score)
+		switch {
+		case !exists:
+			v.zlSplice(off, off, entry)
+			v.zn++
+		case off <= e.start:
+			v.zl = bytes.Join([][]byte{v.zl[:off], entry, v.zl[off:e.start], v.zl[e.end:]}, nil)
+		default:
+			v.zl = bytes.Join([][]byte{v.zl[:e.start], v.zl[e.end:off], entry, v.zl[off:]}, nil)
+		}
+		v.adj.Add(int64(len(v.zl) - before))
 		if !exists {
-			v.adj.Add(zsetPackedOverhd - zsetMemberOverhd)
+			v.adj.Add(-zsetMemberSize(member))
 		}
 		if len(v.zl) > zsetSmallBytes {
 			v.toDict()
@@ -369,7 +415,7 @@ func (v *SortedSetValue) toDict() {
 
 func (v *SortedSetValue) Card() int {
 	if v.dict == nil {
-		return v.zn
+		return int(v.zn)
 	}
 	return len(v.dict)
 }

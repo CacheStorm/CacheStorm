@@ -51,7 +51,7 @@ func memAcctRun(r *Router, s *store.Store, tx *Transaction, args ...string) stri
 func refValueSize(v store.Value) int64 {
 	switch v := v.(type) {
 	case *store.ListValue:
-		n := int64(250)
+		n := int64(112)
 		for _, el := range v.Elements() {
 			n += int64(len(el)) + 4
 		}

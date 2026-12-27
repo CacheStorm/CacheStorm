@@ -3,6 +3,7 @@ package store
 import (
 	"container/heap"
 	"sync"
+	"sync/atomic"
 )
 
 // hashFieldTTLOverhead is what a field's expiry adds to the hash's size: its
@@ -19,6 +20,9 @@ const MaxHashFieldExpireMS = (int64(1)<<48 - 1) >> 2
 type hashFieldTTLs struct {
 	at   map[string]int64
 	heap fieldTTLHeap
+	// next is the earliest expiry (unix ms), 0 when no field has one,
+	// readable without the hash's lock.
+	next atomic.Int64
 }
 
 type fieldTTLItem struct {
@@ -46,8 +50,8 @@ func (t *hashFieldTTLs) valid(it fieldTTLItem) bool {
 }
 
 // settle drops stale entries from the top of the heap, compacts a heap that
-// is mostly stale, and returns the earliest expiry (0 when none).
-func (t *hashFieldTTLs) settle() int64 {
+// is mostly stale, and notes the earliest expiry.
+func (t *hashFieldTTLs) settle() {
 	if len(t.heap) > 2*len(t.at)+32 {
 		t.heap = t.heap[:0]
 		for f, at := range t.at {
@@ -58,19 +62,21 @@ func (t *hashFieldTTLs) settle() int64 {
 	for len(t.heap) > 0 && !t.valid(t.heap[0]) {
 		heap.Pop(&t.heap)
 	}
-	if len(t.heap) == 0 {
-		return 0
+	next := int64(0)
+	if len(t.heap) > 0 {
+		next = t.heap[0].at
 	}
-	return t.heap[0].at
+	t.next.Store(next)
 }
 
 // FieldExpireAt returns field's expiry in unix milliseconds, 0 when it has
 // none. The caller holds the value's lock.
 func (v *HashValue) FieldExpireAt(field string) int64 {
-	if v.ttl == nil {
+	t := v.ttl.Load()
+	if t == nil {
 		return 0
 	}
-	return v.ttl.at[field]
+	return t.at[field]
 }
 
 // SetFieldExpireAt gives the existing field an expiry (unix milliseconds,
@@ -80,7 +86,8 @@ func (v *HashValue) SetFieldExpireAt(field string, at int64) {
 		return
 	}
 	v.UseFieldTTLs()
-	old, had := v.ttl.at[field]
+	t := v.ttl.Load()
+	old, had := t.at[field]
 	if had && old == at {
 		// Redis 8.12 leaves the field where it is (8.10 reinserted it).
 		return
@@ -88,58 +95,65 @@ func (v *HashValue) SetFieldExpireAt(field string, at int64) {
 	if !had {
 		v.size.add(hashFieldTTLOverhead)
 	}
-	v.ttl.at[field] = at
-	heap.Push(&v.ttl.heap, fieldTTLItem{at: at, field: field})
-	v.minExpire.Store(v.ttl.settle())
+	t.at[field] = at
+	heap.Push(&t.heap, fieldTTLItem{at: at, field: field})
+	t.settle()
 	v.orderPlaceLocked(field, old, at, v.FieldExpireAt)
 }
 
 // PersistField removes field's expiry and reports whether it had one. The
 // caller holds the value's write lock.
 func (v *HashValue) PersistField(field string) bool {
-	if v.ttl == nil {
+	t := v.ttl.Load()
+	if t == nil {
 		return false
 	}
-	old, ok := v.ttl.at[field]
+	old, ok := t.at[field]
 	if !ok {
 		return false
 	}
-	delete(v.ttl.at, field)
+	delete(t.at, field)
 	v.size.add(-hashFieldTTLOverhead)
-	v.minExpire.Store(v.ttl.settle())
+	t.settle()
 	v.orderPlaceLocked(field, old, 0, v.FieldExpireAt)
 	return true
 }
 
 // HasFieldTTLs reports whether any field has an expiry.
-func (v *HashValue) HasFieldTTLs() bool { return v.minExpire.Load() != 0 }
+func (v *HashValue) HasFieldTTLs() bool { return v.NextFieldExpiry() != 0 }
 
 // NextFieldExpiry returns the earliest field expiry (unix ms), 0 when none.
-func (v *HashValue) NextFieldExpiry() int64 { return v.minExpire.Load() }
+func (v *HashValue) NextFieldExpiry() int64 {
+	if t := v.ttl.Load(); t != nil {
+		return t.next.Load()
+	}
+	return 0
+}
 
 // UseFieldTTLs moves the hash to the encoding that keeps field expiries, as
 // Redis converts a listpack to listpackex as soon as HEXPIRE and its kin
 // run on it, whether or not a field gets an expiry. The caller holds the
 // value's write lock.
 func (v *HashValue) UseFieldTTLs() {
-	if v.ttl == nil {
-		v.ttl = &hashFieldTTLs{at: make(map[string]int64)}
+	if v.ttl.Load() == nil {
+		v.ttl.Store(&hashFieldTTLs{at: make(map[string]int64)})
 	}
 }
 
 // FieldTTLsUsed reports whether HEXPIRE or a kin ever ran on the hash,
 // which is what makes Redis report the listpackex encoding. The
 // caller holds the value's lock.
-func (v *HashValue) FieldTTLsUsed() bool { return v.ttl != nil }
+func (v *HashValue) FieldTTLsUsed() bool { return v.ttl.Load() != nil }
 
 // FieldExpiries returns a copy of the field expiries, nil when no field has
 // one. The caller holds the value's lock.
 func (v *HashValue) FieldExpiries() map[string]int64 {
-	if v.ttl == nil || len(v.ttl.at) == 0 {
+	t := v.ttl.Load()
+	if t == nil || len(t.at) == 0 {
 		return nil
 	}
-	out := make(map[string]int64, len(v.ttl.at))
-	for f, at := range v.ttl.at {
+	out := make(map[string]int64, len(t.at))
+	for f, at := range t.at {
 		out[f] = at
 	}
 	return out
@@ -175,10 +189,11 @@ func (v *HashValue) LiveField(field string, now int64) ([]byte, bool) {
 
 // expiredAt reports whether field has an expiry at or before now (> 0).
 func (v *HashValue) expiredAt(field string, now int64) bool {
-	if v.ttl == nil || now <= 0 {
+	t := v.ttl.Load()
+	if t == nil || now <= 0 {
 		return false
 	}
-	at := v.ttl.at[field]
+	at := t.at[field]
 	return at != 0 && at <= now
 }
 
@@ -205,7 +220,7 @@ func (v *HashValue) hasLiveField(now int64) bool {
 }
 
 func (v *HashValue) fieldsDue(now int64) bool {
-	m := v.minExpire.Load()
+	m := v.NextFieldExpiry()
 	return m != 0 && m <= now
 }
 
@@ -213,56 +228,61 @@ func (v *HashValue) fieldsDue(now int64) bool {
 // most limit of them when limit > 0, and returns their names. The caller
 // holds the value's write lock.
 func (v *HashValue) ExpireDueFields(now int64, limit int) []string {
-	if v.ttl == nil {
+	t := v.ttl.Load()
+	if t == nil {
 		return nil
 	}
 	var expired []string
-	for len(v.ttl.heap) > 0 && v.ttl.heap[0].at <= now {
+	for len(t.heap) > 0 && t.heap[0].at <= now {
 		if limit > 0 && len(expired) >= limit {
 			break
 		}
-		it := heap.Pop(&v.ttl.heap).(fieldTTLItem)
-		if !v.ttl.valid(it) {
+		it := heap.Pop(&t.heap).(fieldTTLItem)
+		if !t.valid(it) {
 			continue
 		}
 		v.DeleteField(it.field)
 		expired = append(expired, it.field)
 	}
-	v.minExpire.Store(v.ttl.settle())
+	t.settle()
 	return expired
 }
 
 // clearFieldTTL drops field's expiry, if any, when the field is overwritten
 // or deleted. The caller holds the value's write lock.
 func (v *HashValue) clearFieldTTL(field string) {
-	if v.ttl == nil {
+	t := v.ttl.Load()
+	if t == nil {
 		return
 	}
-	if _, ok := v.ttl.at[field]; ok {
-		delete(v.ttl.at, field)
+	if _, ok := t.at[field]; ok {
+		delete(t.at, field)
 		v.size.add(-hashFieldTTLOverhead)
-		v.minExpire.Store(v.ttl.settle())
+		t.settle()
 	}
 }
 
 func (v *HashValue) ttlSizeLocked() int64 {
-	if v.ttl == nil {
+	t := v.ttl.Load()
+	if t == nil {
 		return 0
 	}
-	return int64(len(v.ttl.at)) * hashFieldTTLOverhead
+	return int64(len(t.at)) * hashFieldTTLOverhead
 }
 
 func (v *HashValue) cloneTTLsLocked(dst *HashValue) {
-	if v.ttl == nil {
+	from := v.ttl.Load()
+	if from == nil {
 		return
 	}
-	dst.ttl = &hashFieldTTLs{at: make(map[string]int64, len(v.ttl.at))}
-	for f, at := range v.ttl.at {
-		dst.ttl.at[f] = at
-		dst.ttl.heap = append(dst.ttl.heap, fieldTTLItem{at: at, field: f})
+	t := &hashFieldTTLs{at: make(map[string]int64, len(from.at))}
+	for f, at := range from.at {
+		t.at[f] = at
+		t.heap = append(t.heap, fieldTTLItem{at: at, field: f})
 	}
-	heap.Init(&dst.ttl.heap)
-	dst.minExpire.Store(dst.ttl.settle())
+	heap.Init(&t.heap)
+	t.settle()
+	dst.ttl.Store(t)
 }
 
 // liveView returns a copy of the hash without the fields expired at now, for
@@ -280,16 +300,18 @@ func (v *HashValue) liveView(now int64) *HashValue {
 		out.put(f, val)
 		return true
 	})
-	if v.ttl != nil {
-		out.ttl = &hashFieldTTLs{at: make(map[string]int64)}
-		for f, at := range v.ttl.at {
+	from := v.ttl.Load()
+	if from != nil {
+		t := &hashFieldTTLs{at: make(map[string]int64)}
+		for f, at := range from.at {
 			if at > now {
-				out.ttl.at[f] = at
-				out.ttl.heap = append(out.ttl.heap, fieldTTLItem{at: at, field: f})
+				t.at[f] = at
+				t.heap = append(t.heap, fieldTTLItem{at: at, field: f})
 			}
 		}
-		heap.Init(&out.ttl.heap)
-		out.minExpire.Store(out.ttl.settle())
+		heap.Init(&t.heap)
+		t.settle()
+		out.ttl.Store(t)
 	}
 	return out
 }
@@ -400,7 +422,7 @@ func (s *Store) reapHashFieldsLocked(shard *Shard, key string, entry *Entry, h *
 	if empty {
 		h.markDeadLocked()
 	}
-	next := h.minExpire.Load()
+	next := h.NextFieldExpiry()
 	h.Unlock()
 	s.fireHashFieldsExpiredLocked(key, fields)
 	if empty {

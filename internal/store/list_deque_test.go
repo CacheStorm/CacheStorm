@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand"
+	"slices"
 	"testing"
 	"time"
 )
@@ -167,6 +168,14 @@ func TestListChunksMatchSliceModel(t *testing.T) {
 				})
 				if (reverse && want != -1) || (!reverse && want != len(model)) {
 					t.Fatalf("seed %d step %d: Range stopped at %d", seed, step, want)
+				}
+			}
+			if step%16 == 0 {
+				copied := v.Clone().(*ListValue)
+				from := rng.Intn(len(model) + 1)
+				if !slices.EqualFunc(copied.Elements(), model, bytes.Equal) ||
+					!slices.EqualFunc(copied.Slice(from, len(model)), model[from:], bytes.Equal) {
+					t.Fatalf("seed %d step %d: the clone differs", seed, step)
 				}
 			}
 			if got := v.SizeOf(); got != listBaseSize+sumListElems(model) {

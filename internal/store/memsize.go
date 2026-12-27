@@ -11,7 +11,7 @@ import "sync/atomic"
 // or sorted set counts at the map form's rates and adj corrects it to the form
 // the collection is in.
 const (
-	listBaseSize      = 250
+	listBaseSize      = 112
 	listElemOverhead  = 4
 	hashBaseSize      = 450
 	hashFieldOverhead = 88
@@ -22,14 +22,13 @@ const (
 	streamBaseSize    = 48
 	// The compact forms: a packed hash or listpack set costs its struct
 	// and a few bytes per element besides the bytes themselves, an intset
-	// eight bytes per member; adj holds the difference from the map form.
-	hashPackedBase     = 152
+	// and a packed sorted set their buffer; adj holds the difference from
+	// the map form.
+	hashPackedBase     = 120
 	hashPackedOverhead = 4
-	setCompactBase     = 160
+	setCompactBase     = 120
 	setListpackOverhd  = 3
-	setIntsetElem      = 10
-	zsetPackedBase     = 128
-	zsetPackedOverhd   = 11
+	zsetPackedBase     = 112
 )
 
 func listElemSize(el []byte) int64 { return int64(len(el)) + listElemOverhead }
@@ -104,7 +103,7 @@ func (v *SetValue) RecountSize() int64 {
 		}
 		return n
 	case v.enc == setEncIntset:
-		return setCompactBase + int64(intset(v.lp).Len())*setIntsetElem
+		return setCompactBase + int64(len(v.lp))
 	}
 	n := int64(setCompactBase)
 	v.Range(func(m string) bool {
@@ -117,13 +116,12 @@ func (v *SetValue) RecountSize() int64 {
 // RecountSize is what SizeOf maintains, counted from scratch for the form
 // the set is in. The caller holds the value's lock.
 func (v *SortedSetValue) RecountSize() int64 {
-	per, base := int64(zsetMemberOverhd), int64(zsetBaseSize)
 	if v.dict == nil {
-		per, base = zsetPackedOverhd, zsetPackedBase
+		return zsetPackedBase + int64(len(v.zl))
 	}
-	n := base
-	for m := range v.All() {
-		n += int64(len(m)) + per
+	n := int64(zsetBaseSize)
+	for m := range v.dict {
+		n += zsetMemberSize(m)
 	}
 	return n
 }
@@ -143,8 +141,8 @@ func (v *SetValue) memberCost(member string) int64 {
 	if v.dict != nil {
 		return setMemberSize(member)
 	}
-	if _, ok := setInteger(member); ok && v.enc == setEncIntset {
-		return setIntsetElem
+	if n, ok := setInteger(member); ok && v.enc == setEncIntset {
+		return int64(intset(v.lp).growth(n))
 	}
 	if int64(len(member)) > setMaxListpackValue.Load() || int64(v.Card()) >= min(setMaxListpackEntries.Load(), setLpMax) {
 		// The member moves the set to its map form.

@@ -110,20 +110,16 @@ func (v *StringValue) Clone() Value {
 type HashValue struct {
 	lp   []byte
 	dict map[string][]byte
-	// order lists the fields in Redis' listpack order while big is false
-	// (see hash_order.go).
-	order []string
-	mu    sync.RWMutex
-	size  sizeCounter
+	mu   sync.RWMutex
+	size sizeCounter
 	// adj corrects size, counted at the map form's rates, to the form the
 	// hash is in.
 	adj atomic.Int64
-	// minExpire is the earliest field expiry (unix ms), 0 when no field has
-	// one, readable without the lock.
-	minExpire atomic.Int64
 	// ttl holds the field expiries; nil until a field is first given one.
-	ttl *hashFieldTTLs
-	scanCache
+	ttl atomic.Pointer[hashFieldTTLs]
+	// The order in collectionExtras lists the fields in Redis' listpack
+	// order while the hash is a map and big is false (see hash_order.go).
+	collectionExtras
 	// The small fields share one word: lp's field count, whether the hash
 	// is past the listpack limits, and whether it was deleted.
 	lpN  int32
@@ -226,8 +222,8 @@ func (v *HashValue) Clone() Value {
 			cloned.dict[k] = append([]byte(nil), val...)
 		}
 	}
-	if v.order != nil {
-		cloned.order = append([]string(nil), v.order...)
+	if v.order() != nil {
+		cloned.setOrder(append([]string(nil), v.order()...))
 	}
 	v.cloneTTLsLocked(cloned)
 	return cloned
@@ -255,15 +251,15 @@ func NewListFrom(elems [][]byte) *ListValue {
 
 // AppendLoaded appends el to a list being built.
 func (v *ListValue) AppendLoaded(el []byte) {
-	v.l.pushBack(el)
+	v.l.pushBack(el, 0)
 	v.noteAdded(el)
-	if size, count := listpackLimit(); v.packedSize() > size || int64(v.l.count) > count {
+	if size, count := listpackLimit(); v.packedSize() > size || int64(v.l.len()) > count {
 		v.quick = true
 	}
 }
 
 // Len is the number of elements. The caller holds the value's lock.
-func (v *ListValue) Len() int { return v.l.count }
+func (v *ListValue) Len() int { return v.l.len() }
 
 // At returns element i, which is in range. The caller holds the value's
 // lock.
@@ -295,8 +291,10 @@ func (v *ListValue) PushFront(items ...[]byte) {
 		return
 	}
 	v.makeRoom(totalLen(items), len(items))
+	batch := listBatch(items)
 	for i := len(items) - 1; i >= 0; i-- {
-		v.l.pushFront(items[i])
+		v.l.pushFront(items[i], batch)
+		batch -= listEntrySize(len(items[i]))
 	}
 	v.noteAdded(items...)
 }
@@ -309,6 +307,18 @@ func totalLen(items [][]byte) int {
 	return n
 }
 
+// listBatch is the bytes the entries of items take.
+func listBatch(items [][]byte) int {
+	if len(items) == 1 {
+		return 0 // the entry itself, which the list looks at anyway
+	}
+	n := 0
+	for _, el := range items {
+		n += listEntrySize(len(el))
+	}
+	return n
+}
+
 // PopFront removes and returns up to n elements from the head. The caller
 // holds the value's lock.
 func (v *ListValue) PopFront(n int) [][]byte {
@@ -316,7 +326,7 @@ func (v *ListValue) PopFront(n int) [][]byte {
 }
 
 func (v *ListValue) pop(n int, front bool) [][]byte {
-	n = min(n, v.l.count)
+	n = min(n, v.l.len())
 	if n <= 0 {
 		return nil
 	}
@@ -349,7 +359,7 @@ func (v *ListValue) RUnlock() { v.mu.RUnlock() }
 // holds the value's lock.
 func (v *ListValue) IsDead() bool { return v.dead }
 
-func (v *ListValue) emptyLocked() bool { return v.l.count == 0 }
+func (v *ListValue) emptyLocked() bool { return v.l.len() == 0 }
 func (v *ListValue) markDeadLocked()   { v.dead = true }
 
 func (v *ListValue) Type() DataType { return DataTypeList }
@@ -375,8 +385,10 @@ func (v *ListValue) PushBack(items ...[]byte) {
 		return
 	}
 	v.makeRoom(totalLen(items), len(items))
+	batch := listBatch(items)
 	for _, el := range items {
-		v.l.pushBack(el)
+		v.l.pushBack(el, batch)
+		batch -= listEntrySize(len(el))
 	}
 	v.noteAdded(items...)
 }
@@ -385,7 +397,7 @@ func (v *ListValue) PushBack(items ...[]byte) {
 // does after TryGrow. The caller holds the value's write lock.
 func (v *ListValue) SetAt(i int, el []byte) {
 	ci, off := v.l.locate(i)
-	c := v.l.chunks[ci]
+	c := v.l.chunk(ci)
 	_, ds, de, _ := c.entry(off)
 	v.noteRemoved(c.elem(ds, de))
 	v.l.setAt(ci, off, el)
@@ -403,7 +415,7 @@ func (v *ListValue) Trim(start, stop int) {
 		}
 		return i < start
 	})
-	v.l.each(v.l.count-1, true, func(i int, el []byte) bool {
+	v.l.each(v.l.len()-1, true, func(i int, el []byte) bool {
 		if i > stop {
 			v.noteRemoved(el)
 		}
@@ -447,9 +459,6 @@ type SetValue struct {
 	// intset bytes (see set_intset.go) or the listpack (see set_forms.go).
 	dict map[string]struct{}
 	lp   []byte
-	// order is, for an intset, listpack or listpackex kept in dict, its
-	// member order.
-	order []string
 	// ttl holds the member expiries of a set that can hold them (a
 	// listpackex or a hash table with the expiry metadata), nil otherwise.
 	ttl  atomic.Pointer[setMemberTTLs]
@@ -458,7 +467,9 @@ type SetValue struct {
 	// adj corrects size, counted at the map form's rates, to the form the
 	// set is in.
 	adj atomic.Int64
-	scanCache
+	// The order in collectionExtras is, for an intset, listpack or
+	// listpackex kept in dict, its member order.
+	collectionExtras
 	// The small fields share one word: lp's member count, the encoding
 	// Redis would hold the set in, and whether the set was deleted.
 	lpN  int32
@@ -514,7 +525,8 @@ func (v *SetValue) RemoveMember(member string) bool {
 }
 func (v *SetValue) ClearMembers() {
 	v.dict, v.lp, v.lpN = nil, nil, 0
-	v.enc, v.order = setEncNone, nil
+	v.enc = setEncNone
+	v.setOrder(nil)
 	v.ttl.Store(nil)
 	v.adj.Store(0)
 	v.size.set(0)
@@ -545,8 +557,8 @@ func (v *SetValue) Clone() Value {
 			cloned.dict[k] = struct{}{}
 		}
 	}
-	if v.order != nil {
-		cloned.order = append([]string(nil), v.order...)
+	if v.order() != nil {
+		cloned.setOrder(append([]string(nil), v.order()...))
 	}
 	v.cloneTTLsLocked(cloned)
 	return cloned

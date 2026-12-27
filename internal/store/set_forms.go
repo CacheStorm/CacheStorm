@@ -135,7 +135,7 @@ func (v *SetValue) integersFitListpack() bool {
 	}
 	first, last := "", ""
 	if v.dict != nil {
-		first, last = v.order[0], v.order[len(v.order)-1]
+		first, last = v.order()[0], v.order()[len(v.order())-1]
 	} else {
 		ints := intset(v.lp)
 		first, last = strconv.FormatInt(ints.at(0), 10), strconv.FormatInt(ints.at(ints.Len()-1), 10)
@@ -170,7 +170,8 @@ func (v *SetValue) PrepareAdd(first string, n int) {
 
 // create gives an empty set the encoding for n members, of which first is one.
 func (v *SetValue) create(first string, n int) {
-	v.dict, v.order = nil, nil
+	v.dict = nil
+	v.setOrder(nil)
 	v.ttl.Store(nil)
 	v.adj.Store(0)
 	_, integer := setInteger(first)
@@ -272,8 +273,8 @@ func (v *SetValue) Range(fn func(member string) bool) {
 // returns: the members of an intset are all written in one buffer.
 func (v *SetValue) RangeTransient(fn func(member string) bool) {
 	switch {
-	case v.dict != nil && len(v.order) == len(v.dict):
-		for _, m := range v.order {
+	case v.dict != nil && len(v.order()) == len(v.dict):
+		for _, m := range v.order() {
 			if !fn(m) {
 				return
 			}
@@ -354,21 +355,23 @@ func (v *SetValue) addNewLocked(member string) {
 		switch v.enc {
 		case setEncIntset:
 			i, _ := v.findOrdered(member)
-			v.order = slices.Insert(v.order, i, member)
+			v.setOrder(slices.Insert(v.order(), i, member))
 		case setEncListpack, setEncListpackEx:
-			v.order = append(v.order, member)
+			v.setOrder(append(v.order(), member))
 		}
 		return
 	case v.enc == setEncIntset:
 		n, _ := setInteger(member)
 		i, _ := intset(v.lp).search(n)
-		v.lp = intset(v.lp).insert(i, n)
+		grown := intset(v.lp).insert(i, n)
+		v.adj.Add(int64(len(grown)-len(v.lp)) - setMemberSize(member))
+		v.lp = grown
 	default:
 		buf := make([]byte, 0, len(v.lp)+uvarintLen(len(member))+len(member))
 		v.lp = appendPacked(append(buf, v.lp...), member)
 		v.lpN++
+		v.adj.Add(setListpackOverhd - setMemberOverhead)
 	}
-	v.adj.Add(v.bufferedAdj(member))
 	v.spillLarge()
 }
 
@@ -380,9 +383,9 @@ func (v *SetValue) removeLocked(member string) bool {
 		if _, ok := v.dict[member]; !ok {
 			return false
 		}
-		if len(v.order) > 0 {
+		if len(v.order()) > 0 {
 			if i, ok := v.findOrdered(member); ok {
-				v.order = slices.Delete(v.order, i, i+1)
+				v.setOrder(slices.Delete(v.order(), i, i+1))
 			}
 		}
 		delete(v.dict, member)
@@ -398,7 +401,9 @@ func (v *SetValue) removeLocked(member string) bool {
 		if !ok {
 			return false
 		}
-		v.lp = intset(v.lp).remove(i)
+		shrunk := intset(v.lp).remove(i)
+		v.adj.Add(int64(len(shrunk)-len(v.lp)) + setMemberSize(member))
+		v.lp = shrunk
 	default:
 		from, to := findPacked(v.lp, member)
 		if from < 0 {
@@ -406,8 +411,8 @@ func (v *SetValue) removeLocked(member string) bool {
 		}
 		v.lp = append(append(make([]byte, 0, len(v.lp)-(to-from)), v.lp[:from]...), v.lp[to:]...)
 		v.lpN--
+		v.adj.Add(setMemberOverhead - setListpackOverhd)
 	}
-	v.adj.Add(-v.bufferedAdj(member))
 	return true
 }
 
@@ -415,11 +420,11 @@ func (v *SetValue) removeLocked(member string) bool {
 // In an intset it is otherwise the place it belongs in.
 func (v *SetValue) findOrdered(member string) (int, bool) {
 	if v.enc != setEncIntset {
-		i := slices.Index(v.order, member)
+		i := slices.Index(v.order(), member)
 		return i, i >= 0
 	}
 	n, _ := setInteger(member)
-	return slices.BinarySearchFunc(v.order, n, func(m string, n int64) int {
+	return slices.BinarySearchFunc(v.order(), n, func(m string, n int64) int {
 		at, _ := setInteger(m)
 		switch {
 		case at < n:
@@ -429,14 +434,6 @@ func (v *SetValue) findOrdered(member string) (int, bool) {
 		}
 		return 0
 	})
-}
-
-// bufferedAdj is what a member adds to adj in the buffer form.
-func (v *SetValue) bufferedAdj(member string) int64 {
-	if v.enc == setEncIntset {
-		return setIntsetElem - setMemberSize(member)
-	}
-	return setListpackOverhd - setMemberOverhead
 }
 
 // integersToListpack makes a listpack of an intset.
@@ -480,7 +477,8 @@ func (v *SetValue) toDict() {
 		order = append(order, m)
 		dict[m] = struct{}{}
 	}
-	v.dict, v.order = dict, order
+	v.dict = dict
+	v.setOrder(order)
 	v.lp, v.lpN = nil, 0
 	v.adj.Store(setBaseSize - setCompactBase)
 }
@@ -490,9 +488,10 @@ func (v *SetValue) toDict() {
 func (v *SetValue) convertLocked() {
 	v.toDict()
 	if t := v.ttl.Load(); t != nil && v.enc == setEncListpackEx {
-		t.renumber(v.order)
+		t.renumber(v.order())
 	}
-	v.enc, v.order = setEncHashtable, nil
+	v.enc = setEncHashtable
+	v.setOrder(nil)
 }
 
 // MaybeConvertToIntset makes an intset of a set of integers only, when one may
@@ -536,7 +535,8 @@ func (v *SetValue) become(next *SetValue, members []string) {
 	}
 	next.SizeOf()
 	size, _ := next.size.load()
-	v.dict, v.order = next.dict, next.order
+	v.dict = next.dict
+	v.setOrder(next.order())
 	v.lp, v.lpN = next.lp, next.lpN
 	v.enc = next.enc
 	v.adj.Store(next.adj.Load())

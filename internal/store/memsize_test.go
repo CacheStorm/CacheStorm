@@ -16,7 +16,7 @@ func TestCollectionSizeIsNotRecounted(t *testing.T) {
 	if got := l.SizeOf(); got != want {
 		t.Fatalf("SizeOf=%d, want %d", got, want)
 	}
-	l.l.pushBack([]byte("hidden"))
+	l.l.pushBack([]byte("hidden"), 0)
 	if got := l.SizeOf(); got != want {
 		t.Fatalf("SizeOf walked the list: %d", got)
 	}
@@ -59,7 +59,7 @@ func TestCollectionHelpersKeepSize(t *testing.T) {
 	z.Add("a", 5)
 	z.Add("dd", 1)
 	z.RemoveRangeByScore(2, 3)
-	if got, want := z.SizeOf(), z.RecountSize(); got != want || want != zsetPackedBase+1+2+2*zsetPackedOverhd {
+	if got, want := z.SizeOf(), z.RecountSize(); got != want || want != zsetPackedBase+(1+1+1)+(1+2+1) {
 		t.Fatalf("zset SizeOf=%d, want %d", got, want)
 	}
 }

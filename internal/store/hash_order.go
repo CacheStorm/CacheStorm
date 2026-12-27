@@ -171,8 +171,8 @@ func (v *HashValue) Range(fn func(field string, val []byte) bool) {
 		v.lpEach(func(e lpEntry) bool { return fn(v.lpField(e), v.lpVal(e)) })
 		return
 	}
-	if !v.big && len(v.order) == len(v.dict) {
-		for _, f := range v.order {
+	if !v.big && len(v.order()) == len(v.dict) {
+		for _, f := range v.order() {
 			if !fn(f, v.dict[f]) {
 				return
 			}
@@ -231,7 +231,7 @@ func (v *HashValue) put(field string, val []byte) ([]byte, bool) {
 	}
 	// An exact-size copy, as Redis reallocates a listpack: doubling
 	// would leave up to half of every small hash unused.
-	buf := make([]byte, len(v.lp), len(v.lp)+2*binary.MaxVarintLen32+len(field)+len(val))
+	buf := make([]byte, len(v.lp), len(v.lp)+uvarintLen(len(field))+len(field)+uvarintLen(len(val))+len(val))
 	copy(buf, v.lp)
 	v.lp = lpAppend(buf, field, val)
 	v.lpN++
@@ -266,13 +266,13 @@ func (v *HashValue) del(field string) ([]byte, bool) {
 func (v *HashValue) toDict() {
 	v.dict = make(map[string][]byte, v.lpN*2)
 	if !v.big {
-		v.order = make([]string, 0, v.lpN*2)
+		v.setOrder(make([]string, 0, v.lpN*2))
 	}
 	v.lpEach(func(e lpEntry) bool {
 		f := string(v.lp[e.fs:e.fe])
 		v.dict[f] = v.lpVal(e)
 		if !v.big {
-			v.order = append(v.order, f)
+			v.setOrder(append(v.order(), f))
 		}
 		return true
 	})
@@ -296,7 +296,7 @@ func (v *HashValue) SetOrder(fields []string) {
 			v.lp = buf
 		}
 	} else if !v.big {
-		v.order = append([]string(nil), fields...)
+		v.setOrder(append([]string(nil), fields...))
 	}
 	if int64(len(fields)) > hashListpackEntries.Load() {
 		v.convertLocked()
@@ -314,7 +314,7 @@ func (v *HashValue) SetOrder(fields []string) {
 
 func (v *HashValue) convertLocked() {
 	v.big = true
-	v.order = nil
+	v.setOrder(nil)
 }
 
 // FitEncoding converts the hash when field or val is too long for the
@@ -335,7 +335,7 @@ func (v *HashValue) orderAppendLocked(field string) {
 	if v.big {
 		return
 	}
-	v.order = append(v.order, field)
+	v.setOrder(append(v.order(), field))
 	v.noteCountLocked()
 }
 
@@ -343,9 +343,9 @@ func (v *HashValue) orderRemoveLocked(field string) {
 	if v.big {
 		return
 	}
-	for i, f := range v.order {
+	for i, f := range v.order() {
 		if f == field {
-			v.order = append(v.order[:i:i], v.order[i+1:]...)
+			v.setOrder(append(v.order()[:i:i], v.order()[i+1:]...))
 			return
 		}
 	}
@@ -389,11 +389,11 @@ func (v *HashValue) moveFieldLocked(from, to int) {
 		return
 	}
 	if v.dict != nil {
-		order := slices.Insert(slices.Clone(v.order), to, v.order[from])
+		order := slices.Insert(slices.Clone(v.order()), to, v.order()[from])
 		if to < from {
 			from++
 		}
-		v.order = slices.Delete(order, from, from+1)
+		v.setOrder(slices.Delete(order, from, from+1))
 		return
 	}
 	var moved lpEntry
@@ -419,7 +419,7 @@ func (v *HashValue) moveFieldLocked(from, to int) {
 // orderedFieldsLocked lists the fields of a listpack-form hash in order.
 func (v *HashValue) orderedFieldsLocked() []string {
 	if v.dict != nil {
-		return v.order
+		return v.order()
 	}
 	var out []string
 	v.lpEach(func(o lpEntry) bool {
@@ -465,12 +465,12 @@ func NewLoadedHash(items []string) (*HashValue, bool) {
 		v.adj.Store(int64(n) * (hashPackedOverhead - hashFieldOverhead))
 	} else {
 		v.dict = make(map[string][]byte, n)
-		v.order = make([]string, 0, n)
+		v.setOrder(make([]string, 0, n))
 		for i := 0; i+1 < len(items); i += 2 {
 			// The loader hands over strings sharing its input's bytes.
 			f := strings.Clone(items[i])
 			v.dict[f] = []byte(items[i+1])
-			v.order = append(v.order, f)
+			v.setOrder(append(v.order(), f))
 		}
 		v.adj.Store(hashBaseSize - hashPackedBase)
 	}

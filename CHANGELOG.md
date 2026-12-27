@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **`INVALIDATE` respects ACL key rules**: a user who may not write every key of the tags gets `NOPERM`, and nothing is deleted, as `/api/invalidate` of the HTTP API answers. It deleted keys outside the user's rules. In a cluster the other masters are asked for the tags' keys before they are told to delete them, so such a user's `INVALIDATE` takes a round trip more per tag; for users who may write all keys nothing changes. A user who is to invalidate tags shared with others needs `%W~*`.
+- **Small collections take less memory.** Measured on a running server with 50,000 keys of 10 elements, in bytes per key including the key (Redis 7.4 in brackets): lists 348, 422 before (224); sorted sets with integer scores 348, 444 before (227), with other scores 427, 444 before (287); hashes 406, 452 before (291); sets 340, 372 before (223); sets of integers 245, 277 before (104). A list keeps its first block of elements in its own header, integer scores take one to eight bytes in place of eight, and what only large or scanned collections need is allocated when they need it. Popping from one end of a short list while pushing to the other, and changing the score of a member of a small sorted set, are about 40% faster; pushing to a list takes 10-20 ns more per element. Strings are unchanged.
+- **`used_memory`, `MEMORY USAGE` and `maxmemory` count less for small collections**, following what they take now; sets of integers were counted at up to three times their size. With the same `maxmemory` more keys fit before eviction starts.
 
 ## [0.5.2] - 2026-12-27
 

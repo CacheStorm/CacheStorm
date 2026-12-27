@@ -65,6 +65,15 @@ func putIntsetMember(b []byte, w int, n int64) {
 	}
 }
 
+// growth is how many bytes insert adds for n.
+func (s intset) growth(n int64) int {
+	w := intsetWidth(n)
+	if len(s) > 0 {
+		w = max(w, int(s[0]))
+	}
+	return 1 + (s.Len()+1)*w - len(s)
+}
+
 // insert returns s with n added at position i (from search), widening every
 // member when n needs more bytes than they have.
 func (s intset) insert(i int, n int64) intset {
