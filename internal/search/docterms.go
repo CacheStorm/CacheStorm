@@ -11,7 +11,9 @@ import (
 
 // docTerm is one of a document's index terms.
 type docTerm struct {
-	term string
+	// in is the term's record in the cache the document is filed in, nil
+	// until it is.
+	in *termPostings
 	// freq is how often the document has it, weighted by the fields, and mask
 	// the fields that do.
 	freq uint32
@@ -25,6 +27,9 @@ type docTerm struct {
 // them, which is that of RediSearch 8.12's forward index.
 type docTerms struct {
 	list []docTerm
+	// read are the terms as the builder found them, until the document is
+	// filed.
+	read []*word
 	// places are the positions of each term in the document's text, from 1
 	// and increasing: the first one and then the steps between them, as
 	// uvarints.
@@ -34,10 +39,18 @@ type docTerms struct {
 	order string
 }
 
+// text is the term at i.
+func (t *docTerms) text(i int) string {
+	if in := t.list[i].in; in != nil {
+		return in.text
+	}
+	return t.read[i].text
+}
+
 // find returns the place of a term in the list, -1 when it is not there.
 func (t *docTerms) find(term string) int {
 	for i := range t.list {
-		if t.list[i].term == term {
+		if t.text(i) == term {
 			return i
 		}
 	}
@@ -92,6 +105,7 @@ type termsBuilder struct {
 	// number is that of the document at work.
 	number uint64
 	list   []docTerm
+	read   []*word
 	// seen are the terms, by place in list, and their positions in the
 	// order of the text, and order the words of the TEXT fields.
 	seen    []termAtPos
@@ -122,7 +136,8 @@ func (b *termsBuilder) free() {
 	if len(b.words) > maxKeptWords {
 		clear(b.words)
 	}
-	clear(b.list)
+	clear(b.read)
+	b.read = b.read[:0]
 	b.list, b.seen, b.order, b.maxFreq = b.list[:0], b.seen[:0], b.order[:0], 0
 	termsBuilders.Put(b)
 }
@@ -197,7 +212,7 @@ func (b *termsBuilder) soundOf(w *word) *word {
 func (b *termsBuilder) add(w *word, freq uint32, field uint64, pos uint32) {
 	if w.by != b.number {
 		w.by, w.at = b.number, uint32(len(b.list))
-		b.list = append(b.list, docTerm{term: w.text})
+		b.list, b.read = append(b.list, docTerm{}), append(b.read, w)
 	}
 	t := &b.list[w.at]
 	t.freq += freq
@@ -243,7 +258,7 @@ func (b *termsBuilder) done() docTerms {
 		}
 		from = b.starts[i]
 	}
-	return docTerms{list: slices.Clone(b.list), places: string(b.places), order: string(b.order)}
+	return docTerms{list: slices.Clone(b.list), read: slices.Clone(b.read), places: string(b.places), order: string(b.order)}
 }
 
 // wordSpan is where the words of a TEXT field are in the order of its
@@ -261,16 +276,26 @@ func (d *Document) words(field int) []string {
 	for len(order) > 0 {
 		i, n := binary.Uvarint(order)
 		order = order[n:]
-		out = append(out, d.terms.list[i].term)
+		out = append(out, d.terms.text(int(i)))
 	}
 	return out
 }
 
 // termPostings are the documents with a term, in the order of their ids, and
-// for each what a query reads of the term there.
+// for each what a query reads of the term there. A document that left the
+// index stays, marked gone, until enough of them can be taken out at once.
 type termPostings struct {
+	text  string
 	docs  postings
 	spots []termSpot
+	// live is how many of the documents are not gone.
+	live int
+	// seen are the fields the term was indexed in since its postings began:
+	// RediSearch's inverted index keeps the fields of every document it took,
+	// deleted ones included, until the term is gone, and opens a reader for a
+	// field only by them.
+	seen   uint64
+	blocks blockList
 }
 
 // termSpot is the place of a term in its document's list, and its frequency
@@ -278,7 +303,14 @@ type termPostings struct {
 type termSpot struct{ at, freq uint32 }
 
 func (p *termPostings) add(d *Document, at int) {
-	spot := termSpot{uint32(at), d.terms.list[at].freq}
+	t := &d.terms.list[at]
+	t.in = p
+	if p.live == 0 {
+		p.seen = 0
+	}
+	p.live++
+	p.seen |= t.mask
+	spot := termSpot{uint32(at), t.freq}
 	if n := len(p.docs); n == 0 || p.docs[n-1].id <= d.id {
 		p.docs, p.spots = append(p.docs, d), append(p.spots, spot)
 		return
@@ -286,6 +318,28 @@ func (p *termPostings) add(d *Document, at int) {
 	i := p.docs.from(d.id)
 	p.docs = slices.Insert(p.docs, i, d)
 	p.spots = slices.Insert(p.spots, i, spot)
+}
+
+// goneShare is the part of a term's documents, one in so many, that may be
+// gone ones.
+const goneShare = 8
+
+// drop counts out a document just marked gone. All others so marked were
+// counted out before.
+func (p *termPostings) drop() {
+	p.live--
+	if (len(p.docs)-p.live)*goneShare <= len(p.docs) {
+		return
+	}
+	to := 0
+	for i, d := range p.docs {
+		if !d.gone {
+			p.docs[to], p.spots[to] = d, p.spots[i]
+			to++
+		}
+	}
+	clear(p.docs[to:])
+	p.docs, p.spots = p.docs[:to], p.spots[:to]
 }
 
 // without takes the items at the given places, in their order, out of a list.
@@ -303,14 +357,4 @@ func without[T any](list []T, places []uint32) []T {
 	}
 	clear(list[to:])
 	return list[:to]
-}
-
-func (p *termPostings) remove(d *Document) {
-	for i := p.docs.from(d.id); i < len(p.docs) && p.docs[i].id == d.id; i++ {
-		if p.docs[i] == d {
-			p.docs = slices.Delete(p.docs, i, i+1)
-			p.spots = slices.Delete(p.spots, i, i+1)
-			return
-		}
-	}
 }

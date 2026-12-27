@@ -155,10 +155,10 @@ func (s *spellChecker) suggest(term string, mask uint64) SpellTerm {
 	var found []candidate
 	seen := map[string]bool{}
 	near := nearTo(term, s.distance)
-	for t, docs := range s.cache.terms {
-		if s.cache.termMasks[t]&mask != 0 && near(t) {
+	for t, p := range s.cache.terms {
+		if p.seen&mask != 0 && near(t) {
 			seen[t] = true
-			found = append(found, candidate{t, float64(len(docs.docs)) / s.divisor})
+			found = append(found, candidate{t, float64(p.live) / s.divisor})
 		}
 	}
 	for _, t := range s.include {

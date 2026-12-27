@@ -27,14 +27,21 @@ type reading struct {
 	fail  *loadFailure
 }
 
-// readAll reads the documents of the keys whose entries are given.
-func (idx *Index) readAll(jobs []reading) {
+// readAll reads the documents of the keys whose entries are given, and finds
+// the postings of their terms that c has. The caller holds c alone.
+func (c *docCache) readAll(idx *Index, jobs []reading) {
 	read := func(jobs []reading) {
 		for i := range jobs {
 			if j := &jobs[i]; j.entry != nil {
 				j.doc, j.fail = idx.load(j.key, j.entry, false, false)
 				if j.fail != nil && !j.fail.kept {
 					j.doc = nil
+				}
+				if j.doc != nil {
+					terms := &j.doc.terms
+					for i, w := range terms.read {
+						terms.list[i].in = c.terms[w.text]
+					}
 				}
 			}
 		}

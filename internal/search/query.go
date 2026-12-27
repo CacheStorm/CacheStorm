@@ -38,6 +38,8 @@ type Document struct {
 	// id orders documents as RediSearch's document ids do: by when the key
 	// was last indexed.
 	id int64
+	// gone is set once the document left its cache.
+	gone bool
 	// entry and value are what the document was read from, to tell when
 	// the key changed since.
 	entry *store.Entry
@@ -57,7 +59,7 @@ type Document struct {
 	// there for a hash whose fields have a time to live.
 	slot  uint32
 	timed bool
-	// unfiled is set once the document is in no list of its cache.
+	// unfiled is set once the document is in none of the lists unfile clears.
 	unfiled bool
 }
 

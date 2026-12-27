@@ -117,7 +117,9 @@ func (idx *Index) HybridFilterEmpty(st *store.Store, filter Node, opts QueryOpti
 			var mask uint64
 			if p := c.terms[n.str]; p != nil {
 				for i, d := range p.docs {
-					mask |= d.terms.list[p.spots[i].at].mask
+					if !d.gone {
+						mask |= d.terms.list[p.spots[i].at].mask
+					}
 				}
 			}
 			return mask&n.mask == 0

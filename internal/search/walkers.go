@@ -125,6 +125,9 @@ type listed struct {
 func (l *listed) seek(id int64) *Document {
 	for l.at = l.docs.after(l.at, id); l.at < len(l.docs); l.at++ {
 		d := l.docs[l.at]
+		if d.gone {
+			continue
+		}
 		if l.fields == 0 || d.terms.list[l.spots[l.at].at].mask&l.fields != 0 {
 			return d
 		}
@@ -140,7 +143,12 @@ func (l *listed) match() *match {
 	return &l.found
 }
 
-func (l *listed) size() int { return max(l.about, len(l.docs)) }
+func (l *listed) size() int {
+	if l.spots != nil {
+		return l.found.holders
+	}
+	return max(l.about, len(l.docs))
+}
 
 // anyOf walks the documents at least one of its members finds. A few members
 // are looked at one by one; many wait in a heap, the one with the lowest

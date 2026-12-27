@@ -24,34 +24,36 @@ type block struct {
 // blockList are the blocks of a term or a TAG value, by document id.
 type blockList []block
 
-// blockKey names a list: a term, or a value of the TAG field at a place in
-// the schema.
-type blockKey struct {
+// tagKey names the list of a value of the TAG field at a place in the schema.
+type tagKey struct {
 	field int
 	value string
 }
 
-// termField is the field of a term's list, which every TEXT field shares.
-const termField = -1
+// blockCount holds the lists of an index's TAG values, and those of terms no
+// document has any more. The other terms' are with their postings.
+type blockCount struct {
+	tags map[tagKey]blockList
+	left map[string]blockList
+}
 
-// blockCount holds the lists of an index.
-type blockCount map[blockKey]blockList
-
-// total is how many blocks there are.
-func (c blockCount) total() int {
+// blockTotal is how many blocks there are.
+func (c *docCache) blockTotal() int {
 	n := 0
-	for _, list := range c {
+	for _, p := range c.terms {
+		n += len(p.blocks)
+	}
+	for _, list := range c.blocks.tags {
+		n += len(list)
+	}
+	for _, list := range c.blocks.left {
 		n += len(list)
 	}
 	return n
 }
 
-// eachList calls visit with every list a document is in, once each, and with
-// how many documents a block of it takes.
-func eachList(idx *Index, d *Document, visit func(key blockKey, room int)) {
-	for i := range d.terms.list {
-		visit(blockKey{termField, d.terms.list[i].term}, termsPerBlock)
-	}
+// eachTag calls visit with every tag a document has, once each.
+func eachTag(idx *Index, d *Document, visit func(key tagKey)) {
 	for i := range idx.Fields {
 		if idx.Fields[i].Type != FieldTag {
 			continue
@@ -62,39 +64,54 @@ func eachList(idx *Index, d *Document, visit func(key blockKey, room int)) {
 			values = slices.Compact(slices.Sorted(slices.Values(values)))
 		}
 		for _, value := range values {
-			visit(blockKey{i, value}, tagsPerBlock)
+			visit(tagKey{i, value})
 		}
 	}
 }
 
-// add files a document, whose id is above those there are.
+// add files a document, whose id is above those there are, in a list whose
+// blocks take room of them.
+func (list blockList) add(id int64, room int) blockList {
+	if n := len(list); n > 0 && list[n-1].holds < room {
+		list[n-1].holds++
+		list[n-1].upTo = id
+		return list
+	}
+	return append(list, block{upTo: id, holds: 1})
+}
+
+// remove takes out a document that was filed.
+func (list blockList) remove(id int64) blockList {
+	at := sort.Search(len(list), func(i int) bool { return list[i].upTo >= id })
+	if at == len(list) {
+		return list
+	}
+	if list[at].holds--; list[at].holds > 0 {
+		return list
+	}
+	return slices.Delete(list, at, at+1)
+}
+
+// add files a document of the cache in the lists it is in.
 func (c blockCount) add(idx *Index, d *Document) {
-	eachList(idx, d, func(key blockKey, room int) {
-		list := c[key]
-		if n := len(list); n > 0 && list[n-1].holds < room {
-			list[n-1].holds++
-			list[n-1].upTo = d.id
-			return
-		}
-		c[key] = append(list, block{upTo: d.id, holds: 1})
-	})
+	for i := range d.terms.list {
+		p := d.terms.list[i].in
+		p.blocks = p.blocks.add(d.id, termsPerBlock)
+	}
+	eachTag(idx, d, func(key tagKey) { c.tags[key] = c.tags[key].add(d.id, tagsPerBlock) })
 }
 
 // remove takes out a document that was filed.
 func (c blockCount) remove(idx *Index, d *Document) {
-	eachList(idx, d, func(key blockKey, _ int) {
-		list := c[key]
-		at := sort.Search(len(list), func(i int) bool { return list[i].upTo >= d.id })
-		if at == len(list) {
-			return
+	for i := range d.terms.list {
+		p := d.terms.list[i].in
+		p.blocks = p.blocks.remove(d.id)
+	}
+	eachTag(idx, d, func(key tagKey) {
+		if list := c.tags[key].remove(d.id); len(list) > 0 {
+			c.tags[key] = list
+		} else {
+			delete(c.tags, key)
 		}
-		if list[at].holds--; list[at].holds > 0 {
-			return
-		}
-		if list = slices.Delete(list, at, at+1); len(list) == 0 {
-			delete(c, key)
-			return
-		}
-		c[key] = list
 	})
 }

@@ -319,9 +319,7 @@ func (idx *Index) explainIDs(n *qnode, st *store.Store) {
 		return
 	}
 	if n.typ == qIDs {
-		c := idx.cache(st)
-		c.mu.Lock()
-		c.syncLocked(idx, st)
+		c, done := idx.reading(st)
 		n.explainIDs = n.explainIDs[:0]
 		for _, k := range n.keyList {
 			var id int64
@@ -330,7 +328,7 @@ func (idx *Index) explainIDs(n *qnode, st *store.Store) {
 			}
 			n.explainIDs = append(n.explainIDs, id)
 		}
-		c.mu.Unlock()
+		done()
 	}
 	for _, ch := range n.children {
 		idx.explainIDs(ch, st)

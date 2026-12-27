@@ -131,17 +131,16 @@ func (e *scoreEngine) firstOnly(n *qnode) bool { return e.inNot || n.weight == 0
 // term walks the documents with a term in one of the fields. It is nil when
 // the index has not seen the term there since a document first had it.
 func (e *scoreEngine) term(term string, fields uint64, weight float64) walker {
-	p, seen := e.c.terms[term], e.c.termMasks[term]
-	if p == nil || seen&fields == 0 {
+	p := e.c.terms[term]
+	if p == nil || p.seen&fields == 0 {
 		return nil
 	}
-	docs := p.docs
-	if seen&^fields == 0 {
+	if p.seen&^fields == 0 {
 		fields = 0
 	}
 	return e.ready(&listed{
-		docs: docs, spots: p.spots, fields: fields, label: "TEXT", name: term,
-		found: match{kind: matchTerm, term: term, weight: weight, idf: e.stats.idf(len(docs)), holders: len(docs)},
+		docs: p.docs, spots: p.spots, fields: fields, label: "TEXT", name: term,
+		found: match{kind: matchTerm, term: term, weight: weight, idf: e.stats.idf(p.live), holders: p.live},
 	})
 }
 

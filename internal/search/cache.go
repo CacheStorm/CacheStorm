@@ -49,8 +49,8 @@ type docCache struct {
 	// renames are the keys renamed since the last query, in order, whose
 	// documents move to their new names with their ids.
 	renames [][2]string
-	// inherited are the ids renamed documents take, during a sync.
-	inherited map[string]int64
+	// heirs are, during a sync, the names the renames gave and took.
+	heirs map[string]heir
 	// maxDocID is RediSearch's last document id, deleted documents'
 	// included, as of the last sync.
 	maxDocID int64
@@ -66,11 +66,9 @@ type docCache struct {
 	all postings
 	// table has the documents' properties in columns.
 	table table
-	// termMasks are the fields each term was indexed in since its
-	// postings began: RediSearch's inverted index keeps the fields of
-	// every document it took, deleted ones included, until the term is
-	// gone, and opens a reader for a field only by them.
-	termMasks map[string]uint64
+	// emptied are terms that lost their last document during a sync. They
+	// go at its end, unless a document has them again.
+	emptied []*termPostings
 	// values are the NUMERIC and GEO fields' numbers, by schema position.
 	values map[int]*valueIndex
 	// blocks are those of the terms and the TAG values, for FT.INFO.
@@ -82,15 +80,22 @@ type docCache struct {
 	bytes atomic.Int64
 }
 
+// heir is what a name holds after the renames: the document that had the id,
+// or, without had, none the index knows.
+type heir struct {
+	id  int64
+	had bool
+}
+
 func (c *docCache) reset() {
 	c.bytes.Store(0)
 	c.docs = make(map[string]*Document)
 	c.terms = make(map[string]*termPostings)
 	c.all = nil
 	c.table = table{}
-	c.termMasks = make(map[string]uint64)
+	c.emptied = nil
 	c.values = make(map[int]*valueIndex)
-	c.blocks = make(blockCount)
+	c.blocks = blockCount{tags: make(map[tagKey]blockList), left: make(map[string]blockList)}
 	c.tags = make(map[int]map[string]postings)
 	c.suffix = newSuffixIndex()
 	c.stats = &Stats{}
@@ -123,6 +128,13 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 		delete(c.docs, d.Key)
 		c.stats.add(d, -1)
 		c.bytes.Add(-d.size())
+		d.gone = true
+		for i := range d.terms.list {
+			p := d.terms.list[i].in
+			if p.drop(); p.live == 0 {
+				c.emptied = append(c.emptied, p)
+			}
+		}
 		if d.unfiled {
 			return
 		}
@@ -132,24 +144,20 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 			c.table.order = slices.Delete(c.table.order, at, at+1)
 		}
 	}
-	for i := range d.terms.list {
-		t := &d.terms.list[i]
-		p := c.terms[t.term]
-		if add {
+	if add {
+		for i, w := range d.terms.read {
+			p := d.terms.list[i].in
 			if p == nil {
-				p = &termPostings{}
-				c.terms[t.term] = p
+				p = c.terms[w.text]
+			}
+			if p == nil {
+				p = &termPostings{text: w.text, blocks: c.blocks.left[w.text]}
+				delete(c.blocks.left, w.text)
+				c.terms[w.text] = p
 			}
 			p.add(d, i)
-			c.termMasks[t.term] |= t.mask
-		} else if p != nil {
-			if p.remove(d); len(p.docs) == 0 {
-				delete(c.terms, t.term)
-				delete(c.termMasks, t.term)
-			}
 		}
-	}
-	if add {
+		d.terms.read = nil
 		c.addSuffixTerms(idx, d)
 	}
 	for i := range idx.Fields {
@@ -188,11 +196,25 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 	}
 }
 
+// forgetTerms drops the terms no document has any more.
+func (c *docCache) forgetTerms() {
+	for _, p := range c.emptied {
+		if p.live == 0 && c.terms[p.text] == p {
+			delete(c.terms, p.text)
+			if len(p.blocks) > 0 {
+				c.blocks.left[p.text] = p.blocks
+			}
+		}
+	}
+	c.emptied = nil
+}
+
 // unfileMany is how many documents are taken out of the lists together.
 const unfileMany = 8
 
-// unfile takes the documents the keys hold out of every list, when they are
-// many: a list closes up once for all of them. index then only forgets them.
+// unfile takes the documents the keys hold out of the lists of values and of
+// all documents, when they are many: a list closes up once for all of them.
+// index then takes them out of the others.
 func (c *docCache) unfile(idx *Index, jobs []reading) {
 	var old []*Document
 	for i := range jobs {
@@ -205,34 +227,15 @@ func (c *docCache) unfile(idx *Index, jobs []reading) {
 	}
 	slices.SortFunc(old, func(a, b *Document) int { return cmp.Compare(a.id, b.id) })
 	places := make([]uint32, 0, len(old))
-	terms := make(map[*termPostings][]uint32)
 	for _, d := range old {
 		d.unfiled = true
 		if at := c.all.place(d); at >= 0 {
 			places = append(places, uint32(at))
 			c.table.remove(d)
 		}
-		for i := range d.terms.list {
-			if p := c.terms[d.terms.list[i].term]; p != nil {
-				if at := p.docs.place(d); at >= 0 {
-					terms[p] = append(terms[p], uint32(at))
-				}
-			}
-		}
 	}
+	slices.Sort(places)
 	c.all, c.table.order = without(c.all, places), without(c.table.order, places)
-	for p, places := range terms {
-		p.docs, p.spots = without(p.docs, places), without(p.spots, places)
-	}
-	for _, d := range old {
-		for i := range d.terms.list {
-			term := d.terms.list[i].term
-			if p := c.terms[term]; p != nil && len(p.docs) == 0 {
-				delete(c.terms, term)
-				delete(c.termMasks, term)
-			}
-		}
-	}
 	for i := range idx.Fields {
 		if nums := &idx.Fields[i]; nums.Type != FieldTag {
 			for _, d := range old {
@@ -253,6 +256,7 @@ func (c *docCache) unfile(idx *Index, jobs []reading) {
 			}
 		}
 		for t, places := range tags {
+			slices.Sort(places)
 			if left := without(m[t], places); len(left) > 0 {
 				m[t] = left
 			} else {
@@ -271,11 +275,11 @@ func (c *docCache) addSuffixTerms(idx *Index, d *Document) {
 		return
 	}
 	for i := range d.terms.list {
-		t := &d.terms.list[i]
-		if t.mask&mask == 0 || t.term == "" || t.term[0] == '+' || t.term[0] == '<' || t.term[0] == '~' || c.suffix.has(t.term) {
+		term := d.terms.text(i)
+		if d.terms.list[i].mask&mask == 0 || term == "" || term[0] == '+' || term[0] == '<' || term[0] == '~' || c.suffix.has(term) {
 			continue
 		}
-		c.suffix.add(t.term)
+		c.suffix.add(term)
 	}
 }
 
@@ -512,9 +516,7 @@ func (idx *Index) reading(st *store.Store) (c *docCache, done func()) {
 		return c, c.mu.RUnlock
 	}
 	c.mu.RUnlock()
-	c.mu.Lock()
-	c.syncLocked(idx, st)
-	c.mu.Unlock()
+	c.sync(idx, st)
 	// What another query brings in before the lock is held again is newer yet.
 	c.mu.RLock()
 	return c, c.mu.RUnlock
@@ -554,6 +556,23 @@ func SortByID(docs []*Document) {
 // Before reports whether a was indexed before b.
 func (d *Document) Before(b *Document) bool { return d.id < b.id }
 
+// sync brings the cache up to date with st. One that breaks off leaves the
+// cache to be read anew.
+func (c *docCache) sync(idx *Index, st *store.Store) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	whole := false
+	defer func() {
+		if !whole {
+			c.dirtyMu.Lock()
+			c.built = false
+			c.dirtyMu.Unlock()
+		}
+	}()
+	c.syncLocked(idx, st)
+	whole = true
+}
+
 // syncLocked brings the cache up to date with st.
 func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 	if latest := idx.cacheSet.latest.Load(); latest != nil {
@@ -587,7 +606,7 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 			}
 			return nil
 		})
-		idx.readAll(jobs)
+		c.readAll(idx, jobs)
 		for i := range jobs {
 			j := &jobs[i]
 			if count {
@@ -629,19 +648,16 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 		c.noteMaxDocID()
 		return
 	}
-	// A renamed document takes the id it had under its old name.
-	c.inherited = nil
+	// A renamed document takes the id it had under its old name, which holds
+	// it no more.
+	c.heirs = make(map[string]heir, 2*len(renames))
 	for _, r := range renames {
-		id, ok := c.inherited[r[0]]
-		if d := c.docs[r[0]]; d != nil {
-			id, ok = d.id, true
+		h, moved := c.heirs[r[0]]
+		if d := c.docs[r[0]]; d != nil && !moved {
+			h = heir{d.id, true}
 		}
-		if ok {
-			if c.inherited == nil {
-				c.inherited = make(map[string]int64)
-			}
-			c.inherited[r[1]] = id
-		}
+		c.heirs[r[0]] = heir{}
+		c.heirs[r[1]] = h
 	}
 	// A conditional write a later one took the place of took an id only
 	// when the key held no document then: as the later write comes after
@@ -660,15 +676,26 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 		entry, _ := st.Peek(key)
 		jobs = append(jobs, reading{key: key, entry: entry})
 	}
-	idx.readAll(jobs)
+	c.readAll(idx, jobs)
 	c.unfile(idx, jobs)
+	var unnumbered []reading
 	for i := range jobs {
-		key := jobs[i].key
-		settle(dirtySeq(dirty[key]))
-		c.refreshLocked(idx, key, dirty[key], jobs[i].doc)
+		key, seq := jobs[i].key, dirty[jobs[i].key]
+		if _, had := c.before(key); seq == keepID && !had && jobs[i].doc != nil {
+			unnumbered = append(unnumbered, jobs[i])
+			continue
+		}
+		settle(dirtySeq(seq))
+		c.refreshLocked(idx, key, seq, jobs[i].doc)
 	}
 	settle(math.MaxInt64)
-	c.inherited = nil
+	// These take the next ids, which follow from how many writes before them
+	// indexed nothing.
+	for i := range unnumbered {
+		c.refreshLocked(idx, unnumbered[i].key, 0, unnumbered[i].doc)
+	}
+	c.heirs = nil
+	c.forgetTerms()
 	c.noteMaxDocID()
 }
 
@@ -691,6 +718,18 @@ func (c *docCache) bySeq(dirty map[string]int64) []string {
 	return keys
 }
 
+// before returns the id of the document a key held before the writes a sync
+// brings in, but for the renames, if the index knows one.
+func (c *docCache) before(key string) (id int64, had bool) {
+	if h, moved := c.heirs[key]; moved {
+		return h.id, h.had
+	}
+	if d := c.docs[key]; d != nil {
+		return d.id, true
+	}
+	return 0, false
+}
+
 // refreshLocked puts doc, the document key holds now or nil without one, in the
 // place of the one it held. The document takes its id from seq,
 // the sequence number of the key's last write (the next one when seq is
@@ -700,10 +739,11 @@ func (c *docCache) bySeq(dirty map[string]int64) []string {
 // documents.)
 func (c *docCache) refreshLocked(idx *Index, key string, seq int64, doc *Document) *Document {
 	old, had := c.docs[key]
+	id, held := c.before(key)
 	if seq > 0 && seq&condID != 0 {
 		// RediSearch left an indexed document as it was: the write took
 		// no id.
-		if had {
+		if held {
 			c.skipped++
 			seq = keepID
 		} else {
@@ -714,15 +754,10 @@ func (c *docCache) refreshLocked(idx *Index, key string, seq int64, doc *Documen
 		c.index(idx, old, false)
 	}
 	ok := doc != nil
-	inherited, renamed := c.inherited[key]
 	switch {
-	case seq == keepID && ok && renamed:
-		doc.id = inherited
-		c.index(idx, doc, true)
-		return doc
-	case seq == keepID && had && ok:
+	case seq == keepID && ok && held:
 		// Not reindexed: the document keeps its id.
-		doc.id = old.id
+		doc.id = id
 		c.index(idx, doc, true)
 		return doc
 	case seq == keepID && !ok:
@@ -773,13 +808,19 @@ func (idx *Index) Fresh(st *store.Store, doc *Document) *Document {
 		return doc
 	}
 	c := idx.cache(st)
+	c.sync(idx, st)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var now *Document
 	if entry, ok = st.Peek(doc.Key); ok {
+		if d := c.docs[doc.Key]; d != nil && entry == d.entry && entry.Value == d.value && !hasFieldTTLs(entry.Value) {
+			return d
+		}
 		now, _ = idx.Load(doc.Key, entry, false)
 	}
-	return c.refreshLocked(idx, doc.Key, 0, now)
+	now = c.refreshLocked(idx, doc.Key, 0, now)
+	c.forgetTerms()
+	return now
 }
 
 func hasFieldTTLs(v store.Value) bool {
@@ -1043,7 +1084,7 @@ func (idx *Index) Summary(st *store.Store) (docs, terms, records int) {
 	c, done := idx.reading(st)
 	defer done()
 	for _, list := range c.terms {
-		records += len(list.docs)
+		records += list.live
 	}
 	return len(c.docs), len(c.terms), records
 }
@@ -1082,9 +1123,9 @@ func (idx *Index) Info(st *store.Store) IndexInfo {
 	defer done()
 	in := IndexInfo{Docs: len(c.docs), Terms: len(c.terms), Bytes: c.bytes.Load() + c.table.bytes.Load(), MaxDocID: c.maxDocID}
 	for _, list := range c.terms {
-		in.TextRecords += len(list.docs)
+		in.TextRecords += list.live
 	}
-	in.Blocks = c.blocks.total()
+	in.Blocks = c.blockTotal()
 	for _, vals := range c.tags {
 		in.TagValues += len(vals)
 		for _, list := range vals {
@@ -1141,13 +1182,14 @@ func (idx *Index) TagValues(st *store.Store, f *Field) []string {
 	return out
 }
 
+// termCost is what a term of a document takes there and in the term's postings.
+const termCost = 40
+
 // size estimates the memory a cached document and its postings take.
 func (d *Document) size() int64 {
 	n := int64(128+len(d.Key)) + int64(len(d.gaps))*8
 	n += int64(len(d.terms.places) + len(d.terms.order))
-	for i := range d.terms.list {
-		n += 48 + int64(len(d.terms.list[i].term))
-	}
+	n += int64(len(d.terms.list)) * termCost
 	for _, f := range d.fields {
 		n += 96 + int64(len(f.nums))*8
 		for _, t := range f.strs {
