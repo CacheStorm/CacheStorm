@@ -76,7 +76,7 @@ func (s *Shard) forgetMemLocked() {
 		return
 	}
 	if s.slots != nil {
-		for key, e := range s.data {
+		for key, e := range s.data.all() {
 			s.slots.slots[hashslot.Key(key)].mem.Add(-e.charged())
 		}
 	}
@@ -90,7 +90,7 @@ func (s *Shard) startMemLocked() {
 		return
 	}
 	s.memOn, s.memhist = true, new(KeysizeHist)
-	for key, e := range s.data {
+	for key, e := range s.data.all() {
 		s.memMoveLocked(key, 0, e.accounted.Load())
 	}
 }

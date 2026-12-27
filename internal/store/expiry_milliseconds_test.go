@@ -15,7 +15,7 @@ func TestExpiryMillisecondsFarFuture(t *testing.T) {
 	}
 	s.expiry.cycle()
 	for _, key := range []string{"a", "b", "c"} {
-		if _, ok := s.shards[s.shardIndex(key)].vol[key]; !ok {
+		if s.shards[s.shardIndex(key)].vol.get(key) == nil {
 			t.Errorf("%s is not among the keys with an expiry", key)
 		}
 	}

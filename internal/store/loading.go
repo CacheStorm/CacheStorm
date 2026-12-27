@@ -4,7 +4,7 @@ func (s *Store) BeginLoading() {
 	s.clock.loading.Store(true)
 	for _, shard := range &s.shards {
 		shard.mu.Lock()
-		for _, entry := range shard.data {
+		for _, entry := range shard.data.all() {
 			entry.bind(s.plain)
 		}
 		shard.mu.Unlock()
@@ -19,7 +19,7 @@ func (s *Store) EndLoading() {
 	for _, shard := range &s.shards {
 		shard.mu.RLock()
 		var expired []string
-		for key, entry := range shard.data {
+		for key, entry := range shard.data.all() {
 			if entry.IsExpired() {
 				expired = append(expired, key)
 			}

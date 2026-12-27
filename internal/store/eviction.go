@@ -353,7 +353,7 @@ func (ec *EvictionController) selectRandom() (string, bool) {
 		shard.mu.RLock()
 		defer shard.mu.RUnlock()
 		skipped := 0
-		for key := range shard.data {
+		for key := range shard.data.all() {
 			if shard.blessedLocked(key) {
 				blessedSeen = true
 				if skipped++; skipped > blessedSkip {
@@ -402,7 +402,7 @@ func (ec *EvictionController) sample(volatile bool) []candidate {
 		if volatile {
 			// The shard's keys with an expiry, not a walk of all its keys
 			// for one that has one.
-			for key := range shard.vol {
+			for key, entry := range shard.vol.all() {
 				if shard.blessedLocked(key) {
 					blessedSeen = true
 					if skipped++; skipped > blessedSkip {
@@ -410,13 +410,11 @@ func (ec *EvictionController) sample(volatile bool) []candidate {
 					}
 					continue
 				}
-				if entry := shard.data[key]; entry != nil {
-					candidates = append(candidates, candidateOf(key, entry))
-				}
+				candidates = append(candidates, candidateOf(key, entry))
 				break
 			}
 		} else {
-			for key, entry := range shard.data {
+			for key, entry := range shard.data.all() {
 				if shard.blessedLocked(key) {
 					blessedSeen = true
 					if skipped++; skipped > blessedSkip {

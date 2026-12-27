@@ -28,7 +28,7 @@ func TestMSETAtomicUnderOOM(t *testing.T) {
 	// CanAllocate is a RATIO check (newUsage/max < emergencyPct, hardcoded
 	// 0.95) — so the limit must be set before the fill and sized from a
 	// calibrated probe such that the fill lands just under the 0.95 line
-	// while the MSET's conservative estimate (268) pushes it over.
+	// while the MSET's conservative estimate (204) pushes it over.
 	s.ConfigureMemory(10<<20, store.EvictionNoEviction, 80, 90, 5)
 	const probeVal = 1000
 	runCmd(t, s, router, "SET", "probe", strings.Repeat("p", probeVal))
@@ -42,9 +42,9 @@ func TestMSETAtomicUnderOOM(t *testing.T) {
 
 	const fillerVal = 94000
 	fillDelta := e + int64(fillerVal+len("filler")+16)
-	// max = fillDelta/0.95 + 200: the fill ratio lands below 0.95 (accepted)
+	// max = fillDelta/0.95 + 150: the fill ratio lands below 0.95 (accepted)
 	// while the MSET's estimate pushes the ratio above 0.95 (rejected).
-	max := int64(float64(fillDelta)/0.95) + 200
+	max := int64(float64(fillDelta)/0.95) + 150
 	s.ConfigureMemory(max, store.EvictionNoEviction, 80, 90, 5)
 
 	runCmd(t, s, router, "SET", "filler", strings.Repeat("x", fillerVal))

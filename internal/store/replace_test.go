@@ -59,7 +59,7 @@ func TestReplaceFromPreservesOwnersAndAccounting(t *testing.T) {
 		t.Fatal("replacement did not schedule elapsed expiry")
 	}
 	sh := base.shards[base.shardIndex("new")]
-	_, held := sh.vol["new"]
+	_, held := sh.vol.lookup("new")
 	if !held || base.TTLMillis("new") <= 0 || tracker.Usage() != dst.MemUsage() {
 		t.Fatal("replacement lost expiry or memory accounting")
 	}

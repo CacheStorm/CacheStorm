@@ -96,7 +96,7 @@ func (s *Store) SetStringBatchOpts(pairs []StringPair, opts BatchSetOptions) (bo
 		newMem, oldMem := int64(0), int64(0)
 		expired := ""
 		for i, key := range keys {
-			previous := s.shards[s.shardIndex(key)].data[key]
+			previous := s.shards[s.shardIndex(key)].data.get(key)
 			live := previous != nil && !previous.IsExpired()
 			if previous != nil && !live && !s.passiveExpiry.Load() {
 				expired = key
@@ -147,8 +147,8 @@ func (s *Store) SetStringBatchOpts(pairs []StringPair, opts BatchSetOptions) (bo
 		notifyNew := s.Notifying(NotifyNew | NotifyOverwritten | NotifyTypeChanged)
 		for i, key := range keys {
 			shard := s.shards[s.shardIndex(key)]
-			entry := NewEntry(vals[i])
-			if previous := shard.data[key]; previous != nil && !previous.IsExpired() {
+			entry := newEntryFor(key, vals[i])
+			if previous := shard.data.get(key); previous != nil && !previous.IsExpired() {
 				entry.inheritAccess(previous)
 				if opts.KeepTTL {
 					entry.ExpiresAt.Store(previous.ExpiresAt.Load())
@@ -158,7 +158,7 @@ func (s *Store) SetStringBatchOpts(pairs []StringPair, opts BatchSetOptions) (bo
 				entry.ExpiresAt.Store(opts.ExpireAtMS)
 			}
 			if notifyNew {
-				if previous := shard.data[key]; previous == nil || previous.IsExpired() {
+				if previous := shard.data.get(key); previous == nil || previous.IsExpired() {
 					if created == nil {
 						created = make(map[string]bool)
 					}

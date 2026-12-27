@@ -145,7 +145,7 @@ func TestSetMoveRejectedGrowthAndSourceCredit(t *testing.T) {
 func TestSetMoveEvictionReleasesLocksAndReselects(t *testing.T) {
 	for _, remove := range []bool{false, true} {
 		s := NewStore()
-		s.ConfigureMemory(1700, EvictionAllKeysLRU, 70, 90, 128)
+		s.ConfigureMemory(1604, EvictionAllKeysLRU, 70, 90, 128)
 		member := strings.Repeat("m", 500)
 		if _, err := s.AddSetMembers("s", []string{member, "n"}); err != nil {
 			t.Fatal(err)

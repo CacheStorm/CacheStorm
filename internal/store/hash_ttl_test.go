@@ -211,7 +211,7 @@ func checkMemUsage(t *testing.T, s *Store) {
 	var want int64
 	for _, sh := range &s.shards {
 		sh.mu.RLock()
-		for k, e := range sh.data {
+		for k, e := range sh.data.all() {
 			want += footprint(k, e)
 		}
 		sh.mu.RUnlock()

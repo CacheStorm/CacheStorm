@@ -13,21 +13,19 @@ const (
 type Shard struct {
 	plain    *entryMeta
 	mu       sync.RWMutex
-	data     map[string]*Entry
+	data     keyTable
 	keyCount int64
 	memUsage int64
 	// expiring counts the entries with an expiry and expSum adds up their
 	// expiry times (unix ms, 128 bits), for INFO's expires and avg_ttl.
 	expiring           int64
 	expSumHi, expSumLo uint64
-	// vol holds the keys with an expiry, which active expiry samples as
+	// vol holds the entries with an expiry, which active expiry samples as
 	// Redis samples its expires dict. A key is in it once whatever its
 	// expiry, so rescheduling a key leaves nothing behind.
-	vol   map[string]struct{}
+	vol   keyTable
 	slots *slotIndex
 	hfe   *hashExpiryIndex
-	// scan orders the keys for SCAN while the shard is being scanned.
-	scan *keyScanIndex
 	// keysizes is INFO keysizes' histogram of the shard's keys, made with
 	// the first key it counts.
 	keysizes *KeysizeHist
@@ -42,16 +40,13 @@ type Shard struct {
 }
 
 func NewShard() *Shard {
-	return &Shard{
-		data: make(map[string]*Entry),
-	}
+	return &Shard{}
 }
 
 func (s *Shard) Get(key string) (*Entry, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	entry, ok := s.data[key]
-	return entry, ok
+	return s.data.lookup(key)
 }
 
 func (s *Shard) Set(key string, entry *Entry) int64 {
@@ -62,7 +57,7 @@ func (s *Shard) Set(key string, entry *Entry) int64 {
 }
 
 // footprint is what the shard charges for entry under key: the entry's
-// memory usage plus the key and map-slot overhead.
+// memory usage plus the key and its table slot, rounded up.
 func footprint[K string | []byte](key K, entry *Entry) int64 {
 	return entry.MemoryUsage() + int64(len(key)) + 16
 }
@@ -80,12 +75,22 @@ func (s *Shard) installLocked(key string, entry *Entry, held bool) (int64, *Entr
 	}
 	entry.bind(s.plain)
 	oldMem, oldTag := int64(0), int64(0)
-	old, exists := s.data[key]
+	h := hashKey(key)
+	var old *Entry
+	slot := s.data.slot(h, key)
+	exists := slot != nil
+	if exists {
+		old = *slot
+	}
 	if old != entry {
-		if exists {
-			s.subExpiry(key, old.ExpiresAt.Load())
+		if entry.Key() != key {
+			entry = entry.rehome(key)
+			entry.bind(s.plain)
 		}
-		s.addExpiry(key, entry.ExpiresAt.Load())
+		if exists {
+			s.subExpiry(old, old.ExpiresAt.Load())
+		}
+		s.addExpiry(entry, entry.ExpiresAt.Load())
 	}
 	if exists {
 		// Credit what was charged for the old entry, not its current size:
@@ -98,7 +103,6 @@ func (s *Shard) installLocked(key string, entry *Entry, held bool) (int64, *Entr
 		if s.slots != nil {
 			s.slots.add(key)
 		}
-		s.noteAddLocked(key)
 	}
 
 	if old != entry {
@@ -109,11 +113,10 @@ func (s *Shard) installLocked(key string, entry *Entry, held bool) (int64, *Entr
 	entry.accounted.Store(word)
 	s.moveKeysize(oldTag, sizeTagOf(word))
 	s.memUsage += newMem
-	if old != entry {
-		// An entry changed in place is in the map already; assigning it
-		// again would cost a map write and swap the stored key string for
-		// the caller's copy.
-		s.data[key] = entry
+	if !exists {
+		s.data.insert(h, entry)
+	} else if old != entry {
+		*slot = entry
 	}
 	if s.memOn {
 		prev := oldMem | oldTag<<chargeBits
@@ -140,8 +143,8 @@ func (s *Shard) deleteLocked(key string, entry *Entry) int64 {
 	s.moveKeysize(sizeTagOf(word), 0)
 	s.memUsage -= mem
 	s.keyCount--
-	s.subExpiry(key, entry.ExpiresAt.Load())
-	delete(s.data, key)
+	s.subExpiry(entry, entry.ExpiresAt.Load())
+	s.data.remove(hashKey(key), key)
 	delete(s.blessed, key)
 	if s.memOn {
 		s.trackMemLocked(key, word, 0)
@@ -160,7 +163,7 @@ func (s *Shard) deleteLocked(key string, entry *Entry) int64 {
 // accounted; a []byte key is looked up without being copied.
 func reaccountIn[K string | []byte](s *Shard, key K) int64 {
 	s.mu.RLock()
-	entry, ok := s.data[string(key)]
+	entry, ok := s.data.lookup(viewOf(key))
 	same := ok && accountWord(key, entry, false) == entry.accounted.Load()
 	s.mu.RUnlock()
 	if !ok || same {
@@ -169,7 +172,7 @@ func reaccountIn[K string | []byte](s *Shard, key K) int64 {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	entry, ok = s.data[string(key)]
+	entry, ok = s.data.lookup(viewOf(key))
 	if !ok {
 		return 0
 	}
@@ -194,7 +197,7 @@ func (s *Shard) Delete(key string) (int64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	entry, exists := s.data[key]
+	entry, exists := s.data.lookup(key)
 	if !exists {
 		return 0, false
 	}
@@ -209,13 +212,13 @@ func (s *Shard) updateExpiry(key string, expiresAt int64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	entry, exists := s.data[key]
+	entry, exists := s.data.lookup(key)
 	if !exists || entry.IsExpired() {
 		return false
 	}
-	s.subExpiry(key, entry.ExpiresAt.Load())
+	s.subExpiry(entry, entry.ExpiresAt.Load())
 	entry.ExpiresAt.Store(expiresAt)
-	s.addExpiry(key, expiresAt)
+	s.addExpiry(entry, expiresAt)
 	return true
 }
 
@@ -224,11 +227,11 @@ func (s *Shard) clearExpiry(key string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	entry, exists := s.data[key]
+	entry, exists := s.data.lookup(key)
 	if !exists || entry.IsExpired() || entry.ExpiresAt.Load() == 0 {
 		return false
 	}
-	s.subExpiry(key, entry.ExpiresAt.Load())
+	s.subExpiry(entry, entry.ExpiresAt.Load())
 	entry.ExpiresAt.Store(0)
 	return true
 }
@@ -236,8 +239,7 @@ func (s *Shard) clearExpiry(key string) bool {
 func (s *Shard) Exists(key string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.data[key]
-	return ok
+	return s.data.get(key) != nil
 }
 
 func (s *Shard) Len() int64 {
@@ -255,8 +257,8 @@ func (s *Shard) MemUsage() int64 {
 func (s *Shard) Keys() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	keys := make([]string, 0, len(s.data))
-	for k := range s.data {
+	keys := make([]string, 0, s.data.len())
+	for k := range s.data.all() {
 		keys = append(keys, k)
 	}
 	return keys
@@ -268,16 +270,15 @@ func (s *Shard) Flush() int64 {
 	freed := s.memUsage
 	s.forgetMemLocked()
 	if s.slots != nil {
-		for key := range s.data {
+		for key := range s.data.all() {
 			s.slots.remove(key)
 		}
 	}
-	s.data = make(map[string]*Entry)
-	s.scan = nil
+	s.data = keyTable{}
 	s.keyCount = 0
 	s.memUsage = 0
 	s.expiring, s.expSumHi, s.expSumLo = 0, 0, 0
-	s.vol = nil
+	s.vol = keyTable{}
 	s.keysizes, s.subexpiry = nil, 0
 	s.blessed = nil
 	return freed
@@ -286,32 +287,29 @@ func (s *Shard) Flush() int64 {
 func (s *Shard) GetAll() map[string]*Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	result := make(map[string]*Entry, len(s.data))
-	for k, v := range s.data {
+	result := make(map[string]*Entry, s.data.len())
+	for k, v := range s.data.all() {
 		result[k] = v
 	}
 	return result
 }
 
-func (s *Shard) addExpiry(key string, at int64) {
+func (s *Shard) addExpiry(e *Entry, at int64) {
 	if at <= 0 {
 		return
 	}
-	if s.vol == nil {
-		s.vol = make(map[string]struct{})
-	}
-	s.vol[key] = struct{}{}
+	s.vol.insert(hashKey(e.Key()), e)
 	s.expiring++
 	var carry uint64
 	s.expSumLo, carry = bits.Add64(s.expSumLo, uint64(at), 0)
 	s.expSumHi += carry
 }
 
-func (s *Shard) subExpiry(key string, at int64) {
+func (s *Shard) subExpiry(e *Entry, at int64) {
 	if at <= 0 {
 		return
 	}
-	delete(s.vol, key)
+	s.vol.remove(hashKey(e.Key()), e.Key())
 	s.expiring--
 	var borrow uint64
 	s.expSumLo, borrow = bits.Sub64(s.expSumLo, uint64(at), 0)
@@ -333,12 +331,8 @@ func (s *Store) Reserve(keys, expiring int) {
 	}
 	for _, sh := range &s.shards {
 		sh.mu.Lock()
-		if len(sh.data) == 0 {
-			sh.data = make(map[string]*Entry, per)
-		}
-		if perExp > 0 && len(sh.vol) == 0 {
-			sh.vol = make(map[string]struct{}, perExp)
-		}
+		sh.data.presize(per)
+		sh.vol.presize(perExp)
 		sh.mu.Unlock()
 	}
 }

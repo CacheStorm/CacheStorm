@@ -50,7 +50,7 @@ func TestVolatilePoliciesOnlyEvictKeysWithTTL(t *testing.T) {
 			for i := 0; i < NumShards; i++ {
 				sh := s.shards[i]
 				sh.mu.RLock()
-				for key := range sh.data {
+				for key := range sh.data.all() {
 					if len(key) > 10 && key[:11] == "persistent:" {
 						persistent++
 					}
@@ -82,7 +82,7 @@ func TestVolatileTTLPrefersSoonestExpiry(t *testing.T) {
 	for i := 0; i < NumShards; i++ {
 		sh := s.shards[i]
 		sh.mu.RLock()
-		for _, e := range sh.data {
+		for _, e := range sh.data.all() {
 			if at := e.ExpiresAt.Load(); at > 0 {
 				sum += at
 				n++

@@ -1,6 +1,9 @@
 package store
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 func (d *Databases) NewStaging() *Databases {
 	base := NewStore()
@@ -55,23 +58,22 @@ func (d *Databases) ReplaceFrom(src *Databases) error {
 		for j, shard := range &dst.shards {
 			shard.mu.Lock()
 			if dst.keyNotifier.HasWaiters() {
-				for key := range shard.data {
-					notifications = append(notifications, notification{dst, key})
+				for key := range shard.data.all() {
+					notifications = append(notifications, notification{dst, strings.Clone(key)})
 				}
 			}
 			delta -= shard.memUsage
-			shard.scan = nil
 			shard.forgetMemLocked()
 			if shard.slots != nil {
-				for key := range shard.data {
+				for key := range shard.data.all() {
 					shard.slots.remove(key)
 				}
 			}
 			if incoming == nil {
-				shard.data = make(map[string]*Entry)
+				shard.data = keyTable{}
 				shard.keyCount, shard.memUsage = 0, 0
 				shard.expiring, shard.expSumHi, shard.expSumLo = 0, 0, 0
-				shard.vol = nil
+				shard.vol = keyTable{}
 				shard.keysizes, shard.subexpiry = nil, 0
 			} else {
 				from := incoming.shards[j]
@@ -81,20 +83,19 @@ func (d *Databases) ReplaceFrom(src *Databases) error {
 				shard.expiring, shard.expSumHi, shard.expSumLo = from.expiring, from.expSumHi, from.expSumLo
 				shard.vol = from.vol
 				shard.keysizes, shard.subexpiry = from.keysizes, from.subexpiry
-				for key, entry := range shard.data {
+				for key, entry := range shard.data.all() {
 					entry.bind(dst.plain)
 					if shard.slots != nil {
-						shard.slots.add(key)
+						shard.slots.add(strings.Clone(key))
 					}
 					if from.slots != nil {
 						from.slots.remove(key)
 					}
 				}
-				from.data = make(map[string]*Entry)
-				from.scan = nil
+				from.data = keyTable{}
 				from.keyCount, from.memUsage = 0, 0
 				from.expiring, from.expSumHi, from.expSumLo = 0, 0, 0
-				from.vol = nil
+				from.vol = keyTable{}
 				from.keysizes, from.subexpiry = nil, 0
 				from.mu.Unlock()
 			}
@@ -155,6 +156,7 @@ func (d *Databases) ReplaceFrom(src *Databases) error {
 		if dst := d.slots[i].Load(); dst != nil {
 			for _, shard := range &dst.shards {
 				for key, entry := range shard.GetAll() {
+					key = strings.Clone(key)
 					dst.scheduleHashValue(key, entry.Value)
 					if !entry.IsExpired() {
 						dst.published(key, entry.Value)

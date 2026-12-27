@@ -8,7 +8,7 @@ func (s *Store) ShardLen(idx int) int {
 	sh := s.shards[idx]
 	sh.mu.RLock()
 	defer sh.mu.RUnlock()
-	return len(sh.data)
+	return sh.data.len()
 }
 
 // EachInShard calls fn for every unexpired entry of shard idx under the
@@ -17,7 +17,7 @@ func (s *Store) EachInShard(idx int, fn func(key string, e *Entry)) {
 	sh := s.shards[idx]
 	sh.mu.RLock()
 	defer sh.mu.RUnlock()
-	for k, e := range sh.data {
+	for k, e := range sh.data.all() {
 		if !e.IsExpired() {
 			fn(k, e)
 		}
@@ -39,7 +39,7 @@ func (s *Store) RandomKey() (string, bool) {
 		sh.mu.RLock()
 		var window [randomKeyWindow]string
 		n := 0
-		for k, e := range sh.data {
+		for k, e := range sh.data.all() {
 			if e.IsExpired() {
 				continue
 			}

@@ -33,7 +33,7 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 	overshoot := false
 	for {
 		shard.mu.Lock()
-		previous := shard.data[key]
+		previous := shard.data.get(key)
 		live := previous != nil && !previous.IsExpired()
 		if previous != nil && !live && !s.passiveExpiry.Load() && (options == nil || !options.Overwrite) {
 			shard.mu.Unlock()
@@ -147,10 +147,10 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 		}
 		var entry *Entry
 		if snapshot != nil {
-			entry = snapshot.rehome()
+			entry = snapshot.rehome(key)
 			entry.Value = value
 		} else if options != nil {
-			entry = NewEntry(value)
+			entry = newEntryFor(key, value)
 			if live {
 				entry.inheritAccess(previous)
 			}
@@ -168,12 +168,12 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 			if value == current {
 				entry = previous
 			} else {
-				entry = previous.rehome()
+				entry = previous.rehome(key)
 				entry.Value = value
 			}
 			entry.Touch()
 		} else {
-			entry = NewEntry(value)
+			entry = newEntryFor(key, value)
 		}
 		actual, _ := shard.installLocked(key, entry, plan.op != nil || plan.unlock != nil)
 		if reserved {

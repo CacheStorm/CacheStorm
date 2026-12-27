@@ -33,7 +33,7 @@ func (s *Store) SetNoEvict(key string, on bool) (changed, exists bool) {
 	shard := s.GetShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
-	entry := shard.data[key]
+	entry := shard.data.get(key)
 	if entry == nil || entry.IsExpired() {
 		return false, false
 	}
@@ -49,7 +49,7 @@ func (s *Store) NoEvict(key string) (blessed, exists bool) {
 	shard := s.GetShard(key)
 	shard.mu.RLock()
 	defer shard.mu.RUnlock()
-	entry := shard.data[key]
+	entry := shard.data.get(key)
 	if entry == nil || entry.IsExpired() {
 		return false, false
 	}
@@ -73,7 +73,7 @@ func (s *Store) BlessedKeys() []string {
 	for _, shard := range &s.shards {
 		shard.mu.RLock()
 		for key := range shard.blessed {
-			if entry := shard.data[key]; entry != nil && !entry.IsExpired() {
+			if entry := shard.data.get(key); entry != nil && !entry.IsExpired() {
 				out = append(out, key)
 			}
 		}

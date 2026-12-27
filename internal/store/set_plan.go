@@ -93,7 +93,7 @@ func (s *Store) moveSetMember(srcKey, dstKey, member string) (bool, error) {
 		unlockShards := lockTransferShards(s, srcKey, s, dstKey)
 		unlockEntries := func() { unlockShards(); s.setOpsMu.Unlock() }
 		srcShard, dstShard := s.shards[s.shardIndex(srcKey)], s.shards[s.shardIndex(dstKey)]
-		source := srcShard.data[srcKey]
+		source := srcShard.data.get(srcKey)
 		if source == nil {
 			unlockEntries()
 			return false, nil
@@ -110,7 +110,7 @@ func (s *Store) moveSetMember(srcKey, dstKey, member string) (bool, error) {
 			unlockEntries()
 			return false, ErrWrongType
 		}
-		previous := dstShard.data[dstKey]
+		previous := dstShard.data.get(dstKey)
 		live := previous != nil && !previous.IsExpired()
 		if previous != nil && !live && !s.passiveExpiry.Load() {
 			unlockEntries()
@@ -227,7 +227,7 @@ func (s *Store) moveSetMember(srcKey, dstKey, member string) (bool, error) {
 		src.RemoveMember(member)
 		entry := previous
 		if !live {
-			entry = NewEntry(dst)
+			entry = newEntryFor(dstKey, dst)
 		}
 		actual, _ := dstShard.setLocked(dstKey, entry)
 		if srcEmpty {

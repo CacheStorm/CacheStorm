@@ -272,7 +272,7 @@ func (s *Store) DeleteIfExpired(key string) bool {
 	shard := s.shards[idx]
 
 	shard.mu.Lock()
-	entry, exists := shard.data[key]
+	entry, exists := shard.data.lookup(key)
 	if !exists || !entry.IsExpired() {
 		shard.mu.Unlock()
 		return false
@@ -296,7 +296,7 @@ func (s *Store) DeleteIfExpired(key string) bool {
 func (s *Store) reapExpired(shard *Shard, key string, entry *Entry) (int64, bool) {
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
-	cur, ok := shard.data[key]
+	cur, ok := shard.data.lookup(key)
 	if !ok {
 		return 0, true
 	}
@@ -520,7 +520,7 @@ func (s *Store) Get(key string) (*Entry, bool) {
 func (s *Store) GetBytes(key []byte) (*Entry, bool) {
 	shard := s.shards[fnv32a(key)&ShardMask]
 	shard.mu.RLock()
-	entry, ok := shard.data[string(key)]
+	entry, ok := shard.data.lookup(viewOf(key))
 	shard.mu.RUnlock()
 	if !ok {
 		GlobalMetrics.RecordMiss()
@@ -727,7 +727,7 @@ func (s *Store) DeleteIfEmpty(key string, v Value) bool {
 	}
 	shard := s.shards[s.shardIndex(key)]
 	shard.mu.Lock()
-	entry, exists := shard.data[key]
+	entry, exists := shard.data.lookup(key)
 	if !exists || entry.Value != v {
 		shard.mu.Unlock()
 		return false
@@ -775,7 +775,7 @@ func (s *Store) SetEntry(key string, entry *Entry) error {
 	if entry == nil || entry.Value == nil {
 		return ErrWrongType
 	}
-	entry = entry.rehome()
+	entry = entry.rehome("")
 	entry.SetTags(append([]string(nil), entry.TagList()...))
 	size := entry.Value.SizeOf()
 	return s.applyValuePlan(key, nil, entry, func(Value) (ValuePlan, error) {
@@ -789,7 +789,7 @@ func (s *Store) Delete(key string) bool {
 
 	for {
 		shard.mu.Lock()
-		entry, exists := shard.data[key]
+		entry, exists := shard.data.lookup(key)
 		if !exists {
 			shard.mu.Unlock()
 			return false
@@ -817,7 +817,7 @@ func (s *Store) Delete(key string) bool {
 func (s *Store) evictObserved(key string, expected *Entry) bool {
 	shard := s.shards[s.shardIndex(key)]
 	shard.mu.Lock()
-	entry, ok := shard.data[key]
+	entry, ok := shard.data.lookup(key)
 	if !ok || entry != expected {
 		shard.mu.Unlock()
 		return false
@@ -920,7 +920,7 @@ func (s *Store) deleteBatchParallel(keys []string, dropped *droppedTags) ([]stri
 				shard := s.shards[sh]
 				shard.mu.Lock()
 				for _, key := range shardKeys {
-					entry, exists := shard.data[key]
+					entry, exists := shard.data.lookup(key)
 					if !exists {
 						continue
 					}
@@ -1097,7 +1097,7 @@ func (s *Store) deleteBatchKeys(keys []string, dropped *droppedTags) ([]string, 
 		shard.mu.Lock()
 		for ; i < len(ops) && ops[i].idx == idx; i++ {
 			key := ops[i].key
-			entry, exists := shard.data[key]
+			entry, exists := shard.data.lookup(key)
 			if !exists {
 				continue
 			}
@@ -1361,7 +1361,7 @@ func (s *Store) AppendLiveKeys(dst []string, keep func(key string, e *Entry) boo
 	for i := 0; i < NumShards; i++ {
 		sh := s.shards[i]
 		sh.mu.RLock()
-		for k, v := range sh.data {
+		for k, v := range sh.data.all() {
 			if !v.IsExpired() && keep(k, v) {
 				dst = append(dst, k)
 			}
@@ -1401,9 +1401,9 @@ func (s *Store) forEachLiveInShard(i int, batch []keyEntry, fn func(key string, 
 	sh := s.shards[i]
 	sh.mu.RLock()
 	if batch == nil {
-		batch = make([]keyEntry, 0, len(sh.data))
+		batch = make([]keyEntry, 0, sh.data.len())
 	}
-	for k, v := range sh.data {
+	for k, v := range sh.data.all() {
 		batch = append(batch, keyEntry{k, v})
 	}
 	sh.mu.RUnlock()

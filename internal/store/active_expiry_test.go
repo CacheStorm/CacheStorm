@@ -10,7 +10,7 @@ func volatileKeys(s *Store) int {
 	n := 0
 	for _, sh := range s.shards {
 		sh.mu.RLock()
-		n += len(sh.vol)
+		n += sh.vol.len()
 		sh.mu.RUnlock()
 	}
 	return n

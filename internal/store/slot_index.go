@@ -1,6 +1,7 @@
 package store
 
 import (
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -73,8 +74,8 @@ func (s *Store) EnableSlotIndex() {
 		shard.mu.Lock()
 		if shard.slots == nil {
 			shard.slots = idx
-			for key := range shard.data {
-				idx.add(key)
+			for key := range shard.data.all() {
+				idx.add(strings.Clone(key))
 			}
 		}
 		shard.mu.Unlock()

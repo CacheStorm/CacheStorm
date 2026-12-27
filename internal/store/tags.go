@@ -7,7 +7,7 @@ package store
 func (s *Store) UpdateTags(key string, fn func(tags []string) []string) bool {
 	shard := s.shards[s.shardIndex(key)]
 	shard.mu.Lock()
-	entry, ok := shard.data[key]
+	entry, ok := shard.data.lookup(key)
 	if !ok || entry.IsExpired() {
 		shard.mu.Unlock()
 		return false
@@ -77,7 +77,7 @@ func (s *Store) RemoveKeyTags(key string, tags []string) (removed int, ok bool) 
 func (s *Store) changeKeyTags(key string, tags []string, add bool) (int, bool) {
 	shard := s.shards[s.shardIndex(key)]
 	shard.mu.Lock()
-	entry, ok := shard.data[key]
+	entry, ok := shard.data.lookup(key)
 	if !ok {
 		shard.mu.Unlock()
 		return 0, false

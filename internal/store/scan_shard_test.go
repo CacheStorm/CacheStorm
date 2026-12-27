@@ -76,8 +76,7 @@ func TestScanShardReturnsStableKeysOnce(t *testing.T) {
 }
 
 // TestScanShardConcurrentWrites scans while another goroutine adds and
-// deletes keys, for the race detector: the index is sorted outside the
-// shard lock.
+// deletes keys, for the race detector.
 func TestScanShardConcurrentWrites(t *testing.T) {
 	s := NewStore()
 	for i := range 20000 {

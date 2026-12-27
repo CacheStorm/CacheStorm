@@ -107,12 +107,10 @@ func (a *activeExpiry) sample(shard *Shard, keys []string, now int64) ([]string,
 	shard.mu.RLock()
 	defer shard.mu.RUnlock()
 	n := 0
-	// Iteration starts at a random place in the map.
-	for key := range shard.vol {
-		if e := shard.data[key]; e != nil {
-			if at := e.ExpiresAt.Load(); at > 0 && at <= now {
-				keys = append(keys, key)
-			}
+	// The walk starts at a random place.
+	for key, e := range shard.vol.all() {
+		if at := e.ExpiresAt.Load(); at > 0 && at <= now {
+			keys = append(keys, key)
 		}
 		n++
 		if n == activeExpireSample {

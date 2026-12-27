@@ -15,7 +15,7 @@ func TestExpiryStatsMatchRecount(t *testing.T) {
 	recount := func() (n int64) {
 		for _, sh := range &s.shards {
 			sh.mu.RLock()
-			for _, e := range sh.data {
+			for _, e := range sh.data.all() {
 				if e.ExpiresAt.Load() > 0 {
 					n++
 				}

@@ -466,12 +466,12 @@ func (s *Store) settleHashFields(shard *Shard, key string, entry *Entry, h *Hash
 		if view.Len() == 0 {
 			return nil, false, false
 		}
-		e := entry.rehome()
+		e := entry.rehome("")
 		e.Value = view
 		return e, true, false
 	}
 	shard.mu.Lock()
-	if shard.data[key] != entry {
+	if shard.data.get(key) != entry {
 		shard.mu.Unlock()
 		return nil, false, true
 	}
@@ -517,7 +517,7 @@ func (s *Store) activeExpireHashFields(now int64) {
 func (s *Store) expireHashFieldsOf(key string, now int64, limit int) int {
 	shard := s.shards[s.shardIndex(key)]
 	shard.mu.Lock()
-	entry, ok := shard.data[key]
+	entry, ok := shard.data.lookup(key)
 	if !ok {
 		shard.mu.Unlock()
 		return 0

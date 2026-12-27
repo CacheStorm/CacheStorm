@@ -137,7 +137,7 @@ func (s *Store) ReapSetMembers(key string, members []string, now int64) ([]strin
 	}
 	shard := s.shards[s.shardIndex(key)]
 	shard.mu.Lock()
-	entry, ok := shard.data[key]
+	entry, ok := shard.data.lookup(key)
 	if !ok || entry.IsExpired() {
 		shard.mu.Unlock()
 		return nil, false

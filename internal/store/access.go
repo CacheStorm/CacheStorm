@@ -1,15 +1,17 @@
 package store
 
 import (
+	"math"
 	"math/rand/v2"
 	"sync/atomic"
 )
 
 // An entry's access word keeps what Redis keeps in an object's 24 lru bits,
 // for both eviction policies at once: the unix second of the last access
-// (bits 24 and up), and the LFU counter (bits 0-7) with the minute, modulo
+// (bits 24-55), and the LFU counter (bits 0-7) with the minute, modulo
 // 2^16, it was last decremented (bits 8-23). The counter follows Redis'
-// LFULogIncr and LFUDecrAndReturn.
+// LFULogIncr and LFUDecrAndReturn. Bits 56-63 are the length of the entry's
+// key (entry_key.go).
 const lfuInitVal = 5
 
 var (
@@ -31,7 +33,7 @@ func SetLFUParams(logFactor, decayTime int64) {
 func lfuMinutes(sec int64) uint64 { return uint64(sec/60) & 0xFFFF }
 
 func packAccess(sec int64, ldt, counter uint64) uint64 {
-	return uint64(sec)<<24 | ldt<<8 | counter
+	return uint64(min(max(sec, 0), math.MaxUint32))<<24 | ldt<<8 | counter
 }
 
 func newAccess(sec int64) uint64 { return packAccess(sec, lfuMinutes(sec), lfuInitVal) }
@@ -78,7 +80,7 @@ func (e *Entry) Touch() {
 	nowMin := lfuMinutes(now)
 	for {
 		old := e.access.Load()
-		next := packAccess(now, nowMin, lfuLogIncr(lfuDecr(old, nowMin)))
+		next := packAccess(now, nowMin, lfuLogIncr(lfuDecr(old, nowMin))) | old&keyLenMask
 		if e.access.CompareAndSwap(old, next) {
 			return
 		}
@@ -88,12 +90,12 @@ func (e *Entry) Touch() {
 // inheritAccess gives an entry replacing prev under the same key prev's LFU
 // counter, the lookup that found prev counted.
 func (e *Entry) inheritAccess(prev *Entry) {
-	e.access.Store(prev.access.Load())
+	e.setAccess(prev.access.Load())
 	e.Touch()
 }
 
 // LastAccess is the unix second of the key's last access.
-func (e *Entry) LastAccess() int64 { return int64(e.access.Load() >> 24) }
+func (e *Entry) LastAccess() int64 { return int64(e.access.Load() &^ keyLenMask >> 24) }
 
 // IdleSeconds is how long ago the key was last accessed, as OBJECT IDLETIME
 // reports it.
@@ -110,7 +112,7 @@ func (e *Entry) LFUCount() uint8 {
 func (e *Entry) SetIdleSeconds(idle int64) {
 	for {
 		old := e.access.Load()
-		if e.access.CompareAndSwap(old, packAccess(nowUnix()-idle, 0, 0)|old&0xFFFFFF) {
+		if e.access.CompareAndSwap(old, packAccess(nowUnix()-idle, 0, 0)|old&(keyLenMask|0xFFFFFF)) {
 			return
 		}
 	}

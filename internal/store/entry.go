@@ -730,13 +730,14 @@ func (e *Entry) bind(plain *entryMeta) {
 }
 
 // rehome returns a new entry for the same value with the same metadata, to
-// be installed under another key.
-func (e *Entry) rehome() *Entry {
-	n := &Entry{Value: e.Value}
+// be installed under key.
+func (e *Entry) rehome(key string) *Entry {
+	n := newKeyEntry(key)
+	n.Value = e.Value
 	if tags := e.TagList(); len(tags) > 0 {
 		n.meta.Store(sharedMeta(nil, tags))
 	}
-	n.access.Store(e.access.Load())
+	n.setAccess(e.access.Load())
 	n.ExpiresAt.Store(e.ExpiresAt.Load())
 	return n
 }
@@ -759,10 +760,9 @@ func (e *Entry) IsExpired() bool {
 	return now >= expiresAt
 }
 
-// EntryOverhead is what a key costs besides its name, value and tags: the
-// 48-byte Entry and its slot in the shard's map (measured at about 32 bytes
-// per key on a heap profile of a million small strings).
-const EntryOverhead = 80
+// EntryOverhead is what a key costs besides its name, its slot in the
+// shard's table (footprint adds both), its value and its tags: the Entry.
+const EntryOverhead = 48
 
 func entryMetadataSize(tags []string) int64 {
 	size := int64(EntryOverhead)

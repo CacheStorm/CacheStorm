@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"weak"
@@ -602,7 +603,7 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 		var jobs []reading
 		st.ForEachLive(func(key string, entry *store.Entry) error { //nolint:errcheck // the callback never fails
 			if idx.Covers(key) {
-				jobs = append(jobs, reading{key: key, entry: entry})
+				jobs = append(jobs, reading{key: strings.Clone(key), entry: entry})
 			}
 			return nil
 		})
@@ -674,7 +675,7 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 	jobs := make([]reading, 0, len(dirty))
 	for _, key := range c.bySeq(dirty) {
 		entry, _ := st.Peek(key)
-		jobs = append(jobs, reading{key: key, entry: entry})
+		jobs = append(jobs, reading{key: strings.Clone(key), entry: entry})
 	}
 	c.readAll(idx, jobs)
 	c.unfile(idx, jobs)

@@ -50,7 +50,7 @@ func (s *Store) Transfer(srcKey string, dst *Store, dstKey string, options Trans
 	overshoot := false
 	for {
 		unlock := lockTransferShards(s, srcKey, dst, dstKey)
-		source := srcShard.data[srcKey]
+		source := srcShard.data.get(srcKey)
 		if source == nil {
 			unlock()
 			return false, ErrKeyNotFound
@@ -60,7 +60,7 @@ func (s *Store) Transfer(srcKey string, dst *Store, dstKey string, options Trans
 			s.DeleteIfExpired(srcKey)
 			return false, ErrKeyNotFound
 		}
-		previous := dstShard.data[dstKey]
+		previous := dstShard.data.get(dstKey)
 		live := previous != nil && !previous.IsExpired()
 		if previous != nil && !live && !dst.passiveExpiry.Load() {
 			unlock()
@@ -127,13 +127,13 @@ func (s *Store) Transfer(srcKey string, dst *Store, dstKey string, options Trans
 		if live && options.Replaced != nil {
 			*options.Replaced = previous.Value.Type()
 		}
-		entry := source.rehome()
+		entry := source.rehome(dstKey)
 		// A key that arrives under a new name starts its
 		// access history afresh.
-		entry.access.Store(newAccess(nowUnix()))
+		entry.setAccess(newAccess(nowUnix()))
 		entry.SetTags(append([]string(nil), source.TagList()...))
 		if options.Copy {
-			entry = NewEntry(source.Value.Clone())
+			entry = newEntryFor(dstKey, source.Value.Clone())
 			entry.ExpiresAt.Store(source.ExpiresAt.Load())
 			entry.SetTags(append([]string(nil), source.TagList()...))
 		}
