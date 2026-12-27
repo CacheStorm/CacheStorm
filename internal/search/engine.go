@@ -4,6 +4,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 )
 
 // scoreEngine answers a query over a cache: it makes the query's walkers and
@@ -232,13 +233,50 @@ func (e *scoreEngine) intersection(n *qnode, fields uint64) walker {
 	switch {
 	case n.exact:
 		words := n.phrase()
+		if terms := phraseTerms(words, members); terms != nil {
+			lists := make([][]int, len(terms))
+			a.accept = func(d *Document) bool {
+				for i, t := range terms {
+					lists[i] = d.terms.positions(int(t.spots[t.at].at), lists[i][:0])
+				}
+				return withinSlop(lists, 0, true)
+			}
+			break
+		}
 		a.accept = func(d *Document) bool { return e.idx.exactPhrase(words, d) }
 	case n.hasSlop:
-		a.accept = func(d *Document) bool { return e.withinRange(a.match(), d, n.slop, n.inOrder) }
+		var near nearness
+		a.accept = func(d *Document) bool { return near.within(e, a.match(), d, n.slop, n.inOrder) }
 	case n.inOrder:
-		a.accept = func(d *Document) bool { return e.withinRange(a.match(), d, math.MaxInt32, true) }
+		var near nearness
+		a.accept = func(d *Document) bool { return near.within(e, a.match(), d, math.MaxInt32, true) }
 	}
 	return e.ready(a)
+}
+
+// phraseTerms are the walkers of an exact phrase's words, whose places in a
+// document they are at give the words' positions. It is nil when a word has none
+// such, or could be a stem, a sound or a synonym group by its first character.
+func phraseTerms(phrase *qnode, members []walker) []*listed {
+	var terms []*listed
+	for _, m := range members {
+		if l, ok := bare(m).(*listed); ok && l.spots != nil {
+			terms = append(terms, l)
+		}
+	}
+	words := phrase.children
+	if len(words) > 0 && words[0].typ == qIDs {
+		words = words[1:]
+	}
+	if len(words) != len(terms) {
+		return nil
+	}
+	for i, w := range words {
+		if w.typ != qToken || w.str != terms[i].name || w.str == "" || strings.IndexByte("+<~", w.str[0]) >= 0 {
+			return nil
+		}
+	}
+	return terms
 }
 
 // tested walks the documents a MISSING, GEOSHAPE or vector range clause holds

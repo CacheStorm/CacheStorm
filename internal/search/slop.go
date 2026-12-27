@@ -2,6 +2,9 @@ package search
 
 import "math"
 
+// fewTerms is up to how many lists are compared without an allocation.
+const fewTerms = 8
+
 // withinSlop reports whether one position can be taken from each of the
 // lists, which are sorted, so that they lie close enough together: with
 // inOrder each no earlier than the one before it, and either way with at most
@@ -27,7 +30,11 @@ func withinSlop(lists [][]int, slop int, inOrder bool) bool {
 // words between are counted term by term and may pass slop at none of them; a
 // term in the same place as the one before takes one off.
 func inOrderWithin(lists [][]int, slop int) bool {
-	next := make([]int, len(lists))
+	var few [fewTerms]int
+	next := few[:]
+	if len(lists) > len(few) {
+		next = make([]int, len(lists))
+	}
 starts:
 	for _, last := range lists[0] {
 		between := 0
@@ -54,7 +61,11 @@ starts:
 // text: the leftmost position gives way to its term's next, until a term has
 // none. The same word taken for every term does not count.
 func anyOrderWithin(lists [][]int, limit int) bool {
-	at := make([]int, len(lists))
+	var few [fewTerms]int
+	at := few[:]
+	if len(lists) > len(few) {
+		at = make([]int, len(lists))
+	}
 	last := 0
 	for _, list := range lists {
 		last = max(last, list[0])
@@ -77,18 +88,25 @@ func anyOrderWithin(lists [][]int, limit int) bool {
 	}
 }
 
-// withinRange reports whether the terms an intersection found in a document
+// nearness keeps the lists of positions read for one document for the next.
+type nearness struct{ lists [][]int }
+
+// within reports whether the terms an intersection found in a document
 // lie within slop of each other, in order with inOrder. Children without
 // positions, such as a number's or a tag's, do not count.
-func (e *scoreEngine) withinRange(r *match, d *Document, slop int, inOrder bool) bool {
+func (n *nearness) within(e *scoreEngine, r *match, d *Document, slop int, inOrder bool) bool {
 	if len(r.children) <= 1 {
 		return true
 	}
-	var lists [][]int
+	for len(n.lists) < len(r.children) {
+		n.lists = append(n.lists, nil)
+	}
+	used := 0
 	for _, child := range r.children {
-		if at := e.positions(child, d, nil); len(at) > 0 {
-			lists = append(lists, at)
+		n.lists[used] = e.positions(child, d, n.lists[used][:0])
+		if len(n.lists[used]) > 0 {
+			used++
 		}
 	}
-	return withinSlop(lists, slop, inOrder)
+	return withinSlop(n.lists[:used], slop, inOrder)
 }
