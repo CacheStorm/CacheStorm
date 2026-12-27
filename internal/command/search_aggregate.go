@@ -35,12 +35,7 @@ func cmdFTAGGREGATE(ctx *Context) error {
 			req.opts.MatchedTerms = true
 		}
 	}
-	var found foundDocuments
-	if req.readsMatches(query) {
-		found.hits, err = idx.Search(ctx.Store, query, req.opts)
-	} else {
-		found.docs, err = idx.Matches(ctx.Store, query, req.opts)
-	}
+	found, err := req.find(ctx, idx, query)
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -92,6 +87,7 @@ type aggregation struct {
 func newAggregation(st *store.Store, idx *search.Index, req *searchRequest, query search.Node, found foundDocuments) (*aggregation, error) {
 	a := &aggregation{req: req, idx: idx, keys: newRowKeys(idx)}
 	a.docs = newDocumentFeed(a, st, found)
+	a.total = found.beyond
 	a.required = req.requiredNames()
 	pass := func(*search.Row) error { return nil }
 	a.from("Index", a.docs.next)
@@ -220,7 +216,11 @@ func (a *aggregation) addGroup(s *requestStep) error {
 		return err
 	}
 	a.take(n)
-	groupsOf := search.NewGrouping(s.props, reducers)
+	groupsOf := a.docs.found.groups
+	a.docs.found.groups = nil
+	if groupsOf == nil {
+		groupsOf = search.NewGrouping(s.props, reducers)
+	}
 	a.digest("Grouper", func(r *search.Row) error {
 		defer a.free(r)
 		return groupsOf.Add(r)
@@ -241,10 +241,7 @@ func (a *aggregation) addSort(arr arrangement, byIndex bool) error {
 		return err
 	}
 	a.take(n)
-	keep := arr.offset + arr.limit
-	if keep == 0 {
-		keep = 10
-	}
+	keep := arr.kept()
 	sorter := search.NewRowSorter(arr.keys, keep)
 	a.digest("Sorter", func(r *search.Row) error {
 		a.free(sorter.Add(r))
@@ -320,6 +317,26 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 type foundDocuments struct {
 	hits []search.Hit
 	docs []*search.Document
+	// groups are those a GROUPBY made of the documents, and beyond counts
+	// those a SORTBY left out, when the first step ran over columns.
+	groups *search.Grouping
+	beyond int
+}
+
+// find runs an FT.AGGREGATE's query, with its first step if that can run over
+// columns. FT.PROFILE wants every step on its own.
+func (r *searchRequest) find(ctx *Context, idx *search.Index, query search.Node) (found foundDocuments, err error) {
+	if r.readsMatches(query) {
+		found.hits, err = idx.Search(ctx.Store, query, r.opts)
+		return found, err
+	}
+	if plan, ok := r.columnPlan(idx); ok && ctx.profiled == nil {
+		if done, ok, err := plan.run(ctx.Store, idx, r, query); ok {
+			return done, err
+		}
+	}
+	found.docs, err = idx.Matches(ctx.Store, query, r.opts)
+	return found, err
 }
 
 func (f *foundDocuments) len() int { return len(f.hits) + len(f.docs) }

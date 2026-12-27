@@ -62,6 +62,8 @@ type docCache struct {
 	tags  map[int]map[string]postings
 	// all are the documents by id.
 	all postings
+	// table has the documents' properties in columns.
+	table table
 	// termMasks are the fields each term was indexed in since its
 	// postings began: RediSearch's inverted index keeps the fields of
 	// every document it took, deleted ones included, until the term is
@@ -83,6 +85,7 @@ func (c *docCache) reset() {
 	c.docs = make(map[string]*Document)
 	c.terms = make(map[string]*termPostings)
 	c.all = nil
+	c.table = table{}
 	c.termMasks = make(map[string]uint64)
 	c.values = make(map[int]*valueIndex)
 	c.blocks = make(blockCount)
@@ -105,13 +108,21 @@ func dropPosting(m map[string]postings, k string, d *Document) {
 func (c *docCache) index(idx *Index, d *Document, add bool) {
 	if add {
 		c.docs[d.Key] = d
-		c.all = c.all.add(d)
+		at := len(c.all)
+		if at > 0 && c.all[at-1].id > d.id {
+			at = c.all.from(d.id)
+		}
+		c.all = slices.Insert(c.all, at, d)
+		c.table.add(d, at)
 		c.stats.add(d, 1)
 		c.bytes.Add(d.size())
 		countIndexingOps(idx, d)
 	} else {
 		delete(c.docs, d.Key)
-		c.all = c.all.remove(d)
+		if at := c.all.place(d); at >= 0 {
+			c.all = slices.Delete(c.all, at, at+1)
+			c.table.remove(d, at)
+		}
 		c.stats.add(d, -1)
 		c.bytes.Add(-d.size())
 	}
@@ -963,7 +974,7 @@ type IndexInfo struct {
 func (idx *Index) Info(st *store.Store) IndexInfo {
 	c, done := idx.reading(st)
 	defer done()
-	in := IndexInfo{Docs: len(c.docs), Terms: len(c.terms), Bytes: c.bytes.Load(), MaxDocID: c.maxDocID}
+	in := IndexInfo{Docs: len(c.docs), Terms: len(c.terms), Bytes: c.bytes.Load() + c.table.bytes.Load(), MaxDocID: c.maxDocID}
 	for _, list := range c.terms {
 		in.TextRecords += len(list.docs)
 	}
@@ -1050,7 +1061,7 @@ func (idx *Index) MemoryUsage() int64 {
 	var n int64
 	for k, c := range idx.cacheSet.caches {
 		if k.Value() != nil {
-			n += c.bytes.Load()
+			n += c.bytes.Load() + c.table.bytes.Load()
 		}
 	}
 	return n

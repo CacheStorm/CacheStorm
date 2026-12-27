@@ -53,6 +53,10 @@ type Document struct {
 	// were read, or are absent.
 	live  *store.HashValue
 	known []string
+	// slot is the document's place in its cache's table, and timed is set
+	// there for a hash whose fields have a time to live.
+	slot  uint32
+	timed bool
 }
 
 // Payload returns the document's payload (PAYLOAD_FIELD), if it has one.

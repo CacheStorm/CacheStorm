@@ -71,9 +71,13 @@ type total struct {
 
 func (t *total) add(r *Row) {
 	if f, ok := r.cell(t.of).number(); ok {
-		t.n++
-		t.sum = settle(t.sum+f, t.sum, f)
+		t.number(f)
 	}
+}
+
+func (t *total) number(f float64) {
+	t.n++
+	t.sum = settle(t.sum+f, t.sum, f)
 }
 
 func (t *total) result() cell {
@@ -95,7 +99,13 @@ type extreme struct {
 }
 
 func (e *extreme) add(r *Row) {
-	if f, ok := r.cell(e.of).number(); ok && orderNumbers(f, e.best) != -e.sign {
+	if f, ok := r.cell(e.of).number(); ok {
+		e.number(f)
+	}
+}
+
+func (e *extreme) number(f float64) {
+	if orderNumbers(f, e.best) != -e.sign {
 		e.best = f
 	}
 }
@@ -112,12 +122,16 @@ type deviation struct {
 func (d *deviation) add(r *Row) {
 	for _, c := range r.cell(d.of).items() {
 		if f, ok := c.number(); ok {
-			d.n++
-			off := f - d.mean
-			d.mean += off / d.n
-			d.squares += off * (f - d.mean)
+			d.number(f)
 		}
 	}
+}
+
+func (d *deviation) number(f float64) {
+	d.n++
+	off := f - d.mean
+	d.mean += off / d.n
+	d.squares += off * (f - d.mean)
 }
 
 func (d *deviation) result() cell {
@@ -138,10 +152,12 @@ type quantile struct {
 func (q *quantile) add(r *Row) {
 	for _, c := range r.cell(q.of).items() {
 		if f, ok := c.number(); ok && !math.IsNaN(f) {
-			q.values = append(q.values, f)
+			q.number(f)
 		}
 	}
 }
+
+func (q *quantile) number(f float64) { q.values = append(q.values, f) }
 
 func (q *quantile) result() cell {
 	n := len(q.values)

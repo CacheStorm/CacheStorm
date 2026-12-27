@@ -51,6 +51,14 @@ func TestQueriesShareAnIndex(t *testing.T) {
 				if err != nil || total == 0 || len(hits) == 0 {
 					t.Errorf("%s: %d hits of %d, %v", q, len(hits), total, err)
 				}
+				steps := []ColumnStep{{Name: "g", Source: Source{Field: idx.NamedField("g"), Fold: true}}}
+				groups := NewGrouping([]string{"g"}, []Reducer{{Fn: "COUNT", As: "c"}})
+				if ok, err := idx.GroupAll(st, n, opts, steps, groups); err != nil || ok == FindsNearest(n) {
+					t.Errorf("%s: grouped %v, %v", q, ok, err)
+				}
+				if first, _, ok, err := idx.First(st, n, opts, steps, []SortKey{{Field: "@g"}}, 3, true); err != nil || ok && len(first) == 0 {
+					t.Errorf("%s: sorted %d, %v", q, len(first), err)
+				}
 				idx.Profile(st, n, opts, -1)
 				idx.Info(st)
 				if w >= 3 {

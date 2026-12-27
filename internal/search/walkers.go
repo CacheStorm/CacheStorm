@@ -72,12 +72,20 @@ func (p postings) add(d *Document) postings {
 }
 
 func (p postings) remove(d *Document) postings {
-	for i := p.from(d.id); i < len(p) && p[i].id == d.id; i++ {
-		if p[i] == d {
-			return slices.Delete(p, i, i+1)
-		}
+	if i := p.place(d); i >= 0 {
+		return slices.Delete(p, i, i+1)
 	}
 	return p
+}
+
+// place is where d is, -1 when it is not there.
+func (p postings) place(d *Document) int {
+	for i := p.from(d.id); i < len(p) && p[i].id == d.id; i++ {
+		if p[i] == d {
+			return i
+		}
+	}
+	return -1
 }
 
 // after returns the first place from at on whose document has the id or a

@@ -569,9 +569,10 @@ func cmdFTSEARCH(ctx *Context) error {
 	if req.limit < keep-req.offset {
 		keep = req.offset + req.limit
 	}
-	var found []search.Hit
-	total := 0
-	if paged {
+	found, total, sorted, err := req.findFirst(ctx, idx, query)
+	if sorted {
+		paged = true
+	} else if paged {
 		found, total, err = idx.Best(ctx.Store, query, req.opts, keep)
 	} else {
 		found, err = idx.Search(ctx.Store, query, req.opts)
@@ -579,7 +580,7 @@ func cmdFTSEARCH(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	if req.sortBy != "" && !req.hasSteps() && !idx.JSON {
+	if req.sortBy != "" && !req.hasSteps() && !idx.JSON && !sorted {
 		if req.inKeys != nil {
 			found = slices.DeleteFunc(found, func(h search.Hit) bool { return !req.inKeys[h.Doc.Key] })
 		}
