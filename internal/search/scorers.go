@@ -331,17 +331,17 @@ func (e *scoreEngine) spread(r *match, d *Document) int {
 		return 1
 	}
 	sum := 0
-	var last []int
+	e.last = e.last[:0]
 	for _, c := range r.children {
-		at := e.positions(c, d)
-		if len(at) == 0 {
+		e.near = e.positions(c, d, e.near[:0])
+		if len(e.near) == 0 {
 			continue
 		}
-		if last != nil {
-			gap := closest(last, at)
+		if len(e.last) > 0 {
+			gap := closest(e.last, e.near)
 			sum += gap * gap
 		}
-		last = at
+		e.last, e.near = e.near, e.last
 	}
 	if sum == 0 {
 		return len(r.children) - 1
@@ -364,62 +364,22 @@ func closest(a, b []int) int {
 	return best
 }
 
-// positions are the places in the document's text, from 1 and in order,
-// where the terms of a result stand.
-func (e *scoreEngine) positions(r *match, d *Document) []int {
-	if r.group() {
-		var all []int
+// positions appends to out the places in the document's text, from 1 and in
+// order, where the terms of a result stand.
+func (e *scoreEngine) positions(r *match, d *Document, out []int) []int {
+	switch {
+	case r.group():
+		from := len(out)
 		for _, c := range r.children {
-			all = append(all, e.positions(c, d)...)
+			out = e.positions(c, d, out)
 		}
-		slices.Sort(all)
-		return all
-	}
-	if r.kind != matchTerm || r.isTag || r.term == "" {
-		return nil
-	}
-	var out []int
-	ord := 0
-	for i := range e.idx.Fields {
-		f := &e.idx.Fields[i]
-		if f.Type != FieldText {
-			continue
+		if len(r.children) > 1 {
+			slices.Sort(out[from:])
 		}
-		for _, w := range d.field(i).strs {
-			if e.termAt(r.term, streamWord{w: w, f: f, lang: d.lang}) {
-				out = append(out, d.position(ord))
-			}
-			ord++
-		}
+	case r.kind == matchTerm && !r.isTag && r.term != "":
+		out = d.terms.positions(int(r.at), out)
 	}
 	return out
-}
-
-// wordTerm is the question whether a word was indexed as a term too.
-type wordTerm struct {
-	term string
-	word streamWord
-}
-
-// termAt is Index.termAt, which may take stemming the word, asked once for
-// each word.
-func (e *scoreEngine) termAt(term string, w streamWord) bool {
-	if w.w == term {
-		return true
-	}
-	if c := term[0]; c != '+' && c != '<' && c != '~' {
-		return false
-	}
-	k := wordTerm{term, w}
-	at, known := e.wordTerms[k]
-	if !known {
-		if e.wordTerms == nil {
-			e.wordTerms = make(map[wordTerm]bool)
-		}
-		at = e.idx.termAt(term, w)
-		e.wordTerms[k] = at
-	}
-	return at
 }
 
 // payloadDistance counts the bits in which the document's payload and the

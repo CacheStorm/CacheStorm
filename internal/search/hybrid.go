@@ -119,8 +119,10 @@ func (idx *Index) HybridFilterEmpty(st *store.Store, filter Node, opts QueryOpti
 			defer c.mu.Unlock()
 			c.syncLocked(idx, st)
 			var mask uint64
-			for _, d := range c.terms[n.str] {
-				mask |= d.terms[n.str].mask
+			if p := c.terms[n.str]; p != nil {
+				for i, d := range p.docs {
+					mask |= d.terms.list[p.spots[i].at].mask
+				}
 			}
 			return mask&n.mask == 0
 		case n.typ == qTag && len(n.children) == 1:

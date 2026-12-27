@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -411,25 +410,16 @@ func (h *hybridRequest) prepare(ctx *Context, idx *search.Index) (*hybridRun, er
 		h.k = window
 	}
 	vq.K = int(h.k)
-	hits, err := idx.Search(ctx.Store, text, opts)
+	hits, matched, err := idx.Best(ctx.Store, text, opts, int(min(window, math.MaxInt)))
 	if err != nil {
 		return nil, err
 	}
-	run.textNode, run.textOpts, run.vecOpts, run.textMatched = text, opts, fopts, len(hits)
+	run.textNode, run.textOpts, run.vecOpts, run.textMatched = text, opts, fopts, matched
 	var vecFilter search.Node
 	if h.hasFilter {
 		vecFilter = filter
 	}
 	run.vecNode = search.HybridVectorNode(h.field, blob, int(h.k), h.isRange, h.radius, h.vecSimParams(), vecFilter, "__"+h.field+"_score")
-	sort.SliceStable(hits, func(i, j int) bool {
-		if a, b := hits[i].Score, hits[j].Score; a > b || a < b {
-			return a > b
-		}
-		return hits[i].Doc.ID() < hits[j].Doc.ID()
-	})
-	if int64(len(hits)) > window {
-		hits = hits[:window]
-	}
 	run.textHits = hits
 	if err := run.buildTail(); err != nil {
 		return nil, err

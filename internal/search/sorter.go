@@ -3,7 +3,10 @@ package search
 import (
 	"cmp"
 	"math/bits"
+	"strconv"
 	"strings"
+
+	"github.com/cachestorm/cachestorm/internal/store"
 )
 
 // maxSortKeys is how many properties a SORTBY compares.
@@ -282,4 +285,78 @@ func compareSortCells(a, b cell) int {
 		return 1
 	}
 	return 0
+}
+
+// SortHits returns the keep first of the hits on hash documents sorted by a
+// property. Those without it come last, and among equals the one indexed first
+// comes first, or last with desc.
+func (idx *Index) SortHits(st *store.Store, hits []Hit, by string, desc bool, keep int) []Hit {
+	type item struct {
+		key Sent
+		hit *Hit
+	}
+	items := make([]item, len(hits))
+	for i := range hits {
+		items[i] = item{idx.sortKey(st, &hits[i], by), &hits[i]}
+	}
+	sorted := greatest(items, keep, func(a, b item) int {
+		if x, y := a.key.kind == sentNothing, b.key.kind == sentNothing; x != y {
+			if x {
+				return -1
+			}
+			return 1
+		}
+		c := 0
+		if a.key.kind == sentNumber && b.key.kind == sentNumber {
+			switch {
+			case a.key.num < b.key.num:
+				c = -1
+			case a.key.num > b.key.num:
+				c = 1
+			}
+		} else {
+			c = strings.Compare(a.key.text, b.key.text)
+		}
+		if c == 0 {
+			c = cmp.Compare(a.hit.Doc.id, b.hit.Doc.id)
+		}
+		if desc {
+			return c
+		}
+		return -c
+	})
+	out := make([]Hit, len(sorted))
+	for i, item := range sorted {
+		out[i] = *item.hit
+	}
+	return out
+}
+
+// sortKey is what a hit is sorted by: a distance the query yields, what the
+// index keeps of a SORTABLE field, or the value read from the key.
+func (idx *Index) sortKey(st *store.Store, h *Hit, by string) Sent {
+	for _, y := range h.Yields {
+		if y[0] == by {
+			f, err := strconv.ParseFloat(y[1], 64)
+			if err != nil {
+				return SentText(y[1])
+			}
+			return SentNumber(f)
+		}
+	}
+	doc, f := h.Doc, idx.Field(by)
+	if f != nil {
+		if nums := doc.field(f.pos).nums; f.Type == FieldNumeric && len(nums) > 0 {
+			return SentNumber(nums[0])
+		}
+		if f.Sortable {
+			return idx.Kept(doc, f)
+		}
+	}
+	if doc = idx.Content(st, doc.Key); doc != nil {
+		if v, ok := FieldValue(idx, doc, by); ok {
+			return SentText(v)
+		}
+	}
+	return Sent{}
 }

@@ -816,7 +816,7 @@ func tagChild(f *Field, c *qnode) (string, *qnode) {
 }
 
 func (idx *Index) exactPhrase(n *qnode, doc *Document) bool {
-	stream := idx.wordStream(doc)
+	var stream []streamWord
 	children := n.children
 	if len(children) > 0 && children[0].typ == qIDs {
 		// INKEYS's id list has no positions to count.
@@ -826,6 +826,20 @@ func (idx *Index) exactPhrase(n *qnode, doc *Document) bool {
 	for i, c := range children {
 		if c.typ != qToken {
 			return false
+		}
+		if c.str == "" {
+			continue
+		}
+		if s := c.str[0]; s != '+' && s != '<' && s != '~' {
+			if at := doc.terms.find(c.str); at >= 0 {
+				offsets[i] = doc.terms.positions(at, nil)
+			}
+			continue
+		}
+		// A word that starts like a stem, a sound or a synonym group cannot be
+		// told from one among the terms.
+		if stream == nil {
+			stream = idx.wordStream(doc)
 		}
 		for _, sw := range stream {
 			if sw.w == c.str {

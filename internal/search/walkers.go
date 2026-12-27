@@ -49,6 +49,8 @@ type match struct {
 	idf      float64
 	// holders is how many documents have the term or tag.
 	holders int
+	// at is the place of a term in the document's list.
+	at uint32
 	// vector is the vector range that matched.
 	vector *qnode
 }
@@ -98,7 +100,9 @@ func (p postings) after(at int, id int64) int {
 // for, or all of them.
 type listed struct {
 	docs postings
-	at   int
+	// spots are a term's places in the documents.
+	spots []termSpot
+	at    int
 	// fields limits a term to the documents that have it in one of them;
 	// 0 is no limit.
 	fields uint64
@@ -113,7 +117,7 @@ type listed struct {
 func (l *listed) seek(id int64) *Document {
 	for l.at = l.docs.after(l.at, id); l.at < len(l.docs); l.at++ {
 		d := l.docs[l.at]
-		if l.fields == 0 || d.terms[l.found.term].mask&l.fields != 0 {
+		if l.fields == 0 || d.terms.list[l.spots[l.at].at].mask&l.fields != 0 {
 			return d
 		}
 	}
@@ -121,8 +125,9 @@ func (l *listed) seek(id int64) *Document {
 }
 
 func (l *listed) match() *match {
-	if l.found.kind == matchTerm && !l.found.isTag {
-		l.found.freq = l.docs[l.at].terms[l.found.term].freq
+	if l.spots != nil {
+		spot := l.spots[l.at]
+		l.found.at, l.found.freq = spot.at, spot.freq
 	}
 	return &l.found
 }

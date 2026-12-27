@@ -135,7 +135,7 @@ func (s *spellChecker) check(n Node, out []SpellTerm) []SpellTerm {
 	if n.typ == qToken && !n.expanded {
 		term := strings.ToLower(n.str)
 		switch {
-		case len(s.cache.terms[term]) > 0:
+		case s.cache.terms[term] != nil:
 			if s.full {
 				out = append(out, SpellTerm{Term: term, Found: true})
 			}
@@ -160,11 +160,11 @@ func (s *spellChecker) suggest(term string, mask uint64) SpellTerm {
 	for t, docs := range s.cache.terms {
 		if s.cache.termMasks[t]&mask != 0 && near(t) {
 			seen[t] = true
-			found = append(found, candidate{t, float64(len(docs)) / s.divisor})
+			found = append(found, candidate{t, float64(len(docs.docs)) / s.divisor})
 		}
 	}
 	for _, t := range s.include {
-		if lower := strings.ToLower(t); !seen[lower] && len(s.cache.terms[t]) == 0 && near(t) {
+		if lower := strings.ToLower(t); !seen[lower] && s.cache.terms[t] == nil && near(t) {
 			seen[lower] = true
 			found = append(found, candidate{term: t})
 		}

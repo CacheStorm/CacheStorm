@@ -558,18 +558,35 @@ func cmdFTSEARCH(ctx *Context) error {
 		score   float64
 		explain *search.ScoreExplain
 		yields  [][2]string
-		sortKey string
-		sortNum float64
 		sortOK  bool
-		isNum   bool
 		// jv is a JSON document's sort value.
 		jv search.JSONSortValue
 	}
-	found, err := idx.Search(ctx.Store, query, req.opts)
+	// The page of a search by score is all that is kept of its hits.
+	unsorted := req.pageTotal && !search.QueryNeedsScore(query)
+	paged := !req.hasSteps() && req.sortBy == "" && req.inKeys == nil && !unsorted
+	keep := math.MaxInt
+	if req.limit < keep-req.offset {
+		keep = req.offset + req.limit
+	}
+	var found []search.Hit
+	total := 0
+	if paged {
+		found, total, err = idx.Best(ctx.Store, query, req.opts, keep)
+	} else {
+		found, err = idx.Search(ctx.Store, query, req.opts)
+	}
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	var hits []hit
+	if req.sortBy != "" && !req.hasSteps() && !idx.JSON {
+		if req.inKeys != nil {
+			found = slices.DeleteFunc(found, func(h search.Hit) bool { return !req.inKeys[h.Doc.Key] })
+		}
+		total, paged = len(found), true
+		found = idx.SortHits(ctx.Store, found, req.sortBy, req.sortDesc, keep)
+	}
+	hits := make([]hit, 0, len(found))
 	for _, h := range found {
 		if req.inKeys == nil || req.inKeys[h.Doc.Key] {
 			hits = append(hits, hit{doc: h.Doc, score: h.Score, explain: h.Explain, yields: h.Yields})
@@ -600,7 +617,9 @@ func cmdFTSEARCH(ctx *Context) error {
 	if err := req.checkReply(idx); err != nil {
 		return ctx.WriteError(err)
 	}
-	total := len(hits)
+	if !paged {
+		total = len(hits)
+	}
 	// start is where the page begins in hits.
 	start := req.offset
 	if steps != nil {
@@ -687,51 +706,8 @@ func cmdFTSEARCH(ctx *Context) error {
 		}
 		jsonSorted = true
 	}
-	if jsonSorted {
+	if jsonSorted || paged {
 		// Sorted above.
-	} else if req.sortBy != "" {
-		for i := range hits {
-			h := &hits[i]
-			h.sortKey, h.sortOK = yieldValue(h.yields, req.sortBy)
-			if !h.sortOK {
-				h.sortKey, h.sortOK = search.FieldValue(idx, h.doc, req.sortBy)
-			}
-			if !h.sortOK {
-				// Only SORTABLE fields are kept in the index; others are
-				// read from the key.
-				if full := idx.Content(ctx.Store, h.doc.Key); full != nil {
-					h.sortKey, h.sortOK = search.FieldValue(idx, full, req.sortBy)
-				}
-			}
-			if f, err := strconv.ParseFloat(h.sortKey, 64); err == nil {
-				h.sortNum, h.isNum = f, true
-			}
-		}
-		sort.Slice(hits, func(i, j int) bool {
-			a, b := &hits[i], &hits[j]
-			if a.sortOK != b.sortOK {
-				return a.sortOK
-			}
-			c := 0
-			switch {
-			case a.isNum && b.isNum:
-				if a.sortNum < b.sortNum {
-					c = -1
-				} else if a.sortNum > b.sortNum {
-					c = 1
-				}
-			default:
-				c = strings.Compare(a.sortKey, b.sortKey)
-			}
-			if c == 0 {
-				// Ties go by document id, the later first when descending.
-				return a.doc.Before(b.doc) != req.sortDesc
-			}
-			if req.sortDesc {
-				return c > 0
-			}
-			return c < 0
-		})
 	} else {
 		sort.SliceStable(hits, func(i, j int) bool {
 			// As RediSearch compares: scores neither below nor above

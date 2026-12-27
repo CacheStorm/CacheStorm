@@ -20,8 +20,8 @@ type scoreEngine struct {
 	// inNot is set while a NOT's child is built, which need not tell all it
 	// matched.
 	inNot bool
-	// wordTerms keeps the answers of termAt.
-	wordTerms map[wordTerm]bool
+	// near and last are what spread reads positions into.
+	near, last []int
 }
 
 func newScoreEngine(idx *Index, c *docCache, stats *Stats) *scoreEngine {
@@ -125,15 +125,16 @@ func (e *scoreEngine) firstOnly(n *qnode) bool { return e.inNot || n.weight == 0
 // term walks the documents with a term in one of the fields. It is nil when
 // the index has not seen the term there since a document first had it.
 func (e *scoreEngine) term(term string, fields uint64, weight float64) walker {
-	docs, seen := e.c.terms[term], e.c.termMasks[term]
-	if len(docs) == 0 || seen&fields == 0 {
+	p, seen := e.c.terms[term], e.c.termMasks[term]
+	if p == nil || seen&fields == 0 {
 		return nil
 	}
+	docs := p.docs
 	if seen&^fields == 0 {
 		fields = 0
 	}
 	return e.ready(&listed{
-		docs: docs, fields: fields, label: "TEXT", name: term,
+		docs: docs, spots: p.spots, fields: fields, label: "TEXT", name: term,
 		found: match{kind: matchTerm, term: term, weight: weight, idf: e.stats.idf(len(docs)), holders: len(docs)},
 	})
 }

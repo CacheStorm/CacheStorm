@@ -27,16 +27,12 @@ type Document struct {
 	// index has them: each token, and "+stem" for a token whose stem
 	// differs, with its frequency weighted by the field and the fields it
 	// occurs in.
-	terms  map[string]termFreq
+	terms  docTerms
 	length uint32
 	// maxFreq is the frequency of the most frequent term.
 	maxFreq uint32
 	// lang is the language the document's text was stemmed in.
 	lang string
-	// termOrder holds the terms as the document first gave them, the
-	// order RediSearch 8.12's forward index iterates them; kept for an
-	// index with a suffix trie, whose terms it files in that order.
-	termOrder []string
 	// gaps are where the document's positions skip, in token order.
 	gaps []posGap
 	// id orders documents as RediSearch's document ids do: by when the key
@@ -61,11 +57,6 @@ type Document struct {
 
 // Payload returns the document's payload (PAYLOAD_FIELD), if it has one.
 func (d *Document) Payload() (string, bool) { return d.payload, d.hasPayload }
-
-type termFreq struct {
-	freq uint32
-	mask uint64
-}
 
 // docField is one schema field of a document, by position in the schema.
 type docField struct {
@@ -286,9 +277,8 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 	}
 	doc.lang = language
 	stemming := snowball.Has(language)
-	if idx.suffixMask() != 0 {
-		doc.termOrder = []string{}
-	}
+	terms := termsBuilders.Get().(*termsBuilder)
+	defer terms.free()
 	for i := range idx.Fields {
 		f := &idx.Fields[i]
 		df := &doc.fields[i]
@@ -387,7 +377,7 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 					// empty term that '' and an empty parameter look for.
 					lastPos++
 					if f.IndexEmpty {
-						doc.addTerm("", w, bit)
+						terms.add("", w, bit, 0)
 						doc.length += w
 					}
 				}
@@ -401,25 +391,26 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 					}
 					ord++
 					df.strs = append(df.strs, t)
-					doc.addTerm(t, w, bit)
+					terms.add(t, w, bit, lastPos)
 					doc.length += w
 					if stemming && !f.NoStem && len(t) >= minStemLength() {
 						if st, _ := snowball.Stem(language, t); st != t {
-							doc.addTerm("+"+st, sw, bit)
+							terms.add("+"+st, sw, bit, lastPos)
 						}
 					}
 					for _, g := range idx.synonymGroups(t) {
-						doc.addTerm(g, w, bit)
+						terms.add(g, w, bit, lastPos)
 					}
 					if f.Phonetic && len(t) >= minPhoneticLength() {
 						if code := phoneticCode(t); code != "" {
-							doc.addTerm(code, w, bit)
+							terms.add(code, w, bit, lastPos)
 						}
 					}
 				}
 			}
 		}
 	}
+	doc.terms, doc.maxFreq = terms.done(), terms.maxFreq
 	return doc, kept
 }
 
@@ -553,20 +544,6 @@ func wktTypeError(s string) string {
 		return prefix + "Too many tokens" + at() + " in '" + s + "'"
 	}
 	return ""
-}
-
-func (d *Document) addTerm(t string, freq uint32, bit uint64) {
-	if d.terms == nil {
-		d.terms = make(map[string]termFreq)
-	}
-	tf, seen := d.terms[t]
-	if !seen && d.termOrder != nil {
-		d.termOrder = append(d.termOrder, t)
-	}
-	tf.freq += freq
-	tf.mask |= bit
-	d.terms[t] = tf
-	d.maxFreq = max(d.maxFreq, tf.freq)
 }
 
 func jsonTypeInvalid(msg string) error {

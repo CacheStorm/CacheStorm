@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"math"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -39,9 +38,6 @@ func cmdFTAGGREGATE(ctx *Context) error {
 	found, err := idx.Search(ctx.Store, query, req.opts)
 	if err != nil {
 		return ctx.WriteError(err)
-	}
-	if !search.FindsNearest(query) {
-		sort.Slice(found, func(i, j int) bool { return found[i].Doc.Before(found[j].Doc) })
 	}
 	agg, err := newAggregation(ctx.Store, idx, req, query, found)
 	if err != nil {

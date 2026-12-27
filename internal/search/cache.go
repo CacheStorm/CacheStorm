@@ -56,7 +56,7 @@ type docCache struct {
 	// The postings: documents by index term, and by tag value of each TAG
 	// field (by schema position). A document frequency is a posting's
 	// length.
-	terms map[string]postings
+	terms map[string]*termPostings
 	tags  map[int]map[string]postings
 	// all are the documents by id.
 	all postings
@@ -79,7 +79,7 @@ type docCache struct {
 func (c *docCache) reset() {
 	c.bytes.Store(0)
 	c.docs = make(map[string]*Document)
-	c.terms = make(map[string]postings)
+	c.terms = make(map[string]*termPostings)
 	c.all = nil
 	c.termMasks = make(map[string]uint64)
 	c.values = make(map[int]*valueIndex)
@@ -113,21 +113,25 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 		c.stats.add(d, -1)
 		c.bytes.Add(-d.size())
 	}
-	for t, tf := range d.terms {
+	for i := range d.terms.list {
+		t := &d.terms.list[i]
+		p := c.terms[t.term]
 		if add {
-			addPosting(c.terms, t, d)
-			c.termMasks[t] |= tf.mask
-		} else {
-			dropPosting(c.terms, t, d)
-			if _, ok := c.terms[t]; !ok {
-				delete(c.termMasks, t)
+			if p == nil {
+				p = &termPostings{}
+				c.terms[t.term] = p
+			}
+			p.add(d, i)
+			c.termMasks[t.term] |= t.mask
+		} else if p != nil {
+			if p.remove(d); len(p.docs) == 0 {
+				delete(c.terms, t.term)
+				delete(c.termMasks, t.term)
 			}
 		}
 	}
 	if add {
-		if idx.suffixMask() != 0 && d.termOrder != nil {
-			c.addSuffixTerms(idx, d)
-		}
+		c.addSuffixTerms(idx, d)
 	}
 	for i := range idx.Fields {
 		if nums := filedValues(&idx.Fields[i], d.field(i).nums); len(nums) > 0 {
@@ -173,27 +177,12 @@ func (c *docCache) addSuffixTerms(idx *Index, d *Document) {
 	if mask == 0 {
 		return
 	}
-	if d.termOrder != nil {
-		for _, t := range d.termOrder {
-			tf := d.terms[t]
-			if tf.mask&mask == 0 || t == "" || t[0] == '+' || t[0] == '<' || t[0] == '~' || c.suffix.has(t) {
-				continue
-			}
-			c.suffix.add(t)
-		}
-		return
-	}
-	for i := range idx.Fields {
-		if idx.Fields[i].Type != FieldText {
+	for i := range d.terms.list {
+		t := &d.terms.list[i]
+		if t.mask&mask == 0 || t.term == "" || t.term[0] == '+' || t.term[0] == '<' || t.term[0] == '~' || c.suffix.has(t.term) {
 			continue
 		}
-		for _, t := range d.field(i).strs {
-			tf, ok := d.terms[t]
-			if !ok || tf.mask&mask == 0 || t == "" || t[0] == '+' || t[0] == '<' || t[0] == '~' || c.suffix.has(t) {
-				continue
-			}
-			c.suffix.add(t)
-		}
+		c.suffix.add(t.term)
 	}
 }
 
@@ -675,15 +664,28 @@ type Hit struct {
 // matches, in the order of their ids. A KNN query keeps the k documents
 // nearest its vector among those its filter matches.
 func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, error) {
+	hits, _, err := idx.search(st, n, opts, -1)
+	return hits, err
+}
+
+// Best runs a query as Search does and returns the keep hits with the highest
+// scores, the best first and the one indexed first among equals, and how many
+// hits there are.
+func (idx *Index) Best(st *store.Store, n Node, opts QueryOptions, keep int) (hits []Hit, total int, err error) {
+	return idx.search(st, n, opts, max(keep, 0))
+}
+
+// search is Best, or Search with a negative keep.
+func (idx *Index) search(st *store.Store, n Node, opts QueryOptions, keep int) ([]Hit, int, error) {
 	if err := idx.prepareShapes(n); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if n == nil {
-		return nil, nil
+		return nil, 0, nil
 	}
 	qs := make(map[*qnode][]float64)
 	if err := idx.checkVectors(st, n, opts, qs); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	c := idx.cache(st)
 	c.mu.Lock()
@@ -698,7 +700,7 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 		}
 	}
 	if err := c.fillTerms(idx, root); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var hits []Hit
 	if root == nil {
@@ -708,16 +710,60 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 		}
 	} else {
 		c.stats.vectors, c.stats.noTagScore = qs, opts.NoTagScore
-		hits = newScoreEngine(idx, c, c.stats).hits(root, opts)
-		c.stats.vectors, c.stats.noTagScore = nil, false
+		defer func() { c.stats.vectors, c.stats.noTagScore = nil, false }()
+		e := newScoreEngine(idx, c, c.stats)
+		if knn == nil && keep >= 0 {
+			if best, total, ok := e.best(root, opts, keep); ok {
+				return best, total, nil
+			}
+		}
+		hits = e.hits(root, opts)
 	}
 	if knn != nil {
+		c.stats.vectors, c.stats.noTagScore = nil, false
 		hits = idx.knn(knn, qs[knn], hits)
 		if root == nil {
 			newScoreEngine(idx, c, c.stats).rateNearest(hits, opts)
 		}
 	}
-	return hits, nil
+	total := len(hits)
+	if keep >= 0 {
+		sortBest(hits)
+		hits = hits[:min(keep, total)]
+	}
+	return hits, total, nil
+}
+
+// sortBest puts the best hits first. As RediSearch compares them, scores
+// neither below nor above each other, NaNs among them, tie and go by document
+// id.
+func sortBest(hits []Hit) {
+	sort.SliceStable(hits, func(i, j int) bool {
+		if a, b := hits[i].Score, hits[j].Score; a > b || a < b {
+			return a > b
+		}
+		return hits[i].Doc.id < hits[j].Doc.id
+	})
+}
+
+func (e *scoreEngine) takePayload(opts QueryOptions) {
+	if opts.Extra != nil && opts.Extra.Payload != nil {
+		e.payload, e.hasPayload = *opts.Extra.Payload, true
+	}
+}
+
+// hit is the document w found, scored.
+func (e *scoreEngine) hit(w walker, d *Document, scorer string, opts QueryOptions) Hit {
+	found := w.match()
+	s := e.score(scorer, found, d, opts.ExplainScore)
+	h := Hit{Doc: d, Score: s.score, Explain: s.explain}
+	if opts.MatchedTerms {
+		h.Terms = found.terms(nil)
+	}
+	if len(e.stats.vectors) > 0 {
+		h.Yields = e.rangeYields(found, d, nil)
+	}
+	return h
 }
 
 // hits are the documents a query matches, scored.
@@ -726,33 +772,65 @@ func (e *scoreEngine) hits(root *qnode, opts QueryOptions) []Hit {
 	if w == nil {
 		return nil
 	}
-	if opts.Extra != nil && opts.Extra.Payload != nil {
-		e.payload, e.hasPayload = *opts.Extra.Payload, true
-	}
+	e.takePayload(opts)
 	scorer := scorerOf(opts)
-	var hits []Hit
+	hits := make([]Hit, 0, min(w.size(), len(e.c.all)))
 	for d := w.seek(firstID); d != nil; d = w.seek(d.id + 1) {
-		found := w.match()
-		s := e.score(scorer, found, d, opts.ExplainScore)
-		h := Hit{Doc: d, Score: s.score, Explain: s.explain}
-		if opts.MatchedTerms {
-			h.Terms = found.terms(nil)
-		}
-		if len(e.stats.vectors) > 0 {
-			h.Yields = e.rangeYields(found, d, nil)
-		}
-		hits = append(hits, h)
+		hits = append(hits, e.hit(w, d, scorer, opts))
 	}
 	normalizeScores(scorer, hits)
 	return hits
 }
 
+// best are the keep best of the documents a query matches, the best first, and
+// how many it matches. It leaves two cases to hits, with ok false: a score that
+// is not a number has no place in an order, and BM25STD.NORM's depend on the
+// best one, which can round scores to equals.
+func (e *scoreEngine) best(root *qnode, opts QueryOptions, keep int) (hits []Hit, total int, ok bool) {
+	scorer := scorerOf(opts)
+	if scorer == scorerBM25Norm {
+		return nil, 0, false
+	}
+	w := e.build(root, allFields)
+	if w == nil {
+		return nil, 0, true
+	}
+	e.takePayload(opts)
+	top := extremes[Hit]{cmp: func(a, b Hit) int {
+		if c := cmp.Compare(a.Score, b.Score); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.Doc.id, a.Doc.id)
+	}}
+	one := make([]Hit, 1)
+	for d := w.seek(firstID); d != nil; d = w.seek(d.id + 1) {
+		total++
+		if keep == 0 {
+			continue
+		}
+		one[0] = e.hit(w, d, scorer, opts)
+		normalizeScores(scorer, one)
+		switch score := one[0].Score; {
+		case math.IsNaN(score):
+			return nil, 0, false
+		case len(top.items) < keep:
+			top.push(one[0])
+		case score > top.items[0].Score:
+			// The documents come by id, so a tie goes to the one that is there.
+			top.replaceLeast(one[0])
+		}
+	}
+	hits = make([]Hit, 0, len(top.items))
+	for len(top.items) > 0 {
+		hits = append(hits, top.popGreatest())
+	}
+	return hits, total, true
+}
+
 // rateNearest scores the nearest documents of a query without any filter,
 // which have matched no word: only their own scores tell.
 func (e *scoreEngine) rateNearest(hits []Hit, opts QueryOptions) {
-	if opts.Extra != nil && opts.Extra.Payload != nil {
-		e.payload, e.hasPayload = *opts.Extra.Payload, true
-	}
+	e.takePayload(opts)
 	scorer := scorerOf(opts)
 	nothing := match{kind: matchValue, weight: 1}
 	for i := range hits {
@@ -803,7 +881,7 @@ func (idx *Index) Summary(st *store.Store) (docs, terms, records int) {
 	defer c.mu.Unlock()
 	c.syncLocked(idx, st)
 	for _, list := range c.terms {
-		records += len(list)
+		records += len(list.docs)
 	}
 	return len(c.docs), len(c.terms), records
 }
@@ -844,7 +922,7 @@ func (idx *Index) Info(st *store.Store) IndexInfo {
 	c.syncLocked(idx, st)
 	in := IndexInfo{Docs: len(c.docs), Terms: len(c.terms), Bytes: c.bytes.Load(), MaxDocID: c.maxDocID}
 	for _, list := range c.terms {
-		in.TextRecords += len(list)
+		in.TextRecords += len(list.docs)
 	}
 	in.Blocks = c.blocks.total()
 	for _, vals := range c.tags {
@@ -910,8 +988,9 @@ func (idx *Index) TagValues(st *store.Store, f *Field) []string {
 // size estimates the memory a cached document and its postings take.
 func (d *Document) size() int64 {
 	n := int64(128+len(d.Key)) + int64(len(d.gaps))*8
-	for t := range d.terms {
-		n += 48 + int64(len(t))
+	n += int64(len(d.terms.places))
+	for i := range d.terms.list {
+		n += 48 + int64(len(d.terms.list[i].term))
 	}
 	for _, f := range d.fields {
 		n += 96 + int64(len(f.nums))*8

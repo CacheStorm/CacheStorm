@@ -86,7 +86,7 @@ func (e *scoreEngine) withinRange(r *match, d *Document, slop int, inOrder bool)
 	}
 	var lists [][]int
 	for _, child := range r.children {
-		if at := e.positions(child, d); len(at) > 0 {
+		if at := e.positions(child, d, nil); len(at) > 0 {
 			lists = append(lists, at)
 		}
 	}

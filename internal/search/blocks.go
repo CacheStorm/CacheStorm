@@ -49,8 +49,8 @@ func (c blockCount) total() int {
 // eachList calls visit with every list a document is in, once each, and with
 // how many documents a block of it takes.
 func eachList(idx *Index, d *Document, visit func(key blockKey, room int)) {
-	for term := range d.terms {
-		visit(blockKey{termField, term}, termsPerBlock)
+	for i := range d.terms.list {
+		visit(blockKey{termField, d.terms.list[i].term}, termsPerBlock)
 	}
 	for i := range idx.Fields {
 		if idx.Fields[i].Type != FieldTag {
