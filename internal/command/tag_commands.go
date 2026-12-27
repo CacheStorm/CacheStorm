@@ -7,6 +7,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/cachestorm/cachestorm/internal/acl"
 	"github.com/cachestorm/cachestorm/internal/hashslot"
 	"github.com/cachestorm/cachestorm/internal/resp"
 	"github.com/cachestorm/cachestorm/internal/store"
@@ -262,10 +263,19 @@ func cmdINVALIDATE(ctx *Context) error {
 	// writes (a SWAPDB, a TAGLINK, writes to the keys) run, so the command
 	// then starts over from what they left.
 	var keysToDelete []string
+	confined := !coversPrefixes(ctx, []string{""}, acl.KeyWrite)
+	foreign, refused := "", false
+	mayDelete := func(key string) bool {
+		if confined && !ctx.ACLUser.CanWriteKey(key) {
+			foreign, refused = key, true
+		}
+		return !refused
+	}
 	striped := ctx.KeyHeld != nil && ctx.Escalate != nil
 	if striped {
 		var held bool
-		if keysToDelete, held = ti.InvalidateAllIf(tags, ctx.KeyHeld); !held {
+		keysToDelete, held = ti.InvalidateAllIf(tags, func(key string) bool { return mayDelete(key) && ctx.KeyHeld(key) })
+		if !held && !refused {
 			ctx.Escalate()
 			ctx.followSwap()
 			ti = ctx.Store.GetTagIndex()
@@ -273,7 +283,15 @@ func cmdINVALIDATE(ctx *Context) error {
 			striped = false
 		}
 	}
-	if !striped {
+	if !striped && confined {
+		keysToDelete, _ = ti.InvalidateAllIf(tags, mayDelete)
+	}
+	if refused {
+		ctx.PropagateAs()
+		recordACLDenial(ctx, "key", foreign, ctx.ACLUser.Name)
+		return ctx.WriteError(errTagKeyNotAllowed)
+	}
+	if !striped && !confined {
 		for _, t := range tags {
 			keysToDelete = append(keysToDelete, ti.Invalidate(t)...)
 		}
@@ -305,6 +323,16 @@ func cmdINVALIDATE(ctx *Context) error {
 		args := withLocal(ctx.Args)
 		n := int64(live)
 		ctx.AfterGate = func() error {
+			if confined {
+				if err := foreignTagKeys(ctx, f, tags, n); err != nil {
+					return ctx.WriteError(err)
+				}
+				args = args[:0]
+				for _, tag := range tags {
+					args = append(args, []byte(tag))
+				}
+				args = withLocal(args)
+			}
 			replies := f.Send("INVALIDATE", args)
 			total, failed := n, false
 			for i := range replies {
@@ -322,6 +350,34 @@ func cmdINVALIDATE(ctx *Context) error {
 		return nil
 	}
 	return ctx.WriteInteger(int64(live))
+}
+
+var errTagKeyNotAllowed = errors.New("NOPERM No permissions to access a key of the tag") //nolint:staticcheck // reply text
+
+// foreignTagKeys asks the other masters, which do not know the client's user,
+// for the keys of tags, and returns the error that ends an INVALIDATE when one
+// may not be deleted. deleted counts what this node has deleted.
+func foreignTagKeys(ctx *Context, f TagFanout, tags []string, deleted int64) error {
+	done := strconv.FormatInt(deleted, 10) + " keys deleted"
+	for _, tag := range tags {
+		replies, failed := f.Send("TAGKEYS", withLocal([][]byte{[]byte(tag)})), false
+		for i := range replies {
+			if err := fanoutReplyError(replies[i]); err != nil {
+				replies[i].Err, failed = err, true
+				continue
+			}
+			for _, k := range replies[i].Reply.Array {
+				if key := string(k.Bulk); !ctx.ACLUser.CanWriteKey(key) {
+					recordACLDenial(ctx, "key", key, ctx.ACLUser.Name)
+					return errors.New(errTagKeyNotAllowed.Error() + " on another master; " + done + " on this one")
+				}
+			}
+		}
+		if failed {
+			return errors.New(fanoutError(done, replies))
+		}
+	}
+	return nil
 }
 
 // announceDeletes tells what follows the keyspace that keys were deleted by

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **`INVALIDATE` respects ACL key rules**: a user who may not write every key of the tags gets `NOPERM`, and nothing is deleted, as `/api/invalidate` of the HTTP API answers. It deleted keys outside the user's rules. In a cluster the other masters are asked for the tags' keys before they are told to delete them, so such a user's `INVALIDATE` takes a round trip more per tag; for users who may write all keys nothing changes. A user who is to invalidate tags shared with others needs `%W~*`.
+
 ## [0.5.2] - 2026-12-27
 
 Highlights: a security fix, so upgrading is recommended for everyone; search, JSON, time series and the probabilistic types follow Redis 8.12; the code that had been ported from Redis and its modules is replaced by CacheStorm's own; and writes to one hot key are 20-30% faster than in 0.5.1.
@@ -190,7 +193,7 @@ Highlights: a security fix, so upgrading is recommended for everyone; search, JS
 
 ### Fixed
 - `MIGRATE` with a timeout of more than 292 years, which Redis takes, failed.
-- **Security: `FUNCTION CREATE` ran the library's code with every Lua library**, so whoever may call it could run programs and read files on the server (`os.execute`, `io.open`). Every release since 0.1.0 is affected. The code now has what scripts have, and five seconds. `FUNCTION LOAD`, `EVAL` and `FCALL` were not affected.
+- **Security: `FUNCTION CREATE` ran the library's code with every Lua library**, so whoever may call it could run programs and read files on the server (`os.execute`, `io.open`). Every release since 0.1.0 is affected. The code now has what scripts have, and five seconds. `FUNCTION LOAD`, `EVAL` and `FCALL` are not affected since 0.2.0; in the 0.1.x releases `EVAL` and `EVALSHA` ran scripts with every library too.
 - **Security: ACL key rules did not hold for queries.** A user confined to some keys could read the others through a search index or a time series filter. As in Redis 8.12:
   - every `FT.*` command that names an index needs read permission on all keys under each of the index's prefixes (`~doc:*` for the prefix `doc:`, `~*` for an index without one), and is refused with `NOPERM` otherwise. This also holds for `FT.ALIASDEL` and the `_IFX` and `_IFNX` forms, which Redis lets pass, and for a cursor read under another index's name; deleting the documents with the index (`FT.DROPINDEX ... DD`, `FT.DROP`) needs write permission too;
   - `TS.MGET`, `TS.MRANGE` and `TS.MREVRANGE` are refused when a series they match may not be read, and `TS.QUERYLABELS` leaves such series out;

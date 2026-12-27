@@ -221,6 +221,11 @@ func (u *User) CanReadKey(key string) bool {
 	return u.policy().any(func(s *selector) bool { return s.allowsKey(key, KeyRead) })
 }
 
+// CanWriteKey reports whether the user may write key.
+func (u *User) CanWriteKey(key string) bool {
+	return u.policy().any(func(s *selector) bool { return s.allowsKey(key, KeyWrite) })
+}
+
 // CoversPrefix reports whether the user has all of flags on every key that
 // begins with prefix, by one pattern: one that matches the prefix itself and
 // ends in a *, which takes whatever follows.
