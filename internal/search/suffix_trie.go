@@ -4,6 +4,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -17,7 +18,9 @@ type suffixIndex struct {
 	terms map[string][]string
 	known map[string]struct{}
 	// sorted holds the suffixes in order but those in fresh, which came
-	// since the last read.
+	// since the last read. Queries read side by side, so the first one
+	// merges them under mu.
+	mu            sync.Mutex
 	sorted, fresh []string
 }
 
@@ -48,6 +51,8 @@ func (x *suffixIndex) add(term string) {
 // settle merges the fresh suffixes into the sorted ones, from the back so
 // that it needs no second list.
 func (x *suffixIndex) settle() {
+	x.mu.Lock()
+	defer x.mu.Unlock()
 	if len(x.fresh) == 0 {
 		return
 	}

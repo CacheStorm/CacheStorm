@@ -13,7 +13,7 @@ import (
 // Queries share an index while others write its documents, and each finds what
 // was written before it.
 func TestQueriesShareAnIndex(t *testing.T) {
-	idx, err := ParseIndex("idx", []string{"SCHEMA", "t", "TEXT", "WITHSUFFIXTRIE", "g", "TAG", "SORTABLE", "n", "NUMERIC", "SORTABLE",
+	idx, err := ParseIndex("idx", []string{"SCHEMA", "t", "TEXT", "WITHSUFFIXTRIE", "g", "TAG", "SORTABLE", "h", "TAG", "WITHSUFFIXTRIE", "l", "GEO", "n", "NUMERIC", "SORTABLE",
 		"v", "VECTOR", "FLAT", "6", "TYPE", "FLOAT32", "DIM", "1", "DISTANCE_METRIC", "L2"})
 	if err != nil {
 		t.Fatal(err)
@@ -23,13 +23,15 @@ func TestQueriesShareAnIndex(t *testing.T) {
 		return string(binary.LittleEndian.AppendUint32(nil, math.Float32bits(f)))
 	}
 	write := func(k string, i int) {
-		st.Set(k, hashOf("t", fmt.Sprintf("common word%d other", i%7), "g", fmt.Sprint("g", i%5), "n", fmt.Sprint(i), "v", blob(float32(i))), store.SetOptions{})
+		st.Set(k, hashOf("t", fmt.Sprintf("common word%d other", i%7), "g", fmt.Sprint("g", i%5), "h", fmt.Sprint("hh", i%5), "l", "1,1", "n", fmt.Sprint(i), "v", blob(float32(i))), store.SetOptions{})
 		idx.Touch(st, k)
 	}
 	for i := range 200 {
 		write(fmt.Sprint("d", i), i)
 	}
-	queries := []string{"common", `"common word3"`, "*ord*", "word*", "@g:{g1|g2}", "@n:[10 90]", "-word1", "common other", "@v:[VECTOR_RANGE 20 $b]", "*=>[KNN 5 @v $b]", "word1|word2"}
+	queries := []string{"common", `"common word3"`, "*ord*", "word*", "@g:{g1|g2}", "@n:[10 90]", "-word1", "common other", "@v:[VECTOR_RANGE 20 $b]", "*=>[KNN 5 @v $b]", "word1|word2",
+		"%wor1%", "w'w?rd*'", "@h:{hh*}", "@h:{*h1}", "common ~word2", "@l:[1 1 500 km]", "other word3"}
+	scorers := []string{"", "TFIDF", "TFIDF.DOCNORM", "BM25", "BM25STD", "DISMAX", "DOCSCORE"}
 	var wg sync.WaitGroup
 	for w := range 6 {
 		wg.Add(1)
@@ -40,7 +42,7 @@ func TestQueriesShareAnIndex(t *testing.T) {
 				if w < 3 {
 					write(own, 1000*(w+1)+i)
 				}
-				opts := QueryOptions{Dialect: 2, Params: map[string]string{"b": blob(7)}}
+				opts := QueryOptions{Dialect: 2, Scorer: scorers[(i*5+w)%len(scorers)], Params: map[string]string{"b": blob(7)}}
 				q := queries[(i+w)%len(queries)]
 				n, err := ParseQuery(idx, q, opts)
 				if err != nil {
@@ -61,6 +63,7 @@ func TestQueriesShareAnIndex(t *testing.T) {
 				}
 				idx.Profile(st, n, opts, -1)
 				idx.Info(st)
+				new(IndexManager).SpellCheck(idx, st, n, 1, nil, nil, false)
 				if w >= 3 {
 					continue
 				}
