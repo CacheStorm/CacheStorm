@@ -3,6 +3,7 @@ package search
 import (
 	"errors"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -150,31 +151,82 @@ func (r *Row) LoadMulti(name string) bool {
 // NewRow starts a row for doc.
 func (idx *Index) NewRow(doc *Document) *Row { return &Row{doc: doc, idx: idx} }
 
-// RowMaker starts rows as NewRow does, for a query of about n documents.
-func (idx *Index) RowMaker(n int) func(doc *Document) *Row {
-	pool := newPool[Row](n)
-	return func(doc *Document) *Row {
-		r := pool.next()
-		r.doc, r.idx = doc, idx
-		return r
-	}
+// RowMaker starts rows as NewRow does, for a query of about n documents, and
+// takes back those that are done with to start others in their place.
+type RowMaker struct {
+	idx  *Index
+	rows *pool[Row]
+	docs *pool[Document]
 }
 
-// pool hands out zero values allocated many at a time.
+// RowMaker returns one for rows of documents read as a whole.
+func (idx *Index) RowMaker(n int) *RowMaker { return &RowMaker{idx: idx, rows: newPool[Row](n)} }
+
+// Row starts a row for doc.
+func (m *RowMaker) Row(doc *Document) *Row {
+	r := m.rows.next()
+	r.doc, r.idx = doc, m.idx
+	return r
+}
+
+// Projected has the maker take back the documents p makes with their rows.
+func (m *RowMaker) Projected(p *Projection) { m.docs = p.docs }
+
+// Free takes back a row the maker started. Neither it nor its document may be
+// used again; the values read from it may.
+func (m *RowMaker) Free(r *Row) {
+	if r.idx != m.idx {
+		return
+	}
+	if doc := r.doc; m.docs != nil && doc != nil && doc.live != nil {
+		*doc = Document{Fields: doc.Fields[:0]}
+		m.docs.free = append(m.docs.free, doc)
+	}
+	*r = Row{values: r.values[:0]}
+	m.rows.free = append(m.rows.free, r)
+}
+
+// pool hands out empty values, allocated many at a time or given back.
 type pool[T any] struct {
 	left   int
 	values []T
+	free   []*T
 }
 
 func newPool[T any](n int) *pool[T] { return &pool[T]{left: n} }
 
 func (p *pool[T]) next() *T {
+	if last := len(p.free) - 1; last >= 0 {
+		v := p.free[last]
+		p.free = p.free[:last]
+		return v
+	}
 	if len(p.values) == 0 {
 		p.values = make([]T, max(1, min(p.left, 128)))
 	}
 	v := &p.values[0]
 	p.values, p.left = p.values[1:], p.left-1
 	return v
+}
+
+// TakeKept copies into the row the value the index keeps of its document's
+// field f, in lower case with fold. It reports whether it did: a JSON
+// document's values, and those the index has none of, take reading.
+func (r *Row) TakeKept(f *Field, fold bool) bool {
+	if r.doc == nil || r.doc.JSON != nil || r.held(f.Name) != nil || r.isMasked(f.Name) {
+		return false
+	}
+	switch kept := r.doc.field(f.pos); {
+	case f.Type == FieldNumeric && len(kept.nums) > 0:
+		r.SetFloat(f.Name, kept.nums[0])
+	case len(kept.raw) > 0 && fold:
+		r.Set(f.Name, strings.ToLower(kept.raw[0]))
+	case len(kept.raw) > 0:
+		r.Set(f.Name, kept.raw[0])
+	default:
+		return false
+	}
+	return true
 }
 
 // Load copies the named fields (attributes, hash fields or JSON paths)
@@ -713,86 +765,128 @@ func (red Reducer) Name() string {
 // a key it picks at its start, so its order is another on every server). Each
 // item of a list value makes its own group, an empty list a null.
 func Group(rows []*Row, props []string, reducers []Reducer) ([]*Row, error) {
-	type group struct {
-		key  []cell
-		rows []*Row
-	}
-	groups := make(map[string]*group)
-	var order []*group
-	maxGroups := int(configInt("MAX_AGGREGATE_GROUPS", 1000000))
-	cells := make([]cell, len(props))
-	var key []byte
-	var extract func(r *Row, i, expansion int) error
-	extract = func(r *Row, i, expansion int) error {
-		if i == len(props) {
-			key = key[:0]
-			for _, c := range cells {
-				key = c.appendIdentity(key)
-			}
-			g, ok := groups[string(key)]
-			if !ok {
-				if len(groups) >= maxGroups {
-					return groupLimitError(maxGroups)
-				}
-				g = &group{key: append([]cell(nil), cells...)}
-				groups[string(key)] = g
-				order = append(order, g)
-			}
-			g.rows = append(g.rows, r)
-			return nil
-		}
-		c := r.cell(props[i])
-		if !c.present {
-			c = cell{present: true, null: true}
-		}
-		switch {
-		case !c.isArr:
-			cells[i] = c
-			return extract(r, i+1, expansion)
-		case len(c.arr) == 0:
-			cells[i] = cell{present: true, null: true}
-			return extract(r, i+1, expansion)
-		default:
-			if n := len(c.arr); n > 1 {
-				if expansion > maxGroups/n {
-					return groupLimitError(maxGroups)
-				}
-				expansion *= n
-			}
-			for _, item := range c.arr {
-				cells[i] = item
-				if err := extract(r, i+1, expansion); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
+	g := NewGrouping(props, reducers)
 	for _, r := range rows {
-		if err := extract(r, 0, 1); err != nil {
+		if err := g.Add(r); err != nil {
 			return nil, err
 		}
 	}
-	out := make([]*Row, 0, len(order))
-	for _, g := range order {
-		row := &Row{}
-		for i, p := range props {
-			name := strings.TrimPrefix(p, "@")
-			row.setCell(name, g.key[i])
-			if g.key[i].ref && g.key[i].null {
+	return g.Rows()
+}
+
+// Grouping is a GROUPBY at work. It keeps none of the rows it is given.
+type Grouping struct {
+	props    []string
+	reducers []Reducer
+	groups   map[string]*rowGroup
+	order    []*rowGroup
+	limit    int
+	// cells and key are the values of the group a row is in, and what they
+	// are told apart by.
+	cells []cell
+	key   []byte
+	// failed is the error of a reducer there is none of.
+	failed error
+}
+
+type rowGroup struct {
+	key     []cell
+	tallies []tally
+}
+
+// NewGrouping starts a GROUPBY.
+func NewGrouping(props []string, reducers []Reducer) *Grouping {
+	g := &Grouping{
+		props:    make([]string, len(props)),
+		reducers: reducers,
+		groups:   make(map[string]*rowGroup),
+		limit:    int(configInt("MAX_AGGREGATE_GROUPS", 1000000)),
+		cells:    make([]cell, len(props)),
+	}
+	for i, p := range props {
+		g.props[i] = strings.TrimPrefix(p, "@")
+	}
+	return g
+}
+
+// Add puts a row in its group, or in several when a property is a list: in
+// one for each item.
+func (g *Grouping) Add(r *Row) error { return g.add(r, 0, 1) }
+
+func (g *Grouping) add(r *Row, i, expansion int) error {
+	if i == len(g.props) {
+		return g.count(r)
+	}
+	c := r.cell(g.props[i])
+	if !c.present || c.isArr && len(c.arr) == 0 {
+		c = cell{present: true, null: true}
+	}
+	if !c.isArr {
+		g.cells[i] = c
+		return g.add(r, i+1, expansion)
+	}
+	if n := len(c.arr); n > 1 {
+		if expansion > g.limit/n {
+			return groupLimitError(g.limit)
+		}
+		expansion *= n
+	}
+	for _, item := range c.arr {
+		g.cells[i] = item
+		if err := g.add(r, i+1, expansion); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// count has the reducers of the group the cells name take a row.
+func (g *Grouping) count(r *Row) error {
+	g.key = g.key[:0]
+	for i := range g.cells {
+		g.key = g.cells[i].appendIdentity(g.key)
+	}
+	group, ok := g.groups[string(g.key)]
+	if !ok {
+		if len(g.groups) >= g.limit {
+			return groupLimitError(g.limit)
+		}
+		group = &rowGroup{key: slices.Clone(g.cells), tallies: make([]tally, 0, len(g.reducers))}
+		for _, red := range g.reducers {
+			t, err := newTally(red)
+			if err != nil {
+				g.failed = err
+				break
+			}
+			group.tallies = append(group.tallies, t)
+		}
+		g.groups[string(g.key)] = group
+		g.order = append(g.order, group)
+	}
+	for _, t := range group.tallies {
+		t.add(r)
+	}
+	return nil
+}
+
+// Rows are the groups.
+func (g *Grouping) Rows() ([]*Row, error) {
+	if g.failed != nil {
+		return nil, g.failed
+	}
+	out := make([]*Row, 0, len(g.order))
+	rows := newPool[Row](len(g.order))
+	for _, group := range g.order {
+		row := rows.next()
+		row.values = make([]rowValue, 0, len(g.props)+len(g.reducers))
+		for i, name := range g.props {
+			row.setCell(name, group.key[i])
+			if group.key[i].ref && group.key[i].null {
 				row.markRef(name)
 			}
 		}
-		for _, red := range reducers {
-			t, err := newTally(red)
-			if err != nil {
-				return nil, err
-			}
-			for _, r := range g.rows {
-				t.add(r)
-			}
-			c, name := t.result(), red.Name()
-			row.setCell(name, c)
+		for i, t := range group.tallies {
+			row.setCell(g.reducers[i].Name(), t.result())
 		}
 		row.grouped = true
 		out = append(out, row)

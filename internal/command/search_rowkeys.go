@@ -206,7 +206,11 @@ func (n *rowReads) read(name string, any bool) bool {
 	// document's own, but for a name it leaves to an APPLY.
 	fold := folded(f) && (!k.everything || k.owns(name))
 	k.add(name, f).fetched = fetch
-	n.run = append(n.run, func(r *search.Row) { takeValue(r, name, fold) })
+	n.run = append(n.run, func(r *search.Row) {
+		if !r.TakeKept(f, fold) {
+			takeValue(r, name, fold)
+		}
+	})
 	return true
 }
 

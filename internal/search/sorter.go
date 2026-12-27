@@ -3,6 +3,7 @@ package search
 import (
 	"cmp"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -114,12 +115,28 @@ func greatest[T any](items []T, keep int, compare func(a, b T) int) []T {
 	}
 	h := extremes[T]{items: make([]T, 0, min(keep, len(items))), cmp: compare}
 	for _, item := range items {
-		if len(h.items) < keep {
-			h.push(item)
-		} else if compare(item, h.items[0]) > 0 {
-			h.replaceLeast(item)
-		}
+		h.offer(item, keep)
 	}
+	return h.descending()
+}
+
+// offer adds an item to a heap of the keep greatest. When that leaves one out,
+// which may be the item itself, it returns that one.
+func (h *extremes[T]) offer(item T, keep int) (left T, full bool) {
+	if len(h.items) < keep {
+		h.push(item)
+		return left, false
+	}
+	if keep <= 0 || h.cmp(item, h.items[0]) <= 0 {
+		return item, true
+	}
+	left = h.items[0]
+	h.replaceLeast(item)
+	return left, true
+}
+
+// descending empties the heap, the greatest item first.
+func (h *extremes[T]) descending() []T {
 	out := make([]T, 0, len(h.items))
 	for len(h.items) > 0 {
 		out = append(out, h.popGreatest())
@@ -164,22 +181,67 @@ func sortRowsTop(rows []*Row, keep int, compare func(a, b *sortItem) int) []*Row
 // fails when it compares a number of a JSON document with a string that is
 // not a number.
 func SortRowsTopErr(rows []*Row, keys []SortKey, keep int) ([]*Row, error) {
-	var failed error
-	out := sortRowsTop(rows, keep, func(a, b *sortItem) int {
-		return compareByKeys(a, b, keys, func(x, y cell) int {
-			jx, jy, ok := jsonCells(a.row, b.row, x, y)
-			if !ok {
-				return compareSortCells(x, y)
-			}
-			c, err := CompareJSONSort(jx, jy)
-			if err != nil && failed == nil {
-				failed = err
-			}
-			return c
-		})
+	s := NewRowSorter(keys, keep)
+	for _, r := range rows {
+		s.Add(r)
+	}
+	return s.Rows()
+}
+
+// RowSorter is a SORTBY at work, which keeps no more rows than it is to give.
+type RowSorter struct {
+	keys   []SortKey
+	keep   int
+	met    int64
+	best   extremes[sortItem]
+	failed error
+}
+
+// NewRowSorter starts a sort for the keep best rows by the keys.
+func NewRowSorter(keys []SortKey, keep int) *RowSorter {
+	s := &RowSorter{keys: slices.Clone(keys), keep: keep}
+	for i := range s.keys {
+		s.keys[i].Field = strings.TrimPrefix(s.keys[i].Field, "@")
+	}
+	s.best.cmp = s.compare
+	return s
+}
+
+func (s *RowSorter) compare(a, b sortItem) int {
+	return compareByKeys(&a, &b, s.keys, func(x, y cell) int {
+		jx, jy, ok := jsonCells(a.row, b.row, x, y)
+		if !ok {
+			return compareSortCells(x, y)
+		}
+		c, err := CompareJSONSort(jx, jy)
+		if err != nil && s.failed == nil {
+			s.failed = err
+		}
+		return c
 	})
-	if failed != nil {
-		return nil, failed
+}
+
+// Add gives the sort a row. It returns the row that is out of the best for
+// it, this one or one before, or nil.
+func (s *RowSorter) Add(r *Row) *Row {
+	s.met++
+	item := sortItem{row: r, docID: r.docID}
+	if r.grouped {
+		item.docID = s.met
+	}
+	left, _ := s.best.offer(item, s.keep)
+	return left.row
+}
+
+// Rows are the best rows, the best first.
+func (s *RowSorter) Rows() ([]*Row, error) {
+	items := s.best.descending()
+	if s.failed != nil {
+		return nil, s.failed
+	}
+	out := make([]*Row, len(items))
+	for i := range items {
+		out[i] = items[i].row
 	}
 	return out, nil
 }

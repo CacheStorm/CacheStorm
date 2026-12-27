@@ -664,7 +664,7 @@ type Hit struct {
 // matches, in the order of their ids. A KNN query keeps the k documents
 // nearest its vector among those its filter matches.
 func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, error) {
-	hits, _, err := idx.search(st, n, opts, -1)
+	hits, _, err := idx.search(st, n, opts, -1, nil)
 	return hits, err
 }
 
@@ -672,11 +672,22 @@ func (idx *Index) Search(st *store.Store, n Node, opts QueryOptions) ([]Hit, err
 // scores, the best first and the one indexed first among equals, and how many
 // hits there are.
 func (idx *Index) Best(st *store.Store, n Node, opts QueryOptions, keep int) (hits []Hit, total int, err error) {
-	return idx.search(st, n, opts, max(keep, 0))
+	return idx.search(st, n, opts, max(keep, 0), nil)
 }
 
-// search is Best, or Search with a negative keep.
-func (idx *Index) search(st *store.Store, n Node, opts QueryOptions, keep int) ([]Hit, int, error) {
+// Matches returns only the documents Search finds, which takes no scoring.
+func (idx *Index) Matches(st *store.Store, n Node, opts QueryOptions) ([]*Document, error) {
+	var docs []*Document
+	hits, _, err := idx.search(st, n, opts, -1, &docs)
+	for i := range hits {
+		docs = append(docs, hits[i].Doc)
+	}
+	return docs, err
+}
+
+// search is Best, or Search with a negative keep. With docs it may put the
+// documents there in place of the hits.
+func (idx *Index) search(st *store.Store, n Node, opts QueryOptions, keep int, docs *[]*Document) ([]Hit, int, error) {
 	if err := idx.prepareShapes(n); err != nil {
 		return nil, 0, err
 	}
@@ -716,6 +727,10 @@ func (idx *Index) search(st *store.Store, n Node, opts QueryOptions, keep int) (
 			if best, total, ok := e.best(root, opts, keep); ok {
 				return best, total, nil
 			}
+		}
+		if knn == nil && docs != nil {
+			*docs = e.documents(root)
+			return nil, len(*docs), nil
 		}
 		hits = e.hits(root, opts)
 	}
@@ -780,6 +795,19 @@ func (e *scoreEngine) hits(root *qnode, opts QueryOptions) []Hit {
 	}
 	normalizeScores(scorer, hits)
 	return hits
+}
+
+// documents are those a query matches.
+func (e *scoreEngine) documents(root *qnode) []*Document {
+	w := e.build(root, allFields)
+	if w == nil {
+		return nil
+	}
+	docs := make([]*Document, 0, min(w.size(), len(e.c.all)))
+	for d := w.seek(firstID); d != nil; d = w.seek(d.id + 1) {
+		docs = append(docs, d)
+	}
+	return docs
 }
 
 // best are the keep best of the documents a query matches, the best first, and

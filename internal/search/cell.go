@@ -8,28 +8,28 @@ import (
 
 // cell is a row's value of a property.
 type cell struct {
-	v       string
-	f       float64
+	v   string
+	f   float64
+	arr []cell
+	ds  string
+	// js holds what a JSON value replies besides v, if anything.
+	js      *cellJSON
 	present bool
 	num     bool
 	null    bool
 	ref     bool
 	lit     bool
 	isArr   bool
-	arr     []cell
 	// duo marks a dialect 3 JSON value: v is the reply's text, f the
 	// number it compares as.
 	duo bool
 	// sduo marks a JSON value replied as v and read as its first value,
 	// the string ds.
 	sduo bool
-	ds   string
 	// dnull marks a JSON value replied as v and compared as a null.
 	dnull bool
 	// jtext marks a serialized JSON array or object.
 	jtext bool
-	// js holds what a JSON value replies besides v, if anything.
-	js *cellJSON
 }
 
 // cellJSON is what a JSON value's cell replies besides its text: its

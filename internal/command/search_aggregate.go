@@ -35,7 +35,12 @@ func cmdFTAGGREGATE(ctx *Context) error {
 			req.opts.MatchedTerms = true
 		}
 	}
-	found, err := idx.Search(ctx.Store, query, req.opts)
+	var found foundDocuments
+	if req.readsMatches(query) {
+		found.hits, err = idx.Search(ctx.Store, query, req.opts)
+	} else {
+		found.docs, err = idx.Matches(ctx.Store, query, req.opts)
+	}
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -84,7 +89,7 @@ type aggregation struct {
 
 // newAggregation lays out the flow of a request's steps over the documents
 // found, or fails on a step that cannot be. No row moves yet.
-func newAggregation(st *store.Store, idx *search.Index, req *searchRequest, query search.Node, found []search.Hit) (*aggregation, error) {
+func newAggregation(st *store.Store, idx *search.Index, req *searchRequest, query search.Node, found foundDocuments) (*aggregation, error) {
 	a := &aggregation{req: req, idx: idx, keys: newRowKeys(idx)}
 	a.docs = newDocumentFeed(a, st, found)
 	a.required = req.requiredNames()
@@ -215,8 +220,12 @@ func (a *aggregation) addGroup(s *requestStep) error {
 		return err
 	}
 	a.take(n)
-	a.gather("Grouper", func(rows []*search.Row) ([]*search.Row, error) {
-		out, err := search.Group(rows, s.props, reducers)
+	groupsOf := search.NewGrouping(s.props, reducers)
+	a.digest("Grouper", func(r *search.Row) error {
+		defer a.free(r)
+		return groupsOf.Add(r)
+	}, func() ([]*search.Row, error) {
+		out, err := groupsOf.Rows()
 		a.total = len(out)
 		return out, err
 	})
@@ -236,11 +245,15 @@ func (a *aggregation) addSort(arr arrangement, byIndex bool) error {
 	if keep == 0 {
 		keep = 10
 	}
-	a.gather("Sorter", func(rows []*search.Row) ([]*search.Row, error) {
+	sorter := search.NewRowSorter(arr.keys, keep)
+	a.digest("Sorter", func(r *search.Row) error {
+		a.free(sorter.Add(r))
+		return nil
+	}, func() ([]*search.Row, error) {
 		if byIndex {
 			a.total = min(a.total, keep)
 		}
-		return search.SortRowsTopErr(rows, arr.keys, keep)
+		return sorter.Rows()
 	})
 	a.sortKey = a.keys.column(arr.keys[0].Field).value
 	return nil
@@ -302,15 +315,38 @@ func (a *aggregation) chunk(ctx *Context, n int) (*resp.Value, bool, error) {
 	return expandFormat(searchReply(resp3, total, results), a.req.expand), len(rows) == n, nil
 }
 
+// foundDocuments are the documents a query found, with what it made of them
+// or, when no step nor the reply reads that, alone.
+type foundDocuments struct {
+	hits []search.Hit
+	docs []*search.Document
+}
+
+func (f *foundDocuments) len() int { return len(f.hits) + len(f.docs) }
+
+func (f *foundDocuments) at(i int) search.Hit {
+	if f.hits != nil {
+		return f.hits[i]
+	}
+	return search.Hit{Doc: f.docs[i]}
+}
+
+// readsMatches reports whether an FT.AGGREGATE needs more of the documents than
+// that they match: their scores, or the distances and terms they matched by.
+func (r *searchRequest) readsMatches(query search.Node) bool {
+	return r.addScores || r.withScores || r.opts.ExplainScore || r.opts.MatchedTerms ||
+		search.YieldsMetrics(query) || len(search.Yields(query)) > 0
+}
+
 // documentFeed makes a flow's rows of the documents a query found.
 type documentFeed struct {
 	a     *aggregation
 	st    *store.Store
-	found []search.Hit
+	found foundDocuments
 	at    int
 	// content reads a document's fields the steps may want.
 	content func(doc *search.Document) *search.Document
-	row     func(doc *search.Document) *search.Row
+	rows    *search.RowMaker
 	// current tells, once a cursor comes back, which of the next
 	// documents are still as the query found them.
 	recheckAt int
@@ -322,17 +358,20 @@ type documentFeed struct {
 // recheckSpan is how many documents are looked up again at a time.
 const recheckSpan = 128
 
-func newDocumentFeed(a *aggregation, st *store.Store, found []search.Hit) *documentFeed {
-	f := &documentFeed{a: a, st: st, found: found, recheckAt: -1, row: a.idx.RowMaker(len(found))}
+func newDocumentFeed(a *aggregation, st *store.Store, found foundDocuments) *documentFeed {
+	f := &documentFeed{a: a, st: st, found: found, recheckAt: -1, rows: a.idx.RowMaker(found.len())}
 	f.content = func(doc *search.Document) *search.Document { return a.idx.Content(f.st, doc.Key) }
-	if len(found) > 0 && !a.idx.JSON {
+	if found.len() > 0 && !a.idx.JSON {
 		if names, ok := a.req.stepProperties(); ok {
-			projection := a.idx.NewProjection(names, len(found))
+			projection := a.idx.NewProjection(names, found.len())
+			f.rows.Projected(projection)
 			f.content = func(doc *search.Document) *search.Document { return projection.Document(f.st, doc) }
 		}
 	}
 	if a.req.opts.ExplainScore {
-		a.explains = make(map[*search.Row]*search.ScoreExplain, len(found))
+		a.explains = make(map[*search.Row]*search.ScoreExplain, found.len())
+	} else {
+		a.release = f.rows.Free
 	}
 	return f
 }
@@ -349,8 +388,8 @@ func (f *documentFeed) stale() bool {
 	}
 	if f.at-f.recheckAt >= len(f.current) {
 		docs := make([]*search.Document, 0, recheckSpan)
-		for _, h := range f.found[f.at:min(f.at+recheckSpan, len(f.found))] {
-			docs = append(docs, h.Doc)
+		for i := f.at; i < min(f.at+recheckSpan, f.found.len()); i++ {
+			docs = append(docs, f.found.at(i).Doc)
 		}
 		f.recheckAt, f.current = f.at, f.a.idx.Current(f.st, docs)
 	}
@@ -358,18 +397,18 @@ func (f *documentFeed) stale() bool {
 }
 
 func (f *documentFeed) next() (*search.Row, error) {
-	for ; f.at < len(f.found); f.at++ {
+	for ; f.at < f.found.len(); f.at++ {
 		if f.stale() {
 			continue
 		}
-		h := &f.found[f.at]
+		h := f.found.at(f.at)
 		doc := f.content(h.Doc)
 		if doc == nil {
 			continue
 		}
 		f.at++
 		f.a.total++
-		return f.a.newRow(f.row(doc), h), nil
+		return f.a.newRow(f.rows.Row(doc), &h), nil
 	}
 	f.done = true
 	return nil, nil

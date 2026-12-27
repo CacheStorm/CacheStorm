@@ -46,18 +46,25 @@ func (idx *Index) NewProjection(names []string, n int) *Projection {
 // Document returns doc, as the index has it, with the fields the projection
 // reads; nil when its key is gone.
 func (p *Projection) Document(st *store.Store, doc *Document) *Document {
-	entry, ok := st.Peek(doc.Key)
-	if !ok {
-		return nil
+	// The index hears of a key's writes, but not of the time that passes: only
+	// a key or a field that can expire is looked up again.
+	hash, ok := doc.value.(*store.HashValue)
+	if !ok || doc.entry == nil || doc.entry.IsExpired() || hash.HasFieldTTLs() {
+		entry, there := st.Peek(doc.Key)
+		if !there {
+			return nil
+		}
+		hash, ok = entry.Value.(*store.HashValue)
 	}
-	hash, ok := entry.Value.(*store.HashValue)
 	if !ok || p.idx.JSON || len(doc.fields) < p.fields {
 		return p.idx.Content(st, doc.Key)
 	}
 	out := p.docs.next()
 	out.Key, out.id, out.fields, out.live, out.known = doc.Key, doc.id, doc.fields, hash, p.known
 	if len(p.read) > 0 {
-		out.Fields = make([][2]string, 0, len(p.read))
+		if out.Fields == nil {
+			out.Fields = make([][2]string, 0, len(p.read))
+		}
 		hash.RLock()
 		for _, name := range p.read {
 			if v, ok := hash.Get(name); ok {

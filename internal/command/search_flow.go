@@ -26,6 +26,8 @@ type flow struct {
 	// gone, when set, tells the rows whose document was written or deleted
 	// after the flow read it: a cursor's later reads load no such row.
 	gone func(r *search.Row) bool
+	// release, when set, takes back a row that no later stage gets.
+	release func(r *search.Row)
 	// state holds the error the expressions left.
 	state search.EvalState
 }
@@ -146,9 +148,17 @@ func (f *flow) filter(expr *search.Expr) {
 					return r, nil
 				}
 				f.drop()
+				f.free(r)
 			}
 		}
 	})
+}
+
+// free gives back a row that is done with.
+func (f *flow) free(r *search.Row) {
+	if f.release != nil && r != nil {
+		f.release(r)
+	}
 }
 
 // load reads fields into the rows. With search-workers on a query's own
@@ -218,16 +228,26 @@ func (f *flow) batched(in rowSource, size func() int, run func(r *search.Row) bo
 // gather takes every row there is before it gives those that arrange makes
 // of them.
 func (f *flow) gather(name string, arrange func(rows []*search.Row) ([]*search.Row, error)) {
+	var all []*search.Row
+	f.digest(name, func(r *search.Row) error {
+		all = append(all, r)
+		return nil
+	}, func() ([]*search.Row, error) { return arrange(all) })
+}
+
+// digest has take see every row there is, then gives those that make returns.
+// It holds none itself.
+func (f *flow) digest(name string, take func(r *search.Row) error, make func() ([]*search.Row, error)) {
 	f.add(name, func(in rowSource) rowSource {
 		var rows []*search.Row
 		gathered := false
 		return func() (*search.Row, error) {
 			if !gathered {
-				all, err := f.all(in)
+				err := f.all(in, take)
 				if err != nil {
 					return nil, err
 				}
-				if rows, err = arrange(all); err != nil {
+				if rows, err = make(); err != nil {
 					return nil, err
 				}
 				gathered = true
@@ -242,20 +262,18 @@ func (f *flow) gather(name string, arrange func(rows []*search.Row) ([]*search.R
 	})
 }
 
-// all takes every row a source has.
-func (f *flow) all(in rowSource) ([]*search.Row, error) {
+// all runs take on every row a source has.
+func (f *flow) all(in rowSource, take func(r *search.Row) error) error {
 	defer func(want int) { f.want = want }(f.want)
 	f.want = math.MaxInt
-	var rows []*search.Row
 	for {
 		r, err := in()
-		if err != nil {
-			return nil, err
+		if r == nil || err != nil {
+			return err
 		}
-		if r == nil {
-			return rows, nil
+		if err := take(r); err != nil {
+			return err
 		}
-		rows = append(rows, r)
 	}
 }
 
@@ -296,8 +314,10 @@ func (f *flow) page(offset, limit int) {
 func (f *flow) count() {
 	f.add(counterStage, func(in rowSource) rowSource {
 		return func() (*search.Row, error) {
-			_, err := f.all(in)
-			return nil, err
+			return nil, f.all(in, func(r *search.Row) error {
+				f.free(r)
+				return nil
+			})
 		}
 	})
 }

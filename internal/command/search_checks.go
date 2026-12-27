@@ -170,7 +170,7 @@ func (r *searchRequest) hasSteps() bool {
 // checkSteps checks what the steps read and write, without rows.
 func (r *searchRequest) checkSteps(st *store.Store, idx *search.Index, query search.Node) error {
 	if !r.searching {
-		_, err := newAggregation(st, idx, r, query, nil)
+		_, err := newAggregation(st, idx, r, query, foundDocuments{})
 		return err
 	}
 	var err error
@@ -197,12 +197,13 @@ func (r *searchRequest) stepNames(i int) []string {
 	return names
 }
 
-// stepProperties are the properties the steps name, false when they load
-// whole documents.
+// stepProperties are the properties the steps read of the documents, false when
+// they load whole ones: neither a value a step made nor, after a GROUPBY,
+// anything.
 func (r *searchRequest) stepProperties() ([]string, bool) {
-	var names []string
+	var names, made []string
 	add := func(name string) {
-		if name = strings.TrimPrefix(name, "@"); !slices.Contains(names, name) {
+		if name = strings.TrimPrefix(name, "@"); !slices.Contains(names, name) && !slices.Contains(made, name) {
 			names = append(names, name)
 		}
 	}
@@ -213,6 +214,9 @@ func (r *searchRequest) stepProperties() ([]string, bool) {
 		}
 		for _, l := range s.loads {
 			add(l[0])
+			if l[1] != l[0] {
+				made = append(made, l[1])
+			}
 		}
 		if s.kind == applyStep || s.kind == filterStep {
 			if expr, err := search.ParseExpr(s.expr); err == nil {
@@ -220,6 +224,9 @@ func (r *searchRequest) stepProperties() ([]string, bool) {
 					add(name)
 				}
 			}
+		}
+		if s.kind == applyStep {
+			made = append(made, s.name)
 		}
 		for _, k := range s.arrange.keys {
 			add(k.Field)
@@ -232,6 +239,9 @@ func (r *searchRequest) stepProperties() ([]string, bool) {
 			for _, arg := range red.Args {
 				add(cString(arg))
 			}
+		}
+		if s.kind == groupStep {
+			break
 		}
 	}
 	return names, true
