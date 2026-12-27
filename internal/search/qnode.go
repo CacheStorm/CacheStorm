@@ -866,7 +866,7 @@ func (idx *Index) wordStream(doc *Document) []streamWord {
 	var out []streamWord
 	for i := range idx.Fields {
 		if f := &idx.Fields[i]; f.Type == FieldText {
-			for _, w := range doc.field(i).strs {
+			for _, w := range doc.words(i) {
 				out = append(out, streamWord{w, f, doc.lang, doc.position(len(out))})
 			}
 		}

@@ -3,7 +3,10 @@ package search
 import (
 	"encoding/binary"
 	"slices"
+	"strings"
 	"sync"
+
+	"github.com/cachestorm/cachestorm/internal/snowball"
 )
 
 // docTerm is one of a document's index terms.
@@ -26,6 +29,9 @@ type docTerms struct {
 	// and increasing: the first one and then the steps between them, as
 	// uvarints.
 	places string
+	// order has the words of the TEXT fields as they follow one another, by
+	// place in list, as uvarints.
+	order string
 }
 
 // find returns the place of a term in the list, -1 when it is not there.
@@ -63,54 +69,147 @@ func (t *docTerms) positions(i int, out []int) []int {
 	return out
 }
 
-// termsBuilder collects the terms of a document being read. Its memory serves
-// one document after another.
+// word is a term as a builder knows it, with what indexing it takes, worked
+// out once.
+type word struct {
+	text string
+	// stem is the term of its stem in the language lang, nil when that is the
+	// word itself, and sound that of its sound.
+	stem    *word
+	lang    string
+	stemmed bool
+	sound   *word
+	sounded bool
+	// at is the term's place in the list of the document numbered by.
+	by uint64
+	at uint32
+}
+
+// termsBuilder collects the terms of a document being read. Its memory, and
+// the words it met, serve one document after another.
 type termsBuilder struct {
-	index map[string]uint32
-	list  []docTerm
+	words map[string]*word
+	// number is that of the document at work.
+	number uint64
+	list   []docTerm
 	// seen are the terms, by place in list, and their positions in the
-	// order of the text.
+	// order of the text, and order the words of the TEXT fields.
 	seen    []termAtPos
+	order   []byte
 	maxFreq uint32
 
 	starts, byTerm []uint32
 	places         []byte
+	token          []byte
 }
 
 type termAtPos struct{ term, pos uint32 }
 
-var termsBuilders = sync.Pool{New: func() any { return &termsBuilder{index: make(map[string]uint32)} }}
+var termsBuilders = sync.Pool{New: func() any { return &termsBuilder{words: make(map[string]*word)} }}
 
-// maxKeptTerms bounds the builders that are kept.
-const maxKeptTerms = 1 << 12
+// maxKeptTerms bounds the builders that are kept, and maxKeptWords the words
+// they know.
+const (
+	maxKeptTerms = 1 << 12
+	maxKeptWords = 1 << 15
+)
 
 // free gives the builder back.
 func (b *termsBuilder) free() {
 	if len(b.list) > maxKeptTerms || cap(b.seen) > 8*maxKeptTerms {
 		return
 	}
-	clear(b.index)
+	if len(b.words) > maxKeptWords {
+		clear(b.words)
+	}
 	clear(b.list)
-	b.list, b.seen, b.maxFreq = b.list[:0], b.seen[:0], 0
+	b.list, b.seen, b.order, b.maxFreq = b.list[:0], b.seen[:0], b.order[:0], 0
 	termsBuilders.Put(b)
 }
 
-// add counts a term that the text has at pos. A pos of 0 is none.
-func (b *termsBuilder) add(term string, freq uint32, field uint64, pos uint32) {
-	i, ok := b.index[term]
-	if !ok {
-		i = uint32(len(b.list))
-		b.index[term] = i
-		b.list = append(b.list, docTerm{term: term})
+// word returns the word a text is.
+func (b *termsBuilder) word(text string) *word {
+	w := b.words[text]
+	if w == nil {
+		w = &word{text: strings.Clone(text)}
+		b.words[w.text] = w
 	}
-	t := &b.list[i]
+	return w
+}
+
+// tokens calls visit with each word of a text, as Tokenize finds them.
+func (b *termsBuilder) tokens(text string, visit func(w *word)) {
+	eachToken(text, func(start, end int) {
+		token, ascii := b.token[:0], true
+		for i := start; i < end; i++ {
+			c := text[i]
+			if c == '\\' || c < 0x21 || c >= 0x7f {
+				ascii = false
+				break
+			}
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			token = append(token, c)
+		}
+		b.token = token
+		if !ascii {
+			if t := normalizeToken(text[start:end]); t != "" {
+				visit(b.word(t))
+			}
+			return
+		}
+		if len(token) == 0 {
+			return
+		}
+		w := b.words[string(token)]
+		if w == nil {
+			w = &word{text: string(token)}
+			b.words[w.text] = w
+		}
+		visit(w)
+	})
+}
+
+// stemOf returns the term of a word's stem, nil when the word is its own.
+func (b *termsBuilder) stemOf(w *word, language string) *word {
+	if !w.stemmed || w.lang != language {
+		w.stem, w.stemmed, w.lang = nil, true, language
+		if st, _ := snowball.Stem(language, w.text); st != w.text {
+			w.stem = b.word("+" + st)
+		}
+	}
+	return w.stem
+}
+
+// soundOf returns the term of a word's sound, nil when it has none.
+func (b *termsBuilder) soundOf(w *word) *word {
+	if !w.sounded {
+		w.sounded = true
+		if code := phoneticCode(w.text); code != "" {
+			w.sound = b.word(code)
+		}
+	}
+	return w.sound
+}
+
+// add counts a term that the text has at pos. A pos of 0 is none.
+func (b *termsBuilder) add(w *word, freq uint32, field uint64, pos uint32) {
+	if w.by != b.number {
+		w.by, w.at = b.number, uint32(len(b.list))
+		b.list = append(b.list, docTerm{term: w.text})
+	}
+	t := &b.list[w.at]
 	t.freq += freq
 	t.mask |= field
 	b.maxFreq = max(b.maxFreq, t.freq)
 	if pos != 0 {
-		b.seen = append(b.seen, termAtPos{i, pos})
+		b.seen = append(b.seen, termAtPos{w.at, pos})
 	}
 }
+
+// note puts a word added at the end of the TEXT field at work.
+func (b *termsBuilder) note(w *word) { b.order = binary.AppendUvarint(b.order, uint64(w.at)) }
 
 // done returns the terms collected.
 func (b *termsBuilder) done() docTerms {
@@ -144,7 +243,27 @@ func (b *termsBuilder) done() docTerms {
 		}
 		from = b.starts[i]
 	}
-	return docTerms{list: slices.Clone(b.list), places: string(b.places)}
+	return docTerms{list: slices.Clone(b.list), places: string(b.places), order: string(b.order)}
+}
+
+// wordSpan is where the words of a TEXT field are in the order of its
+// document's terms.
+type wordSpan struct{ from, to uint32 }
+
+// words are the words of a TEXT field, in the order of the text.
+func (d *Document) words(field int) []string {
+	at := d.field(field).words
+	if at.from == at.to {
+		return nil
+	}
+	order := []byte(d.terms.order[at.from:at.to])
+	var out []string
+	for len(order) > 0 {
+		i, n := binary.Uvarint(order)
+		order = order[n:]
+		out = append(out, d.terms.list[i].term)
+	}
+	return out
 }
 
 // termPostings are the documents with a term, in the order of their ids, and
@@ -167,6 +286,23 @@ func (p *termPostings) add(d *Document, at int) {
 	i := p.docs.from(d.id)
 	p.docs = slices.Insert(p.docs, i, d)
 	p.spots = slices.Insert(p.spots, i, spot)
+}
+
+// without takes the items at the given places, in their order, out of a list.
+func without[T any](list []T, places []uint32) []T {
+	if len(places) == 0 {
+		return list
+	}
+	to := int(places[0])
+	for i, at := range places {
+		end := len(list)
+		if i+1 < len(places) {
+			end = int(places[i+1])
+		}
+		to += copy(list[to:], list[at+1:end])
+	}
+	clear(list[to:])
+	return list[:to]
 }
 
 func (p *termPostings) remove(d *Document) {

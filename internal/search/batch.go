@@ -216,11 +216,11 @@ func (b *batch) called(c *call, slots []uint32, out []float64) bool {
 	lanes := make([][]float64, len(c.args))
 	for i, arg := range c.args {
 		lanes[i] = b.lane(len(out))
-		defer b.free(lanes[i])
 		if !b.numbers(arg, slots, lanes[i]) {
 			return false
 		}
 	}
+	defer func() { b.spare = append(b.spare, lanes...) }()
 	ev := &evaluation{row: &Row{}, state: &EvalState{}}
 	args := make([]cell, len(c.args))
 	for i := range out {

@@ -57,6 +57,8 @@ type Document struct {
 	// there for a hash whose fields have a time to live.
 	slot  uint32
 	timed bool
+	// unfiled is set once the document is in no list of its cache.
+	unfiled bool
 }
 
 // Payload returns the document's payload (PAYLOAD_FIELD), if it has one.
@@ -64,10 +66,12 @@ func (d *Document) Payload() (string, bool) { return d.payload, d.hasPayload }
 
 // docField is one schema field of a document, by position in the schema.
 type docField struct {
-	strs []string // TEXT tokens in position order, TAG tags
-	nums []float64
-	vec  []float64 // a VECTOR field's vector
-	raw  []string  // full documents and SORTABLE fields
+	strs []string // TAG tags
+	// words are a TEXT field's words (Document.words).
+	words wordSpan
+	nums  []float64
+	vec   []float64 // a VECTOR field's vector
+	raw   []string  // full documents and SORTABLE fields
 	// shape is a GEOSHAPE field's point or polygon.
 	shape *geoShape
 }
@@ -283,6 +287,7 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 	stemming := snowball.Has(language)
 	terms := termsBuilders.Get().(*termsBuilder)
 	defer terms.free()
+	terms.number++
 	for i := range idx.Fields {
 		f := &idx.Fields[i]
 		df := &doc.fields[i]
@@ -371,6 +376,7 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 			if len(values[i]) > 1 {
 				gap = uint32(max(multiTextSlop()-1, 0))
 			}
+			df.words.from = uint32(len(terms.order))
 			for vi, raw := range values[i] {
 				if vi > 0 {
 					lastPos += gap
@@ -381,37 +387,38 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 					// empty term that '' and an empty parameter look for.
 					lastPos++
 					if f.IndexEmpty {
-						terms.add("", w, bit, 0)
+						terms.add(terms.word(""), w, bit, 0)
 						doc.length += w
 					}
 				}
-				for _, t := range Tokenize(raw) {
-					if idx.Stopwords[t] {
-						continue
+				terms.tokens(raw, func(t *word) {
+					if idx.Stopwords[t.text] {
+						return
 					}
 					lastPos++
 					if extra := lastPos - ord - 1; extra != 0 && (len(doc.gaps) == 0 || doc.gaps[len(doc.gaps)-1].extra != extra) {
 						doc.gaps = append(doc.gaps, posGap{ord, extra})
 					}
 					ord++
-					df.strs = append(df.strs, t)
 					terms.add(t, w, bit, lastPos)
+					terms.note(t)
 					doc.length += w
-					if stemming && !f.NoStem && len(t) >= minStemLength() {
-						if st, _ := snowball.Stem(language, t); st != t {
-							terms.add("+"+st, sw, bit, lastPos)
+					if stemming && !f.NoStem && len(t.text) >= minStemLength() {
+						if st := terms.stemOf(t, language); st != nil {
+							terms.add(st, sw, bit, lastPos)
 						}
 					}
-					for _, g := range idx.synonymGroups(t) {
-						terms.add(g, w, bit, lastPos)
+					for _, g := range idx.synonymGroups(t.text) {
+						terms.add(terms.word(g), w, bit, lastPos)
 					}
-					if f.Phonetic && len(t) >= minPhoneticLength() {
-						if code := phoneticCode(t); code != "" {
+					if f.Phonetic && len(t.text) >= minPhoneticLength() {
+						if code := terms.soundOf(t); code != nil {
 							terms.add(code, w, bit, lastPos)
 						}
 					}
-				}
+				})
 			}
+			df.words.to = uint32(len(terms.order))
 		}
 	}
 	doc.terms, doc.maxFreq = terms.done(), terms.maxFreq
@@ -685,6 +692,17 @@ type span struct {
 
 func tokenSpans(text string) []span {
 	var out []span
+	eachToken(text, func(start, end int) {
+		if t := normalizeToken(text[start:end]); t != "" {
+			out = append(out, span{start, text[start:end], t})
+		}
+	})
+	return out
+}
+
+// eachToken calls visit with where each token of a text starts and ends, the
+// empty ones between two separators too.
+func eachToken(text string, visit func(start, end int)) {
 	start, escaped := 0, false
 	for i := 0; i <= len(text); i++ {
 		if i < len(text) {
@@ -694,12 +712,9 @@ func tokenSpans(text string) []span {
 				continue
 			}
 		}
-		if t := normalizeToken(text[start:i]); t != "" {
-			out = append(out, span{start, text[start:i], t})
-		}
+		visit(start, i)
 		start, escaped = i+1, false
 	}
-	return out
 }
 
 func normalizeToken(s string) string {

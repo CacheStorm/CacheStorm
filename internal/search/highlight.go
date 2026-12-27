@@ -114,7 +114,7 @@ func (h *DocHighlighter) marks(name, text string) []mark {
 	if f == nil || f.Type != FieldText || len(h.terms) == 0 {
 		return nil
 	}
-	words := h.doc.field(f.pos).strs
+	words := h.doc.words(f.pos)
 	var out []mark
 	// matched keeps the term each different word matched, -1 for none:
 	// finding out may take stemming it.

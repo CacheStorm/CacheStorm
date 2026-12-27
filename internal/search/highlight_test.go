@@ -5,11 +5,16 @@ import (
 	"math/rand"
 	"strings"
 	"testing"
+
+	"github.com/cachestorm/cachestorm/internal/store"
 )
 
 func highlighterFor(text string, terms ...string) *DocHighlighter {
-	idx := &Index{Fields: []Field{{Name: "b", Type: FieldText}}}
-	h := &DocHighlighter{idx: idx, found: true, doc: &Document{fields: []docField{{strs: Tokenize(text)}}}}
+	idx, err := ParseIndex("idx", []string{"STOPWORDS", "0", "SCHEMA", "b", "TEXT"})
+	if err != nil {
+		panic(err)
+	}
+	h := &DocHighlighter{idx: idx, found: true, doc: documentOf(idx, text)}
 	for i, term := range terms {
 		h.terms = append(h.terms, matchedTerm{term, float64(i + 1)})
 	}
@@ -66,6 +71,11 @@ func TestHighlightKeepsTheText(t *testing.T) {
 	}
 }
 
+func documentOf(idx *Index, text string) *Document {
+	d, _ := idx.Load("k", store.NewEntry(hashOf("b", text)), false)
+	return d
+}
+
 func TestHighlightAtTheLimits(t *testing.T) {
 	text := "one foo two"
 	h := highlighterFor(text, "foo")
@@ -76,13 +86,13 @@ func TestHighlightAtTheLimits(t *testing.T) {
 		{"none", "", ""},
 	} {
 		h.terms[0].term = c.query
-		h.doc.fields[0].strs = Tokenize(c.text)
+		h.doc = documentOf(h.idx, c.text)
 		if got, ok := h.Summarize("b", c.text, most); !ok || got != c.want {
 			t.Errorf("%s in %q: %q %v, want %q", c.query, c.text, got, ok, c.want)
 		}
 	}
 	h.terms[0].term = "foo"
-	h.doc.fields[0].strs = Tokenize(text)
+	h.doc = documentOf(h.idx, text)
 	for _, other := range []string{"foo", "one foo two three", "one bar foo", ""} {
 		if got, ok := h.Summarize("b", other, SummarizeSpec{Mode: HighlightMode, Open: "<", Close: ">"}); ok {
 			t.Errorf("%q, not the indexed text, highlighted as %q", other, got)

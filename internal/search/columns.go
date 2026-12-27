@@ -108,7 +108,8 @@ func (t *table) add(d *Document, at int) {
 	}
 }
 
-func (t *table) remove(d *Document, at int) {
+// remove gives up a document's slot, but for its place in order.
+func (t *table) remove(d *Document) {
 	for _, c := range t.columns {
 		c.drop(d)
 	}
@@ -122,7 +123,6 @@ func (t *table) remove(d *Document, at int) {
 	t.bytes.Add(-slotCost)
 	t.docs[d.slot] = nil
 	t.free = append(t.free, d.slot)
-	t.order = slices.Delete(t.order, at, at+1)
 }
 
 // column returns the column of a source, nil when some document was indexed

@@ -143,6 +143,7 @@ func (idx *Index) Alter(args []string, skip bool) (*Index, error) {
 	if !hasSchema(idx.Args) {
 		out.Args = append(append(append([]string(nil), idx.Args...), "SCHEMA"), args...)
 	}
+	out.cacheSet.latest.Store(&out)
 	if !skip {
 		out.cacheSet.rebuildAll()
 	}
@@ -207,6 +208,7 @@ func (idx *Index) WithAddFields(score, language, payload bool) *Index {
 		}
 	}
 	out.Args = append(append(append([]string(nil), idx.Args[:at]...), rule...), idx.Args[at:]...)
+	out.cacheSet.latest.Store(&out)
 	return &out
 }
 

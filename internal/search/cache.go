@@ -27,6 +27,8 @@ type docCache struct {
 	// that hold a shard lock, while a query holds mu and reads the store.
 	dirtyMu sync.Mutex
 	built   bool
+	// catching is set while catchUp runs.
+	catching bool
 	// overflowed marks a rebuild that too many writes asked for: they
 	// counted their documents' failures, so it counts none.
 	overflowed bool
@@ -119,12 +121,16 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 		countIndexingOps(idx, d)
 	} else {
 		delete(c.docs, d.Key)
-		if at := c.all.place(d); at >= 0 {
-			c.all = slices.Delete(c.all, at, at+1)
-			c.table.remove(d, at)
-		}
 		c.stats.add(d, -1)
 		c.bytes.Add(-d.size())
+		if d.unfiled {
+			return
+		}
+		if at := c.all.place(d); at >= 0 {
+			c.all = slices.Delete(c.all, at, at+1)
+			c.table.remove(d)
+			c.table.order = slices.Delete(c.table.order, at, at+1)
+		}
 	}
 	for i := range d.terms.list {
 		t := &d.terms.list[i]
@@ -182,6 +188,80 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 	}
 }
 
+// unfileMany is how many documents are taken out of the lists together.
+const unfileMany = 8
+
+// unfile takes the documents the keys hold out of every list, when they are
+// many: a list closes up once for all of them. index then only forgets them.
+func (c *docCache) unfile(idx *Index, jobs []reading) {
+	var old []*Document
+	for i := range jobs {
+		if d := c.docs[jobs[i].key]; d != nil {
+			old = append(old, d)
+		}
+	}
+	if len(old) < unfileMany {
+		return
+	}
+	slices.SortFunc(old, func(a, b *Document) int { return cmp.Compare(a.id, b.id) })
+	places := make([]uint32, 0, len(old))
+	terms := make(map[*termPostings][]uint32)
+	for _, d := range old {
+		d.unfiled = true
+		if at := c.all.place(d); at >= 0 {
+			places = append(places, uint32(at))
+			c.table.remove(d)
+		}
+		for i := range d.terms.list {
+			if p := c.terms[d.terms.list[i].term]; p != nil {
+				if at := p.docs.place(d); at >= 0 {
+					terms[p] = append(terms[p], uint32(at))
+				}
+			}
+		}
+	}
+	c.all, c.table.order = without(c.all, places), without(c.table.order, places)
+	for p, places := range terms {
+		p.docs, p.spots = without(p.docs, places), without(p.spots, places)
+	}
+	for _, d := range old {
+		for i := range d.terms.list {
+			term := d.terms.list[i].term
+			if p := c.terms[term]; p != nil && len(p.docs) == 0 {
+				delete(c.terms, term)
+				delete(c.termMasks, term)
+			}
+		}
+	}
+	for i := range idx.Fields {
+		if nums := &idx.Fields[i]; nums.Type != FieldTag {
+			for _, d := range old {
+				if x := c.values[i]; x != nil {
+					x.remove(d, filedValues(nums, d.field(i).nums))
+				}
+			}
+			continue
+		}
+		m := c.tags[i]
+		tags := make(map[string][]uint32)
+		for _, d := range old {
+			for _, t := range d.field(i).strs {
+				at := m[t].place(d)
+				if list := tags[t]; at >= 0 && (len(list) == 0 || list[len(list)-1] != uint32(at)) {
+					tags[t] = append(list, uint32(at))
+				}
+			}
+		}
+		for t, places := range tags {
+			if left := without(m[t], places); len(left) > 0 {
+				m[t] = left
+			} else {
+				delete(m, t)
+			}
+		}
+	}
+}
+
 // addSuffixTerms files d's terms of TEXT fields WITHSUFFIXTRIE in the
 // suffix trie, in the order RediSearch 8.12's forward index iterates them:
 // as the document first gave them (8.2 read them from a hash table).
@@ -205,6 +285,10 @@ func (c *docCache) addSuffixTerms(idx *Index, d *Document) {
 type cacheSet struct {
 	mu     sync.Mutex
 	caches map[weak.Pointer[store.Store]]*docCache
+	// latest is the index as FT.ALTER left it, nil before the first one. Its
+	// schema is what documents are read by, also for a query that began with
+	// an older one.
+	latest atomic.Pointer[Index]
 }
 
 // lookup returns st's cache, creating it when create is set.
@@ -272,7 +356,11 @@ func (idx *Index) Touch(st *store.Store, key string) {
 		c.seq++
 		c.dirty[key] = c.seq
 	}
+	behind := c.behind()
 	c.dirtyMu.Unlock()
+	if behind {
+		go idx.catchUp(c, st)
+	}
 }
 
 // keepID marks a dirty key written by a command RediSearch does not
@@ -327,6 +415,9 @@ func (idx *Index) TouchCond(st *store.Store, key string) {
 	default:
 		c.seq++
 		c.dirty[key] = c.seq | condID
+	}
+	if c.behind() {
+		go idx.catchUp(c, st)
 	}
 }
 
@@ -465,6 +556,9 @@ func (d *Document) Before(b *Document) bool { return d.id < b.id }
 
 // syncLocked brings the cache up to date with st.
 func (c *docCache) syncLocked(idx *Index, st *store.Store) {
+	if latest := idx.cacheSet.latest.Load(); latest != nil {
+		idx = latest
+	}
 	c.dirtyMu.Lock()
 	built := c.built
 	dirty := c.dirty
@@ -486,26 +580,29 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 		c.reset()
 		c.stats.score = float64(float32(idx.Score))
 		var all, rest, written []*Document
+		var jobs []reading
 		st.ForEachLive(func(key string, entry *store.Entry) error { //nolint:errcheck // the callback never fails
 			if idx.Covers(key) {
-				doc, f := idx.load(key, entry, false, false)
-				if count {
-					idx.countLoad(key, f)
-				}
-				if f != nil && !f.kept {
-					doc = nil
-				}
-				if doc != nil {
-					all = append(all, doc)
-					if dirty[key] > 0 {
-						written = append(written, doc)
-					} else {
-						rest = append(rest, doc)
-					}
-				}
+				jobs = append(jobs, reading{key: key, entry: entry})
 			}
 			return nil
 		})
+		idx.readAll(jobs)
+		for i := range jobs {
+			j := &jobs[i]
+			if count {
+				idx.countLoad(j.key, j.fail)
+			}
+			if j.doc == nil {
+				continue
+			}
+			all = append(all, j.doc)
+			if dirty[j.key] > 0 {
+				written = append(written, j.doc)
+			} else {
+				rest = append(rest, j.doc)
+			}
+		}
 		sort.Slice(rest, func(i, j int) bool { return rest[i].Key < rest[j].Key })
 		for i, d := range rest {
 			d.id = int64(i - len(rest))
@@ -558,9 +655,17 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 			lost = lost[1:]
 		}
 	}
+	jobs := make([]reading, 0, len(dirty))
 	for _, key := range c.bySeq(dirty) {
+		entry, _ := st.Peek(key)
+		jobs = append(jobs, reading{key: key, entry: entry})
+	}
+	idx.readAll(jobs)
+	c.unfile(idx, jobs)
+	for i := range jobs {
+		key := jobs[i].key
 		settle(dirtySeq(dirty[key]))
-		c.refreshLocked(idx, st, key, dirty[key])
+		c.refreshLocked(idx, key, dirty[key], jobs[i].doc)
 	}
 	settle(math.MaxInt64)
 	c.inherited = nil
@@ -586,13 +691,14 @@ func (c *docCache) bySeq(dirty map[string]int64) []string {
 	return keys
 }
 
-// refreshLocked reads key again. The document read takes its id from seq,
+// refreshLocked puts doc, the document key holds now or nil without one, in the
+// place of the one it held. The document takes its id from seq,
 // the sequence number of the key's last write (the next one when seq is
 // 0), less the writes before it that indexed nothing; a key that is gone
 // or fails to index takes none and lowers the ids after it, as RediSearch
 // numbers only what it indexes. (A gap changes how its iterators meet the
 // documents.)
-func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string, seq int64) *Document {
+func (c *docCache) refreshLocked(idx *Index, key string, seq int64, doc *Document) *Document {
 	old, had := c.docs[key]
 	if seq > 0 && seq&condID != 0 {
 		// RediSearch left an indexed document as it was: the write took
@@ -607,11 +713,7 @@ func (c *docCache) refreshLocked(idx *Index, st *store.Store, key string, seq in
 	if had {
 		c.index(idx, old, false)
 	}
-	entry, ok := st.Peek(key)
-	var doc *Document
-	if ok {
-		doc, ok = idx.Load(key, entry, false)
-	}
+	ok := doc != nil
 	inherited, renamed := c.inherited[key]
 	switch {
 	case seq == keepID && ok && renamed:
@@ -673,7 +775,11 @@ func (idx *Index) Fresh(st *store.Store, doc *Document) *Document {
 	c := idx.cache(st)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.refreshLocked(idx, st, doc.Key, 0)
+	var now *Document
+	if entry, ok = st.Peek(doc.Key); ok {
+		now, _ = idx.Load(doc.Key, entry, false)
+	}
+	return c.refreshLocked(idx, doc.Key, 0, now)
 }
 
 func hasFieldTTLs(v store.Value) bool {
@@ -1038,7 +1144,7 @@ func (idx *Index) TagValues(st *store.Store, f *Field) []string {
 // size estimates the memory a cached document and its postings take.
 func (d *Document) size() int64 {
 	n := int64(128+len(d.Key)) + int64(len(d.gaps))*8
-	n += int64(len(d.terms.places))
+	n += int64(len(d.terms.places) + len(d.terms.order))
 	for i := range d.terms.list {
 		n += 48 + int64(len(d.terms.list[i].term))
 	}
