@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Combining big sorted sets is faster.** A sorted set of more than 128 members keeps each member with its score in one block of memory that never changes, found through a table and an order that point to it, so the result of a command shares members with the sets it was made of. Over sets of 100,000 members, in ms, with Redis 8.12 in brackets: `ZUNIONSTORE` of two that share half 62 to 75, 135 before (116), with a set of 1,000 2.5, 94 before (30), `ZDIFFSTORE` 29, 37 before (37), `ZINTERCARD` 15, 23 before (8), `ZRANGESTORE` of the whole set 6, 32 before (7).
+- **Big sorted sets take a third less memory**: 70 to 76 bytes a member with members of 15 bytes, 103 to 169 before, and `used_memory` and `maxmemory` count them so.
+- **`ZRANDMEMBER` picks from a big sorted set evenly.** It drew from Go's map, which favours some members a little.
+
 ## [0.5.3] - 2026-12-28
 
 Highlights: a key takes a quarter to nearly a half less memory, pipelined reads are about 40% faster, searches and aggregations over many documents are several times faster, and `FT.SEARCH` no longer loses documents after chained renames, which is a reason for everyone who uses search to upgrade.

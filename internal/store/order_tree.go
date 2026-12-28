@@ -18,9 +18,18 @@ type orderTree struct {
 
 // orderNode is a leaf, which has entries, or a branch, which has nodes.
 type orderNode struct {
-	entries []SortedEntry
+	entries []orderItem
 	below   []orderChild
 }
+
+// orderItem is a node with its score at hand: a search reads members only
+// among equal scores.
+type orderItem struct {
+	score float64
+	node  *memberNode
+}
+
+func itemOf(node *memberNode) orderItem { return orderItem{node.score, node} }
 
 type orderChild struct {
 	node  *orderNode
@@ -28,7 +37,7 @@ type orderChild struct {
 	// from divides this child from the one before it: no entry here sorts
 	// before from, and every entry there does. It need not be in the set any
 	// more. The first child's is not used.
-	from SortedEntry
+	from orderItem
 }
 
 const (
@@ -46,17 +55,32 @@ func compareEntries(a, b SortedEntry) int {
 	return cmp.Compare(a.Member, b.Member)
 }
 
-// newOrderTree makes a tree of entries, which it sorts.
-func newOrderTree(entries []SortedEntry) *orderTree {
-	slices.SortFunc(entries, compareEntries)
-	t := &orderTree{count: len(entries)}
-	if len(entries) <= orderLeafMax {
-		t.root.entries = slices.Clone(entries)
+func compareItems(a, b orderItem) int {
+	switch {
+	case a.score < b.score:
+		return -1
+	case a.score > b.score:
+		return 1
+	}
+	return cmp.Compare(a.node.member(), b.node.member())
+}
+
+// newOrderTree makes a tree of items, which it sorts.
+func newOrderTree(items []orderItem) *orderTree {
+	slices.SortFunc(items, compareItems)
+	return orderTreeOf(items)
+}
+
+// orderTreeOf makes a tree of sorted items.
+func orderTreeOf(items []orderItem) *orderTree {
+	t := &orderTree{count: len(items)}
+	if len(items) <= orderLeafMax {
+		t.root.entries = slices.Clone(items)
 		return t
 	}
 	// Leaves with some room, so that the first changes do not divide them all.
 	var level []orderChild
-	for part := range slices.Chunk(entries, orderLeafMax*7/8) {
+	for part := range slices.Chunk(items, orderLeafMax*7/8) {
 		level = append(level, orderChild{&orderNode{entries: slices.Clone(part)}, len(part), part[0]})
 	}
 	for len(level) > orderBranchMax {
@@ -69,6 +93,43 @@ func newOrderTree(entries []SortedEntry) *orderTree {
 	}
 	t.root.below = level
 	return t
+}
+
+// items appends what is below n to out.
+func (n *orderNode) items(out []orderItem) []orderItem {
+	out = append(out, n.entries...)
+	for i := range n.below {
+		out = n.below[i].node.items(out)
+	}
+	return out
+}
+
+// change takes the items of gone out, which are in the tree, and adds those of
+// added, which are not. It sorts both.
+func (t *orderTree) change(gone, added []orderItem) {
+	if (len(gone)+len(added))*8 < t.count {
+		for _, it := range gone {
+			t.remove(it.node.entry())
+		}
+		for _, it := range added {
+			t.insert(it)
+		}
+		return
+	}
+	slices.SortFunc(gone, compareItems)
+	slices.SortFunc(added, compareItems)
+	out := make([]orderItem, 0, t.count-len(gone)+len(added))
+	for _, it := range t.root.items(make([]orderItem, 0, t.count)) {
+		if len(gone) > 0 && gone[0].node == it.node {
+			gone = gone[1:]
+			continue
+		}
+		for len(added) > 0 && compareItems(added[0], it) < 0 {
+			out, added = append(out, added[0]), added[1:]
+		}
+		out = append(out, it)
+	}
+	*t = *orderTreeOf(append(out, added...))
 }
 
 func (n *orderNode) size() int {
@@ -91,9 +152,15 @@ func (n *orderNode) clone() *orderNode {
 	return c
 }
 
-// before reports whether e sorts before o.
-func (e *SortedEntry) before(o *SortedEntry) bool {
-	return e.Score < o.Score || e.Score == o.Score && e.Member < o.Member
+// compare tells where it sorts, seen from e.
+func (it *orderItem) compare(e *SortedEntry) int {
+	switch {
+	case it.score < e.Score:
+		return -1
+	case it.score > e.Score:
+		return 1
+	}
+	return cmp.Compare(it.node.member(), e.Member)
 }
 
 // childFor is the index of the child e belongs to.
@@ -101,7 +168,7 @@ func (n *orderNode) childFor(e *SortedEntry) int {
 	lo, hi := 0, len(n.below)-1
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
-		if e.before(&n.below[mid].from) {
+		if n.below[mid].from.compare(e) > 0 {
 			hi = mid - 1
 		} else {
 			lo = mid
@@ -115,7 +182,7 @@ func (n *orderNode) place(e *SortedEntry) int {
 	lo, hi := 0, len(n.entries)
 	for lo < hi {
 		mid := (lo + hi) / 2
-		if n.entries[mid].before(e) {
+		if n.entries[mid].compare(e) < 0 {
 			lo = mid + 1
 		} else {
 			hi = mid
@@ -124,10 +191,11 @@ func (n *orderNode) place(e *SortedEntry) int {
 	return lo
 }
 
-// insert adds e, which is not in the tree.
-func (t *orderTree) insert(e SortedEntry) {
+// insert adds it, which is not in the tree.
+func (t *orderTree) insert(it orderItem) {
 	t.count++
-	right := t.root.insert(&e)
+	e := it.node.entry()
+	right := t.root.insert(&e, it)
 	if right.node == nil {
 		return
 	}
@@ -135,34 +203,38 @@ func (t *orderTree) insert(e SortedEntry) {
 	t.root = orderNode{below: append(make([]orderChild, 0, 4), orderChild{node: &left, count: t.count - right.count}, right)}
 }
 
-// insert adds e below n. When that makes n too big, n keeps its first part and
+// insert adds it, whose entry is e, below n. When that makes n too big, n keeps its first part and
 // the rest is returned as a new node.
-func (n *orderNode) insert(e *SortedEntry) (right orderChild) {
+func (n *orderNode) insert(e *SortedEntry, it orderItem) (right orderChild) {
 	if n.below == nil {
 		at := n.place(e)
 		if len(n.entries) < orderLeafMax {
-			n.entries = slices.Insert(n.entries, at, *e)
+			if len(n.entries) == cap(n.entries) {
+				room := min(max(2*len(n.entries), 8), orderLeafMax)
+				n.entries = append(make([]orderItem, 0, room), n.entries...)
+			}
+			n.entries = slices.Insert(n.entries, at, it)
 			return right
 		}
 		if at == len(n.entries) {
 			// Entries that come in order leave full leaves behind.
-			return orderChild{&orderNode{entries: []SortedEntry{*e}}, 1, *e}
+			return orderChild{&orderNode{entries: []orderItem{it}}, 1, it}
 		}
 		half := len(n.entries) / 2
-		rest := append(make([]SortedEntry, 0, orderLeafMax*3/4), n.entries[half:]...)
+		rest := append(make([]orderItem, 0, orderLeafMax*3/4), n.entries[half:]...)
 		clear(n.entries[half:])
 		n.entries = n.entries[:half]
 		if at <= half {
-			n.entries = slices.Insert(n.entries, at, *e)
+			n.entries = slices.Insert(n.entries, at, it)
 		} else {
-			rest = slices.Insert(rest, at-half, *e)
+			rest = slices.Insert(rest, at-half, it)
 		}
 		return orderChild{&orderNode{entries: rest}, len(rest), rest[0]}
 	}
 	i := n.childFor(e)
 	child := &n.below[i]
 	child.count++
-	added := child.node.insert(e)
+	added := child.node.insert(e, it)
 	if added.node == nil {
 		return right
 	}
@@ -195,7 +267,7 @@ func (t *orderTree) remove(e SortedEntry) {
 func (n *orderNode) remove(e *SortedEntry) bool {
 	if n.below == nil {
 		at := n.place(e)
-		if at == len(n.entries) || n.entries[at] != *e {
+		if at == len(n.entries) || n.entries[at].compare(e) != 0 {
 			return false
 		}
 		n.entries = slices.Delete(n.entries, at, at+1)
@@ -265,7 +337,7 @@ func (t *orderTree) countBefore(before func(score float64, member string) bool) 
 	for n.below != nil {
 		i := sort.Search(len(n.below)-1, func(i int) bool {
 			from := &n.below[i+1].from
-			return !before(from.Score, from.Member)
+			return !before(from.score, from.node.member())
 		})
 		for k := range n.below[:i] {
 			count += n.below[k].count
@@ -273,7 +345,7 @@ func (t *orderTree) countBefore(before func(score float64, member string) bool) 
 		n = n.below[i].node
 	}
 	return count + sort.Search(len(n.entries), func(i int) bool {
-		return !before(n.entries[i].Score, n.entries[i].Member)
+		return !before(n.entries[i].score, n.entries[i].node.member())
 	})
 }
 
@@ -287,7 +359,7 @@ func (t *orderTree) at(rank int) SortedEntry {
 		}
 		n = n.below[i].node
 	}
-	return n.entries[rank]
+	return n.entries[rank].node.entry()
 }
 
 // walk calls fn with the entries from a rank on, or from there back to the
@@ -306,7 +378,7 @@ func (t *orderTree) walk(rank int, reverse bool, fn func(SortedEntry) bool) {
 func (n *orderNode) walkOn(rank int, fn func(SortedEntry) bool) bool {
 	if n.below == nil {
 		for _, e := range n.entries[rank:] {
-			if !fn(e) {
+			if !fn(e.node.entry()) {
 				return false
 			}
 		}
@@ -329,7 +401,7 @@ func (n *orderNode) walkOn(rank int, fn func(SortedEntry) bool) bool {
 func (n *orderNode) walkBack(rank int, fn func(SortedEntry) bool) bool {
 	if n.below == nil {
 		for i := min(rank, len(n.entries)-1); i >= 0; i-- {
-			if !fn(n.entries[i]) {
+			if !fn(n.entries[i].node.entry()) {
 				return false
 			}
 		}

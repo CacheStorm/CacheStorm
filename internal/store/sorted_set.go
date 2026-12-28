@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -13,17 +14,17 @@ import (
 
 // SortedSetValue holds a set of at most zsetSmallMax members packed in one
 // buffer in (score, member) order, like Redis' listpack, and a bigger one as
-// a map of scores with an orderTree, built on first use. The
-// buffer is copy-on-write, so members read from it stay valid.
+// a rankedSet. The buffer is copy-on-write and the members of a rankedSet do
+// not change, so members read from either stay valid.
 type SortedSetValue struct {
 	zl []byte
 	// adj corrects size, counted at the map form's rates, to the form the
 	// set is in.
-	adj   atomic.Int64
-	dict  map[string]float64
-	mu    sync.RWMutex
-	size  sizeCounter
-	index atomic.Pointer[orderTree]
+	adj atomic.Int64
+	// ranked is there for a big set and nil for a packed one.
+	ranked *rankedSet
+	mu     sync.RWMutex
+	size   sizeCounter
 	collectionExtras
 	// The small fields share one word: zl's member count, whether the set
 	// is a skiplist, and whether it was deleted.
@@ -32,9 +33,11 @@ type SortedSetValue struct {
 	dead bool
 }
 
-// orderBuilds keeps the readers of a big set from each building its order. The
-// sets share the locks, which are seldom taken.
-var orderBuilds [64]sync.Mutex
+// rankedSet is a big set's members, found by name and by rank.
+type rankedSet struct {
+	table memberTable
+	order orderTree
+}
 
 // zsetSmallMax is the most members the packed form holds: its lookups are
 // linear, as a listpack's are, and zsetSmallBytes bounds what a change
@@ -135,7 +138,8 @@ func zlAppend(buf []byte, member string, score float64) []byte {
 // NewSortedSet returns an empty sorted set sized for n members.
 func NewSortedSet(n int) *SortedSetValue {
 	if n > zsetSmallMax {
-		v := &SortedSetValue{dict: make(map[string]float64, n)}
+		v := &SortedSetValue{ranked: &rankedSet{}}
+		v.ranked.table.presize(n)
 		v.adj.Store(zsetBaseSize - zsetPackedBase)
 		return v
 	}
@@ -144,11 +148,139 @@ func NewSortedSet(n int) *SortedSetValue {
 
 // NewSortedSetFrom returns a sorted set of the members and scores.
 func NewSortedSetFrom(members map[string]float64) *SortedSetValue {
-	v := NewSortedSet(len(members))
+	entries := make([]SortedEntry, 0, len(members))
 	for m, score := range members {
-		v.Put(m, score)
+		entries = append(entries, SortedEntry{Member: m, Score: score})
 	}
+	return NewSortedSetOf(entries)
+}
+
+// NewSortedSetOf returns a sorted set of entries, each of another member. It
+// leaves the encoding to the caller, as Put does.
+func NewSortedSetOf(entries []SortedEntry) *SortedSetValue {
+	v := &SortedSetValue{}
+	size, room := int64(0), 0
+	for i := range entries {
+		size += zsetMemberSize(entries[i].Member)
+		room += len(entries[i].Member) + 2
+	}
+	v.size.set(size)
+	if len(entries) <= zsetSmallMax && room <= zsetSmallBytes {
+		if !slices.IsSortedFunc(entries, compareEntries) {
+			entries = slices.Clone(entries)
+			slices.SortFunc(entries, compareEntries)
+		}
+		buf := make([]byte, 0, room)
+		for i := range entries {
+			buf = zlAppend(buf, entries[i].Member, entries[i].Score)
+		}
+		if len(buf) <= zsetSmallBytes {
+			v.zl, v.zn = slices.Clip(buf), int32(len(entries))
+			v.adj.Store(int64(len(buf)) - size)
+			return v
+		}
+	}
+	v.ranked = &rankedSet{}
+	v.ranked.table.presize(len(entries))
+	items := make([]orderItem, len(entries))
+	for i := range entries {
+		node := newMemberNode(entries[i].Member, entries[i].Score)
+		v.ranked.table.insert(hashKey(entries[i].Member), node)
+		items[i] = itemOf(node)
+	}
+	v.ranked.order = *newOrderTree(items)
+	v.adj.Store(zsetBaseSize - zsetPackedBase)
 	return v
+}
+
+// Ranked reports whether the set is a big one, which Rescored, MergedWith and
+// Without work on. The caller holds the value's lock.
+func (v *SortedSetValue) Ranked() bool { return v.ranked != nil && v.Card() > zsetSmallMax }
+
+// Subset returns a new set of entries, which are some of the set's, each once.
+// The caller holds the value's lock.
+func (v *SortedSetValue) Subset(entries []SortedEntry) *SortedSetValue {
+	if v.Ranked() && len(entries) == v.Card() {
+		return v.cloneLocked()
+	}
+	return NewSortedSetOf(entries)
+}
+
+// Rescored returns a new set of a big set's members with other scores. The
+// caller holds the value's lock.
+func (v *SortedSetValue) Rescored(score func(float64) float64) *SortedSetValue {
+	c := &SortedSetValue{ranked: &rankedSet{table: v.ranked.table.clone()}}
+	c.copySize(v)
+	items := make([]orderItem, 0, v.Card())
+	c.ranked.table.each(func(slot **memberNode) bool {
+		*slot = newMemberNode((*slot).member(), score((*slot).score))
+		items = append(items, itemOf(*slot))
+		return true
+	})
+	c.ranked.order = *newOrderTree(items)
+	return c
+}
+
+// MergedWith returns a new set of a big set's members and of others, which
+// has each member once. The score of a member in both is what add makes of
+// its score in others and the one here. The caller holds the value's lock.
+func (v *SortedSetValue) MergedWith(others iter.Seq2[string, float64], add func(theirs, ours float64) float64) *SortedSetValue {
+	c := v.cloneLocked()
+	table := &c.ranked.table
+	var gone, added []orderItem
+	for member, score := range others {
+		h := hashKey(member)
+		slot := table.slot(h, member)
+		if slot == nil {
+			node := newMemberNode(member, score)
+			table.insert(h, node)
+			added = append(added, itemOf(node))
+			c.size.add(zsetMemberSize(member))
+			continue
+		}
+		old := *slot
+		score = add(score, old.score)
+		if math.Float64bits(score) == math.Float64bits(old.score) {
+			continue
+		}
+		*slot = newMemberNode(member, score)
+		gone, added = append(gone, itemOf(old)), append(added, itemOf(*slot))
+	}
+	c.ranked.order.change(gone, added)
+	return c
+}
+
+// Without returns a new set of a big set's members that are not among others.
+// The caller holds the value's lock.
+func (v *SortedSetValue) Without(others iter.Seq[string]) *SortedSetValue {
+	c := v.cloneLocked()
+	var gone []orderItem
+	for member := range others {
+		h := hashKey(member)
+		if slot := c.ranked.table.slot(h, member); slot != nil {
+			gone = append(gone, itemOf(*slot))
+			c.ranked.table.remove(h, member)
+			c.size.add(-zsetMemberSize(member))
+		}
+	}
+	c.ranked.order.change(gone, nil)
+	if !c.Ranked() {
+		return NewSortedSetOf(c.GetAllEntries())
+	}
+	return c
+}
+
+// ChooseEncoding makes a set that is a command's result a skiplist when it
+// does not fit a listpack. The caller owns the value.
+func (v *SortedSetValue) ChooseEncoding() {
+	v.big = false
+	longest := 0
+	if entries, _ := ZsetListpackLimits(); int64(v.Card()) <= entries {
+		for member := range v.All() {
+			longest = max(longest, len(member))
+		}
+	}
+	v.NoteAdd(v.Card(), longest)
 }
 
 func (v *SortedSetValue) Lock()    { v.mu.Lock() }
@@ -192,20 +324,26 @@ func (v *SortedSetValue) String() string {
 func (v *SortedSetValue) Clone() Value {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	cloned := &SortedSetValue{big: v.big}
-	cloned.adj.Store(v.adj.Load())
-	if v.dict == nil {
-		cloned.zl, cloned.zn = append([]byte(nil), v.zl...), v.zn
-		return cloned
+	return v.cloneLocked()
+}
+
+func (v *SortedSetValue) cloneLocked() *SortedSetValue {
+	c := &SortedSetValue{big: v.big}
+	c.copySize(v)
+	if v.ranked == nil {
+		c.zl, c.zn = slices.Clone(v.zl), v.zn
+	} else {
+		c.ranked = &rankedSet{table: v.ranked.table.clone(), order: *v.ranked.order.clone()}
 	}
-	cloned.dict = make(map[string]float64, len(v.dict))
-	for k, score := range v.dict {
-		cloned.dict[k] = score
+	return c
+}
+
+// copySize gives v the size of o, which it has the members of.
+func (v *SortedSetValue) copySize(o *SortedSetValue) {
+	v.adj.Store(o.adj.Load())
+	if n, ok := o.size.load(); ok {
+		v.size.set(n)
 	}
-	if t := v.index.Load(); t != nil && t.count == len(v.dict) {
-		cloned.index.Store(t.clone())
-	}
-	return cloned
 }
 
 type SortedEntry struct {
@@ -218,41 +356,17 @@ type SortedEntry struct {
 // value's lock and does not change the set while iterating.
 func (v *SortedSetValue) All() iter.Seq2[string, float64] {
 	return func(yield func(string, float64) bool) {
-		if v.dict == nil {
+		if v.ranked == nil {
 			v.zlEach(func(_ int, e zlEntry) bool {
 				se := v.zlEntryOf(e)
 				return yield(se.Member, se.Score)
 			})
 			return
 		}
-		for m, score := range v.dict {
-			if !yield(m, score) {
-				return
-			}
-		}
+		v.ranked.table.each(func(slot **memberNode) bool {
+			return yield((*slot).member(), (*slot).score)
+		})
 	}
-}
-
-// ordered returns the order of a big set, building it from the map when it is
-// missing or out of step. The caller holds the value's lock (a read lock is
-// enough).
-func (v *SortedSetValue) ordered() *orderTree {
-	if t := v.index.Load(); t != nil && t.count == len(v.dict) {
-		return t
-	}
-	mu := &orderBuilds[uintptr(unsafe.Pointer(v))>>7%uintptr(len(orderBuilds))]
-	mu.Lock()
-	defer mu.Unlock()
-	if t := v.index.Load(); t != nil && t.count == len(v.dict) {
-		return t
-	}
-	entries := make([]SortedEntry, 0, len(v.dict))
-	for m, score := range v.dict {
-		entries = append(entries, SortedEntry{Member: m, Score: score})
-	}
-	t := newOrderTree(entries)
-	v.index.Store(t)
-	return t
 }
 
 func (v *SortedSetValue) smallFind(member string) (zlEntry, bool) {
@@ -281,7 +395,7 @@ func (v *SortedSetValue) smallPos(score float64, member string) (int, int) {
 }
 
 func (v *SortedSetValue) Remove(member string) bool {
-	if v.dict == nil {
+	if v.ranked == nil {
 		e, ok := v.smallFind(member)
 		if !ok {
 			return false
@@ -290,14 +404,13 @@ func (v *SortedSetValue) Remove(member string) bool {
 		v.zn--
 		v.adj.Add(zsetMemberSize(member) - int64(e.end-e.start))
 	} else {
-		score, exists := v.dict[member]
-		if !exists {
+		h := hashKey(member)
+		slot := v.ranked.table.slot(h, member)
+		if slot == nil {
 			return false
 		}
-		if t := v.index.Load(); t != nil {
-			t.remove(SortedEntry{Member: member, Score: score})
-		}
-		delete(v.dict, member)
+		v.ranked.order.remove((*slot).entry())
+		v.ranked.table.remove(h, member)
 	}
 	v.size.add(-zsetMemberSize(member))
 	v.invalidateScan()
@@ -305,19 +418,17 @@ func (v *SortedSetValue) Remove(member string) bool {
 }
 
 func (v *SortedSetValue) GetScore(member string) (float64, bool) {
-	if v.dict == nil {
+	if v.ranked == nil {
 		if e, ok := v.smallFind(member); ok {
 			return v.zlScore(e), true
 		}
 		return 0, false
 	}
-	score, exists := v.dict[member]
-	return score, exists
+	if node := v.ranked.table.get(member); node != nil {
+		return node.score, true
+	}
+	return 0, false
 }
-
-// Dict returns a big set's map of scores, nil for a small set. The caller
-// holds the value's lock and does not change the map.
-func (v *SortedSetValue) Dict() map[string]float64 { return v.dict }
 
 // Map returns a copy of the members and their scores.
 func (v *SortedSetValue) Map() map[string]float64 {
@@ -346,7 +457,7 @@ func (v *SortedSetValue) Add(member string, score float64) bool {
 
 // Put is Add for a set being built, which leaves the encoding to the caller.
 func (v *SortedSetValue) Put(member string, score float64) bool {
-	if v.dict == nil {
+	if v.ranked == nil {
 		before := len(v.zl)
 		e, exists := v.smallFind(member)
 		if exists {
@@ -354,7 +465,7 @@ func (v *SortedSetValue) Put(member string, score float64) bool {
 				return false
 			}
 		} else if v.zn >= zsetSmallMax {
-			v.toDict()
+			v.toRanked()
 			return v.Put(member, score)
 		}
 		_, off := v.smallPos(score, member)
@@ -374,50 +485,52 @@ func (v *SortedSetValue) Put(member string, score float64) bool {
 			v.adj.Add(-zsetMemberSize(member))
 		}
 		if len(v.zl) > zsetSmallBytes {
-			v.toDict()
+			v.toRanked()
 		}
 		if exists {
 			return false
 		}
 	} else {
-		t := v.ordered()
-		old, exists := v.dict[member]
-		if exists && old == score {
+		h, r := hashKey(member), v.ranked
+		if slot := r.table.slot(h, member); slot != nil {
+			old := *slot
+			if old.score != score {
+				*slot = newMemberNode(member, score)
+				r.order.remove(old.entry())
+				r.order.insert(itemOf(*slot))
+			}
 			return false
 		}
-		if exists {
-			t.remove(SortedEntry{Member: member, Score: old})
-		}
-		t.insert(SortedEntry{Member: member, Score: score})
-		v.dict[member] = score
-		if exists {
-			return false
-		}
+		node := newMemberNode(member, score)
+		r.table.insert(h, node)
+		r.order.insert(itemOf(node))
 	}
 	v.size.add(zsetMemberSize(member))
 	v.invalidateScan()
 	return true
 }
 
-func (v *SortedSetValue) toDict() {
-	v.dict = make(map[string]float64, v.zn*2)
-	entries := make([]SortedEntry, 0, v.zn)
+// toRanked makes a packed set a rankedSet.
+func (v *SortedSetValue) toRanked() {
+	r := &rankedSet{}
+	r.table.presize(int(v.zn) + 1)
+	items := make([]orderItem, 0, v.zn)
 	v.zlEach(func(_ int, e zlEntry) bool {
-		m, score := string(v.zl[e.ms:e.me]), v.zlScore(e)
-		v.dict[m] = score
-		entries = append(entries, SortedEntry{Member: m, Score: score})
+		node := newMemberNode(viewOf(v.zl[e.ms:e.me]), v.zlScore(e))
+		r.table.insert(hashKey(node.member()), node)
+		items = append(items, itemOf(node))
 		return true
 	})
-	v.zl, v.zn = nil, 0
-	v.index.Store(newOrderTree(entries))
+	r.order = *orderTreeOf(items)
+	v.zl, v.zn, v.ranked = nil, 0, r
 	v.adj.Store(zsetBaseSize - zsetPackedBase)
 }
 
 func (v *SortedSetValue) Card() int {
-	if v.dict == nil {
+	if v.ranked == nil {
 		return int(v.zn)
 	}
-	return len(v.dict)
+	return v.ranked.table.n
 }
 
 // Rank returns member's 0-based rank, counted from the highest score when
@@ -428,10 +541,10 @@ func (v *SortedSetValue) Rank(member string, reverse bool) int {
 		return -1
 	}
 	var r int
-	if v.dict == nil {
+	if v.ranked == nil {
 		r, _ = v.smallPos(score, member)
 	} else {
-		r = v.ordered().rank(SortedEntry{Member: member, Score: score})
+		r = v.ranked.order.rank(SortedEntry{Member: member, Score: score})
 	}
 	if reverse {
 		return v.Card() - 1 - r
@@ -446,7 +559,7 @@ func (v *SortedSetValue) walk(from int, reverse bool, fn func(SortedEntry) bool)
 	if from < 0 || from >= n {
 		return
 	}
-	if v.dict == nil {
+	if v.ranked == nil {
 		if reverse {
 			var offs [zsetSmallMax]int
 			v.zlEach(func(i int, e zlEntry) bool {
@@ -465,12 +578,12 @@ func (v *SortedSetValue) walk(from int, reverse bool, fn func(SortedEntry) bool)
 		})
 		return
 	}
-	v.ordered().walk(from, reverse, fn)
+	v.ranked.order.walk(from, reverse, fn)
 }
 
-// at returns the member at 0-based rank i, which is in range.
-func (v *SortedSetValue) at(i int) SortedEntry {
-	if v.dict == nil {
+// At returns the member at 0-based rank i, which is in range.
+func (v *SortedSetValue) At(i int) SortedEntry {
+	if v.ranked == nil {
 		var out SortedEntry
 		v.zlEach(func(j int, e zlEntry) bool {
 			if j == i {
@@ -481,13 +594,13 @@ func (v *SortedSetValue) at(i int) SortedEntry {
 		})
 		return out
 	}
-	return v.ordered().at(i)
+	return v.ranked.order.at(i)
 }
 
 // countBefore returns how many members satisfy before, which holds for a
 // prefix of the order.
 func (v *SortedSetValue) countBefore(before func(score float64, member string) bool) int {
-	if v.dict == nil {
+	if v.ranked == nil {
 		c := 0
 		v.zlEach(func(_ int, e zlEntry) bool {
 			se := v.zlEntryOf(e)
@@ -499,7 +612,7 @@ func (v *SortedSetValue) countBefore(before func(score float64, member string) b
 		})
 		return c
 	}
-	return v.ordered().countBefore(before)
+	return v.ranked.order.countBefore(before)
 }
 
 // RangeByRank returns the members at 0-based ranks lo..hi inclusive,
@@ -594,7 +707,7 @@ func (b LexBound) lteMax(member string) bool {
 // in that order.
 func (v *SortedSetValue) LexRange(min, max LexBound, reverse bool, offset, limit int) []SortedEntry {
 	n := v.Card()
-	if n == 0 || !min.gteMin(v.at(n-1).Member) || !max.lteMax(v.at(0).Member) {
+	if n == 0 || !min.gteMin(v.At(n-1).Member) || !max.lteMax(v.At(0).Member) {
 		return nil
 	}
 	return v.lexRun(min, max, reverse, offset, limit)
@@ -631,7 +744,7 @@ func (v *SortedSetValue) lexRun(min, max LexBound, reverse bool, offset, limit i
 // CountLex is the number of members LexRange returns without a limit.
 func (v *SortedSetValue) CountLex(min, max LexBound) int {
 	n := v.Card()
-	if n == 0 || !min.gteMin(v.at(n-1).Member) || !max.lteMax(v.at(0).Member) {
+	if n == 0 || !min.gteMin(v.At(n-1).Member) || !max.lteMax(v.At(0).Member) {
 		return 0
 	}
 	if v.Skiplist() {

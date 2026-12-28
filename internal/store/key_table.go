@@ -64,8 +64,13 @@ func (g *tableGroup) set(i int, ctrl uint64, e *Entry) {
 	g.slots[i] = e
 }
 
-func (g *tableGroup) empties() uint64 { return ^g.ctrl & highBits &^ (g.ctrl << 7) }
-func (g *tableGroup) frees() uint64   { return ^g.ctrl & highBits }
+func (g *tableGroup) empties() uint64 { return emptySlots(g.ctrl) }
+func (g *tableGroup) frees() uint64   { return freeSlots(g.ctrl) }
+
+// emptySlots has the high bit of each control byte that is ctrlEmpty, and
+// freeSlots also of those that are ctrlDeleted.
+func emptySlots(ctrl uint64) uint64 { return ^ctrl & highBits &^ (ctrl << 7) }
+func freeSlots(ctrl uint64) uint64  { return ^ctrl & highBits }
 
 var keySeed = maphash.MakeSeed()
 

@@ -124,7 +124,19 @@ func pickIndexes(n int, count int64) []int {
 		}
 		return out
 	}
-	return rand.Perm(n)[:min(count, int64(n))]
+	if count >= int64(n)/drawSteps {
+		return rand.Perm(n)[:min(count, int64(n))]
+	}
+	out := make([]int, 0, count)
+	seen := make(map[int]struct{}, count)
+	for int64(len(out)) < count {
+		i := rand.Intn(n)
+		if _, again := seen[i]; !again {
+			seen[i] = struct{}{}
+			out = append(out, i)
+		}
+	}
+	return out
 }
 
 // drawKey draws one key of dict.
@@ -205,20 +217,17 @@ func cmdZRANDMEMBER(ctx *Context) error {
 
 // pickEntries is pickKeys for a sorted set, which the caller has locked.
 func pickEntries(z *store.SortedSetValue, count int64) []store.SortedEntry {
-	dict := z.Dict()
-	if dict == nil {
-		all := z.GetAllEntries()
-		picked := pickIndexes(len(all), count)
-		out := make([]store.SortedEntry, len(picked))
+	picked := pickIndexes(z.Card(), count)
+	out := make([]store.SortedEntry, len(picked))
+	if len(picked) < z.Card()/drawSteps {
 		for i, at := range picked {
-			out[i] = all[at]
+			out[i] = z.At(at)
 		}
 		return out
 	}
-	keys := pickKeys(dict, nil, count)
-	out := make([]store.SortedEntry, len(keys))
-	for i, key := range keys {
-		out[i] = store.SortedEntry{Member: key, Score: dict[key]}
+	all := z.GetAllEntries()
+	for i, at := range picked {
+		out[i] = all[at]
 	}
 	return out
 }

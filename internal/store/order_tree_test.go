@@ -83,9 +83,8 @@ func TestSortedSetIndexBuiltFromMembers(t *testing.T) {
 	}
 }
 
-// Readers holding the read lock may race to build the order of a set filled
-// directly; they build it once and all see it.
-func TestSortedSetIndexBuiltByConcurrentReaders(t *testing.T) {
+// Readers holding the read lock may read the order of a big set side by side.
+func TestSortedSetIndexReadByConcurrentReaders(t *testing.T) {
 	v := NewSortedSetFrom(map[string]float64{})
 	for i := 0; i < 1000; i++ {
 		v.Put("m"+strconv.Itoa(i), float64(i%37))
@@ -113,8 +112,9 @@ func (n *orderNode) check(t *testing.T, root bool, from, to *SortedEntry) int {
 		if len(n.entries) > orderLeafMax || len(n.entries) == 0 && !root {
 			t.Fatalf("a leaf of %d entries", len(n.entries))
 		}
-		for i, e := range n.entries {
-			if i > 0 && compareEntries(n.entries[i-1], e) >= 0 ||
+		for i, it := range n.entries {
+			e := it.node.entry()
+			if i > 0 && compareItems(n.entries[i-1], it) >= 0 ||
 				from != nil && compareEntries(e, *from) < 0 || to != nil && compareEntries(e, *to) >= 0 {
 				t.Fatalf("entry %v out of place", e)
 			}
@@ -128,10 +128,12 @@ func (n *orderNode) check(t *testing.T, root bool, from, to *SortedEntry) int {
 	for i, c := range n.below {
 		lo, hi := from, to
 		if i > 0 {
-			lo = &n.below[i].from
+			e := n.below[i].from.node.entry()
+			lo = &e
 		}
 		if i+1 < len(n.below) {
-			hi = &n.below[i+1].from
+			e := n.below[i+1].from.node.entry()
+			hi = &e
 		}
 		if got := c.node.check(t, false, lo, hi); got != c.count {
 			t.Fatalf("a child of %d entries counted as %d", got, c.count)
@@ -151,7 +153,7 @@ func TestOrderTreeAgainstASortedSlice(t *testing.T) {
 		for i := range int(seed) * 900 {
 			model = append(model, entry(i*7))
 		}
-		tree := newOrderTree(slices.Clone(model))
+		tree := newOrderTree(itemsOf(model))
 		slices.SortFunc(model, compareEntries)
 		grow := true
 		for step := range 30000 {
@@ -165,7 +167,7 @@ func TestOrderTreeAgainstASortedSlice(t *testing.T) {
 			at, found := slices.BinarySearchFunc(model, e, compareEntries)
 			switch {
 			case !found && (grow || rng.Intn(8) == 0):
-				tree.insert(e)
+				tree.insert(itemsOf([]SortedEntry{e})[0])
 				model = slices.Insert(model, at, e)
 			case !found && len(model) > 0 && !grow:
 				at = rng.Intn(len(model))
@@ -227,4 +229,12 @@ func checkOrder(t *testing.T, tree *orderTree, model []SortedEntry, rng *rand.Ra
 	if limit > 0 && next != -1 && next != len(model) {
 		t.Fatalf("walk from %d (reverse %v) ended at %d", from, reverse, next)
 	}
+}
+
+func itemsOf(entries []SortedEntry) []orderItem {
+	items := make([]orderItem, len(entries))
+	for i, e := range entries {
+		items[i] = itemOf(newMemberNode(e.Member, e.Score))
+	}
+	return items
 }

@@ -173,15 +173,19 @@ func (f zRangeForm) run(ctx *Context) error {
 		return ctx.WriteError(err)
 	}
 	var entries []store.SortedEntry
+	result := &store.SortedSetValue{}
 	if z != nil {
 		z.RLock()
 		entries = stretch.of(z)
+		if f.store {
+			result = z.Subset(entries)
+		}
 		z.RUnlock()
 	}
 	if !f.store {
 		return writeZEntries(ctx, entries, withScores)
 	}
-	if err := storeSortedSet(ctx, dst, entries, "zrangestore"); err != nil {
+	if err := storeSortedSet(ctx, dst, result, "zrangestore"); err != nil {
 		return ctx.WriteError(err)
 	}
 	return ctx.WriteInteger(int64(len(entries)))

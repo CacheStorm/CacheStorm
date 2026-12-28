@@ -281,8 +281,8 @@ func zPairsReply(entries []store.SortedEntry) []*resp.Value {
 
 // storeSortedSet replaces dst with entries, or deletes it when entries is
 // empty, as the *STORE commands do whatever type dst held.
-func storeSortedSet(ctx *Context, dst string, entries []store.SortedEntry, event string) error {
-	if len(entries) == 0 {
+func storeSortedSet(ctx *Context, dst string, z *store.SortedSetValue, event string) error {
+	if z.Card() == 0 {
 		if ctx.Store.Delete(dst) {
 			ctx.notify(store.NotifyGeneric, "del", dst)
 		} else {
@@ -291,10 +291,7 @@ func storeSortedSet(ctx *Context, dst string, entries []store.SortedEntry, event
 		}
 		return nil
 	}
-	z := store.NewSortedSet(len(entries))
-	for _, e := range entries {
-		z.Add(e.Member, e.Score)
-	}
+	z.ChooseEncoding()
 	if err := ctx.replaceKey(dst, z, store.SetOptions{Overwrite: true}); err != nil {
 		return err
 	}

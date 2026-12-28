@@ -4,7 +4,7 @@ import "sync/atomic"
 
 // Byte estimates for the collection types. SizeOf of a collection is its base
 // plus the sum of its elements' sizes. The figures were measured from the live
-// heap these structures take (Go map groups, order slices, orderTree leaves, the
+// heap these structures take (Go map groups, order slices, rankedSet nodes, the
 // packed buffers of small hashes, sets and sorted sets), so used_memory and
 // maxmemory track what the process really holds: within about a fifth for
 // collections of one to two hundred elements. The size counter of a hash, set
@@ -17,8 +17,8 @@ const (
 	hashFieldOverhead = 88
 	setBaseSize       = 337
 	setMemberOverhead = 45
-	zsetBaseSize      = 930
-	zsetMemberOverhd  = 90
+	zsetBaseSize      = 1200
+	zsetMemberOverhd  = 56
 	streamBaseSize    = 48
 	// The compact forms: a packed hash or listpack set costs its struct
 	// and a few bytes per element besides the bytes themselves, an intset
@@ -116,11 +116,11 @@ func (v *SetValue) RecountSize() int64 {
 // RecountSize is what SizeOf maintains, counted from scratch for the form
 // the set is in. The caller holds the value's lock.
 func (v *SortedSetValue) RecountSize() int64 {
-	if v.dict == nil {
+	if v.ranked == nil {
 		return zsetPackedBase + int64(len(v.zl))
 	}
 	n := int64(zsetBaseSize)
-	for m := range v.dict {
+	for m := range v.All() {
 		n += zsetMemberSize(m)
 	}
 	return n

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"slices"
 	"strings"
@@ -209,6 +210,39 @@ func zUnite(in *zInputs, how zAggregate, yield func(string, float64) bool) {
 	}
 }
 
+// zUniteBig is zUnite when the largest input is a big sorted set: the result
+// starts as a copy of that one, which shares its members. It returns nil when
+// it is not. The largest input is the last one added up, as in zUnite.
+func zUniteBig(in *zInputs, how zAggregate) *store.SortedSetValue {
+	order := in.bySize()
+	last, rest := order[len(order)-1], order[:len(order)-1]
+	if last.zset == nil || !last.zset.Ranked() {
+		return nil
+	}
+	base := last.zset
+	if last.weight != 1 || how == zCount {
+		base = base.Rescored(func(score float64) float64 { return orZero(how.term(last, score)) })
+	}
+	var others iter.Seq2[string, float64]
+	switch len(rest) {
+	case 0:
+		others = func(func(string, float64) bool) {}
+	case 1:
+		others = func(yield func(string, float64) bool) {
+			in.each(rest[0], func(member string, score float64) bool {
+				return yield(member, orZero(how.term(rest[0], score)))
+			})
+		}
+	default:
+		smaller := &zInputs{now: in.now}
+		for _, one := range rest {
+			smaller.list = append(smaller.list, *one)
+		}
+		others = func(yield func(string, float64) bool) { zUnite(smaller, how, yield) }
+	}
+	return base.MergedWith(others, how.add)
+}
+
 // zIntersect treats only the first term that is not a number as 0, as Redis
 // does; the others make a sum 0 and leave a MIN or MAX as it is.
 func zIntersect(in *zInputs, how zAggregate, yield func(string, float64) bool) {
@@ -238,12 +272,42 @@ func zSubtract(in *zInputs, _ zAggregate, yield func(string, float64) bool) {
 	})
 }
 
+// zSubtractBig is zSubtract when the first input is a big sorted set and the
+// others together are no larger: they are taken out of a copy of it. It
+// returns nil when that is not so.
+func zSubtractBig(in *zInputs, _ zAggregate) *store.SortedSetValue {
+	first, rest := &in.list[0], in.list[1:]
+	if first.zset == nil || !first.zset.Ranked() {
+		return nil
+	}
+	left := first.card()
+	for i := range rest {
+		if left -= rest[i].card(); left < 0 {
+			return nil
+		}
+	}
+	return first.zset.Without(func(yield func(string) bool) {
+		for i := range rest {
+			more := true
+			in.each(&rest[i], func(member string, _ float64) bool {
+				more = yield(member)
+				return more
+			})
+			if !more {
+				return
+			}
+		}
+	})
+}
+
 // zCombination is a command that combines sets. event is there for those that
-// store the result.
+// store the result. big is a quicker way for big sorted sets, nil when it does
+// not apply.
 type zCombination struct {
 	combine    zCombine
 	event      string
 	aggregates bool // WEIGHTS and AGGREGATE
+	big        func(in *zInputs, how zAggregate) *store.SortedSetValue
 	counts     bool // LIMIT, and the reply is the number of members
 }
 
@@ -330,6 +394,18 @@ func (c *zCombination) run(ctx *Context) error {
 		unlock()
 		return ctx.WriteInteger(count)
 	}
+	if c.big != nil {
+		if z := c.big(in, opts.how); z != nil {
+			unlock()
+			if c.event == "" {
+				return writeZEntries(ctx, z.GetAllEntries(), opts.withScores)
+			}
+			if err := storeSortedSet(ctx, dst, z, c.event); err != nil {
+				return ctx.WriteError(err)
+			}
+			return ctx.WriteInteger(int64(z.Card()))
+		}
+	}
 	var entries []store.SortedEntry
 	c.combine(in, opts.how, func(member string, score float64) bool {
 		entries = append(entries, store.SortedEntry{Member: member, Score: score})
@@ -338,7 +414,7 @@ func (c *zCombination) run(ctx *Context) error {
 	unlock()
 
 	if c.event != "" {
-		if err := storeSortedSet(ctx, dst, entries, c.event); err != nil {
+		if err := storeSortedSet(ctx, dst, store.NewSortedSetOf(entries), c.event); err != nil {
 			return ctx.WriteError(err)
 		}
 		return ctx.WriteInteger(int64(len(entries)))
@@ -353,12 +429,12 @@ func (c *zCombination) run(ctx *Context) error {
 }
 
 var (
-	zUnion      = zCombination{combine: zUnite, aggregates: true}
+	zUnion      = zCombination{combine: zUnite, big: zUniteBig, aggregates: true}
 	zInter      = zCombination{combine: zIntersect, aggregates: true}
-	zDiff       = zCombination{combine: zSubtract}
-	zUnionStore = zCombination{combine: zUnite, aggregates: true, event: "zunionstore"}
+	zDiff       = zCombination{combine: zSubtract, big: zSubtractBig}
+	zUnionStore = zCombination{combine: zUnite, big: zUniteBig, aggregates: true, event: "zunionstore"}
 	zInterStore = zCombination{combine: zIntersect, aggregates: true, event: "zinterstore"}
-	zDiffStore  = zCombination{combine: zSubtract, event: "zdiffstore"}
+	zDiffStore  = zCombination{combine: zSubtract, big: zSubtractBig, event: "zdiffstore"}
 	zInterCard  = zCombination{combine: zIntersect, counts: true}
 )
 

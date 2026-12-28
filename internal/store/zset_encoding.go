@@ -44,8 +44,8 @@ func (v *SortedSetValue) Skiplist() bool {
 // write lock.
 func (v *SortedSetValue) ConvertToSkiplist() {
 	v.big = true
-	if v.dict == nil {
-		v.toDict()
+	if v.ranked == nil {
+		v.toRanked()
 	}
 }
 
