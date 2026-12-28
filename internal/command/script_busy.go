@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +37,18 @@ const (
 type runningScripts struct {
 	mu   sync.Mutex
 	runs []*scriptRun
+	// oldest is runs[0], which every command asks for.
+	oldest atomic.Pointer[scriptRun]
+}
+
+// setLocked replaces runs. The caller holds mu.
+func (s *runningScripts) setLocked(runs []*scriptRun) {
+	s.runs = runs
+	if len(runs) == 0 {
+		s.oldest.Store(nil)
+		return
+	}
+	s.oldest.Store(runs[0])
 }
 
 // begin registers r as running with cancel stopping it. command is the
@@ -57,7 +70,7 @@ func (r *scriptRun) begin(cancel context.CancelFunc, eval bool) {
 	}
 	s := &r.router.scripts
 	s.mu.Lock()
-	s.runs = append(s.runs, r)
+	s.setLocked(append(s.runs, r))
 	s.mu.Unlock()
 }
 
@@ -74,7 +87,7 @@ func (r *scriptRun) end() {
 	s.mu.Lock()
 	for i, run := range s.runs {
 		if run == r {
-			s.runs = append(s.runs[:i], s.runs[i+1:]...)
+			s.setLocked(slices.Delete(s.runs, i, i+1))
 			break
 		}
 	}
@@ -86,13 +99,7 @@ func (rt *Router) oldestScript() *scriptRun {
 	if rt == nil {
 		return nil
 	}
-	s := &rt.scripts
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.runs) == 0 {
-		return nil
-	}
-	return s.runs[0]
+	return rt.scripts.oldest.Load()
 }
 
 // allowedWhileBusy are the commands Redis runs while a script is busy (the

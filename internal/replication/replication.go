@@ -118,8 +118,9 @@ type Manager struct {
 	mu sync.Mutex
 	// role is RoleMaster or RoleReplica.
 	role Role
-	// replica mirrors role == RoleReplica for MarkLocalWrite, which every
-	// write calls: on a master it returns without taking mu.
+	// replica mirrors role == RoleReplica for ReadOnly and MarkLocalWrite,
+	// which every command and every write call: on a master they return
+	// without taking mu.
 	replica atomic.Bool
 	// replid is the id of the stream this server holds; replid2 the id it
 	// held before its last promotion, valid up to secondOffset.
@@ -275,6 +276,9 @@ func (m *Manager) MasterAddr() (host string, port int, ok bool) {
 // ReadOnly reports whether client writes must be refused: the server is a
 // read-only replica.
 func (m *Manager) ReadOnly() bool {
+	if !m.replica.Load() {
+		return false
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.role == RoleReplica && m.cfg.ReadOnly

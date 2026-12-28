@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -320,6 +321,9 @@ type SlowLog struct {
 	sequence  atomic.Int64
 	threshold time.Duration
 	enabled   bool
+	// from is threshold while enabled and never reached otherwise: every
+	// command reads it, and only a slow one takes mu.
+	from atomic.Int64
 	// slowlog-entry-max-argc and slowlog-entry-max-string-len; 0 is the
 	// default.
 	maxArgc, maxString atomic.Int64
@@ -352,12 +356,14 @@ func NewSlowLog(maxSize int) *SlowLog {
 	if maxSize <= 0 {
 		maxSize = 128
 	}
-	return &SlowLog{
+	sl := &SlowLog{
 		Entries:   make([]SlowLogEntry, 0, maxSize),
 		MaxSize:   maxSize,
 		threshold: defaultSlowLogThreshold,
 		enabled:   true,
 	}
+	sl.setFromLocked()
+	return sl
 }
 
 // Add records a slow-log entry unconditionally.
@@ -379,6 +385,9 @@ func (sl *SlowLog) AddIfSlow(duration time.Duration, cmd string, args [][]byte, 
 // says it was), as Redis times it, and its CPU time is measured unless it
 // blocked.
 func (sl *SlowLog) AddRunIfSlow(duration time.Duration, cmd string, args [][]byte, clientIP, clientName string, blocked bool) bool {
+	if int64(duration) < sl.from.Load() {
+		return false
+	}
 	sl.mu.Lock()
 	defer sl.mu.Unlock()
 	if !sl.enabled || duration < sl.threshold {
@@ -412,6 +421,15 @@ func (sl *SlowLog) SetThreshold(threshold time.Duration) {
 	sl.mu.Lock()
 	defer sl.mu.Unlock()
 	sl.threshold = threshold
+	sl.setFromLocked()
+}
+
+func (sl *SlowLog) setFromLocked() {
+	from := int64(math.MaxInt64)
+	if sl.enabled {
+		from = int64(sl.threshold)
+	}
+	sl.from.Store(from)
 }
 
 // SetEnabled toggles slow-log recording.
@@ -419,6 +437,7 @@ func (sl *SlowLog) SetEnabled(enabled bool) {
 	sl.mu.Lock()
 	defer sl.mu.Unlock()
 	sl.enabled = enabled
+	sl.setFromLocked()
 }
 
 // SetMaxSize changes how many entries the recorder retains, trimming the
