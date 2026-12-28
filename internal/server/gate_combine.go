@@ -27,24 +27,26 @@ const (
 
 // combineReq is a write queued on a busy stripe.
 type combineReq struct {
-	run  func()
+	// run runs the write, and what it may of the writes after it, and
+	// returns how many it ran.
+	run  func() int
 	done chan combineSignal
 	// panicked is what run panicked with, re-raised by the write's own
 	// goroutine so its connection is the one that ends.
 	panicked any
 }
 
-func newCombineReq(run func()) *combineReq {
+func newCombineReq(run func() int) *combineReq {
 	return &combineReq{run: run, done: make(chan combineSignal, 1)}
 }
 
-func (r *combineReq) serve() {
+func (r *combineReq) serve() (n int) {
 	defer func() {
 		if p := recover(); p != nil {
-			r.panicked = p
+			r.panicked, n = p, 1
 		}
 	}()
-	r.run()
+	return r.run()
 }
 
 // combineQueue holds the writes waiting on one stripe.
@@ -82,20 +84,40 @@ func (q *combineQueue) pop() *combineReq {
 	return r
 }
 
-// maxCombine bounds how many queued writes a holder runs at a time before
+// maxCombine bounds how many queued commands a holder runs at a time before
 // its own client gets a turn.
 const maxCombine = 128
 
-// drain runs writes queued on stripe s, which the caller holds for writing.
+// drain runs writes queued on stripe s, which the caller holds for writing,
+// until they made up limit commands.
 func (g *writeGate) drain(s, limit int) {
 	q := &g.queues[s]
-	for i := 0; i < limit; i++ {
+	for n := 0; n < limit; {
 		r := q.pop()
 		if r == nil {
 			return
 		}
-		r.serve()
+		n += r.serve()
 		r.done <- combineServed
+	}
+}
+
+// drainThrough runs the writes queued on stripe s, which the caller holds for
+// writing, up to and with the caller's own r. It stops only there or at the
+// end of the queue: a count would leave r queued with its goroutine waiting
+// for it and holding the stripe.
+func (g *writeGate) drainThrough(s int, r *combineReq) {
+	q := &g.queues[s]
+	for {
+		next := q.pop()
+		if next == nil {
+			return
+		}
+		next.serve()
+		next.done <- combineServed
+		if next == r {
+			return
+		}
 	}
 }
 
@@ -123,7 +145,7 @@ func (g *writeGate) combine(s int, r *combineReq) (held, ran bool) {
 		// push, seeing nothing queued; taking the stripe now covers that.
 		if mu.TryLock() {
 			// r is queued, or was just popped and told it is its turn.
-			g.drain(s, int(q.waiting.Load()))
+			g.drainThrough(s, r)
 			for {
 				switch <-r.done {
 				case combineServed:

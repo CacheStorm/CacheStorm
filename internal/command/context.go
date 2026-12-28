@@ -310,10 +310,16 @@ type Dispatch struct {
 
 // SoleFirstKey is the function SoleFirstKey for the command of ctx.
 func (ctx *Context) SoleFirstKey() (key []byte, ok bool) {
-	if d := ctx.admitted; d != nil && d.traits != nil && d.traits.name == ctx.Command {
-		return d.traits.soleFirstKey(ctx.Args)
+	return ctx.SoleFirstKeyOf(ctx.Command, ctx.Args)
+}
+
+// SoleFirstKeyOf is the function SoleFirstKey, quicker when cmd is the
+// command of ctx.
+func (ctx *Context) SoleFirstKeyOf(cmd string, args [][]byte) (key []byte, ok bool) {
+	if d := ctx.admitted; d != nil && d.traits != nil && d.traits.name == cmd {
+		return d.traits.soleFirstKey(args)
 	}
-	return SoleFirstKey(ctx.Command, ctx.Args)
+	return SoleFirstKey(cmd, args)
 }
 
 func ResetConnectionContext(ctx *Context, cmd string, args [][]byte, s *store.Store, w *resp.Writer, clientID int64, remoteAddr string, tx *Transaction, now time.Time) {

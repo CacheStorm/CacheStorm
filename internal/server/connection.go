@@ -158,13 +158,10 @@ type Connection struct {
 	// gateWaiting is set while a blocking command has handed heldGate back
 	// to wait, so releaseGate does not unlock it a second time.
 	gateWaiting bool
-	// gated is what the part of the command run under the gate left, and
-	// combineReq queues that part on a busy stripe (see writeGate.combine).
-	gated struct {
-		err          error
-		deferredMark int64
-		replyStart   int
-	}
+	// run is the state of the running command, and combineReq queues the
+	// part of it that needs the gate on a busy stripe (see
+	// writeGate.combine).
+	run        commandRun
 	combineReq *combineReq
 
 	// src feeds bufReader. While the connection waits for its next command
@@ -287,6 +284,36 @@ func (c *Connection) readWhenReadable() *bufio.Reader {
 	return br
 }
 
+// commandRun is what the parts of runCommand leave for one another. It is
+// on the connection because the holder of a busy stripe runs the later
+// commands of a queued batch, and the connection then finishes the last.
+type commandRun struct {
+	cmd  string
+	args [][]byte
+	// out is where the command replies: the connection's writer, captured
+	// for a blocking command, or nowhere when CLIENT REPLY suppresses it.
+	out      *resp.Writer
+	captured *bytes.Buffer
+	suppress bool
+	blocking bool
+	// executed reports that the router saw the command, and outStart is
+	// where its reply begins, for CLUSTER SLOT-STATS.
+	executed, ranAfterGate bool
+	outStart               int
+	stopWatch, stopMerge   func()
+	err                    error
+	// deferredMark is set for a write whose fsync was left to the end of
+	// the pipeline: its reply starts at replyStart, and is replaced by
+	// MISCONF if that fsync fails.
+	deferredMark int64
+	replyStart   int
+	// stripe is the busy stripe the command is queued on.
+	stripe int
+	// quit is set when a command finished by a stripe's holder ends the
+	// connection.
+	quit bool
+}
+
 // execGated runs the part of the command that needs the write gate. For a
 // write queued on a busy stripe it runs on the goroutine holding the stripe
 // while this connection's goroutine waits (see writeGate.combine).
@@ -295,20 +322,75 @@ func (c *Connection) execGated() {
 	errsBefore := c.writer.Errors()
 	aof := c.srv.aof()
 	var appended int64
-	c.gated.deferredMark, c.gated.replyStart = 0, 0
+	c.run.executed = true
 	if aof != nil {
 		appended = aof.Appended()
 		ctx.DeferSync = c.hasPending()
-		c.gated.replyStart = c.sink.pending() + c.writer.Buffered()
+		c.run.replyStart = c.sink.pending() + c.writer.Buffered()
 	}
 	c.srv.beginTrackedRead(ctx)
-	c.gated.err = c.router.Execute(ctx)
+	c.run.err = c.router.Execute(ctx)
 	if aof != nil {
 		if now := aof.Appended(); now != appended && ctx.DeferSync {
-			c.gated.deferredMark = now
+			c.run.deferredMark = now
 		}
 	}
-	c.srv.trackCommand(ctx, c.gated.err != nil || c.writer.Errors() != errsBefore)
+	c.srv.trackCommand(ctx, c.run.err != nil || c.writer.Errors() != errsBefore)
+}
+
+// execQueued is execGated for a command queued on a busy stripe, run by the
+// stripe's holder. While this connection's goroutine waits, the holder goes
+// on with the rest of its parsed batch, as long as the commands write keys of
+// the same stripe: their data and the connection's are then in the cache of
+// one core, and one wake-up covers them all. The last command is left for
+// the connection to finish. It returns how many commands it ran.
+func (c *Connection) execQueued() int {
+	stripe := c.run.stripe
+	c.execGated()
+	n := 1
+	for ; c.nextQueued(stripe); n++ {
+		if c.run.quit = c.finishCommand(); c.run.quit {
+			break
+		}
+		cmd, args := c.takePending()
+		c.rawCmd = cmd
+		cmd = command.CanonicalName(cmd)
+		c.lastCmd = cmd
+		c.beginCommand(cmd, args)
+		if c.plugins != nil {
+			if err := c.plugins.RunBeforeHooks(&c.ctx); err != nil {
+				logger.Warn().Err(err).Int64("conn_id", c.ID).Msg("before-command hook error")
+			}
+		}
+		c.sink.hold()
+		c.run.outStart = c.sink.pending() + c.writer.Buffered()
+		if refused, err := c.router.Admit(&c.ctx); refused {
+			c.run.err, c.run.executed = err, true
+		} else if !c.srv.refuseOnReplica(&c.ctx) {
+			c.execGated()
+		}
+	}
+	return n
+}
+
+// nextQueued reports whether the holder of stripe may finish this
+// connection's command and run the next of its batch: nothing about the
+// connection is to change or be written to the socket in between, and the
+// next command is a plain write of one key on the stripe.
+func (c *Connection) nextQueued(stripe int) bool {
+	ctx := &c.ctx
+	if !c.hasPending() || ctx.AfterGate != nil || ctx.Handoff != nil || ctx.CloseConnection || ctx.ReplyMode != "" ||
+		ctx.Subscriber != nil || c.subscriber != nil || c.replyOff || c.replySkip || c.killed.Load() ||
+		c.transaction.IsActive() || c.srv.pauseActive() || c.sink.pending()+c.writer.Buffered() >= maxHeldReplies {
+		return false
+	}
+	next := &c.pend[c.pendHead]
+	cmd := command.CanonicalName(next.cmd)
+	if c.traits(cmd) != ntWrite || globalRead(cmd, next.args) {
+		return false
+	}
+	key, ok := ctx.SoleFirstKeyOf(cmd, next.args)
+	return ok && stripeOf(key) == stripe && c.router.ScriptBusy(cmd, next.args) == ""
 }
 
 // combinable reports whether the command planned into want may be queued on
@@ -334,8 +416,9 @@ func (c *Connection) takeOrQueue(want *gateHold, ran *bool) *gateHold {
 		return want
 	}
 	if c.combineReq == nil {
-		c.combineReq = newCombineReq(c.execGated)
+		c.combineReq = newCombineReq(c.execQueued)
 	}
+	c.run.stripe = want.stripes[0]
 	r := c.combineReq
 	held, done := g.combine(want.stripes[0], r)
 	*ran = done
@@ -416,6 +499,14 @@ type pendingCommand struct {
 // hasPending reports whether commands parsed ahead are waiting to run.
 func (c *Connection) hasPending() bool { return c.pendHead < len(c.pend) }
 
+// takePending returns the next command parsed ahead; there must be one.
+func (c *Connection) takePending() (string, [][]byte) {
+	p := c.pend[c.pendHead]
+	c.pend[c.pendHead] = pendingCommand{}
+	c.pendHead++
+	return p.cmd, p.args
+}
+
 // commandBuffered reports whether a command is still to come from the read
 // buffer, complete or not, so replies may wait to go out with its. A buffer
 // of nothing but empty commands (a blank line, *0, *-1) does not count: the
@@ -449,10 +540,8 @@ var batchBreakers = map[string]bool{
 // returned once the commands before it have run.
 func (c *Connection) nextCommand() (string, [][]byte, error) {
 	if c.hasPending() {
-		p := c.pend[c.pendHead]
-		c.pend[c.pendHead] = pendingCommand{}
-		c.pendHead++
-		return p.cmd, p.args, nil
+		cmd, args := c.takePending()
+		return cmd, args, nil
 	}
 	c.pend, c.pendHead = c.pend[:0], 0
 	if err := c.pendErr; err != nil {
@@ -956,58 +1045,9 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 			}
 		}
 
-		st := c.store
-		if c.dbs != nil {
-			if db := c.dbs.DB(c.db); db != nil {
-				st = db
-			}
-		}
-		// Within a batch a command starts where the one before it ended.
-		now := c.lastEnd
-		if now.IsZero() {
-			now = time.Now()
-		}
-		c.noteCommand(cmd, args, now)
-		c.srv.feedMonitors(c, c.db, c.rawCmd, cmd, args)
-		out := c.writer
-		replyCmd := cmd == "CLIENT" && len(args) > 0 && strings.EqualFold(string(args[0]), "REPLY")
-		suppress := (c.replyOff || c.replySkip) && !replyCmd
-		if suppress {
-			out = resp.NewWriter(io.Discard)
-			out.SetRESP3(c.writer.IsRESP3())
-		}
-		if !replyCmd {
-			c.replySkip = false
-		}
-		blocking := c.traits(cmd).has(ntBlocking)
-		var captured *bytes.Buffer
-		if blocking && !suppress {
-			captured = &bytes.Buffer{}
-			out = resp.NewWriter(captured)
-			out.SetRESP3(c.writer.IsRESP3())
-		}
-		if c.transaction == nil {
-			c.transaction = command.NewTransaction()
-		}
-		if c.remoteAddr == "" {
-			c.remoteAddr = c.conn.RemoteAddr().String()
-		}
-		ctx := &c.ctx
-		command.ResetConnectionContext(ctx, cmd, args, st, out, c.ID, c.remoteAddr, c.transaction, now)
-		ctx.DB = c.db
-		ctx.DBs = c.dbs
-		ctx.Dispatch = &c.dispatch
-		// Share the subscriber across commands so PubSub state persists
-		if c.subscriber != nil {
-			ctx.Subscriber = c.subscriber
-		}
-		// Auth state lives on the connection; the Context is per-command.
-		ctx.SetAuthenticated(c.authenticated)
-		ctx.ACLUser = c.aclUser
-		ctx.ClientName = c.clientName
-		ctx.ReplConf = &c.replConf
-		ctx.ClusterConn = &c.clusterConn
-		ctx.CanDefer = true
+		run := &c.run
+		c.beginCommand(cmd, args)
+		ctx, blocking := &c.ctx, run.blocking
 
 		if cmd == "QUIT" {
 			c.conn.SetWriteDeadline(time.Now().Add(c.writeTimeout))
@@ -1021,26 +1061,15 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 			}
 		}
 
-		var stopWatch func()
-		var stopMerge func()
 		if blocking {
 			var gone <-chan struct{}
-			gone, stopWatch = c.watchDisconnect()
-			ctx.Done, stopMerge = mergeDone(gone, c.beginBlocking())
+			gone, run.stopWatch = c.watchDisconnect()
+			ctx.Done, run.stopMerge = mergeDone(gone, c.beginBlocking())
 			c.blocked.Store(true)
 			defer c.blocked.Store(false)
 		}
-		var err error
-		// A write whose fsync was left to the end of the pipeline: its
-		// reply starts at replyStart, and is replaced by MISCONF if that
-		// fsync fails.
-		var deferredMark int64
-		var replyStart int
 		c.sink.hold()
-		// executed reports that the router saw the command, and outStart
-		// is where its reply begins, for CLUSTER SLOT-STATS.
-		executed, ranAfterGate := false, false
-		outStart := c.sink.pending() + c.writer.Buffered()
+		run.outStart = c.sink.pending() + c.writer.Buffered()
 		if busy := c.router.ScriptBusy(cmd, args); busy != "" {
 			// A script has run for busy-reply-threshold: Redis refuses
 			// the other clients' commands, and a transaction they queue
@@ -1049,14 +1078,13 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 			if c.transaction.IsActive() {
 				c.transaction.Abort()
 			}
-			err = errors.New(busy)
+			run.err = errors.New(busy)
 		} else if refused, aerr := c.router.Admit(ctx); refused {
 			c.releaseGate()
-			err = aerr
-			executed = true
+			run.err = aerr
+			run.executed = true
 		} else if c.srv != nil && c.srv.refuseOnReplica(ctx) {
 			c.releaseGate()
-			err = nil
 		} else {
 			// The hold is recorded in heldGate as soon as it is taken, so a
 			// panicking command still has it released by Handle.
@@ -1104,6 +1132,9 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 			} else {
 				c.releaseGate()
 			}
+			if run.quit {
+				return true
+			}
 			if !ran {
 				if h := c.heldGate; h != nil && h.exclusive && !blocking {
 					thaw := c.srv.freezeCommandTime(ctx)
@@ -1117,185 +1148,251 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 				// Run the writes that queued on the stripe meanwhile.
 				h.g.drain(h.stripes[0], maxCombine)
 			}
-			err, deferredMark, replyStart = c.gated.err, c.gated.deferredMark, c.gated.replyStart
-			executed = true
-			if after := ctx.AfterGate; after != nil && err == nil {
+			if after := ctx.AfterGate; after != nil && run.err == nil {
 				// The command's effects are recorded; the rest (asking the
 				// other masters of a cluster) runs without the locks.
 				ctx.AfterGate = nil
-				ranAfterGate = true
+				run.ranAfterGate = true
 				c.releaseGate()
 				if aerr := after(); aerr != nil {
 					logger.Debug().Err(aerr).Int64("conn_id", c.ID).Msg("reply after the gate not written")
 				}
 			} else if c.heldGate != nil {
-				if c.keepGate(c.heldGate, ctx, stopMerge != nil) {
+				if c.keepGate(c.heldGate, ctx, run.stopMerge != nil) {
 					c.heldCount++
 				} else {
 					c.releaseGate()
 				}
 			}
 		}
-		if stopWatch != nil {
-			stopWatch()
-		}
-		if stopMerge != nil {
-			stopMerge()
-			unblockedWithError := c.endBlocking()
-			if captured != nil {
-				if unblockedWithError {
-					c.writer.WriteError("UNBLOCKED client unblocked via CLIENT UNBLOCK")
-				} else if werr := c.writer.WriteCaptured(captured.Bytes(), ctx.Writer.Errors()); werr != nil {
-					return true
-				}
-				ctx.Writer = c.writer
-			}
-		}
-		if err != nil {
-			store.GlobalMetrics.RecordError()
-			// CLIENT REPLY OFF and SKIP silence errors too, as in Redis.
-			ew := c.writer
-			if suppress {
-				ew = out
-			}
-			if err == command.ErrUnknownCommand {
-				ew.WriteError(unknownCommandError(c.rawCmd, cmd, args))
-			} else {
-				ew.WriteError(err.Error())
-			}
-		}
-		end := ctx.EndTime
-		if end.IsZero() {
-			end = time.Now()
-		}
-		// The time a blocking command waited for data is not its own, as
-		// Redis times commands: its slow log entry and latency sample
-		// count only the time it ran.
-		c.lastEnd = time.Time{}
-		if c.hasPending() && !ranAfterGate {
-			c.lastEnd = end
-		}
-		waited := ctx.Waited()
-		elapsed := end.Sub(ctx.StartTime) - waited
-		if stopMerge == nil {
-			command.RecordLatency("command", elapsed)
-		}
-		// An unknown command is refused before it runs, as in Redis: it
-		// gets no command stats, slow log entry or hooks, so a client
-		// sending endless made-up names cannot grow those tables.
-		if !errors.Is(err, command.ErrUnknownCommand) {
-			store.GlobalMetrics.RecordCommandIn(&c.metricSlot, cmd, elapsed.Nanoseconds())
-			if store.GlobalSlowLog.AddRunIfSlow(elapsed, cmd, ctx.Args, ctx.RemoteAddr, ctx.ClientName, waited > 0) {
-				command.RecordSlowlogEntry(cmd, ctx.Args, elapsed)
-			}
-			if c.traits(cmd).has(ntWrite) {
-				store.GlobalMetrics.RecordWrite()
-			} else {
-				store.GlobalMetrics.RecordRead()
-			}
-			if c.plugins != nil {
-				c.plugins.RunAfterHooks(ctx)
-			}
-		}
-		if ctx.ResetConnection {
-			if c.srv != nil {
-				c.srv.monitor.remove(c.ID)
-			}
-			c.clusterConn = command.ClusterConn{}
-			c.replySkip = false
-			c.setClientFlags(-1, -1)
-		}
-		if ctx.ClientNoEvict != 0 || ctx.ClientNoTouch != 0 {
-			c.setClientFlags(ctx.ClientNoEvict, ctx.ClientNoTouch)
-		}
-		// Capture subscriber if created during this command (e.g. SUBSCRIBE)
-		if ctx.Subscriber != nil && c.subscriber == nil {
-			c.subscriber = ctx.Subscriber
-			c.startDelivery(c.subscriber)
-			if c.srv != nil && c.srv.tracker != nil {
-				c.srv.tracker.register(c)
-			}
-		}
-		// Carry auth state back onto the connection: AUTH sets the flag on
-		// the Context, which is rebuilt from scratch for the next command.
-		c.authenticated = ctx.IsAuthenticated()
-		if c.dbs == nil && ctx.DBs != nil {
-			c.dbs = ctx.DBs
-		}
-		c.db = ctx.DB
-		c.aclUser = ctx.ACLUser
-		c.clientName = ctx.ClientName
-		if ctx.ClientLibName != "" || ctx.ClientLibVer != "" {
-			c.setLibInfo(ctx.ClientLibName, ctx.ClientLibVer)
-		}
-		switch ctx.ReplyMode {
-		case "on":
-			c.replyOff = false
-		case "off":
-			c.replyOff = true
-		case "skip":
-			c.replySkip = true
-		}
-		if c.subscriber != nil {
-			total := int64(c.subscriber.TotalSubscriptions())
-			chans, shards := int64(c.subscriber.SubscriptionCount()), int64(c.subscriber.ShardSubscriptionCount())
-			c.subCounts.Store(chans)
-			c.ssubCounts.Store(shards)
-			c.psubCounts.Store(total - chans - shards)
-			c.subscribing.Store(total > 0)
-		}
-		if ctx.Handoff != nil {
-			c.handedOff.Store(true)
-		}
-		if ctx.CloseConnection {
-			c.killed.Store(true)
-		}
-		if ctx.Monitor && c.srv != nil && c.subscriber != nil {
-			c.srv.monitor.add(c)
-		}
-		c.publishInfo()
+		return c.finishCommand()
+	}
+}
 
-		if ctx.Handoff != nil {
-			c.releaseGate()
-			_ = c.writer.Flush()
-			if err := c.sink.release(); err != nil {
+// beginCommand sets up the connection's context and run for a command.
+func (c *Connection) beginCommand(cmd string, args [][]byte) {
+	c.run = commandRun{cmd: cmd, args: args}
+	run := &c.run
+	st := c.store
+	if c.dbs != nil {
+		if db := c.dbs.DB(c.db); db != nil {
+			st = db
+		}
+	}
+	// Within a batch a command starts where the one before it ended.
+	now := c.lastEnd
+	if now.IsZero() {
+		now = time.Now()
+	}
+	c.noteCommand(cmd, args, now)
+	c.srv.feedMonitors(c, c.db, c.rawCmd, cmd, args)
+	out := c.writer
+	replyCmd := cmd == "CLIENT" && len(args) > 0 && strings.EqualFold(string(args[0]), "REPLY")
+	run.suppress = (c.replyOff || c.replySkip) && !replyCmd
+	if run.suppress {
+		out = resp.NewWriter(io.Discard)
+		out.SetRESP3(c.writer.IsRESP3())
+	}
+	if !replyCmd {
+		c.replySkip = false
+	}
+	run.blocking = c.traits(cmd).has(ntBlocking)
+	if run.blocking && !run.suppress {
+		run.captured = &bytes.Buffer{}
+		out = resp.NewWriter(run.captured)
+		out.SetRESP3(c.writer.IsRESP3())
+	}
+	if c.transaction == nil {
+		c.transaction = command.NewTransaction()
+	}
+	if c.remoteAddr == "" {
+		c.remoteAddr = c.conn.RemoteAddr().String()
+	}
+	ctx := &c.ctx
+	command.ResetConnectionContext(ctx, cmd, args, st, out, c.ID, c.remoteAddr, c.transaction, now)
+	ctx.DB = c.db
+	ctx.DBs = c.dbs
+	ctx.Dispatch = &c.dispatch
+	// Share the subscriber across commands so PubSub state persists
+	if c.subscriber != nil {
+		ctx.Subscriber = c.subscriber
+	}
+	// Auth state lives on the connection; the Context is per-command.
+	ctx.SetAuthenticated(c.authenticated)
+	ctx.ACLUser = c.aclUser
+	ctx.ClientName = c.clientName
+	ctx.ReplConf = &c.replConf
+	ctx.ClusterConn = &c.clusterConn
+	ctx.CanDefer = true
+	run.out = out
+}
+
+// finishCommand does what is left of a command once it ran and the gate is
+// released or kept: errors, statistics, the state it changed on the
+// connection, and the socket write that ends a pipeline. It reports whether
+// the connection should close.
+func (c *Connection) finishCommand() (quit bool) {
+	run, ctx := &c.run, &c.ctx
+	cmd, args := run.cmd, run.args
+	if run.stopWatch != nil {
+		run.stopWatch()
+	}
+	if run.stopMerge != nil {
+		run.stopMerge()
+		unblockedWithError := c.endBlocking()
+		if run.captured != nil {
+			if unblockedWithError {
+				c.writer.WriteError("UNBLOCKED client unblocked via CLIENT UNBLOCK")
+			} else if werr := c.writer.WriteCaptured(run.captured.Bytes(), ctx.Writer.Errors()); werr != nil {
 				return true
 			}
-			c.handler = ctx.Handoff(c.conn)
+			ctx.Writer = c.writer
 		}
-
-		// Count the command against the connection so CONNECTION.INFO can
-		// report it.
-		if c.connInfo != nil {
-			c.connInfo.Bump(end)
+	}
+	if run.err != nil {
+		store.GlobalMetrics.RecordError()
+		// CLIENT REPLY OFF and SKIP silence errors too, as in Redis.
+		ew := c.writer
+		if run.suppress {
+			ew = run.out
 		}
+		if run.err == command.ErrUnknownCommand {
+			ew.WriteError(unknownCommandError(c.rawCmd, cmd, args))
+		} else {
+			ew.WriteError(run.err.Error())
+		}
+	}
+	end := ctx.EndTime
+	if end.IsZero() {
+		end = time.Now()
+	}
+	// The time a blocking command waited for data is not its own, as
+	// Redis times commands: its slow log entry and latency sample
+	// count only the time it ran.
+	c.lastEnd = time.Time{}
+	if c.hasPending() && !run.ranAfterGate {
+		c.lastEnd = end
+	}
+	waited := ctx.Waited()
+	elapsed := end.Sub(ctx.StartTime) - waited
+	if run.stopMerge == nil {
+		command.RecordLatency("command", elapsed)
+	}
+	// An unknown command is refused before it runs, as in Redis: it
+	// gets no command stats, slow log entry or hooks, so a client
+	// sending endless made-up names cannot grow those tables.
+	if !errors.Is(run.err, command.ErrUnknownCommand) {
+		store.GlobalMetrics.RecordCommandIn(&c.metricSlot, cmd, elapsed.Nanoseconds())
+		if store.GlobalSlowLog.AddRunIfSlow(elapsed, cmd, ctx.Args, ctx.RemoteAddr, ctx.ClientName, waited > 0) {
+			command.RecordSlowlogEntry(cmd, ctx.Args, elapsed)
+		}
+		if c.traits(cmd).has(ntWrite) {
+			store.GlobalMetrics.RecordWrite()
+		} else {
+			store.GlobalMetrics.RecordRead()
+		}
+		if c.plugins != nil {
+			c.plugins.RunAfterHooks(ctx)
+		}
+	}
+	if ctx.ResetConnection {
+		if c.srv != nil {
+			c.srv.monitor.remove(c.ID)
+		}
+		c.clusterConn = command.ClusterConn{}
+		c.replySkip = false
+		c.setClientFlags(-1, -1)
+	}
+	if ctx.ClientNoEvict != 0 || ctx.ClientNoTouch != 0 {
+		c.setClientFlags(ctx.ClientNoEvict, ctx.ClientNoTouch)
+	}
+	// Capture subscriber if created during this command (e.g. SUBSCRIBE)
+	if ctx.Subscriber != nil && c.subscriber == nil {
+		c.subscriber = ctx.Subscriber
+		c.startDelivery(c.subscriber)
+		if c.srv != nil && c.srv.tracker != nil {
+			c.srv.tracker.register(c)
+		}
+	}
+	// Carry auth state back onto the connection: AUTH sets the flag on
+	// the Context, which is rebuilt from scratch for the next command.
+	c.authenticated = ctx.IsAuthenticated()
+	if c.dbs == nil && ctx.DBs != nil {
+		c.dbs = ctx.DBs
+	}
+	c.db = ctx.DB
+	c.aclUser = ctx.ACLUser
+	c.clientName = ctx.ClientName
+	if ctx.ClientLibName != "" || ctx.ClientLibVer != "" {
+		c.setLibInfo(ctx.ClientLibName, ctx.ClientLibVer)
+	}
+	switch ctx.ReplyMode {
+	case "on":
+		c.replyOff = false
+	case "off":
+		c.replyOff = true
+	case "skip":
+		c.replySkip = true
+	}
+	if c.subscriber != nil {
+		total := int64(c.subscriber.TotalSubscriptions())
+		chans, shards := int64(c.subscriber.SubscriptionCount()), int64(c.subscriber.ShardSubscriptionCount())
+		c.subCounts.Store(chans)
+		c.ssubCounts.Store(shards)
+		c.psubCounts.Store(total - chans - shards)
+		c.subscribing.Store(total > 0)
+	}
+	if ctx.Handoff != nil {
+		c.handedOff.Store(true)
+	}
+	if ctx.CloseConnection {
+		c.killed.Store(true)
+	}
+	if ctx.Monitor && c.srv != nil && c.subscriber != nil {
+		c.srv.monitor.add(c)
+	}
+	c.publishInfo()
 
-		// Replies go out once the pipeline the client sent has been served,
-		// so a pipeline of N commands costs one socket write instead of N.
-		if err := c.writer.Flush(); err != nil {
+	if ctx.Handoff != nil {
+		c.releaseGate()
+		_ = c.writer.Flush()
+		if err := c.sink.release(); err != nil {
 			return true
 		}
-		if executed {
-			ctx.RecordSlotUsage(len(c.rawCmd), c.sink.pending()-outStart)
-			if stopMerge == nil {
-				ctx.RecordHotkeys(len(c.rawCmd), c.sink.pending()-outStart)
-			}
+		c.handler = ctx.Handoff(c.conn)
+	}
+
+	// Count the command against the connection so CONNECTION.INFO can
+	// report it.
+	if c.connInfo != nil {
+		c.connInfo.Bump(end)
+	}
+
+	// Replies go out once the pipeline the client sent has been served,
+	// so a pipeline of N commands costs one socket write instead of N.
+	if err := c.writer.Flush(); err != nil {
+		return true
+	}
+	if run.executed {
+		ctx.RecordSlotUsage(len(c.rawCmd), c.sink.pending()-run.outStart)
+		if run.stopMerge == nil {
+			ctx.RecordHotkeys(len(c.rawCmd), c.sink.pending()-run.outStart)
 		}
-		if deferredMark != 0 {
-			c.sink.deferWrite(replyStart, deferredMark)
-		}
-		if (!c.hasPending() && !c.commandBuffered()) || c.sink.pending() >= maxHeldReplies || c.subscriber != nil || c.killed.Load() {
-			// The gate is never held across a socket write: a client that
-			// does not read its replies would keep it, and every other
-			// client, waiting.
-			c.releaseGate()
-			if err := c.sink.release(); err != nil {
-				return true
-			}
-		}
-		if c.killed.Load() {
+	}
+	if run.deferredMark != 0 {
+		c.sink.deferWrite(run.replyStart, run.deferredMark)
+	}
+	if (!c.hasPending() && !c.commandBuffered()) || c.sink.pending() >= maxHeldReplies || c.subscriber != nil || c.killed.Load() {
+		// The gate is never held across a socket write: a client that
+		// does not read its replies would keep it, and every other
+		// client, waiting.
+		c.releaseGate()
+		if err := c.sink.release(); err != nil {
 			return true
 		}
+	}
+	if c.killed.Load() {
+		return true
 	}
 	return false
 }
