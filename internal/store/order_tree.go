@@ -210,8 +210,7 @@ func (n *orderNode) insert(e *SortedEntry, it orderItem) (right orderChild) {
 		at := n.place(e)
 		if len(n.entries) < orderLeafMax {
 			if len(n.entries) == cap(n.entries) {
-				room := min(max(2*len(n.entries), 8), orderLeafMax)
-				n.entries = append(make([]orderItem, 0, room), n.entries...)
+				n.entries = withRoom(n.entries)
 			}
 			n.entries = slices.Insert(n.entries, at, it)
 			return right
@@ -221,9 +220,8 @@ func (n *orderNode) insert(e *SortedEntry, it orderItem) (right orderChild) {
 			return orderChild{&orderNode{entries: []orderItem{it}}, 1, it}
 		}
 		half := len(n.entries) / 2
-		rest := append(make([]orderItem, 0, orderLeafMax*3/4), n.entries[half:]...)
-		clear(n.entries[half:])
-		n.entries = n.entries[:half]
+		rest := withRoom(n.entries[half:])
+		n.entries = withRoom(n.entries[:half])
 		if at <= half {
 			n.entries = slices.Insert(n.entries, at, it)
 		} else {
@@ -251,6 +249,12 @@ func (n *orderNode) insert(e *SortedEntry, it orderItem) (right orderChild) {
 	clear(n.below[half:])
 	n.below = n.below[:half]
 	return orderChild{rest, rest.size(), rest.below[0].from}
+}
+
+// withRoom copies a leaf's entries to where a few more fit. Room for a full
+// leaf would stay empty in most: they are about two thirds full.
+func withRoom(entries []orderItem) []orderItem {
+	return append(make([]orderItem, 0, min(len(entries)+8, orderLeafMax)), entries...)
 }
 
 // remove takes e out, if it is there.

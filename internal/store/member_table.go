@@ -1,32 +1,60 @@
 package store
 
 import (
+	"encoding/binary"
 	"math/bits"
 	"slices"
 	"unsafe"
 )
 
 // memberNode is a member of a big sorted set with its score, in one
-// allocation without pointers: the member's bytes lie behind the length. A
-// node never changes, a new score takes a new one, so sets made of other sets
-// share their nodes and a member read from one stays valid.
+// allocation without pointers: the member's bytes lie behind the length, which
+// takes a byte, or memberLong and four bytes for a long member. A node never
+// changes, a new score takes a new one, so sets made of other sets share their
+// nodes and a member read from one stays valid.
 type memberNode struct {
 	score float64
-	n     uint32
+	n     uint8
 }
 
-const memberOffset = unsafe.Offsetof(memberNode{}.n) + unsafe.Sizeof(memberNode{}.n)
+const (
+	memberOffset     = unsafe.Offsetof(memberNode{}.n) + 1
+	memberLongOffset = memberOffset + 4
+	memberLong       = 0xFF
+)
 
 func newMemberNode(member string, score float64) *memberNode {
-	words := make([]uint64, max(2, (int(memberOffset)+len(member)+7)/8))
+	at := memberOffset
+	if len(member) >= memberLong {
+		at = memberLongOffset
+	}
+	words := make([]uint64, max(2, (int(at)+len(member)+7)/8))
 	node := (*memberNode)(unsafe.Pointer(unsafe.SliceData(words)))
-	node.score, node.n = score, uint32(len(member))
-	copy(unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(node), memberOffset)), len(member)), member)
+	node.score, node.n = score, memberLong
+	if at == memberOffset {
+		node.n = uint8(len(member))
+	} else {
+		binary.LittleEndian.PutUint32(node.bytes(memberOffset, 4), uint32(len(member)))
+	}
+	copy(node.bytes(at, len(member)), member)
 	return node
 }
 
+// bytes are the n bytes at offset at of the node's allocation.
+func (m *memberNode) bytes(at uintptr, n int) []byte {
+	return unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(m), at)), n)
+}
+
 func (m *memberNode) member() string {
-	return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(m), memberOffset)), int(m.n))
+	if m.n != memberLong {
+		return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(m), memberOffset)), int(m.n))
+	}
+	return m.longMember()
+}
+
+func (m *memberNode) longMember() string {
+	n := binary.LittleEndian.Uint32(m.bytes(memberOffset, 4))
+	return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(m), memberLongOffset)), int(n))
 }
 
 func (m *memberNode) entry() SortedEntry { return SortedEntry{Member: m.member(), Score: m.score} }
@@ -196,9 +224,9 @@ func (t *memberTable) makeRoom(h uint64, s *memberSegment) {
 	}
 }
 
-// reserve gives an empty segment room for n members and half as many more.
+// reserve gives an empty segment room for n members and a quarter as many more.
 func (s *memberSegment) reserve(n int) {
-	groups := (n+n/2)/groupKeys + 1
+	groups := (n+n/4)/groupKeys + 1
 	// Growing by append takes all of the allocation's size class.
 	table := append([]memberGroup(nil), make([]memberGroup, groups)...)
 	s.groups, s.live, s.used = table[:cap(table)], 0, 0

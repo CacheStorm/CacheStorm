@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"maps"
 	"math"
 	"math/rand"
@@ -133,6 +134,24 @@ func TestMemberTableAgainstAMap(t *testing.T) {
 			if !maps.Equal(seen, model) || each.n != len(model) {
 				t.Fatalf("step %d: %d members walked, %d counted, want %d", step, len(seen), each.n, len(model))
 			}
+		}
+	}
+}
+
+func TestMemberNodeKeepsMembersOfAnyLength(t *testing.T) {
+	for _, n := range []int{0, 1, 7, 8, 15, 16, 253, 254, 255, 256, 257, 70000} {
+		member := strings.Repeat("\xffm", n/2+1)[:n]
+		node := newMemberNode(member, 1.5)
+		if node.member() != member || node.score != 1.5 {
+			t.Errorf("a member of %d bytes came back with %d, score %v", n, len(node.member()), node.score)
+		}
+		z := NewSortedSet(0)
+		for i := range 200 {
+			z.Add(fmt.Sprint(i), float64(i))
+		}
+		z.Add(member, -1)
+		if got := z.At(0).Member; got != member {
+			t.Errorf("the set has a member of %d bytes in place of %d", len(got), n)
 		}
 	}
 }
