@@ -92,39 +92,35 @@ func (x *ScoreExplain) under(line string) *ScoreExplain {
 // matches is its weight times the sum of theirs.
 type measure interface {
 	value(r *match, d *Document) float64
+	join(group *match, sum, v float64) float64
 	line(r *match, d *Document, value float64) string
 	groupLine(weight, inner float64) string
 }
 
-// score is what scorer gives document d, for which the query matched r. The explanation is nil unless explain is set.
+// score is what scorer gives document d, for which the query matched r. The
+// explanation is nil unless explain is set. This runs for every document a
+// query finds, so what only an explanation needs is made when there is one.
 func (e *scoreEngine) score(scorer string, r *match, d *Document, explain bool) scored {
 	own := e.stats.docScore(d)
-	// whole is a score that has no parts to explain.
-	whole := func(v float64, format string, args ...any) scored {
-		s := scored{score: v}
-		if explain {
-			s.explain = &ScoreExplain{Str: explainf(format, args...)}
-		}
-		return s
-	}
-	// final is a score made of the matches' rating.
-	final := func(v float64, parts *ScoreExplain, format string, args ...any) scored {
-		s := scored{score: v}
-		if explain {
-			s.explain = parts.under(explainf(format, args...))
-		}
-		return s
-	}
 	switch scorer {
 	case scorerDocScore:
-		return whole(own, "Document's score is %v", own)
+		if explain {
+			return explained(own, nil, "Document's score is %v", own)
+		}
+		return scored{score: own}
 	case scorerHamming:
 		diff, ok := payloadDistance(d, e.payload, e.hasPayload)
 		if !ok {
-			return whole(0, "Payloads provided to scorer vary in length")
+			if explain {
+				return explained(0, nil, "Payloads provided to scorer vary in length")
+			}
+			return scored{}
 		}
 		v := 1 / float64(diff+1)
-		return whole(v, "String length is %d. Bit count is %d. Result is (1 / count + 1) = %v", len(e.payload), diff, v)
+		if explain {
+			return explained(v, nil, "String length is %d. Bit count is %d. Result is (1 / count + 1) = %v", len(e.payload), diff, v)
+		}
+		return scored{score: v}
 	case scorerDisMax:
 		v, x := rate(occurrences{}, r, d, explain)
 		return scored{v, x}
@@ -133,69 +129,104 @@ func (e *scoreEngine) score(scorer string, r *match, d *Document, explain bool) 
 		if scorer == scorerTFIDFByLen {
 			norm, what = d.length, "length"
 		}
-		if own == 0 {
-			return whole(0, "Document score is 0")
+		if own == 0 || norm == 0 {
+			switch {
+			case !explain:
+				return scored{}
+			case own == 0:
+				return explained(0, nil, "Document score is 0")
+			}
+			return explained(0, nil, "Document %s is 0", what)
 		}
-		if norm == 0 {
-			return whole(0, "Document %s is 0", what)
-		}
-		words, x := rate(rarity{e}, r, d, explain)
+		words, x := rate(rarity{e: e}, r, d, explain)
 		v := own * words / float64(norm)
 		if v < 0 {
-			return final(0, x, "TFIDF score of %v is smaller than minimum score %v", v, 0.0)
+			if explain {
+				return explained(0, x, "TFIDF score of %v is smaller than minimum score %v", v, 0.0)
+			}
+			return scored{}
 		}
 		apart := e.spread(r, d)
-		return final(v/float64(apart), x, "Final TFIDF : words TFIDF %v * document score %v / norm %d / slop %d", words, own, norm, apart)
+		if explain {
+			return explained(v/float64(apart), x, "Final TFIDF : words TFIDF %v * document score %v / norm %d / slop %d", words, own, norm, apart)
+		}
+		return scored{score: v / float64(apart)}
 	case scorerBM25:
-		words, x := rate(saturation{e, e.stats.avgLen()}, r, d, explain)
+		words, x := rate(saturation{e: e, avg: e.stats.avgLen()}, r, d, explain)
 		v := own * words
 		if v < 0 {
-			return final(0, x, "BM25 score of %v is smaller than minimum score %v", words, v)
+			if explain {
+				return explained(0, x, "BM25 score of %v is smaller than minimum score %v", words, v)
+			}
+			return scored{}
 		}
 		apart := e.spread(r, d)
-		return final(v/float64(apart), x, "Final BM25 : words BM25 %v * document score %v / slop %d", words, own, apart)
+		if explain {
+			return explained(v/float64(apart), x, "Final BM25 : words BM25 %v * document score %v / slop %d", words, own, apart)
+		}
+		return scored{score: v / float64(apart)}
 	}
-	words, x := rate(okapi{e.stats.avgLen()}, r, d, explain)
-	return final(own*words, x, "Final BM25 : words BM25 %v * document score %v", words, own)
+	words, x := rate(okapi{avg: e.stats.avgLen()}, r, d, explain)
+	if explain {
+		return explained(own*words, x, "Final BM25 : words BM25 %v * document score %v", words, own)
+	}
+	return scored{score: own * words}
+}
+
+// explained is the score v with the line that explains it, above that of the
+// matches' rating when it is made of one.
+func explained(v float64, parts *ScoreExplain, format string, args ...any) scored {
+	line := explainf(format, args...)
+	if parts == nil {
+		return scored{v, &ScoreExplain{Str: line}}
+	}
+	return scored{v, parts.under(line)}
 }
 
 // rate follows a result down to its single matches and adds their values
 // up.
-func rate(m measure, r *match, d *Document, explain bool) (float64, *ScoreExplain) {
+func rate[M measure](m M, r *match, d *Document, explain bool) (float64, *ScoreExplain) {
+	if !explain {
+		return worth(m, r, d), nil
+	}
 	if !r.group() {
 		v := m.value(r, d)
-		if !explain {
-			return v, nil
-		}
 		return v, &ScoreExplain{Str: m.line(r, d, v)}
 	}
-	_, best := m.(occurrences)
-	best = best && r.kind == matchOne
-	var x *ScoreExplain
-	if explain {
-		x = &ScoreExplain{Children: make([]*ScoreExplain, 0, len(r.children))}
-	}
+	x := &ScoreExplain{Children: make([]*ScoreExplain, 0, len(r.children))}
 	inner := 0.0
 	for _, c := range r.children {
-		v, part := rate(m, c, d, explain)
-		if best {
-			inner = max(inner, v)
-		} else {
-			inner += v
-		}
-		if explain {
-			x.Children = append(x.Children, part)
-		}
+		v, part := rate(m, c, d, true)
+		inner = m.join(r, inner, v)
+		x.Children = append(x.Children, part)
 	}
-	if explain {
-		x.Str = m.groupLine(r.weight, inner)
-	}
+	x.Str = m.groupLine(r.weight, inner)
 	return r.weight * inner, x
 }
 
+// worth is rate without the explanation.
+func worth[M measure](m M, r *match, d *Document) float64 {
+	if !r.group() {
+		return m.value(r, d)
+	}
+	inner := 0.0
+	for _, c := range r.children {
+		inner = m.join(r, inner, worth(m, c, d))
+	}
+	return r.weight * inner
+}
+
+// adding is how all measures but one join the values of a group's matches.
+type adding struct{}
+
+func (adding) join(_ *match, sum, v float64) float64 { return sum + v }
+
 // okapi is BM25 as BM25STD has it: rare terms count more, repeating one
 // counts less each time, and long documents count less.
-type okapi struct{ avg float64 }
+type okapi struct {
+	adding
+	avg float64
+}
 
 // BM25's constants: how soon repetition stops counting, and how much the
 // document's length does.
@@ -251,6 +282,7 @@ func bm25GroupLine(weight, inner float64) string {
 // saturation is the older BM25: another IDF, and the average length alone
 // where BM25STD has the document's own over it.
 type saturation struct {
+	adding
 	e   *scoreEngine
 	avg float64
 }
@@ -279,7 +311,10 @@ func (saturation) groupLine(weight, inner float64) string { return bm25GroupLine
 
 // rarity is TF-IDF: a term counts as often as it occurs, the more the
 // fewer documents have it.
-type rarity struct{ e *scoreEngine }
+type rarity struct {
+	adding
+	e *scoreEngine
+}
 
 func (m rarity) value(r *match, _ *Document) float64 {
 	v := r.weight * float64(r.freq)
@@ -303,6 +338,13 @@ func (rarity) groupLine(weight, inner float64) string {
 // occurrences is DISMAX, which counts them; a union is worth its best
 // match.
 type occurrences struct{}
+
+func (occurrences) join(group *match, sum, v float64) float64 {
+	if group.kind == matchOne {
+		return max(sum, v)
+	}
+	return sum + v
+}
 
 func (occurrences) value(r *match, _ *Document) float64 { return r.weight * float64(r.freq) }
 

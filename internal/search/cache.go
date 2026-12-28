@@ -950,13 +950,18 @@ func (e *scoreEngine) hit(w walker, d *Document, scorer string, opts QueryOption
 	found := w.match()
 	s := e.score(scorer, found, d, opts.ExplainScore)
 	h := Hit{Doc: d, Score: s.score, Explain: s.explain}
+	e.describe(&h, found, opts)
+	return h
+}
+
+// describe adds what the query asks to know of a match besides its score.
+func (e *scoreEngine) describe(h *Hit, found *match, opts QueryOptions) {
 	if opts.MatchedTerms {
 		h.Terms = found.terms(nil)
 	}
 	if len(e.vectors) > 0 {
-		h.Yields = e.rangeYields(found, d, nil)
+		h.Yields = e.rangeYields(found, h.Doc, nil)
 	}
-	return h
 }
 
 // hits are the documents a query matches, scored.
@@ -1002,33 +1007,58 @@ func (e *scoreEngine) best(root *qnode, opts QueryOptions, keep int) (hits []Hit
 		return nil, 0, true
 	}
 	e.takePayload(opts)
-	top := extremes[Hit]{cmp: func(a, b Hit) int {
-		if c := cmp.Compare(a.Score, b.Score); c != 0 {
-			return c
+	// ranked is a kept document's score and the place of its hit in kept,
+	// which only those are given.
+	type ranked struct {
+		score float64
+		id    int64
+		at    int
+	}
+	top := extremes[ranked]{cmp: func(a, b ranked) int {
+		if a.score != b.score {
+			if a.score < b.score {
+				return -1
+			}
+			return 1
 		}
-		return cmp.Compare(b.Doc.id, a.Doc.id)
+		return cmp.Compare(b.id, a.id)
 	}}
-	one := make([]Hit, 1)
+	var kept []Hit
 	for d := w.seek(firstID); d != nil; d = w.seek(d.id + 1) {
 		total++
 		if keep == 0 {
 			continue
 		}
-		one[0] = e.hit(w, d, scorer, opts)
-		normalizeScores(scorer, one)
-		switch score := one[0].Score; {
-		case math.IsNaN(score):
-			return nil, 0, false
-		case len(top.items) < keep:
-			top.push(one[0])
-		case score > top.items[0].Score:
-			// The documents come by id, so a tie goes to the one that is there.
-			top.replaceLeast(one[0])
+		found := w.match()
+		h := Hit{Doc: d}
+		s := e.score(scorer, found, d, opts.ExplainScore)
+		h.Score, h.Explain = s.score, s.explain
+		if scorer == scorerBM25Tanh {
+			one := []Hit{h}
+			normalizeScores(scorer, one)
+			h = one[0]
 		}
+		if math.IsNaN(h.Score) {
+			return nil, 0, false
+		}
+		item := ranked{h.Score, d.id, len(kept)}
+		if len(kept) == keep {
+			// The documents come by id, so a tie goes to the one that is there.
+			if h.Score <= top.items[0].score {
+				continue
+			}
+			item.at = top.items[0].at
+			top.replaceLeast(item)
+		} else {
+			kept = append(kept, Hit{})
+			top.push(item)
+		}
+		e.describe(&h, found, opts)
+		kept[item.at] = h
 	}
-	hits = make([]Hit, 0, len(top.items))
+	hits = make([]Hit, 0, len(kept))
 	for len(top.items) > 0 {
-		hits = append(hits, top.popGreatest())
+		hits = append(hits, kept[top.popGreatest().at])
 	}
 	return hits, total, true
 }
