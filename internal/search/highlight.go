@@ -1,6 +1,8 @@
 package search
 
 import (
+	"cmp"
+	"encoding/binary"
 	"slices"
 	"strings"
 
@@ -50,41 +52,61 @@ type DocHighlighter struct {
 	terms []matchedTerm
 }
 
-// Highlighter reads what query n matched in doc, which a search of n
+// Highlighters reads what query n matched in each of docs, which a search of n
 // returned. The fields of a document n no longer finds are left alone.
-func (idx *Index) Highlighter(st *store.Store, n Node, opts QueryOptions, doc *Document) *DocHighlighter {
-	h := &DocHighlighter{idx: idx, doc: doc}
-	if n == nil || doc == nil {
-		return h
+func (idx *Index) Highlighters(st *store.Store, n Node, opts QueryOptions, docs []*Document) []*DocHighlighter {
+	out := make([]*DocHighlighter, len(docs))
+	for i, doc := range docs {
+		out[i] = &DocHighlighter{idx: idx, doc: doc}
+	}
+	if n == nil || len(docs) == 0 {
+		return out
 	}
 	vectors := make(map[*qnode][]float64)
 	if idx.checkVectors(st, n, opts, vectors) != nil {
-		return h
+		return out
 	}
 	if n.typ == qVector && n.knn {
 		// The words are those of the filter in front of the KNN.
 		if len(n.children) == 0 {
-			h.found = true
-			return h
+			for _, h := range out {
+				h.found = true
+			}
+			return out
 		}
 		n = n.children[0]
 	}
 	c, done := idx.reading(st)
 	defer done()
 	if c.fillTerms(idx, n) != nil {
-		return h
+		return out
 	}
 	e := newScoreEngine(idx, c, vectors)
 	it := e.build(n, allFields)
 	if it == nil {
-		return h
+		return out
 	}
-	if d := it.seek(doc.id); d == nil || d.id != doc.id {
-		return h
+	// The results go by in the order of their ids.
+	byID := slices.Clone(out)
+	slices.SortFunc(byID, func(a, b *DocHighlighter) int { return cmp.Compare(a.doc.id, b.doc.id) })
+	id := int64(firstID)
+	for _, h := range byID {
+		if !e.reorders {
+			id = h.doc.id
+		}
+		d := it.seek(id)
+		for d != nil && d.id < h.doc.id {
+			d = it.seek(d.id + 1)
+		}
+		if d == nil {
+			break
+		}
+		if h.found = d.id == h.doc.id; h.found {
+			h.collect(e, it.match())
+		}
+		id = d.id
 	}
-	h.found = true
-	h.collect(e, it.match())
-	return h
+	return out
 }
 
 // collect lists the text terms of a result, in the query's order.
@@ -114,36 +136,64 @@ func (h *DocHighlighter) marks(name, text string) []mark {
 	if f == nil || f.Type != FieldText || len(h.terms) == 0 {
 		return nil
 	}
-	words := h.doc.words(f.pos)
+	at := h.doc.field(f.pos).words
+	order := []byte(h.doc.terms.order[at.from:at.to])
+	// matched keeps the term each different word matched plus one, -1 for
+	// none: finding out may take stemming it.
+	matched := make([]int32, len(h.doc.terms.list))
 	var out []mark
-	// matched keeps the term each different word matched, -1 for none:
-	// finding out may take stemming it.
-	matched := make(map[string]int)
-	word := 0
-	for _, sp := range tokenSpans(text) {
-		if h.idx.Stopwords[sp.tok] {
-			continue
+	word, same := 0, true
+	eachToken(text, func(start, end int) {
+		if !same || start == end {
+			return
 		}
-		if word == len(words) || sp.tok != words[word] {
+		token := text[start:end]
+		if len(order) > 0 {
+			i, n := binary.Uvarint(order)
+			if indexed := h.doc.terms.text(int(i)); tokenIs(token, indexed) {
+				if matched[i] == 0 {
+					sw := streamWord{w: indexed, f: f, lang: h.doc.lang}
+					matched[i] = -1
+					if t := slices.IndexFunc(h.terms, func(t matchedTerm) bool { return h.idx.termAt(t.term, sw) }); t >= 0 {
+						matched[i] = int32(t) + 1
+					}
+				}
+				if t := matched[i]; t > 0 {
+					out = append(out, mark{start, wordEnd(text, start), word, int(t) - 1})
+				}
+				order = order[n:]
+				word++
+				return
+			}
+		}
+		if t := normalizeToken(token); t != "" && !h.idx.Stopwords[t] {
 			// Not the text that was indexed: a value a step wrote, or
 			// another field returned under this one's name.
-			return nil
+			same = false
 		}
-		t, known := matched[sp.tok]
-		if !known {
-			sw := streamWord{w: sp.tok, f: f, lang: h.doc.lang}
-			t = slices.IndexFunc(h.terms, func(t matchedTerm) bool { return h.idx.termAt(t.term, sw) })
-			matched[sp.tok] = t
-		}
-		if t >= 0 {
-			out = append(out, mark{sp.start, wordEnd(text, sp.start), word, t})
-		}
-		word++
-	}
-	if word != len(words) {
+	})
+	if !same || len(order) > 0 {
 		return nil
 	}
 	return out
+}
+
+// tokenIs reports whether word is the normalized form of token, which most
+// often takes no more than reading both.
+func tokenIs(token, word string) bool {
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if c <= ' ' || c == '\\' || c >= 0x7f {
+			return normalizeToken(token) == word
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if i == len(word) || word[i] != c {
+			return false
+		}
+	}
+	return len(token) == len(word)
 }
 
 // wordEnd is where the word at start stops: at a separator, though an

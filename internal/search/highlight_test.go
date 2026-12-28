@@ -99,3 +99,25 @@ func TestHighlightAtTheLimits(t *testing.T) {
 		}
 	}
 }
+
+// tokenIs answers as normalizing the token would.
+func TestTokenIsNormalizes(t *testing.T) {
+	rng := rand.New(rand.NewSource(2))
+	pieces := []string{"a", "B", "z", "Z", "0", "\\", "\\ ", " ", "\t", "\x01", "\x7f", "ç", "Ç", "İ", "K", "\xff"}
+	word := func() string {
+		var b strings.Builder
+		for range rng.Intn(5) {
+			b.WriteString(pieces[rng.Intn(len(pieces))])
+		}
+		return b.String()
+	}
+	for range 200000 {
+		token, other := word(), normalizeToken(word())
+		if rng.Intn(2) == 0 {
+			other = normalizeToken(token)
+		}
+		if got, want := tokenIs(token, other), normalizeToken(token) == other; got != want {
+			t.Fatalf("tokenIs(%q, %q) = %v", token, other, got)
+		}
+	}
+}

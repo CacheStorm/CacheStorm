@@ -10,9 +10,13 @@ import (
 // scoreEngine answers a query over a cache: it makes the query's walkers and
 // scores what they match.
 type scoreEngine struct {
-	idx   *Index
-	c     *docCache
-	stats *Stats
+	// reorders is set when a union was built whose members change places as
+	// they end, so that what it lists at a document depends on every one
+	// before.
+	reorders bool
+	idx      *Index
+	c        *docCache
+	stats    *Stats
 	// vectors are the query vectors of the query's vector ranges.
 	vectors map[*qnode][]float64
 	// noTagScore leaves tags out of scores, as RediSearch 8.10's tag
@@ -204,6 +208,7 @@ func (e *scoreEngine) union(members []walker, first bool, weight float64, name s
 		return members[0]
 	}
 	u := newAnyOf(members, first, weight)
+	e.reorders = e.reorders || len(members) > 2 && !u.heaped
 	u.name = name
 	return e.ready(u)
 }

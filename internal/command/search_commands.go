@@ -740,10 +740,17 @@ func cmdFTSEARCH(ctx *Context) error {
 		}
 	}
 	columns := newSentColumns(idx, req, search.Yields(query))
+	var highlighters []*search.DocHighlighter
+	if !req.noContent && req.hl.active() && start < len(hits) {
+		var page []*search.Document
+		for i := start; i < len(hits) && i-start < req.limit; i++ {
+			page = append(page, hits[i].doc)
+		}
+		highlighters = idx.Highlighters(ctx.Store, query, req.opts, page)
+	}
 	for i := start; i < len(hits) && i-start < req.limit; i++ {
 		h := hits[i]
 		key := h.doc.Key
-		cached := h.doc
 		// The documents returned are read again if their key changed in a
 		// way no command reported.
 		if h.doc = idx.Content(ctx.Store, key); h.doc == nil {
@@ -781,8 +788,8 @@ func cmdFTSEARCH(ctx *Context) error {
 			}
 		}
 		var hl *search.DocHighlighter
-		if !req.noContent && req.hl.active() {
-			hl = idx.Highlighter(ctx.Store, query, req.opts, cached)
+		if highlighters != nil {
+			hl = highlighters[i-start]
 		}
 		// The highlighter wrote the row's values before they reply.
 		text := replyText(idx, h.doc, req, h.yields, hl)
