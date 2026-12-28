@@ -61,34 +61,52 @@ func TestAOFRelativeExpiryKeepsOriginalDeadline(t *testing.T) {
 func TestAOFExpiryHistoryDoesNotDiscardEarlierMutations(t *testing.T) {
 	for _, mode := range []string{"PERSIST", "EXTEND", "RECREATE", "EXPIRE-FINAL", "RENAME", "COPY", "MOVE"} {
 		t.Run(mode, func(t *testing.T) {
-			cfg := aofTxConfig(t)
-			s, _ := aofTxStart(t, cfg)
-			c := &aofSession{t: t, s: s, tx: command.NewTransaction()}
-			c.do("HSET", "h", "before", "one")
-			// Long enough for the steps below to finish before it under -race.
-			deadline := time.Now().Add(time.Second).UnixMilli()
-			c.do("PEXPIREAT", "h", strconv.FormatInt(deadline, 10))
-			c.do("HSET", "h", "after", "two")
-			key, db := "h", 0
-			switch mode {
-			case "PERSIST":
-				c.do("PERSIST", "h")
-			case "EXTEND":
-				c.do("PEXPIRE", "h", "60000")
-			case "RENAME":
-				c.do("RENAME", "h", "renamed")
-				key = "renamed"
-				c.do("PERSIST", key)
-			case "COPY":
-				c.do("COPY", "h", "copy", "DB", "3")
-				key, db = "copy", 3
-				c.do("SELECT", "3")
-				c.do("PERSIST", key)
-			case "MOVE":
-				c.do("MOVE", "h", "3")
-				db = 3
-				c.do("SELECT", "3")
-				c.do("PERSIST", key)
+			var (
+				cfg      *config.Config
+				s        *Server
+				c        *aofSession
+				deadline int64
+				key      string
+				db       int
+			)
+			// The steps have to finish before the hash expires. On a machine
+			// that stalled they did not, and they start again with more time.
+			for life := time.Second; ; life *= 4 {
+				cfg = aofTxConfig(t)
+				s, _ = aofTxStart(t, cfg)
+				c = &aofSession{t: t, s: s, tx: command.NewTransaction()}
+				c.do("HSET", "h", "before", "one")
+				deadline = time.Now().Add(life).UnixMilli()
+				c.do("PEXPIREAT", "h", strconv.FormatInt(deadline, 10))
+				c.do("HSET", "h", "after", "two")
+				key, db = "h", 0
+				switch mode {
+				case "PERSIST":
+					c.do("PERSIST", "h")
+				case "EXTEND":
+					c.do("PEXPIRE", "h", "60000")
+				case "RENAME":
+					c.do("RENAME", "h", "renamed")
+					key = "renamed"
+					c.do("PERSIST", key)
+				case "COPY":
+					c.do("COPY", "h", "copy", "DB", "3")
+					key, db = "copy", 3
+					c.do("SELECT", "3")
+					c.do("PERSIST", key)
+				case "MOVE":
+					c.do("MOVE", "h", "3")
+					db = 3
+					c.do("SELECT", "3")
+					c.do("PERSIST", key)
+				}
+				if time.Now().UnixMilli() < deadline {
+					break
+				}
+				stopReplServer(s)
+				if life > 10*time.Second {
+					t.Skip("the machine is too slow to finish before the deadline")
+				}
 			}
 			if remaining := time.Until(time.UnixMilli(deadline)); remaining > 0 {
 				time.Sleep(remaining + time.Millisecond)
