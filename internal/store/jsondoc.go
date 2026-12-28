@@ -1,9 +1,12 @@
 package store
 
 import (
+	"encoding/binary"
 	"errors"
 	"math"
 	"math/big"
+	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -30,20 +33,6 @@ const (
 	JObject
 )
 
-// JNode is one JSON value. An object's members are Keys and Vals, in the
-// order they were added.
-type JNode struct {
-	Kind  JKind
-	Bool  bool
-	Int   int64
-	Uint  uint64
-	Float float64
-	Str   string
-	Arr   []*JNode
-	Keys  []string
-	Vals  []*JNode
-}
-
 var jsonTypeNames = [...]string{
 	JNull: "null", JBool: "boolean", JInt: "integer", JUint: "integer",
 	JFloat: "number", JString: "string", JArray: "array", JObject: "object",
@@ -59,107 +48,11 @@ func (n *JNode) IsNumber() bool { return n.Kind == JInt || n.Kind == JUint || n.
 func (n *JNode) Number() float64 {
 	switch n.Kind {
 	case JInt:
-		return float64(n.Int)
+		return float64(n.Int())
 	case JUint:
-		return float64(n.Uint)
+		return float64(n.Uint())
 	}
-	return n.Float
-}
-
-// Index returns the position of key in an object, or -1.
-func (n *JNode) Index(key string) int {
-	for i, k := range n.Keys {
-		if k == key {
-			return i
-		}
-	}
-	return -1
-}
-
-// Get returns the value of key in an object, or nil.
-func (n *JNode) Get(key string) *JNode {
-	if i := n.Index(key); i >= 0 {
-		return n.Vals[i]
-	}
-	return nil
-}
-
-// Put sets key in an object. A new key goes to the end.
-func (n *JNode) Put(key string, v *JNode) {
-	if i := n.Index(key); i >= 0 {
-		n.Vals[i] = v
-		return
-	}
-	n.Keys = append(n.Keys, key)
-	n.Vals = append(n.Vals, v)
-}
-
-// Remove takes key out of an object and reports whether it was there. The
-// last key takes its place.
-func (n *JNode) Remove(key string) bool {
-	i := n.Index(key)
-	if i < 0 {
-		return false
-	}
-	last := len(n.Keys) - 1
-	n.Keys[i], n.Vals[i] = n.Keys[last], n.Vals[last]
-	n.Keys[last], n.Vals[last] = "", nil
-	n.Keys, n.Vals = n.Keys[:last], n.Vals[:last]
-	return true
-}
-
-// JObjectBuilder collects the members of an object. A repeated key replaces
-// the value and keeps its place.
-type JObjectBuilder struct {
-	n  *JNode
-	at map[string]int // where each key is, once there are many
-}
-
-const jsonBuilderScan = 16
-
-func NewJObjectBuilder(size int) *JObjectBuilder {
-	return &JObjectBuilder{n: &JNode{Kind: JObject, Keys: make([]string, 0, size), Vals: make([]*JNode, 0, size)}}
-}
-
-func (b *JObjectBuilder) Put(key string, v *JNode) {
-	if b.at == nil {
-		if len(b.n.Keys) < jsonBuilderScan {
-			b.n.Put(key, v)
-			return
-		}
-		b.at = make(map[string]int, 2*len(b.n.Keys))
-		for i, k := range b.n.Keys {
-			b.at[k] = i
-		}
-	}
-	if i, ok := b.at[key]; ok {
-		b.n.Vals[i] = v
-		return
-	}
-	b.at[key] = len(b.n.Keys)
-	b.n.Keys = append(b.n.Keys, key)
-	b.n.Vals = append(b.n.Vals, v)
-}
-
-func (b *JObjectBuilder) Node() *JNode { return b.n }
-
-// Clone returns a copy that shares nothing that can change.
-func (n *JNode) Clone() *JNode {
-	c := *n
-	c.Arr, c.Vals = cloneJNodes(n.Arr), cloneJNodes(n.Vals)
-	c.Keys = append([]string(nil), n.Keys...)
-	return &c
-}
-
-func cloneJNodes(nodes []*JNode) []*JNode {
-	if nodes == nil {
-		return nil
-	}
-	out := make([]*JNode, len(nodes))
-	for i, n := range nodes {
-		out[i] = n.Clone()
-	}
-	return out
+	return n.Float()
 }
 
 // Equal reports whether a and b are the same value. Numbers are the same when
@@ -167,7 +60,7 @@ func cloneJNodes(nodes []*JNode) []*JNode {
 func (a *JNode) Equal(b *JNode) bool {
 	if a.IsNumber() && b.IsNumber() {
 		if a.Kind != JFloat && b.Kind != JFloat {
-			return a.Kind == b.Kind && a.Int == b.Int && a.Uint == b.Uint
+			return a.Kind == b.Kind && a.Int() == b.Int() && a.Uint() == b.Uint()
 		}
 		return a.Number() == b.Number()
 	}
@@ -176,31 +69,31 @@ func (a *JNode) Equal(b *JNode) bool {
 	}
 	switch a.Kind {
 	case JBool:
-		return a.Bool == b.Bool
+		return a.Bool() == b.Bool()
 	case JString:
-		return a.Str == b.Str
+		return a.Str() == b.Str()
 	case JArray:
-		if len(a.Arr) != len(b.Arr) {
+		if len(a.Arr()) != len(b.Arr()) {
 			return false
 		}
-		for i, v := range a.Arr {
-			if !v.Equal(b.Arr[i]) {
+		for i, v := range a.Arr() {
+			if !v.Equal(b.Arr()[i]) {
 				return false
 			}
 		}
 	case JObject:
-		if len(a.Keys) != len(b.Keys) {
+		if len(a.Keys()) != len(b.Keys()) {
 			return false
 		}
-		for i, k := range a.Keys {
+		for i, k := range a.Keys() {
 			// Mostly both have their members in the same order.
 			var other *JNode
-			if b.Keys[i] == k {
-				other = b.Vals[i]
+			if b.Keys()[i] == k {
+				other = b.Vals()[i]
 			} else if other = b.Get(k); other == nil {
 				return false
 			}
-			if !a.Vals[i].Equal(other) {
+			if !a.Vals()[i].Equal(other) {
 				return false
 			}
 		}
@@ -214,34 +107,21 @@ func (n *JNode) MemorySize() int64 {
 	const word, text, list, object, member = 8, 24, 24, 48, 32
 	switch n.Kind {
 	case JString:
-		return text + int64(len(n.Str))
+		return text + int64(len(n.Str()))
 	case JArray:
 		size := int64(list)
-		for _, v := range n.Arr {
+		for _, v := range n.Arr() {
 			size += v.MemorySize()
 		}
 		return size
 	case JObject:
 		size := int64(object)
-		for i, k := range n.Keys {
-			size += member + int64(len(k)) + n.Vals[i].MemorySize()
+		for i, k := range n.Keys() {
+			size += member + int64(len(k)) + n.Vals()[i].MemorySize()
 		}
 		return size
 	}
 	return word
-}
-
-// heapSize is about what n takes here.
-func (n *JNode) heapSize() int64 {
-	const pointer, header = int64(unsafe.Sizeof(n)), int64(unsafe.Sizeof(""))
-	size := int64(unsafe.Sizeof(*n)) + int64(len(n.Str)) + pointer*int64(cap(n.Arr)+cap(n.Vals)) + header*int64(cap(n.Keys))
-	for _, v := range n.Arr {
-		size += v.heapSize()
-	}
-	for i, k := range n.Keys {
-		size += int64(len(k)) + n.Vals[i].heapSize()
-	}
-	return size
 }
 
 // JSONMaxDepth is the number of nested arrays and objects that is too many
@@ -271,6 +151,9 @@ func ParseJSON(s string) (*JNode, error) { return parseJSON(s, JSONMaxDepth) }
 // JSONMaxDepth.
 func ParseJSONUnlimited(s string) (*JNode, error) { return parseJSON(s, jsonStoredDepth) }
 
+// ParseJSONBytes is ParseJSON for bytes, which it does not keep.
+func ParseJSONBytes(b []byte) (*JNode, error) { return ParseJSON(viewOf(b)) }
+
 func parseJSON(s string, tooDeep int) (*JNode, error) {
 	p := jsonParser{s: s, tooDeep: tooDeep}
 	n, err := p.value()
@@ -290,6 +173,14 @@ type jsonParser struct {
 	depth   int
 	tooDeep int
 	keys    map[string]string // the object keys read, to keep each once
+	// nodes and names are the elements and keys of the arrays and objects
+	// that are being read, the innermost last.
+	nodes []*JNode
+	names []string
+	spare []JNode // see scalar
+	// shapes has, for each depth, the keys of the last object read there. The
+	// objects of an array mostly have the same ones, and share the list.
+	shapes [][]string
 }
 
 // fail makes the error msg for when read bytes of the text have been read.
@@ -328,7 +219,7 @@ func (p *jsonParser) value() (*JNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &JNode{Kind: JString, Str: strings.Clone(s)}, nil
+		return newJText(s), nil
 	case c == '[' || c == '{':
 		p.depth++
 		if p.depth >= p.tooDeep {
@@ -345,16 +236,16 @@ func (p *jsonParser) value() (*JNode, error) {
 	case c == '-' || c >= '0' && c <= '9':
 		return p.number()
 	case c == 'n':
-		return p.word("null", JNode{Kind: JNull})
+		return p.word("null", &JNode{Kind: JNull})
 	case c == 't':
-		return p.word("true", JNode{Kind: JBool, Bool: true})
+		return p.word("true", NewJBool(true))
 	case c == 'f':
-		return p.word("false", JNode{Kind: JBool})
+		return p.word("false", NewJBool(false))
 	}
 	return nil, p.fail("expected value", p.at+1)
 }
 
-func (p *jsonParser) word(word string, n JNode) (*JNode, error) {
+func (p *jsonParser) word(word string, n *JNode) (*JNode, error) {
 	for i := range len(word) {
 		if p.at == len(p.s) {
 			return nil, p.ended("a value")
@@ -364,7 +255,7 @@ func (p *jsonParser) word(word string, n JNode) (*JNode, error) {
 		}
 		p.at++
 	}
-	return &n, nil
+	return n, nil
 }
 
 // next goes past the comma that has another element or member follow, and
@@ -394,33 +285,45 @@ func (p *jsonParser) next(first bool, closing byte, inside string) (bool, error)
 }
 
 func (p *jsonParser) array() (*JNode, error) {
-	n := &JNode{Kind: JArray, Arr: []*JNode{}}
+	from := len(p.nodes)
 	for {
-		more, err := p.next(len(n.Arr) == 0, ']', "a list")
+		more, err := p.next(len(p.nodes) == from, ']', "a list")
 		if err != nil {
 			return nil, err
 		}
 		if !more {
-			return n, nil
+			return NewJArray(p.takeNodes(from)), nil
 		}
 		v, err := p.value()
 		if err != nil {
 			return nil, err
 		}
-		n.Arr = append(n.Arr, v)
+		p.nodes = append(p.nodes, v)
 	}
+}
+
+// takeNodes returns the nodes read since there were from of them.
+func (p *jsonParser) takeNodes(from int) []*JNode {
+	nodes := append(make([]*JNode, 0, len(p.nodes)-from), p.nodes[from:]...)
+	p.nodes = p.nodes[:from]
+	return nodes
 }
 
 func (p *jsonParser) object() (*JNode, error) {
 	const inside = "an object"
-	members := NewJObjectBuilder(0)
+	for len(p.shapes) <= p.depth {
+		p.shapes = append(p.shapes, nil)
+	}
+	shape, same := p.shapes[p.depth], true // same as the shape so far
+	firstNode, firstName := len(p.nodes), len(p.names)
+	var at map[string]int // where each key is, once there are many
 	for first := true; ; first = false {
 		more, err := p.next(first, '}', inside)
 		if err != nil {
 			return nil, err
 		}
 		if !more {
-			return members.Node(), nil
+			break
 		}
 		if p.s[p.at] != '"' {
 			return nil, p.fail("key must be a string", p.at+1)
@@ -440,8 +343,49 @@ func (p *jsonParser) object() (*JNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		members.Put(p.key(key), v)
+		n := len(p.nodes) - firstNode
+		if same && n < len(shape) && shape[n] == key {
+			p.nodes = append(p.nodes, v)
+			continue
+		}
+		if same {
+			same = false
+			p.names = append(p.names, shape[:n]...)
+		}
+		names := p.names[firstName:]
+		place, known := 0, false
+		if n < jsonBuilderScan {
+			place = slices.Index(names, key)
+			known = place >= 0
+		} else {
+			if at == nil {
+				at = make(map[string]int, 2*n)
+				for i, k := range names {
+					at[k] = i
+				}
+			}
+			place, known = at[key]
+		}
+		if known {
+			p.nodes[firstNode+place] = v
+			continue
+		}
+		key = p.key(key)
+		if at != nil {
+			at[key] = n
+		}
+		p.names, p.nodes = append(p.names, key), append(p.nodes, v)
 	}
+	vals := p.takeNodes(firstNode)
+	if same {
+		n := NewJObject(shape[:len(vals):len(vals)], vals)
+		n.sharedKeys = len(vals) > 0
+		return n, nil
+	}
+	keys := append(make([]string, 0, len(vals)), p.names[firstName:]...)
+	p.names = p.names[:firstName]
+	p.shapes[p.depth] = keys
+	return NewJObject(keys, vals), nil
 }
 
 // key returns a copy of key, the same one for each time it comes, since the
@@ -465,6 +409,9 @@ func (p *jsonParser) text() (string, error) {
 	start := p.at
 	var out []byte // what was read before start, once there was an escape
 	for ; p.at < len(p.s); p.at++ {
+		if p.at = jsonPlain(p.s, p.at); p.at == len(p.s) {
+			break
+		}
 		switch c := p.s[p.at]; {
 		case c == '"':
 			part := p.s[start:p.at]
@@ -487,6 +434,27 @@ func (p *jsonParser) text() (string, error) {
 		}
 	}
 	return "", p.ended("a string")
+}
+
+// jsonPlain is the place of the first byte of s from at on that means
+// something in a string: a quote, a backslash or a control character. It looks
+// at eight bytes at a time; one above such a byte in the same eight may look
+// like one, so the first is what counts.
+func jsonPlain(s string, at int) int {
+	for ; at+8 <= len(s); at += 8 {
+		w := binary.LittleEndian.Uint64(unsafe.Slice(unsafe.StringData(s[at:]), 8))
+		quote, slash := w^('"'*everyByte), w^('\\'*everyByte)
+		found := (w-' '*everyByte)&^w | (quote-everyByte)&^quote | (slash-everyByte)&^slash
+		if found &= highBits; found != 0 {
+			return at + bits.TrailingZeros64(found)>>3
+		}
+	}
+	for ; at < len(s); at++ {
+		if c := s[at]; c < ' ' || c == '"' || c == '\\' {
+			break
+		}
+	}
+	return at
 }
 
 // escape appends the character that the escape after a backslash stands for.
@@ -599,7 +567,7 @@ func (p *jsonParser) number() (*JNode, error) {
 	if peek() == '-' {
 		p.at++
 	}
-	whole := p.at
+	whole, plain := p.at, true
 	nonzero, err := p.digits()
 	if err != nil {
 		return nil, err
@@ -608,6 +576,7 @@ func (p *jsonParser) number() (*JNode, error) {
 		return nil, p.fail("invalid number", whole+2)
 	}
 	if peek() == '.' {
+		plain = false
 		p.at++
 		more, err := p.digits()
 		if err != nil {
@@ -616,6 +585,7 @@ func (p *jsonParser) number() (*JNode, error) {
 		nonzero = nonzero || more
 	}
 	if peek()|0x20 == 'e' {
+		plain = false
 		p.at++
 		sign := peek()
 		if sign == '+' || sign == '-' {
@@ -635,32 +605,58 @@ func (p *jsonParser) number() (*JNode, error) {
 			}
 		}
 	}
-	n, ok := jsonNumber(p.s[start:p.at])
-	if !ok {
+	if plain && nonzero && p.at-whole <= 18 {
+		i := int64(0)
+		for _, c := range []byte(p.s[whole:p.at]) {
+			i = i*10 + int64(c-'0')
+		}
+		if whole > start {
+			i = -i
+		}
+		n := p.scalar()
+		n.Kind, n.bits = JInt, uint64(i)
+		return n, nil
+	}
+	n := p.scalar()
+	if ok := n.setNumber(p.s[start:p.at]); !ok {
 		return nil, p.fail(outOfRange, p.at)
 	}
 	return n, nil
 }
 
-// jsonNumber reads a well-formed JSON number and reports whether it is in
-// range. A number with a fraction or an exponent, or too large for 64 bits,
-// is the double nearest to it, so what FormatJSONFloat prints reads back as
-// the same double.
-func jsonNumber(text string) (*JNode, bool) {
+// scalar returns an empty node for a number. They come eight at a time: one
+// that stays keeps only the other seven, as numbers point to nothing.
+func (p *jsonParser) scalar() *JNode {
+	if len(p.spare) == 0 {
+		p.spare = make([]JNode, 8)
+	}
+	n := &p.spare[0]
+	p.spare = p.spare[1:]
+	return n
+}
+
+// setNumber makes n the well-formed JSON number of text and reports whether
+// it is in range. A number with a fraction or an exponent, or too large for 64
+// bits, is the double nearest to it, so what FormatJSONFloat prints reads back
+// as the same double.
+func (n *JNode) setNumber(text string) bool {
 	if !strings.ContainsAny(text, ".eE") {
 		if text[0] != '-' {
 			if u, err := strconv.ParseUint(text, 10, 64); err == nil {
+				n.Kind, n.bits = JInt, u
 				if u > math.MaxInt64 {
-					return &JNode{Kind: JUint, Uint: u}, true
+					n.Kind = JUint
 				}
-				return &JNode{Kind: JInt, Int: int64(u)}, true
+				return true
 			}
 		} else if i, err := strconv.ParseInt(text, 10, 64); err == nil && i != 0 {
-			return &JNode{Kind: JInt, Int: i}, true
+			n.Kind, n.bits = JInt, uint64(i)
+			return true
 		}
 	}
 	f, err := strconv.ParseFloat(text, 64)
-	return &JNode{Kind: JFloat, Float: f}, err == nil
+	n.Kind, n.bits = JFloat, math.Float64bits(f)
+	return err == nil
 }
 
 // FormatJSONFloat prints f with the fewest digits that read back as it: in
@@ -722,39 +718,39 @@ func (f *JSONFormat) line(dst []byte, level int) []byte {
 func (f *JSONFormat) append(dst []byte, n *JNode, level int) []byte {
 	switch n.Kind {
 	case JBool:
-		return strconv.AppendBool(dst, n.Bool)
+		return strconv.AppendBool(dst, n.Bool())
 	case JInt:
-		return strconv.AppendInt(dst, n.Int, 10)
+		return strconv.AppendInt(dst, n.Int(), 10)
 	case JUint:
-		return strconv.AppendUint(dst, n.Uint, 10)
+		return strconv.AppendUint(dst, n.Uint(), 10)
 	case JFloat:
-		return appendJSONFloat(dst, n.Float)
+		return appendJSONFloat(dst, n.Float())
 	case JString:
-		return AppendJSONString(dst, n.Str)
+		return AppendJSONString(dst, n.Str())
 	case JArray:
 		dst = append(dst, '[')
-		for i, v := range n.Arr {
+		for i, v := range n.Arr() {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
 			dst = f.append(f.line(dst, level+1), v, level+1)
 		}
-		if len(n.Arr) > 0 {
+		if len(n.Arr()) > 0 {
 			dst = f.line(dst, level)
 		}
 		return append(dst, ']')
 	case JObject:
 		dst = append(dst, '{')
-		for i, k := range n.Keys {
+		for i, k := range n.Keys() {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
 			dst = AppendJSONString(f.line(dst, level+1), k)
 			dst = append(dst, ':')
 			dst = append(dst, f.Space...)
-			dst = f.append(dst, n.Vals[i], level+1)
+			dst = f.append(dst, n.Vals()[i], level+1)
 		}
-		if len(n.Keys) > 0 {
+		if len(n.Keys()) > 0 {
 			dst = f.line(dst, level)
 		}
 		return append(dst, '}')
@@ -768,11 +764,8 @@ func AppendJSONString(dst []byte, s string) []byte {
 	const hex = "0123456789abcdef"
 	dst = append(dst, '"')
 	start := 0
-	for i := 0; i < len(s); i++ {
+	for i := jsonPlain(s, 0); i < len(s); i = jsonPlain(s, i+1) {
 		c := s[i]
-		if c >= ' ' && c != '"' && c != '\\' {
-			continue
-		}
 		dst = append(dst, s[start:i]...)
 		start = i + 1
 		dst = append(dst, '\\')
@@ -837,14 +830,14 @@ func JSONNumOp(n, by *JNode, op JSONNumOpKind, inIntArray bool) (*JNode, error) 
 	if math.IsNaN(a) || math.IsInf(a, 0) {
 		return nil, errJSONNumberOverflow
 	}
-	return &JNode{Kind: JFloat, Float: a}, nil
+	return NewJFloat(a), nil
 }
 
 func (n *JNode) bigInt() *big.Int {
 	if n.Kind == JUint {
-		return new(big.Int).SetUint64(n.Uint)
+		return new(big.Int).SetUint64(n.Uint())
 	}
-	return big.NewInt(n.Int)
+	return big.NewInt(n.Int())
 }
 
 func jsonIntOp(n, by *JNode, op JSONNumOpKind, unsigned bool) (*JNode, error) {
@@ -855,10 +848,10 @@ func jsonIntOp(n, by *JNode, op JSONNumOpKind, unsigned bool) (*JNode, error) {
 	case JSONMult:
 		r.Mul(r, by.bigInt())
 	case JSONPowOp:
-		if by.Kind != JInt || by.Int < 0 || by.Int > math.MaxUint32 {
+		if by.Kind != JInt || by.Int() < 0 || by.Int() > math.MaxUint32 {
 			return nil, ErrJSONIntOverflow
 		}
-		exponent := by.Int
+		exponent := by.Int()
 		if r.CmpAbs(big.NewInt(1)) <= 0 {
 			// Powers of 0, 1 and -1 repeat; the others soon pass 64 bits.
 			exponent = min(exponent, 2+exponent%2)
@@ -869,9 +862,9 @@ func jsonIntOp(n, by *JNode, op JSONNumOpKind, unsigned bool) (*JNode, error) {
 	}
 	switch {
 	case r.IsInt64():
-		return &JNode{Kind: JInt, Int: r.Int64()}, nil
+		return NewJInt(r.Int64()), nil
 	case unsigned && r.IsUint64():
-		return &JNode{Kind: JUint, Uint: r.Uint64()}, nil
+		return NewJUint(r.Uint64()), nil
 	}
 	return nil, ErrJSONIntOverflow
 }
@@ -887,9 +880,9 @@ func (t jsonIntType) holds(n *JNode) bool {
 		return t.bits == 64 && !t.signed
 	}
 	if t.signed {
-		return n.Int>>(t.bits-1) == n.Int>>63
+		return n.Int()>>(t.bits-1) == n.Int()>>63
 	}
-	return n.Int >= 0 && (t.bits == 64 || n.Int>>t.bits == 0)
+	return n.Int() >= 0 && (t.bits == 64 || n.Int()>>t.bits == 0)
 }
 
 // jsonIntTypeOf is the smallest type for n, the signed one of two.

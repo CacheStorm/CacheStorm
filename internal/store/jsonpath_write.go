@@ -28,10 +28,10 @@ func JSONValueDepth(n *JNode) int {
 		return 0
 	}
 	deepest := 0
-	for _, v := range n.Arr {
+	for _, v := range n.Arr() {
 		deepest = max(deepest, JSONValueDepth(v))
 	}
-	for _, v := range n.Vals {
+	for _, v := range n.Vals() {
 		deepest = max(deepest, JSONValueDepth(v))
 	}
 	return deepest + 1
@@ -51,8 +51,8 @@ func JSONCanMerge(doc, patch *JNode, depth int) bool {
 	if depth+1 >= JSONMaxDepth {
 		return false
 	}
-	for i, k := range patch.Keys {
-		if v := patch.Vals[i]; v.Kind != JNull && !JSONCanMerge(doc.Get(k), v, depth+1) {
+	for i, k := range patch.Keys() {
+		if v := patch.Vals()[i]; v.Kind != JNull && !JSONCanMerge(doc.Get(k), v, depth+1) {
 			return false
 		}
 	}
@@ -67,8 +67,8 @@ func (m JSONMatch) Follow(root *JNode) (JSONMatch, bool) {
 		out.Parent, out.Key, out.Index = n, s.Key, s.Index
 		if !s.IsIndex {
 			out.Node = n.Get(s.Key)
-		} else if out.Node = nil; s.Index < len(n.Arr) {
-			out.Node = n.Arr[s.Index]
+		} else if out.Node = nil; s.Index < len(n.Arr()) {
+			out.Node = n.Arr()[s.Index]
 		}
 		if out.Node == nil {
 			return JSONMatch{}, false

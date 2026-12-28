@@ -11,9 +11,9 @@ func jsonPathGet(t *testing.T, root *JNode, text string) string {
 	if err != nil {
 		return "-" + err.Error()
 	}
-	arr := &JNode{Kind: JArray, Arr: []*JNode{}}
+	arr := NewJArray([]*JNode{})
 	if p.Projection {
-		arr.Arr = append(arr.Arr, p.Compute(root)...)
+		arr.SetArr(append(arr.Arr(), p.Compute(root)...))
 		return string(AppendJSON(nil, arr))
 	}
 	matches := p.Eval(root)
@@ -24,7 +24,7 @@ func jsonPathGet(t *testing.T, root *JNode, text string) string {
 		return string(AppendJSON(nil, matches[0].Node))
 	}
 	for _, m := range matches {
-		arr.Arr = append(arr.Arr, m.Node)
+		arr.SetArr(append(arr.Arr(), m.Node))
 	}
 	return string(AppendJSON(nil, arr))
 }

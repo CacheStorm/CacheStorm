@@ -5,6 +5,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/cachestorm/cachestorm/internal/resp"
@@ -150,7 +151,7 @@ func jsonLegacyProjection(ctx *Context, i int) bool {
 // parseJSONArg parses a JSON argument; prefixed errors carry ERR, as some
 // RedisJSON commands report them.
 func parseJSONArg(b []byte, prefixed bool) (*store.JNode, error) {
-	n, err := store.ParseJSON(string(b))
+	n, err := store.ParseJSONBytes(b)
 	if err != nil && prefixed {
 		return nil, errors.New("ERR " + err.Error())
 	}
@@ -216,7 +217,14 @@ func jsonApplyChecked(jv *store.JSONValue, targets []store.JSONMatch, value func
 		if fits == nil && !store.JSONWriteFits(m.Path, v) {
 			continue
 		}
-		jv.Root = replaceMatch(jv.Root, m, v)
+		if m.Node != nil {
+			jv.Resized(v.HeapSize() - m.Node.HeapSize())
+			jv.Root = replaceMatch(jv.Root, m, v)
+		} else {
+			before := m.Parent.OwnSize()
+			jv.Root = replaceMatch(jv.Root, m, v)
+			jv.Resized(v.HeapSize() + m.Parent.OwnSize() - before)
+		}
 		applied++
 	}
 	return applied
@@ -247,7 +255,7 @@ func replaceMatch(root *store.JNode, m store.JSONMatch, v *store.JNode) *store.J
 	case m.Parent == nil:
 		return v
 	case m.Parent.Kind == store.JArray:
-		m.Parent.Arr[m.Index] = v
+		m.Parent.Arr()[m.Index] = v
 	default:
 		m.Parent.Put(m.Key, v)
 	}
@@ -387,6 +395,7 @@ func cmdJSONSET(ctx *Context) error {
 			reply = resp.ErrorValue(err.Error())
 			return false
 		}
+		jv.TrackSize()
 		changed := jsonApplyTargets(jv, store.TopLevel(targets), jsonOnceThenClones(value))
 		reply = resp.NullBulkString()
 		if changed {
@@ -564,33 +573,33 @@ func jsonRESP3(n *store.JNode, reply jsonReplyFormat, format *store.JSONFormat) 
 	case store.JNull:
 		return resp.NullValue()
 	case store.JBool:
-		return resp.BooleanValue(n.Bool)
+		return resp.BooleanValue(n.Bool())
 	case store.JInt:
-		return resp.IntegerValue(n.Int)
+		return resp.IntegerValue(n.Int())
 	case store.JUint:
-		if n.Uint > math.MaxInt64 {
-			return resp.DoubleValue(formatZScore(float64(n.Uint)))
+		if n.Uint() > math.MaxInt64 {
+			return resp.DoubleValue(formatZScore(float64(n.Uint())))
 		}
-		return resp.IntegerValue(int64(n.Uint))
+		return resp.IntegerValue(int64(n.Uint()))
 	case store.JFloat:
-		return resp.DoubleValue(formatZScore(n.Float))
+		return resp.DoubleValue(formatZScore(n.Float()))
 	}
 	if reply != jsonReplyExpand {
 		return resp.BulkBytes(appendJSONOut(nil, n, format))
 	}
 	switch n.Kind {
 	case store.JString:
-		return resp.BulkString(n.Str)
+		return resp.BulkString(n.Str())
 	case store.JArray:
-		out := make([]*resp.Value, len(n.Arr))
-		for i, e := range n.Arr {
+		out := make([]*resp.Value, len(n.Arr()))
+		for i, e := range n.Arr() {
 			out[i] = jsonRESP3(e, reply, format)
 		}
 		return resp.ArrayValue(out)
 	}
-	pairs := make([]*resp.Value, 0, 2*len(n.Keys))
-	for i, k := range n.Keys {
-		pairs = append(pairs, resp.BulkString(k), jsonRESP3(n.Vals[i], reply, format))
+	pairs := make([]*resp.Value, 0, 2*len(n.Keys()))
+	for i, k := range n.Keys() {
+		pairs = append(pairs, resp.BulkString(k), jsonRESP3(n.Vals()[i], reply, format))
 	}
 	return resp.PairsValue(pairs)
 }
@@ -604,7 +613,7 @@ func appendJSONOut(dst []byte, n *store.JNode, format *store.JSONFormat) []byte 
 
 // jsonArrayOf is a JSON array of nodes, for a reply.
 func jsonArrayOf(nodes []*store.JNode) *store.JNode {
-	return &store.JNode{Kind: store.JArray, Arr: append([]*store.JNode{}, nodes...)}
+	return store.NewJArray(append([]*store.JNode{}, nodes...))
 }
 
 // jsonMatchArray is the array of the values p selects in root, or of what
@@ -613,32 +622,32 @@ func jsonMatchArray(root *store.JNode, p *store.JSONPath) *store.JNode {
 	if p.Projection {
 		return jsonArrayOf(p.Compute(root))
 	}
-	arr := &store.JNode{Kind: store.JArray, Arr: []*store.JNode{}}
+	arr := store.NewJArray([]*store.JNode{})
 	for _, m := range p.Eval(root) {
-		arr.Arr = append(arr.Arr, m.Node)
+		arr.SetArr(append(arr.Arr(), m.Node))
 	}
 	return arr
 }
 
-// jsonGet renders the paths of JSON.GET or JSON.MGET for root as RedisJSON
-// does: a single path answers with its matches (a legacy path with its
+// jsonGet appends the paths of JSON.GET or JSON.MGET for root to dst as
+// RedisJSON renders them: a single path answers with its matches (a legacy path with its
 // first, errJSONPathMissing when there is none), a computed expression
 // with the array of its values; several paths answer with an object of
 // them, leaving out a path that does not parse.
-func jsonGet(root *store.JNode, texts []string, format *store.JSONFormat) ([]byte, error) {
+func jsonGet(dst []byte, root *store.JNode, texts []string, format *store.JSONFormat) ([]byte, error) {
 	if len(texts) == 1 {
 		p, err := store.ParseJSONPath(texts[0])
 		if err != nil {
 			return nil, err
 		}
 		if !p.Legacy || p.Projection {
-			return appendJSONOut(nil, jsonMatchArray(root, p), format), nil
+			return appendJSONOut(dst, jsonMatchArray(root, p), format), nil
 		}
 		matches := p.Eval(root)
 		if len(matches) == 0 {
 			return nil, errJSONPathMissing
 		}
-		return appendJSONOut(nil, matches[0].Node, format), nil
+		return appendJSONOut(dst, matches[0].Node, format), nil
 	}
 	legacy := true
 	for _, t := range texts {
@@ -660,8 +669,15 @@ func jsonGet(root *store.JNode, texts []string, format *store.JSONFormat) ([]byt
 		}
 		obj.Put(t, matches[0].Node)
 	}
-	return appendJSONOut(nil, obj, format), nil
+	return appendJSONOut(dst, obj, format), nil
 }
+
+// jsonReplies has buffers for the text of a reply, which is copied into the
+// connection's. Growing a new one for each reply took longer than writing it.
+var jsonReplies = sync.Pool{New: func() any { return new([]byte) }}
+
+// jsonReplyKept is the largest buffer that goes back to jsonReplies.
+const jsonReplyKept = 8 << 20
 
 func cmdJSONGET(ctx *Context) error {
 	if ctx.ArgCount() < 1 {
@@ -695,7 +711,7 @@ func cmdJSONGET(ctx *Context) error {
 			if err != nil {
 				return ctx.WriteError(err)
 			}
-			vals := jsonMatchArray(jv.Root, p).Arr
+			vals := jsonMatchArray(jv.Root, p).Arr()
 			out[i] = resp.ArrayValue(make([]*resp.Value, len(vals)))
 			for j, v := range vals {
 				out[i].Array[j] = jsonRESP3(v, reply, format)
@@ -703,11 +719,18 @@ func cmdJSONGET(ctx *Context) error {
 		}
 		return ctx.WriteArray(out)
 	}
-	out, err := jsonGet(jv.Root, texts, format)
+	buf := jsonReplies.Get().(*[]byte)
+	out, err := jsonGet((*buf)[:0], jv.Root, texts, format)
 	if err != nil {
+		jsonReplies.Put(buf)
 		return ctx.WriteError(err)
 	}
-	return ctx.WriteBulkBytes(out)
+	err = ctx.WriteBulkBytes(out)
+	if cap(out) <= jsonReplyKept {
+		*buf = out
+		jsonReplies.Put(buf)
+	}
+	return err
 }
 
 func cmdJSONMGET(ctx *Context) error {
@@ -724,7 +747,7 @@ func cmdJSONMGET(ctx *Context) error {
 			continue
 		}
 		jv.RLock()
-		out, err := jsonGet(jv.Root, []string{path}, nil)
+		out, err := jsonGet(nil, jv.Root, []string{path}, nil)
 		jv.RUnlock()
 		if err == nil {
 			replies[i] = resp.BulkBytes(out)
@@ -818,10 +841,10 @@ func mergePatch(target, patch *store.JNode) *store.JNode {
 		return patch.Clone()
 	}
 	if target == nil || target.Kind != store.JObject {
-		target = &store.JNode{Kind: store.JObject, Keys: []string{}, Vals: []*store.JNode{}}
+		target = &store.JNode{Kind: store.JObject}
 	}
-	for i, k := range patch.Keys {
-		v := patch.Vals[i]
+	for i, k := range patch.Keys() {
+		v := patch.Vals()[i]
 		if v.Kind == store.JNull {
 			target.Remove(k)
 			continue
@@ -966,8 +989,8 @@ func cmdJSONDEL(ctx *Context) error {
 			if m.Parent.Kind != store.JArray || !doomed[m.Node] {
 				continue
 			}
-			kept := m.Parent.Arr[:0]
-			for _, c := range m.Parent.Arr {
+			kept := m.Parent.Arr()[:0]
+			for _, c := range m.Parent.Arr() {
 				if doomed[c] {
 					deleted++
 					delete(doomed, c)
@@ -975,14 +998,14 @@ func cmdJSONDEL(ctx *Context) error {
 				}
 				kept = append(kept, c)
 			}
-			m.Parent.Arr = kept
+			m.Parent.SetArr(kept)
 		}
 		return deleted > 0
 	})
 	if deleted > 0 {
 		jv.RLock()
 		root := jv.Root
-		empty := (root.Kind == store.JArray && len(root.Arr) == 0) || (root.Kind == store.JObject && len(root.Keys) == 0)
+		empty := (root.Kind == store.JArray && len(root.Arr()) == 0) || (root.Kind == store.JObject && len(root.Keys()) == 0)
 		jv.RUnlock()
 		if empty {
 			// RedisJSON drops a document that a deletion left empty.
@@ -1091,6 +1114,8 @@ func jsonNumOp(ctx *Context, op store.JSONNumOpKind) error {
 			}
 		} else {
 			matches = path.EvalPaths(jv.Root)
+			// A number takes the place of another.
+			jv.TrackSize()
 		}
 		for _, m := range matches {
 			if !m.Node.IsNumber() {
@@ -1111,7 +1136,7 @@ func jsonNumOp(ctx *Context, op store.JSONNumOpKind) error {
 				opErr = errJSONNotNumber
 				return changed
 			}
-			inIntArray := m.Parent != nil && m.Parent.Kind == store.JArray && store.JSONIntArray(m.Parent.Arr)
+			inIntArray := m.Parent != nil && m.Parent.Kind == store.JArray && store.JSONIntArray(m.Parent.Arr())
 			n, err := store.JSONNumOp(m.Node, by, op, inIntArray)
 			if err != nil {
 				opErr = errJSONNotFinite
@@ -1188,8 +1213,8 @@ func cmdJSONSTRAPPEND(ctx *Context) error {
 			}
 			suffix = s
 		}
-		m.Node.Str += suffix.Str
-		return resp.IntegerValue(int64(len(m.Node.Str)))
+		m.Node.SetStr(m.Node.Str() + suffix.Str())
+		return resp.IntegerValue(int64(len(m.Node.Str())))
 	})
 }
 
@@ -1263,7 +1288,7 @@ func cmdJSONSTRLEN(ctx *Context) error {
 		if n.Kind != store.JString {
 			return nil
 		}
-		return resp.IntegerValue(int64(len(n.Str)))
+		return resp.IntegerValue(int64(len(n.Str())))
 	})
 }
 
@@ -1275,7 +1300,7 @@ func cmdJSONARRLEN(ctx *Context) error {
 		if n.Kind != store.JArray {
 			return nil
 		}
-		return resp.IntegerValue(int64(len(n.Arr)))
+		return resp.IntegerValue(int64(len(n.Arr())))
 	})
 }
 
@@ -1287,7 +1312,7 @@ func cmdJSONOBJLEN(ctx *Context) error {
 		if n.Kind != store.JObject {
 			return nil
 		}
-		return resp.IntegerValue(int64(len(n.Keys)))
+		return resp.IntegerValue(int64(len(n.Keys())))
 	})
 }
 
@@ -1299,8 +1324,8 @@ func cmdJSONOBJKEYS(ctx *Context) error {
 		if n.Kind != store.JObject {
 			return nil
 		}
-		keys := make([]*resp.Value, len(n.Keys))
-		for i, k := range n.Keys {
+		keys := make([]*resp.Value, len(n.Keys()))
+		for i, k := range n.Keys() {
 			keys[i] = resp.BulkString(k)
 		}
 		return resp.ArrayValue(keys)
@@ -1312,11 +1337,11 @@ func cmdJSONOBJKEYS(ctx *Context) error {
 // integers, anything else is a double.
 func jsonNumber(resp3 bool, n *store.JNode) *resp.Value {
 	if n.Kind == store.JInt {
-		return resp.IntegerValue(n.Int)
+		return resp.IntegerValue(n.Int())
 	}
-	f := n.Float
+	f := n.Float()
 	if n.Kind == store.JUint {
-		f = float64(n.Uint)
+		f = float64(n.Uint())
 	}
 	if resp3 {
 		return resp.DoubleValue(formatZScore(f))
@@ -1329,21 +1354,21 @@ func jsonResp(resp3 bool, n *store.JNode) *resp.Value {
 	case store.JNull:
 		return resp.NullBulkString()
 	case store.JBool:
-		return resp.SimpleString(strconv.FormatBool(n.Bool))
+		return resp.SimpleString(strconv.FormatBool(n.Bool()))
 	case store.JInt, store.JUint, store.JFloat:
 		return jsonNumber(resp3, n)
 	case store.JString:
-		return resp.BulkString(n.Str)
+		return resp.BulkString(n.Str())
 	case store.JArray:
 		out := []*resp.Value{resp.SimpleString("[")}
-		for _, v := range n.Arr {
+		for _, v := range n.Arr() {
 			out = append(out, jsonResp(resp3, v))
 		}
 		return resp.ArrayValue(out)
 	default:
 		out := []*resp.Value{resp.SimpleString("{")}
-		for i, k := range n.Keys {
-			out = append(out, resp.BulkString(k), jsonResp(resp3, n.Vals[i]))
+		for i, k := range n.Keys() {
+			out = append(out, resp.BulkString(k), jsonResp(resp3, n.Vals()[i]))
 		}
 		return resp.ArrayValue(out)
 	}
@@ -1528,7 +1553,7 @@ func cmdJSONARRAPPEND(ctx *Context) error {
 		return ctx.WriteError(err)
 	}
 	seed := &jsonSeed{leaf: jsonEmptyArray(), accepts: jsonKindIs(store.JArray), items: values, insertDepth: -1}
-	return jsonModify(ctx, 1, errJSONNotArray, store.JArray, seed, func(_ *store.JSONValue, m store.JSONMatch) *resp.Value {
+	return jsonModify(ctx, 1, errJSONNotArray, store.JArray, seed, func(jv *store.JSONValue, m store.JSONMatch) *resp.Value {
 		if m.Node.Kind != store.JArray {
 			return nil
 		}
@@ -1539,10 +1564,17 @@ func cmdJSONARRAPPEND(ctx *Context) error {
 				return resp.ErrorValue(store.ErrJSONRecursionLimit.Error())
 			}
 		}
-		for _, v := range values {
-			m.Node.Arr = append(m.Node.Arr, v.Clone())
+		if !jsonAutoCreate.Load() {
+			jv.TrackSize()
 		}
-		return resp.IntegerValue(int64(len(m.Node.Arr)))
+		before := m.Node.OwnSize()
+		for _, v := range values {
+			v = v.Clone()
+			m.Node.SetArr(append(m.Node.Arr(), v))
+			jv.Resized(v.HeapSize())
+		}
+		jv.Resized(m.Node.OwnSize() - before)
+		return resp.IntegerValue(int64(len(m.Node.Arr())))
 	})
 }
 
@@ -1561,9 +1593,9 @@ func cmdJSONARRINSERT(ctx *Context) error {
 	position := func(n *store.JNode) (int, bool) {
 		at := index
 		if at < 0 {
-			at += len(n.Arr)
+			at += len(n.Arr())
 		}
-		return at, at >= 0 && at <= len(n.Arr)
+		return at, at >= 0 && at <= len(n.Arr())
 	}
 	// Index 0 is valid in every array, a created one included.
 	var seed *jsonSeed
@@ -1602,13 +1634,13 @@ func cmdJSONARRINSERT(ctx *Context) error {
 		if !ok {
 			return resp.ErrorValue(errJSONIndexBounds.Error())
 		}
-		inserted := make([]*store.JNode, 0, len(m.Node.Arr)+len(values))
-		inserted = append(inserted, m.Node.Arr[:at]...)
+		inserted := make([]*store.JNode, 0, len(m.Node.Arr())+len(values))
+		inserted = append(inserted, m.Node.Arr()[:at]...)
 		for _, v := range values {
 			inserted = append(inserted, v.Clone())
 		}
-		m.Node.Arr = append(inserted, m.Node.Arr[at:]...)
-		return resp.IntegerValue(int64(len(m.Node.Arr)))
+		m.Node.SetArr(append(inserted, m.Node.Arr()[at:]...))
+		return resp.IntegerValue(int64(len(m.Node.Arr())))
 	}, pre)
 }
 
@@ -1637,7 +1669,7 @@ func cmdJSONARRINDEX(ctx *Context) error {
 		if n.Kind != store.JArray {
 			return nil
 		}
-		size := len(n.Arr)
+		size := len(n.Arr())
 		start, stop := bounds[0], bounds[1]
 		if start < 0 {
 			start = max(start+size, 0)
@@ -1647,7 +1679,7 @@ func cmdJSONARRINDEX(ctx *Context) error {
 		}
 		stop = min(stop, size)
 		for i := start; i < stop; i++ {
-			if jsonStrictEqual(n.Arr[i], value) {
+			if jsonStrictEqual(n.Arr()[i], value) {
 				return resp.IntegerValue(int64(i))
 			}
 		}
@@ -1761,7 +1793,7 @@ func jsonArrPopAt(ctx *Context, reply jsonReplyFormat, pathAt, index int) error 
 			if path.Legacy {
 				ctx.jsonMatched = true
 			}
-			arr := m.Node.Arr
+			arr := m.Node.Arr()
 			if len(arr) == 0 {
 				last = resp.NullBulkString()
 				continue
@@ -1774,7 +1806,7 @@ func jsonArrPopAt(ctx *Context, reply jsonReplyFormat, pathAt, index int) error 
 			last = popped(arr[at])
 			replies[i] = last
 			copy(arr[at:], arr[at+1:])
-			m.Node.Arr = arr[:len(arr)-1]
+			m.Node.SetArr(arr[:len(arr)-1])
 			changed = true
 		}
 		return changed
@@ -1804,7 +1836,7 @@ func cmdJSONARRTRIM(ctx *Context) error {
 		if m.Node.Kind != store.JArray {
 			return nil
 		}
-		size := len(m.Node.Arr)
+		size := len(m.Node.Arr())
 		from, to := start, stop
 		if from < 0 {
 			from = max(from+size, 0)
@@ -1814,11 +1846,11 @@ func cmdJSONARRTRIM(ctx *Context) error {
 		}
 		to = min(to, size-1)
 		if from >= size || from > to {
-			m.Node.Arr = []*store.JNode{}
+			m.Node.SetArr([]*store.JNode{})
 		} else {
-			m.Node.Arr = append([]*store.JNode(nil), m.Node.Arr[from:to+1]...)
+			m.Node.SetArr(append([]*store.JNode(nil), m.Node.Arr()[from:to+1]...))
 		}
-		return resp.IntegerValue(int64(len(m.Node.Arr)))
+		return resp.IntegerValue(int64(len(m.Node.Arr())))
 	})
 }
 
@@ -1835,6 +1867,7 @@ func cmdJSONTOGGLE(ctx *Context) error {
 	var last *store.JNode
 	var opErr error
 	jsonWrite(ctx, key, jv, func() bool {
+		jv.TrackSize()
 		for _, m := range path.EvalPaths(jv.Root) {
 			if m.Node.Kind != store.JBool {
 				replies = append(replies, resp.NullBulkString())
@@ -1849,9 +1882,9 @@ func cmdJSONTOGGLE(ctx *Context) error {
 				opErr = jsonWrongType(store.JBool)
 				break
 			}
-			m.Node.Bool = !m.Node.Bool
+			m.Node.SetBool(!m.Node.Bool())
 			last = m.Node
-			replies = append(replies, resp.IntegerValue(boolInt64(m.Node.Bool)))
+			replies = append(replies, resp.IntegerValue(boolInt64(m.Node.Bool())))
 		}
 		return last != nil
 	})
@@ -1864,7 +1897,7 @@ func cmdJSONTOGGLE(ctx *Context) error {
 	if last == nil {
 		return ctx.WriteError(errJSONNotBool)
 	}
-	return ctx.WriteBulkString(strconv.FormatBool(last.Bool))
+	return ctx.WriteBulkString(strconv.FormatBool(last.Bool()))
 }
 
 func cmdJSONCLEAR(ctx *Context) error {
@@ -1897,9 +1930,9 @@ func cmdJSONCLEAR(ctx *Context) error {
 			m = cur
 			switch m.Node.Kind {
 			case store.JArray:
-				m.Node.Arr = []*store.JNode{}
+				m.Node.SetArr([]*store.JNode{})
 			case store.JObject:
-				m.Node.Keys, m.Node.Vals = []string{}, []*store.JNode{}
+				m.Node.ClearMembers()
 			case store.JInt, store.JUint, store.JFloat:
 				*m.Node = store.JNode{Kind: store.JInt}
 			default:
@@ -1920,15 +1953,15 @@ func cmdJSONCLEAR(ctx *Context) error {
 func jsonClearable(n *store.JNode) bool {
 	switch n.Kind {
 	case store.JArray:
-		return len(n.Arr) > 0
+		return len(n.Arr()) > 0
 	case store.JObject:
-		return len(n.Keys) > 0
+		return len(n.Keys()) > 0
 	case store.JInt:
-		return n.Int != 0
+		return n.Int() != 0
 	case store.JUint:
-		return n.Uint != 0
+		return n.Uint() != 0
 	case store.JFloat:
-		return n.Float != 0
+		return n.Float() != 0
 	}
 	return false
 }

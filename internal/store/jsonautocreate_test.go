@@ -169,7 +169,7 @@ func TestJSONAutoCreateAttachStops(t *testing.T) {
 	if err != nil || len(additions) != 3 {
 		t.Fatal(additions, err)
 	}
-	root.Arr[1].Put("id", mustJSON(t, "0"))
+	root.Arr()[1].Put("id", mustJSON(t, "0"))
 	n, err := AttachJSONAdditions(root, additions, nil)
 	if got := string(AppendJSON(nil, root)); n != 1 || err == nil || got != `[{"id":7},{"id":0},{}]` {
 		t.Errorf("attached %d, %v: %s", n, err, got)
@@ -221,7 +221,7 @@ func TestJSONMutationOrder(t *testing.T) {
 		t.Errorf("order %q, want %q", got, want)
 	}
 	top := TopLevel(mustPath(t, "$['b','a','b']..*").EvalPaths(root))
-	if len(top) != 2 || top[0].Node.Kind != JArray || top[1].Node.Int != 3 {
+	if len(top) != 2 || top[0].Node.Kind != JArray || top[1].Node.Int() != 3 {
 		t.Errorf("outermost matches: %v", top)
 	}
 }

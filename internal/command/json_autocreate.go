@@ -451,7 +451,7 @@ func jsonCheckIncrements(root *store.JNode, targets []store.JSONWriteTarget, see
 			if t.Node != nil {
 				cur = t.Node
 				if m, ok := (store.JSONMatch{Path: t.Path}).Follow(root); ok {
-					inIntArray = m.Parent != nil && m.Parent.Kind == store.JArray && store.JSONIntArray(m.Parent.Arr)
+					inIntArray = m.Parent != nil && m.Parent.Kind == store.JArray && store.JSONIntArray(m.Parent.Arr())
 				}
 			}
 		}
@@ -485,4 +485,4 @@ func jsonKindIs(kind store.JKind) func(n *store.JNode) bool {
 	return func(n *store.JNode) bool { return n.Kind == kind }
 }
 
-func jsonEmptyArray() *store.JNode { return &store.JNode{Kind: store.JArray, Arr: []*store.JNode{}} }
+func jsonEmptyArray() *store.JNode { return store.NewJArray([]*store.JNode{}) }

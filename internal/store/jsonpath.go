@@ -182,7 +182,7 @@ func (path *JSONPath) Compute(root *JNode) []*JNode {
 		return selectNodes(root, root, path.steps, nil)
 	}
 	out := path.expr(&scope{root: root, cur: root}).items
-	if len(out) == 1 && out[0].Kind == JFloat && (math.IsInf(out[0].Float, 0) || math.IsNaN(out[0].Float)) {
+	if len(out) == 1 && out[0].Kind == JFloat && (math.IsInf(out[0].Float(), 0) || math.IsNaN(out[0].Float())) {
 		return nil
 	}
 	return out
@@ -210,10 +210,10 @@ func (w *walker) walk(m JSONMatch, steps []pathStep) {
 	if !s.deep {
 		return
 	}
-	for i, k := range m.Node.Keys {
-		w.enterKey(m.Node, k, m.Node.Vals[i], steps)
+	for i, k := range m.Node.Keys() {
+		w.enterKey(m.Node, k, m.Node.Vals()[i], steps)
 	}
-	for i, v := range m.Node.Arr {
+	for i, v := range m.Node.Arr() {
 		w.enterIndex(m.Node, i, v, steps)
 	}
 }
@@ -251,26 +251,26 @@ func (w *walker) apply(m JSONMatch, s *pathStep, rest []pathStep) {
 		}
 	case stepIndexes:
 		for _, at := range s.indexes {
-			if i, ok := arrayIndex(at, len(n.Arr)); ok {
-				w.enterIndex(n, i, n.Arr[i], rest)
+			if i, ok := arrayIndex(at, len(n.Arr())); ok {
+				w.enterIndex(n, i, n.Arr()[i], rest)
 			}
 		}
 	case stepSlice:
-		from, to := s.slice.bounds(len(n.Arr))
+		from, to := s.slice.bounds(len(n.Arr()))
 		for i := from; i < to; i += s.slice.by {
-			w.enterIndex(n, i, n.Arr[i], rest)
+			w.enterIndex(n, i, n.Arr()[i], rest)
 			if s.slice.by >= to-i {
 				break
 			}
 		}
 	case stepAll, stepFilter:
 		sc := scope{root: w.root}
-		for i, k := range n.Keys {
-			if sc.cur = n.Vals[i]; s.kind == stepAll || s.test(&sc) {
-				w.enterKey(n, k, n.Vals[i], rest)
+		for i, k := range n.Keys() {
+			if sc.cur = n.Vals()[i]; s.kind == stepAll || s.test(&sc) {
+				w.enterKey(n, k, n.Vals()[i], rest)
 			}
 		}
-		for i, v := range n.Arr {
+		for i, v := range n.Arr() {
 			if sc.cur = v; s.kind == stepAll || s.test(&sc) {
 				w.enterIndex(n, i, v, rest)
 			}
@@ -300,11 +300,11 @@ func selectNodes(root, n *JNode, steps []pathStep, out []*JNode) []*JNode {
 				return out
 			}
 		} else if s.kind == stepIndexes && len(s.indexes) == 1 {
-			i, ok := arrayIndex(s.indexes[0], len(n.Arr))
+			i, ok := arrayIndex(s.indexes[0], len(n.Arr()))
 			if !ok {
 				return out
 			}
-			n = n.Arr[i]
+			n = n.Arr()[i]
 		} else {
 			break
 		}

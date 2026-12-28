@@ -79,12 +79,12 @@ func TestJSONPathEvaluationOrder(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", c.path, err)
 		}
-		arr := &JNode{Kind: JArray, Arr: []*JNode{}}
+		arr := NewJArray([]*JNode{})
 		for _, m := range p.Eval(doc) {
-			arr.Arr = append(arr.Arr, m.Node)
+			arr.SetArr(append(arr.Arr(), m.Node))
 		}
 		if p.Legacy {
-			arr.Arr = arr.Arr[:1]
+			arr.SetArr(arr.Arr()[:1])
 		}
 		if got := string(AppendJSON(nil, arr)); got != c.want {
 			t.Errorf("%s = %s, want %s", c.path, got, c.want)
@@ -158,7 +158,7 @@ func TestJSONIntArray(t *testing.T) {
 		if err != nil {
 			t.Fatal(doc, err)
 		}
-		if got := JSONIntArray(n.Arr); got != want {
+		if got := JSONIntArray(n.Arr()); got != want {
 			t.Errorf("JSONIntArray(%s) = %v, want %v", doc, got, want)
 		}
 	}
@@ -184,16 +184,16 @@ func TestJObjectBuilder(t *testing.T) {
 	b := NewJObjectBuilder(0)
 	for round := range int64(2) {
 		for i := range keys {
-			b.Put("k"+strconv.Itoa(i), &JNode{Kind: JInt, Int: int64(i) + round*100})
+			b.Put("k"+strconv.Itoa(i), NewJInt(int64(i)+round*100))
 		}
 	}
 	n := b.Node()
-	if len(n.Keys) != keys || len(n.Vals) != keys {
-		t.Fatalf("%d keys, %d values, want %d", len(n.Keys), len(n.Vals), keys)
+	if len(n.Keys()) != keys || len(n.Vals()) != keys {
+		t.Fatalf("%d keys, %d values, want %d", len(n.Keys()), len(n.Vals()), keys)
 	}
-	for i, k := range n.Keys {
-		if k != "k"+strconv.Itoa(i) || n.Vals[i].Int != int64(i)+100 {
-			t.Errorf("member %d is %s: %d", i, k, n.Vals[i].Int)
+	for i, k := range n.Keys() {
+		if k != "k"+strconv.Itoa(i) || n.Vals()[i].Int() != int64(i)+100 {
+			t.Errorf("member %d is %s: %d", i, k, n.Vals()[i].Int())
 		}
 	}
 }

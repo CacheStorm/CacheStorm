@@ -685,7 +685,7 @@ func (p *pathParser) quoted() (string, bool) {
 }
 
 var constants = map[string]*JNode{
-	"true":  {Kind: JBool, Bool: true},
+	"true":  NewJBool(true),
 	"false": {Kind: JBool},
 	"null":  {Kind: JNull},
 }
@@ -696,7 +696,7 @@ func (p *pathParser) literal() (*JNode, bool) {
 	switch {
 	case c == '\'' || c == '"':
 		s, ok := p.quoted()
-		return &JNode{Kind: JString, Str: s}, ok
+		return NewJString(s), ok
 	case c == '[':
 		return p.list()
 	case c == '{':
@@ -719,7 +719,7 @@ func (p *pathParser) list() (*JNode, bool) {
 	}
 	defer func() { p.depth-- }()
 	p.pos++
-	n := &JNode{Kind: JArray, Arr: []*JNode{}}
+	n := NewJArray([]*JNode{})
 	if p.take("]") {
 		return n, true
 	}
@@ -730,7 +730,7 @@ func (p *pathParser) list() (*JNode, bool) {
 		if !ok {
 			return nil, false
 		}
-		n.Arr = append(n.Arr, v)
+		n.SetArr(append(n.Arr(), v))
 		if p.take("]") {
 			return n, true
 		}
@@ -792,9 +792,9 @@ func (p *pathParser) number() (*JNode, bool) {
 	text := p.s[start:p.pos]
 	if p.pos == whole {
 		if i, err := strconv.ParseInt(text, 10, 64); err == nil {
-			return &JNode{Kind: JInt, Int: i}, true
+			return NewJInt(i), true
 		}
 	}
 	f, err := strconv.ParseFloat(text, 64)
-	return &JNode{Kind: JFloat, Float: f}, err == nil
+	return NewJFloat(f), err == nil
 }

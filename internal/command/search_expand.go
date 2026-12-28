@@ -34,27 +34,27 @@ func expandJSON(n *store.JNode) *resp.Value {
 	case store.JNull:
 		return resp.NullBulkString()
 	case store.JBool:
-		if n.Bool {
+		if n.Bool() {
 			return resp.IntegerValue(1)
 		}
 		return resp.IntegerValue(0)
 	case store.JInt:
-		return resp.IntegerValue(n.Int)
+		return resp.IntegerValue(n.Int())
 	case store.JUint:
-		if n.Uint <= math.MaxInt64 {
-			return resp.IntegerValue(int64(n.Uint))
+		if n.Uint() <= math.MaxInt64 {
+			return resp.IntegerValue(int64(n.Uint()))
 		}
-		return resp.DoubleValue(fpconvDtoa(float64(n.Uint)))
+		return resp.DoubleValue(fpconvDtoa(float64(n.Uint())))
 	case store.JFloat:
-		return resp.DoubleValue(fpconvDtoa(n.Float))
+		return resp.DoubleValue(fpconvDtoa(n.Float()))
 	case store.JString:
-		return resp.BulkString(n.Str)
+		return resp.BulkString(n.Str())
 	case store.JArray:
-		return expandJSONMatches(n.Arr)
+		return expandJSONMatches(n.Arr())
 	}
-	pairs := make([]*resp.Value, 0, 2*len(n.Keys))
-	for i, k := range n.Keys {
-		pairs = append(pairs, resp.BulkString(k), expandJSON(n.Vals[i]))
+	pairs := make([]*resp.Value, 0, 2*len(n.Keys()))
+	for i, k := range n.Keys() {
+		pairs = append(pairs, resp.BulkString(k), expandJSON(n.Vals()[i]))
 	}
 	return resp.PairsValue(pairs)
 }

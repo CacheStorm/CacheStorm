@@ -257,7 +257,7 @@ func (r *bsonReader) value(tag byte) (*store.JNode, error) {
 		if v[0] > 1 {
 			return nil, bsonError(at, "a boolean of %d", v[0])
 		}
-		return &store.JNode{Kind: store.JBool, Bool: v[0] == 1}, nil
+		return store.NewJBool(v[0] == 1), nil
 	case bsonDate:
 		v, err := r.uint64()
 		return r.date(int64(v)), err
@@ -286,7 +286,7 @@ func (r *bsonReader) value(tag byte) (*store.JNode, error) {
 	case bsonNull:
 		return &store.JNode{Kind: store.JNull}, nil
 	case bsonUndefined:
-		return jsonObj("$undefined", &store.JNode{Kind: store.JBool, Bool: true}), nil
+		return jsonObj("$undefined", store.NewJBool(true)), nil
 	case bsonMinKey:
 		return jsonObj("$minKey", jsonInt(1)), nil
 	case bsonMaxKey:
@@ -308,9 +308,9 @@ func (r *bsonReader) nested(array bool) (*store.JNode, error) {
 		return nil, err
 	}
 	if array {
-		n := &store.JNode{Kind: store.JArray, Arr: make([]*store.JNode, len(fields))}
+		n := store.NewJArray(make([]*store.JNode, len(fields)))
 		for i, f := range fields {
-			n.Arr[i] = f.val
+			n.Arr()[i] = f.val
 		}
 		return n, nil
 	}
@@ -378,7 +378,7 @@ func (r *bsonReader) codeWithScope() (*store.JNode, error) {
 func (r *bsonReader) double(f float64) *store.JNode {
 	switch {
 	case !math.IsNaN(f) && !math.IsInf(f, 0):
-		return &store.JNode{Kind: store.JFloat, Float: f}
+		return store.NewJFloat(f)
 	case r.scope:
 		return &store.JNode{Kind: store.JNull}
 	case math.IsNaN(f):
@@ -401,9 +401,9 @@ func (r *bsonReader) date(ms int64) *store.JNode {
 
 func (r *bsonReader) binaryNode(data []byte, sub byte) *store.JNode {
 	if r.scope && sub == bsonBinaryGeneric {
-		n := &store.JNode{Kind: store.JArray, Arr: make([]*store.JNode, len(data))}
+		n := store.NewJArray(make([]*store.JNode, len(data)))
 		for i, c := range data {
-			n.Arr[i] = jsonInt(int64(c))
+			n.Arr()[i] = jsonInt(int64(c))
 		}
 		return n
 	}
@@ -430,18 +430,18 @@ func bsonRegexNode(pattern, options string) *store.JNode {
 	return jsonObj("$regularExpression", jsonObj("pattern", jsonStr(pattern), "options", jsonStr(string(sorted))))
 }
 
-func jsonStr(s string) *store.JNode { return &store.JNode{Kind: store.JString, Str: s} }
+func jsonStr(s string) *store.JNode { return store.NewJString(s) }
 
-func jsonInt(i int64) *store.JNode { return &store.JNode{Kind: store.JInt, Int: i} }
+func jsonInt(i int64) *store.JNode { return store.NewJInt(i) }
 
 // jsonObj builds an object of one or two members.
 func jsonObj(key string, val *store.JNode, more ...any) *store.JNode {
-	n := &store.JNode{Kind: store.JObject, Keys: []string{key}, Vals: []*store.JNode{val}}
+	keys, vals := []string{key}, []*store.JNode{val}
 	for i := 0; i+1 < len(more); i += 2 {
-		n.Keys = append(n.Keys, more[i].(string))
-		n.Vals = append(n.Vals, more[i+1].(*store.JNode))
+		keys = append(keys, more[i].(string))
+		vals = append(vals, more[i+1].(*store.JNode))
 	}
-	return n
+	return store.NewJObject(keys, vals)
 }
 
 // extended reports whether the field's name makes its document extended
@@ -460,7 +460,7 @@ func (f bsonField) extended() bool {
 // its first field with such a name, the others do not count.
 func (r *bsonReader) extendedValue(fields []bsonField, f bsonField) (*store.JNode, error) {
 	v := f.val
-	text, isText := v.Str, v.Kind == store.JString
+	text, isText := v.Str(), v.Kind == store.JString
 	wrong := func(want string) (*store.JNode, error) {
 		return nil, bsonError(f.at, "%s takes %s", f.key, want)
 	}
@@ -506,8 +506,8 @@ func (r *bsonReader) extendedValue(fields []bsonField, f bsonField) (*store.JNod
 	case "$binary":
 		m, ok := jsonMembers(v, store.JString, "base64", "subType")
 		if ok {
-			data, ok1 := decodeBase64(m[0].Str)
-			sub, err := hex.DecodeString(m[1].Str)
+			data, ok1 := decodeBase64(m[0].Str())
+			sub, err := hex.DecodeString(m[1].Str())
 			if ok1 && err == nil && len(sub) == 1 {
 				return r.binaryNode(data, sub[0]), nil
 			}
@@ -523,7 +523,7 @@ func (r *bsonReader) extendedValue(fields []bsonField, f bsonField) (*store.JNod
 		return bsonCodeValue(fields, f)
 	case "$timestamp":
 		m, ok := jsonMembers(v, store.JInt, "t", "i")
-		if !ok || m[0].Int != int64(uint32(m[0].Int)) || m[1].Int != int64(uint32(m[1].Int)) {
+		if !ok || m[0].Int() != int64(uint32(m[0].Int())) || m[1].Int() != int64(uint32(m[1].Int())) {
 			return wrong(`{"t": seconds, "i": increment}, both unsigned 32-bit integers`)
 		}
 		return bsonTimestampNode(m[0], m[1]), nil
@@ -532,20 +532,20 @@ func (r *bsonReader) extendedValue(fields []bsonField, f bsonField) (*store.JNod
 		if !ok {
 			return wrong(`{"pattern": string, "options": string}`)
 		}
-		return bsonRegexNode(m[0].Str, m[1].Str), nil
+		return bsonRegexNode(m[0].Str(), m[1].Str()), nil
 	case "$dbPointer":
-		if v.Kind == store.JObject && len(v.Keys) == 2 {
+		if v.Kind == store.JObject && len(v.Keys()) == 2 {
 			ref, id := v.Get("$ref"), v.Get("$id")
 			if ref != nil && ref.Kind == store.JString && id != nil {
 				if _, ok := jsonMembers(id, store.JString, "$oid"); ok {
-					return bsonPointerNode(ref.Str, id), nil
+					return bsonPointerNode(ref.Str(), id), nil
 				}
 			}
 		}
 		return wrong(`{"$ref": string, "$id": object id}`)
 	case "$date":
 		if v.Kind == store.JInt {
-			return r.date(v.Int), nil
+			return r.date(v.Int()), nil
 		}
 		ms, ok := parseBSONDate(text)
 		if !isText || !ok {
@@ -553,12 +553,12 @@ func (r *bsonReader) extendedValue(fields []bsonField, f bsonField) (*store.JNod
 		}
 		return r.date(ms), nil
 	case "$minKey", "$maxKey":
-		if v.Kind != store.JInt || v.Int != 1 {
+		if v.Kind != store.JInt || v.Int() != 1 {
 			return wrong("1")
 		}
 		return jsonObj(f.key, v), nil
 	default: // $undefined
-		if v.Kind != store.JBool || !v.Bool {
+		if v.Kind != store.JBool || !v.Bool() {
 			return wrong("true")
 		}
 		return jsonObj(f.key, v), nil
@@ -590,7 +590,7 @@ func bsonCodeValue(fields []bsonField, f bsonField) (*store.JNode, error) {
 // jsonMembers returns the values of an object that has exactly the named
 // members, all of one kind.
 func jsonMembers(n *store.JNode, kind store.JKind, names ...string) ([]*store.JNode, bool) {
-	if n.Kind != store.JObject || len(n.Keys) != len(names) {
+	if n.Kind != store.JObject || len(n.Keys()) != len(names) {
 		return nil, false
 	}
 	vals := make([]*store.JNode, len(names))

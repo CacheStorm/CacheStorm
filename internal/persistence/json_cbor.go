@@ -61,11 +61,11 @@ var cborElements = map[uint64]cborElement{
 	}},
 }
 
-func cborSigned(n int64) *store.JNode { return &store.JNode{Kind: store.JInt, Int: n} }
+func cborSigned(n int64) *store.JNode { return store.NewJInt(n) }
 
 func cborUnsigned(n uint64) *store.JNode {
 	if n > math.MaxInt64 {
-		return &store.JNode{Kind: store.JUint, Uint: n}
+		return store.NewJUint(n)
 	}
 	return cborSigned(int64(n))
 }
@@ -75,7 +75,7 @@ func cborFloat(f float64) *store.JNode {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return &store.JNode{Kind: store.JNull}
 	}
-	return &store.JNode{Kind: store.JFloat, Float: f}
+	return store.NewJFloat(f)
 }
 
 // cborDecimal is the float a decimal text of f stands for. An element of a
@@ -84,7 +84,7 @@ func cborFloat(f float64) *store.JNode {
 func cborDecimal(f float64, text string) *store.JNode {
 	n := cborFloat(f)
 	if short, err := strconv.ParseFloat(text, 64); err == nil && n.Kind == store.JFloat {
-		n.Float = short
+		n.SetFloat(short)
 	}
 	return n
 }
@@ -100,7 +100,7 @@ func cborShortFloat(f float64, narrow func(float64) uint16) *store.JNode {
 	for places := 0; ; places++ {
 		scale := tenTo(places)
 		if short := math.Round(f*scale) / scale; narrow(short) == narrow(f) {
-			n.Float = short
+			n.SetFloat(short)
 			return n
 		}
 	}
@@ -258,7 +258,7 @@ func (r *cborReader) value(depth int) (*store.JNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &store.JNode{Kind: store.JString, Str: s}, nil
+		return store.NewJString(s), nil
 	case cborArray, cborMap:
 		// Each element takes a byte at least.
 		if arg > uint64(len(r.data)) {
@@ -267,9 +267,9 @@ func (r *cborReader) value(depth int) (*store.JNode, error) {
 		if major == cborMap {
 			return r.object(arg, depth)
 		}
-		n := &store.JNode{Kind: store.JArray, Arr: make([]*store.JNode, arg)}
-		for i := range n.Arr {
-			if n.Arr[i], err = r.value(depth + 1); err != nil {
+		n := store.NewJArray(make([]*store.JNode, arg))
+		for i := range n.Arr() {
+			if n.Arr()[i], err = r.value(depth + 1); err != nil {
 				return nil, err
 			}
 		}
@@ -318,9 +318,9 @@ func (r *cborReader) typedArray(tag uint64) (*store.JNode, error) {
 	if err != nil || major != cborBytes || len(b)%element.size != 0 {
 		return nil, errCBOR
 	}
-	n := &store.JNode{Kind: store.JArray, Arr: make([]*store.JNode, 0, len(b)/element.size)}
+	n := store.NewJArray(make([]*store.JNode, 0, len(b)/element.size))
 	for ; len(b) > 0; b = b[element.size:] {
-		n.Arr = append(n.Arr, element.read(b))
+		n.SetArr(append(n.Arr(), element.read(b)))
 	}
 	return n, nil
 }
@@ -334,7 +334,7 @@ func cborSimpleValue(arg uint64, size int) (*store.JNode, error) {
 	case size == 8:
 		return cborFloat(math.Float64frombits(arg)), nil
 	case size == 0 && (arg == 20 || arg == 21):
-		return &store.JNode{Kind: store.JBool, Bool: arg == 21}, nil
+		return store.NewJBool(arg == 21), nil
 	case size == 0 && arg == 22:
 		return &store.JNode{Kind: store.JNull}, nil
 	}

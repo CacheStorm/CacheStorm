@@ -364,7 +364,7 @@ memory:
 
 State kept by CacheStorm's extension modules (queues, locks, rate limiters and the other `MODULE.VERB` commands that hold registries outside the keyspace) is not counted in `used_memory`. With `max_memory` set, an extension command that may add state is refused with Redis' OOM error when `used_memory` is over the limit, and also when the live Go heap is past 1.25 × max_memory + 64 MB. Extension commands that read or remove state (GET, LIST, LEN, POP, DELETE, CLEAR, RELEASE and similar verbs) keep working.
 
-A `GOMEMLIMIT` environment variable overrides this. `GOGC` tunes the collector as usual: a lower value means a smaller heap and more GC CPU.
+A `GOMEMLIMIT` environment variable overrides this. `GOGC` tunes the collector as usual: a lower value means a smaller heap and more GC CPU. Without it the server uses 50, and more while there is little data, so that the heap may grow by at least 32 MB between two collections.
 
 ## Time Durations
 

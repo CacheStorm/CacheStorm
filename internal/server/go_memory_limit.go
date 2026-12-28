@@ -25,7 +25,35 @@ const DefaultGCPercent = 50
 func ApplyDefaultGCPercent() {
 	if os.Getenv("GOGC") == "" {
 		debug.SetGCPercent(DefaultGCPercent)
+		managedGCPercent.Store(DefaultGCPercent)
 	}
+}
+
+// managedGCPercent is the percentage the server set, 0 when the environment
+// did.
+var managedGCPercent atomic.Int64
+
+// gcHeadroom is how much the heap may grow at least between collections. Half
+// of a dataset of a few megabytes is less than one large request allocates,
+// and the server would collect for each.
+const gcHeadroom = 32 << 20
+
+// gcPercentFor is the percentage for a live heap of that size: the default
+// one, or what leaves gcHeadroom.
+func gcPercentFor(live uint64) int64 {
+	return max(DefaultGCPercent, int64(gcHeadroom*100/max(live, 1<<20)))
+}
+
+// fitGCPercent follows a change of the live heap. Setting the percentage stops
+// the world for a moment, so a small difference is left.
+func fitGCPercent(live uint64) {
+	now := managedGCPercent.Load()
+	want := gcPercentFor(live)
+	if now == 0 || want == now || want != DefaultGCPercent && want*10 > now*9 && want*10 < now*11 {
+		return
+	}
+	managedGCPercent.Store(want)
+	debug.SetGCPercent(int(want))
 }
 
 // applyGoMemoryLimit makes the garbage collector work harder as the heap
@@ -47,8 +75,8 @@ func applyGoMemoryLimit(maxMemory int64) {
 // used_memory; the heap's live size changes only once a collection ends.
 const heapFeedbackInterval = 250 * time.Millisecond
 
-// startHeapFeedback holds the live heap, not only used_memory, to
-// maxmemory. used_memory counts each structure at fixed rates and the heap
+// startHeapFeedback fits the GC percentage to the live heap and holds the
+// live heap, not only used_memory, to maxmemory. used_memory counts each structure at fixed rates and the heap
 // runs above it by what those miss; under a limit the gap left the runtime
 // so little room below the Go memory limit that it collected without pause
 // and throughput fell several times over.
@@ -69,10 +97,6 @@ func (s *Server) startHeapFeedback() {
 				return
 			case <-ticker.C:
 			}
-			mt := s.store.MemoryTracker()
-			if mt == nil || mt.Max() <= 0 {
-				continue
-			}
 			metrics.Read(samples)
 			if samples[0].Value.Kind() != metrics.KindUint64 || samples[1].Value.Kind() != metrics.KindUint64 {
 				return
@@ -82,6 +106,11 @@ func (s *Server) startHeapFeedback() {
 				continue
 			}
 			lastCycle = cycle
+			fitGCPercent(samples[1].Value.Uint64())
+			mt := s.store.MemoryTracker()
+			if mt == nil || mt.Max() <= 0 {
+				continue
+			}
 			if usage := mt.Usage(); usage >= 1<<20 {
 				mt.SetHeapRatio(float64(samples[1].Value.Uint64()) / float64(usage))
 			}

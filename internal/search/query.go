@@ -230,7 +230,7 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 			vals, err := jsonFieldValues(f.Type, ms)
 			// A SORTABLE field's sorting vector keeps an array's first
 			// value, which an empty array lacks: RediSearch fails it.
-			if err == nil && f.Sortable && len(ms) == 1 && ms[0].Node.Kind == store.JArray && len(ms[0].Node.Arr) == 0 {
+			if err == nil && f.Sortable && len(ms) == 1 && ms[0].Node.Kind == store.JArray && len(ms[0].Node.Arr()) == 0 {
 				err = CodedError("SEARCH_GENERIC ", "Failed to get value from iterator")
 			}
 			if err != nil {
@@ -274,7 +274,7 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 			}
 		}
 		if n := first(idx.LanguageField); idx.HasLanguageField && n != nil && n.Kind == store.JString {
-			if l := strings.ToLower(n.Str); languageNames[l] {
+			if l := strings.ToLower(n.Str()); languageNames[l] {
 				language = l
 			}
 		}
@@ -612,7 +612,7 @@ func jsonFieldValues(t FieldType, ms []store.JSONMatch) ([]string, error) {
 		case t == FieldNumeric:
 			return errNotNumbers
 		case t != FieldGeoShape && t != FieldVector && n.Kind == store.JString:
-			out = append(out, n.Str)
+			out = append(out, n.Str())
 		default:
 			return errNotTexts
 		}
@@ -636,9 +636,9 @@ func jsonFieldValues(t FieldType, ms []store.JSONMatch) ([]string, error) {
 	switch n.Kind {
 	case store.JNull, store.JObject:
 	case store.JString:
-		out = []string{n.Str}
+		out = []string{n.Str()}
 	case store.JArray:
-		for _, item := range n.Arr {
+		for _, item := range n.Arr() {
 			if err := take(item); err != nil {
 				return nil, err
 			}
@@ -1030,7 +1030,7 @@ func jsonText(doc *Document) string { return string(store.AppendJSON(nil, doc.JS
 // jsonOut shows a JSON match: a string as its text, anything else as JSON.
 func jsonOut(n *store.JNode) string {
 	if n.Kind == store.JString {
-		return n.Str
+		return n.Str()
 	}
 	return string(store.AppendJSON(nil, n))
 }

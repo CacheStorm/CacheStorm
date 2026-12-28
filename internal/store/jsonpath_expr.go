@@ -42,11 +42,11 @@ const (
 
 func value(n *JNode) operand { return operand{kind: oneValue, items: []*JNode{n}} }
 
-func boolValue(b bool) operand { return value(&JNode{Kind: JBool, Bool: b}) }
+func boolValue(b bool) operand { return value(NewJBool(b)) }
 
-func floatValue(f float64) operand { return value(&JNode{Kind: JFloat, Float: f}) }
+func floatValue(f float64) operand { return value(NewJFloat(f)) }
 
-func intValue(i int64) operand { return value(&JNode{Kind: JInt, Int: i}) }
+func intValue(i int64) operand { return value(NewJInt(i)) }
 
 // single is the operand's one value; a computed list is not one.
 func (o operand) single() *JNode {
@@ -60,7 +60,7 @@ func (o operand) single() *JNode {
 // array, or several selected values.
 func (o operand) elements() ([]*JNode, bool) {
 	if n := o.single(); n != nil {
-		return n.Arr, n.Kind == JArray
+		return n.Arr(), n.Kind == JArray
 	}
 	return o.items, len(o.items) > 0 || o.kind == valueList
 }
@@ -88,7 +88,7 @@ func truth(eval termFunc) testFunc {
 	return func(sc *scope) bool {
 		o := eval(sc)
 		if o.kind == oneValue && o.items[0].Kind == JBool {
-			return o.items[0].Bool
+			return o.items[0].Bool()
 		}
 		return len(o.items) > 0
 	}
@@ -107,7 +107,7 @@ func numberOf(n *JNode) (number, bool) {
 	case n == nil || !n.IsNumber():
 		return number{}, false
 	case n.Kind == JInt:
-		return number{isInt: true, i: n.Int, f: float64(n.Int)}, true
+		return number{isInt: true, i: n.Int(), f: float64(n.Int())}, true
 	}
 	return number{f: n.Number()}, true
 }
@@ -273,16 +273,16 @@ func sameValue(x, y *JNode) bool {
 
 // identical compares elements and members, where 1 and 1.0 differ.
 func identical(x, y *JNode) bool {
-	if x.Kind != y.Kind || len(x.Arr) != len(y.Arr) || len(x.Keys) != len(y.Keys) {
+	if x.Kind != y.Kind || len(x.Arr()) != len(y.Arr()) || len(x.Keys()) != len(y.Keys()) {
 		return false
 	}
-	for i, v := range x.Arr {
-		if !identical(v, y.Arr[i]) {
+	for i, v := range x.Arr() {
+		if !identical(v, y.Arr()[i]) {
 			return false
 		}
 	}
-	for i, k := range x.Keys {
-		if v := y.Get(k); v == nil || !identical(x.Vals[i], v) {
+	for i, k := range x.Keys() {
+		if v := y.Get(k); v == nil || !identical(x.Vals()[i], v) {
 			return false
 		}
 	}
@@ -304,12 +304,12 @@ func order(x, y *JNode) (int, bool) {
 	}
 	switch x.Kind {
 	case JString:
-		return strings.Compare(x.Str, y.Str), true
+		return strings.Compare(x.Str(), y.Str()), true
 	case JBool:
-		if x.Bool == y.Bool {
+		if x.Bool() == y.Bool() {
 			return 0, true
 		}
-		if y.Bool {
+		if y.Bool() {
 			return -1, true
 		}
 		return 1, true
@@ -374,7 +374,7 @@ func overlap(a, b operand, all bool) bool {
 		return holds(a.items)
 	}
 	for _, x := range a.items {
-		if x.Kind == JArray && holds(x.Arr) {
+		if x.Kind == JArray && holds(x.Arr()) {
 			return true
 		}
 	}
@@ -385,11 +385,11 @@ func overlap(a, b operand, all bool) bool {
 func sizeOf(n *JNode) (int, bool) {
 	switch n.Kind {
 	case JString:
-		return utf8.RuneCountInString(n.Str), true
+		return utf8.RuneCountInString(n.Str()), true
 	case JArray:
-		return len(n.Arr), true
+		return len(n.Arr()), true
 	case JObject:
-		return len(n.Keys), true
+		return len(n.Keys()), true
 	}
 	return 0, false
 }
@@ -421,7 +421,7 @@ func sameSize(a, b operand) bool {
 func emptiness(a, b operand) bool {
 	return anySize(a, func(size int) bool {
 		for _, y := range b.items {
-			if y.Kind == JBool && y.Bool == (size == 0) {
+			if y.Kind == JBool && y.Bool() == (size == 0) {
 				return true
 			}
 		}
@@ -497,8 +497,8 @@ var functions = map[string]function{
 		}
 		out := operand{kind: valueList}
 		for _, n := range o.items {
-			for _, k := range n.Keys {
-				out.items = append(out.items, &JNode{Kind: JString, Str: k})
+			for _, k := range n.Keys() {
+				out.items = append(out.items, NewJString(k))
 			}
 		}
 		return out
@@ -614,9 +614,9 @@ func concat(args []operand) operand {
 		if n == nil || n.Kind != JString {
 			return operand{}
 		}
-		b.WriteString(n.Str)
+		b.WriteString(n.Str())
 	}
-	return value(&JNode{Kind: JString, Str: b.String()})
+	return value(NewJString(b.String()))
 }
 
 // appendTo adds one element to an array, or to the list of whatever else
@@ -630,7 +630,7 @@ func appendTo(args []operand) operand {
 		if args[1].kind != valueList && len(args[1].items) == 0 {
 			return operand{}
 		}
-		added = &JNode{Kind: JArray, Arr: args[1].items}
+		added = NewJArray(args[1].items)
 	}
 	base, ok := args[0].elements()
 	if !ok {
@@ -650,8 +650,8 @@ func matches(text, pattern *JNode, whole bool) bool {
 	if text == nil || pattern == nil || text.Kind != JString || pattern.Kind != JString {
 		return false
 	}
-	re := compilePattern(pattern.Str, whole)
-	return re != nil && re.MatchString(text.Str)
+	re := compilePattern(pattern.Str(), whole)
+	return re != nil && re.MatchString(text.Str())
 }
 
 // patternTest is =~.

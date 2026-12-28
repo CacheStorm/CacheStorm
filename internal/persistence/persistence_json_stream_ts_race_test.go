@@ -27,7 +27,7 @@ func TestPersistenceJSONStreamTSValueRaceX(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < iterations; i++ {
 			jsonVal.Lock()
-			jsonVal.Root = &store.JNode{Kind: store.JInt, Int: int64(i)}
+			jsonVal.Root = store.NewJInt(int64(i))
 			jsonVal.Unlock()
 			if _, err := streamVal.Add(fmt.Sprintf("%d-0", 2+i), map[string][]byte{"f": []byte(fmt.Sprint(i))}); err != nil {
 				t.Error(err)

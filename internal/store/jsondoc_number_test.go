@@ -19,23 +19,23 @@ func TestJSONNumbersAreTheNearestDoubles(t *testing.T) {
 		}
 		for _, text := range []string{FormatJSONFloat(want), strconv.FormatFloat(want, 'e', 20, 64)} {
 			n, err := ParseJSON(text)
-			if err != nil || n.Kind != JFloat || math.Float64bits(n.Float) != math.Float64bits(want) {
+			if err != nil || n.Kind != JFloat || math.Float64bits(n.Float()) != math.Float64bits(want) {
 				t.Fatalf("%s read as %+v (%v), want %v", text, n, err, want)
 			}
 		}
 	}
-	for text, want := range map[string]JNode{
-		"-0":                   {Kind: JFloat, Float: math.Copysign(0, -1)},
-		"-9223372036854775808": {Kind: JInt, Int: math.MinInt64},
-		"-9223372036854775809": {Kind: JFloat, Float: -9223372036854775808},
-		"9223372036854775808":  {Kind: JUint, Uint: 1 << 63},
-		"18446744073709551616": {Kind: JFloat, Float: 18446744073709551616},
-		"0e99999999999":        {Kind: JFloat},
-		"1e-99999999999":       {Kind: JFloat},
+	for text, want := range map[string]*JNode{
+		"-0":                   NewJFloat(math.Copysign(0, -1)),
+		"-9223372036854775808": NewJInt(math.MinInt64),
+		"-9223372036854775809": NewJFloat(-9223372036854775808),
+		"9223372036854775808":  NewJUint(1 << 63),
+		"18446744073709551616": NewJFloat(18446744073709551616),
+		"0e99999999999":        NewJFloat(0),
+		"1e-99999999999":       NewJFloat(0),
 	} {
 		n, err := ParseJSON(text)
-		if err != nil || n.Kind != want.Kind || n.Int != want.Int || n.Uint != want.Uint ||
-			math.Float64bits(n.Float) != math.Float64bits(want.Float) {
+		if err != nil || n.Kind != want.Kind || n.Int() != want.Int() || n.Uint() != want.Uint() ||
+			math.Float64bits(n.Float()) != math.Float64bits(want.Float()) {
 			t.Errorf("%s read as %+v (%v), want %+v", text, n, err, want)
 		}
 	}

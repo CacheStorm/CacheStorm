@@ -293,12 +293,12 @@ func (r *Row) LoadAs(name, as string) {
 				}
 			case store.JBool:
 				f := 0.0
-				if first.Bool {
+				if first.Bool() {
 					f = 1
 				}
 				r.setDuo(as, out, f)
 			case store.JString:
-				r.setDuoText(as, out, first.Str)
+				r.setDuoText(as, out, first.Str())
 			case store.JNull:
 				r.setDuoNull(as, out)
 			default:
@@ -333,7 +333,7 @@ func (r *Row) LoadAs(name, as string) {
 				r.Set(as, "")
 				r.markNull(as)
 			case store.JBool:
-				if first.Bool {
+				if first.Bool() {
 					r.SetFloat(as, 1)
 				} else {
 					r.SetFloat(as, 0)
@@ -505,20 +505,20 @@ type JSONSortValue struct {
 func jsonScalarValue(n *store.JNode) JSONSortValue {
 	switch n.Kind {
 	case store.JInt:
-		return JSONSortValue{Kind: JSONSortNum, Num: float64(n.Int), Out: jsonOut(n)}
+		return JSONSortValue{Kind: JSONSortNum, Num: float64(n.Int()), Out: jsonOut(n)}
 	case store.JUint:
-		return JSONSortValue{Kind: JSONSortNum, Num: float64(n.Uint), Out: jsonOut(n)}
+		return JSONSortValue{Kind: JSONSortNum, Num: float64(n.Uint()), Out: jsonOut(n)}
 	case store.JFloat:
-		return JSONSortValue{Kind: JSONSortNum, Num: n.Float, Out: jsonOut(n)}
+		return JSONSortValue{Kind: JSONSortNum, Num: n.Float(), Out: jsonOut(n)}
 	case store.JBool:
-		if n.Bool {
+		if n.Bool() {
 			return JSONSortValue{Kind: JSONSortNum, Num: 1, Out: "1"}
 		}
 		return JSONSortValue{Kind: JSONSortNum, Num: 0, Out: "0"}
 	case store.JNull:
 		return JSONSortValue{Kind: JSONSortNull}
 	case store.JString:
-		return JSONSortValue{Kind: JSONSortStr, Str: n.Str, Out: n.Str}
+		return JSONSortValue{Kind: JSONSortStr, Str: n.Str(), Out: n.Str()}
 	}
 	out := jsonOut(n)
 	return JSONSortValue{Kind: JSONSortStr, Str: out, Out: out}
@@ -530,7 +530,7 @@ func keptJSONValue(n *store.JNode) JSONSortValue {
 	v := jsonScalarValue(n)
 	switch {
 	case n.Kind == store.JBool:
-		name := strconv.FormatBool(n.Bool)
+		name := strconv.FormatBool(n.Bool())
 		return JSONSortValue{Kind: JSONSortStr, Str: name, Out: name}
 	case v.Kind == JSONSortNum:
 		v.Out = FormatNumber(v.Num)
@@ -685,7 +685,7 @@ func JSONText(idx *Index, doc *Document, name string) (string, bool) {
 	if !ok || n.Kind != store.JString {
 		return "", false
 	}
-	return n.Str, true
+	return n.Str(), true
 }
 
 // MultiValued reports whether name, a field of a JSON index or a path, may
@@ -730,10 +730,10 @@ func firstJSONValue(ms []*store.JNode) (*store.JNode, bool) {
 	}
 	n := ms[0]
 	if n.Kind == store.JArray {
-		if len(n.Arr) == 0 {
+		if len(n.Arr()) == 0 {
 			return nil, false
 		}
-		n = n.Arr[0]
+		n = n.Arr()[0]
 	}
 	return n, true
 }
