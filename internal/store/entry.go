@@ -738,12 +738,18 @@ func (e *Entry) rehome(key string) *Entry { return e.rehomeWith(key, e.Value) }
 // rehomeWith is rehome with value in place of the entry's own.
 func (e *Entry) rehomeWith(key string, value Value) *Entry {
 	n := newEntryHolding(key, value)
+	e.carryTo(n)
+	return n
+}
+
+// carryTo gives n, which nobody else sees yet, the tags, access and expiry
+// of e.
+func (e *Entry) carryTo(n *Entry) {
 	if tags := e.TagList(); len(tags) > 0 {
 		n.meta.Store(sharedMeta(nil, tags))
 	}
 	n.setAccess(e.access.Load())
 	n.ExpiresAt.Store(e.ExpiresAt.Load())
-	return n
 }
 
 func (e *Entry) IsExpired() bool {

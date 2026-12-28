@@ -1,8 +1,10 @@
 package metrics
 
 import (
+	"maps"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -11,10 +13,11 @@ import (
 )
 
 type Metrics struct {
-	// commandsTotal maps a command name to its *atomic.Int64 count. A
-	// sync.Map keeps the per-command path lock-free: the set of names is
-	// fixed once each command has run, which is the case sync.Map is for.
-	commandsTotal    sync.Map
+	// commandsTotal maps a command name to its count. The map is replaced,
+	// under mu, when a new name comes and never changed, so counting a
+	// command takes a plain map lookup and no lock.
+	commandsTotal    atomic.Pointer[map[string]*atomic.Int64]
+	mu               sync.Mutex
 	hitCount         atomic.Int64
 	missCount        atomic.Int64
 	evictedCount     atomic.Int64
@@ -26,6 +29,28 @@ type Metrics struct {
 	tagMembers       atomic.Int64
 	keysTotal        atomic.Int64
 	memoryBytes      atomic.Int64
+}
+
+func (m *Metrics) commands() map[string]*atomic.Int64 {
+	if all := m.commandsTotal.Load(); all != nil {
+		return *all
+	}
+	return nil
+}
+
+func (m *Metrics) addCommand(name string) *atomic.Int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur := m.commands()
+	if n := cur[name]; n != nil {
+		return n
+	}
+	next := make(map[string]*atomic.Int64, len(cur)+1)
+	maps.Copy(next, cur)
+	n := new(atomic.Int64)
+	next[strings.Clone(name)] = n
+	m.commandsTotal.Store(&next)
+	return n
 }
 
 type MetricsPlugin struct {
@@ -64,11 +89,11 @@ func (m *MetricsPlugin) AfterCommand(ctx *command.Context) {
 		return
 	}
 
-	n, ok := m.metrics.commandsTotal.Load(ctx.Command)
-	if !ok {
-		n, _ = m.metrics.commandsTotal.LoadOrStore(ctx.Command, new(atomic.Int64))
+	n := m.metrics.commands()[ctx.Command]
+	if n == nil {
+		n = m.metrics.addCommand(ctx.Command)
 	}
-	n.(*atomic.Int64).Add(1)
+	n.Add(1)
 }
 
 func (m *MetricsPlugin) RecordHit() {
@@ -134,11 +159,10 @@ func (m *MetricsPlugin) ExportPrometheus() string {
 	result += "# HELP cachestorm_commands_total Total number of commands executed\n"
 	result += "# TYPE cachestorm_commands_total counter\n"
 
-	m.metrics.commandsTotal.Range(func(cmd, count any) bool {
-		result += "cachestorm_commands_total{command=\"" + cmd.(string) + "\"} " +
-			strconv.FormatInt(count.(*atomic.Int64).Load(), 10) + "\n"
-		return true
-	})
+	for cmd, count := range m.metrics.commands() {
+		result += "cachestorm_commands_total{command=\"" + cmd + "\"} " +
+			strconv.FormatInt(count.Load(), 10) + "\n"
+	}
 
 	result += "\n# HELP cachestorm_hit_total Total cache hits\n"
 	result += "# TYPE cachestorm_hit_total counter\n"
@@ -189,10 +213,9 @@ func (m *MetricsPlugin) ExportPrometheus() string {
 
 func (m *MetricsPlugin) GetMetrics() map[string]interface{} {
 	commands := make(map[string]int64)
-	m.metrics.commandsTotal.Range(func(k, v any) bool {
-		commands[k.(string)] = v.(*atomic.Int64).Load()
-		return true
-	})
+	for name, count := range m.metrics.commands() {
+		commands[name] = count.Load()
+	}
 
 	return map[string]interface{}{
 		"commands_total":    commands,

@@ -72,8 +72,11 @@ func (c CompactString) Type() DataType { return DataTypeString }
 
 // SizeOf matches *StringValue's for the same bytes, so a string is charged
 // the same in either form.
-func (c CompactString) SizeOf() int64  { return int64(len(c.Bytes())) + 24 }
+func (c CompactString) SizeOf() int64  { return CompactStringSize(len(c.Bytes())) }
 func (c CompactString) String() string { return string(c.Bytes()) }
+
+// CompactStringSize is SizeOf for a string of n bytes.
+func CompactStringSize(n int) int64 { return int64(n) + 24 }
 
 // Clone returns a *StringValue copy, which the caller may change.
 func (c CompactString) Clone() Value {

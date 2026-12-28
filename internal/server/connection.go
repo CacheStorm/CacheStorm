@@ -163,6 +163,9 @@ type Connection struct {
 	// writeGate.combine).
 	run        commandRun
 	combineReq *combineReq
+	// queuedRun is how many of the commands parsed ahead the holder of the
+	// stripe the running one is queued on may run after it.
+	queuedRun int
 
 	// src feeds bufReader. While the connection waits for its next command
 	// it holds no read buffer: bufReader goes back to its pool and the wait
@@ -307,8 +310,9 @@ type commandRun struct {
 	// MISCONF if that fsync fails.
 	deferredMark int64
 	replyStart   int
-	// stripe is the busy stripe the command is queued on.
-	stripe int
+	// plain marks a command the stripe's holder took from a queued batch:
+	// a write that changes nothing about its connection.
+	plain bool
 	// quit is set when a command finished by a stripe's holder ends the
 	// connection.
 	quit bool
@@ -345,10 +349,9 @@ func (c *Connection) execGated() {
 // one core, and one wake-up covers them all. The last command is left for
 // the connection to finish. It returns how many commands it ran.
 func (c *Connection) execQueued() int {
-	stripe := c.run.stripe
 	c.execGated()
 	n := 1
-	for ; c.nextQueued(stripe); n++ {
+	for ; c.nextQueued(); n++ {
 		if c.run.quit = c.finishCommand(); c.run.quit {
 			break
 		}
@@ -357,6 +360,7 @@ func (c *Connection) execQueued() int {
 		cmd = command.CanonicalName(cmd)
 		c.lastCmd = cmd
 		c.beginCommand(cmd, args)
+		c.run.plain = true
 		if c.plugins != nil {
 			if err := c.plugins.RunBeforeHooks(&c.ctx); err != nil {
 				logger.Warn().Err(err).Int64("conn_id", c.ID).Msg("before-command hook error")
@@ -373,24 +377,39 @@ func (c *Connection) execQueued() int {
 	return n
 }
 
-// nextQueued reports whether the holder of stripe may finish this
-// connection's command and run the next of its batch: nothing about the
-// connection is to change or be written to the socket in between, and the
-// next command is a plain write of one key on the stripe.
-func (c *Connection) nextQueued(stripe int) bool {
+// countQueuedRun counts the commands parsed ahead that the holder of stripe
+// may run after the one about to be queued there: writes of one key on that
+// stripe, while the connection is in no state in which a command does more
+// than that. The connection counts them before it queues, so the holder,
+// which every writer of the stripe waits for, does not have to.
+func (c *Connection) countQueuedRun(stripe int) int {
+	if c.subscriber != nil || c.replyOff || c.replySkip || c.transaction.IsActive() {
+		return 0
+	}
+	pend := c.pend[c.pendHead:]
+	for i := range pend {
+		cmd, args := command.CanonicalName(pend[i].cmd), pend[i].args
+		if c.traits(cmd) != ntWrite || globalRead(cmd, args) {
+			return i
+		}
+		if key, ok := c.ctx.SoleFirstKeyOf(cmd, args); !ok || stripeOf(key) != stripe {
+			return i
+		}
+	}
+	return len(pend)
+}
+
+// nextQueued reports whether the holder of the stripe may finish this
+// connection's command and run the next of its batch, and counts it. No
+// script can be running then: it would hold the whole gate.
+func (c *Connection) nextQueued() bool {
 	ctx := &c.ctx
-	if !c.hasPending() || ctx.AfterGate != nil || ctx.Handoff != nil || ctx.CloseConnection || ctx.ReplyMode != "" ||
-		ctx.Subscriber != nil || c.subscriber != nil || c.replyOff || c.replySkip || c.killed.Load() ||
-		c.transaction.IsActive() || c.srv.pauseActive() || c.sink.pending()+c.writer.Buffered() >= maxHeldReplies {
+	if c.queuedRun == 0 || ctx.AfterGate != nil || ctx.Handoff != nil || ctx.CloseConnection || c.killed.Load() ||
+		c.srv.pauseActive() || c.sink.pending()+c.writer.Buffered() >= maxHeldReplies {
 		return false
 	}
-	next := &c.pend[c.pendHead]
-	cmd := command.CanonicalName(next.cmd)
-	if c.traits(cmd) != ntWrite || globalRead(cmd, next.args) {
-		return false
-	}
-	key, ok := ctx.SoleFirstKeyOf(cmd, next.args)
-	return ok && stripeOf(key) == stripe && c.router.ScriptBusy(cmd, next.args) == ""
+	c.queuedRun--
+	return true
 }
 
 // combinable reports whether the command planned into want may be queued on
@@ -415,10 +434,14 @@ func (c *Connection) takeOrQueue(want *gateHold, ran *bool) *gateHold {
 		c.heldGate = want
 		return want
 	}
+	if g.stripes[want.stripes[0]].TryLock() {
+		c.heldGate = want
+		return want
+	}
 	if c.combineReq == nil {
 		c.combineReq = newCombineReq(c.execQueued)
 	}
-	c.run.stripe = want.stripes[0]
+	c.queuedRun = c.countQueuedRun(want.stripes[0])
 	r := c.combineReq
 	held, done := g.combine(want.stripes[0], r)
 	*ran = done
@@ -1227,6 +1250,80 @@ func (c *Connection) beginCommand(cmd string, args [][]byte) {
 	run.out = out
 }
 
+// keepState carries what a command changed on its context, which is made
+// afresh for the next one, back onto the connection. It reports whether the
+// connection should close.
+func (c *Connection) keepState() (quit bool) {
+	ctx := &c.ctx
+	if ctx.ResetConnection {
+		if c.srv != nil {
+			c.srv.monitor.remove(c.ID)
+		}
+		c.clusterConn = command.ClusterConn{}
+		c.replySkip = false
+		c.setClientFlags(-1, -1)
+	}
+	if ctx.ClientNoEvict != 0 || ctx.ClientNoTouch != 0 {
+		c.setClientFlags(ctx.ClientNoEvict, ctx.ClientNoTouch)
+	}
+	// Capture subscriber if created during this command (e.g. SUBSCRIBE)
+	if ctx.Subscriber != nil && c.subscriber == nil {
+		c.subscriber = ctx.Subscriber
+		c.startDelivery(c.subscriber)
+		if c.srv != nil && c.srv.tracker != nil {
+			c.srv.tracker.register(c)
+		}
+	}
+	// Carry auth state back onto the connection: AUTH sets the flag on
+	// the Context, which is rebuilt from scratch for the next command.
+	c.authenticated = ctx.IsAuthenticated()
+	if c.dbs == nil && ctx.DBs != nil {
+		c.dbs = ctx.DBs
+	}
+	c.db = ctx.DB
+	c.aclUser = ctx.ACLUser
+	c.clientName = ctx.ClientName
+	if ctx.ClientLibName != "" || ctx.ClientLibVer != "" {
+		c.setLibInfo(ctx.ClientLibName, ctx.ClientLibVer)
+	}
+	switch ctx.ReplyMode {
+	case "on":
+		c.replyOff = false
+	case "off":
+		c.replyOff = true
+	case "skip":
+		c.replySkip = true
+	}
+	if c.subscriber != nil {
+		total := int64(c.subscriber.TotalSubscriptions())
+		chans, shards := int64(c.subscriber.SubscriptionCount()), int64(c.subscriber.ShardSubscriptionCount())
+		c.subCounts.Store(chans)
+		c.ssubCounts.Store(shards)
+		c.psubCounts.Store(total - chans - shards)
+		c.subscribing.Store(total > 0)
+	}
+	if ctx.Handoff != nil {
+		c.handedOff.Store(true)
+	}
+	if ctx.CloseConnection {
+		c.killed.Store(true)
+	}
+	if ctx.Monitor && c.srv != nil && c.subscriber != nil {
+		c.srv.monitor.add(c)
+	}
+	c.publishInfo()
+
+	if ctx.Handoff != nil {
+		c.releaseGate()
+		_ = c.writer.Flush()
+		if err := c.sink.release(); err != nil {
+			return true
+		}
+		c.handler = ctx.Handoff(c.conn)
+	}
+	return false
+}
+
 // finishCommand does what is left of a command once it ran and the gate is
 // released or kept: errors, statistics, the state it changed on the
 // connection, and the socket write that ends a pipeline. It reports whether
@@ -1295,71 +1392,8 @@ func (c *Connection) finishCommand() (quit bool) {
 			c.plugins.RunAfterHooks(ctx)
 		}
 	}
-	if ctx.ResetConnection {
-		if c.srv != nil {
-			c.srv.monitor.remove(c.ID)
-		}
-		c.clusterConn = command.ClusterConn{}
-		c.replySkip = false
-		c.setClientFlags(-1, -1)
-	}
-	if ctx.ClientNoEvict != 0 || ctx.ClientNoTouch != 0 {
-		c.setClientFlags(ctx.ClientNoEvict, ctx.ClientNoTouch)
-	}
-	// Capture subscriber if created during this command (e.g. SUBSCRIBE)
-	if ctx.Subscriber != nil && c.subscriber == nil {
-		c.subscriber = ctx.Subscriber
-		c.startDelivery(c.subscriber)
-		if c.srv != nil && c.srv.tracker != nil {
-			c.srv.tracker.register(c)
-		}
-	}
-	// Carry auth state back onto the connection: AUTH sets the flag on
-	// the Context, which is rebuilt from scratch for the next command.
-	c.authenticated = ctx.IsAuthenticated()
-	if c.dbs == nil && ctx.DBs != nil {
-		c.dbs = ctx.DBs
-	}
-	c.db = ctx.DB
-	c.aclUser = ctx.ACLUser
-	c.clientName = ctx.ClientName
-	if ctx.ClientLibName != "" || ctx.ClientLibVer != "" {
-		c.setLibInfo(ctx.ClientLibName, ctx.ClientLibVer)
-	}
-	switch ctx.ReplyMode {
-	case "on":
-		c.replyOff = false
-	case "off":
-		c.replyOff = true
-	case "skip":
-		c.replySkip = true
-	}
-	if c.subscriber != nil {
-		total := int64(c.subscriber.TotalSubscriptions())
-		chans, shards := int64(c.subscriber.SubscriptionCount()), int64(c.subscriber.ShardSubscriptionCount())
-		c.subCounts.Store(chans)
-		c.ssubCounts.Store(shards)
-		c.psubCounts.Store(total - chans - shards)
-		c.subscribing.Store(total > 0)
-	}
-	if ctx.Handoff != nil {
-		c.handedOff.Store(true)
-	}
-	if ctx.CloseConnection {
-		c.killed.Store(true)
-	}
-	if ctx.Monitor && c.srv != nil && c.subscriber != nil {
-		c.srv.monitor.add(c)
-	}
-	c.publishInfo()
-
-	if ctx.Handoff != nil {
-		c.releaseGate()
-		_ = c.writer.Flush()
-		if err := c.sink.release(); err != nil {
-			return true
-		}
-		c.handler = ctx.Handoff(c.conn)
+	if !run.plain && c.keepState() {
+		return true
 	}
 
 	// Count the command against the connection so CONNECTION.INFO can

@@ -23,9 +23,10 @@ var (
 )
 
 type Transaction struct {
-	mu          sync.Mutex
-	queued      []queuedCommand
-	active      bool
+	mu     sync.Mutex
+	queued []queuedCommand
+	// active is written under mu.
+	active      atomic.Bool
 	aborted     bool
 	watchedKeys map[watchedKey]int64
 	// himport holds the connection's HIMPORT fieldsets by name.
@@ -48,7 +49,6 @@ type queuedCommand struct {
 func NewTransaction() *Transaction {
 	return &Transaction{
 		queued:      make([]queuedCommand, 0),
-		active:      false,
 		watchedKeys: make(map[watchedKey]int64),
 	}
 }
@@ -75,7 +75,7 @@ func (t *Transaction) Clear() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.queued = t.queued[:0]
-	t.active = false
+	t.active.Store(false)
 	t.aborted = false
 }
 
@@ -110,16 +110,12 @@ func (t *Transaction) ClearWatch() {
 	}
 }
 
-func (t *Transaction) IsActive() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.active
-}
+func (t *Transaction) IsActive() bool { return t.active.Load() }
 
 func (t *Transaction) Start() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.active = true
+	t.active.Store(true)
 	t.aborted = false
 	t.queued = t.queued[:0]
 }

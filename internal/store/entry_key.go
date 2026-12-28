@@ -77,18 +77,26 @@ func newEntryHolding(key string, value Value) *Entry {
 		return &e.Entry
 	}
 	text, enc, inline := inlineText(value)
-	if !inline {
-		text = nil
+	if inline {
+		return newEntryText(key, text, enc)
 	}
+	e := allocEntry(len(key))
+	if len(key) > 0 {
+		copy(e.bytesAt(0, len(key)), key)
+	}
+	e.access.Store(uint64(len(key)) << keyLenShift)
+	e.Value = value
+	return e
+}
+
+// newEntryText is newEntryHolding of a string of at most inlineTextMax bytes
+// under a key of at most inlineKeyMax.
+func newEntryText(key string, text []byte, enc StringEncoding) *Entry {
 	e := allocEntry(len(key) + len(text))
 	if len(key) > 0 {
 		copy(e.bytesAt(0, len(key)), key)
 	}
 	e.access.Store(uint64(len(key)) << keyLenShift)
-	if !inline {
-		e.Value = value
-		return e
-	}
 	if len(text) > 0 {
 		copy(e.bytesAt(len(key), len(text)), text)
 	}

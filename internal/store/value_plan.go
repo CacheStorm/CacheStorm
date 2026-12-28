@@ -2,6 +2,7 @@ package store
 
 import (
 	"math"
+	"strconv"
 )
 
 type ValuePlan struct {
@@ -11,6 +12,9 @@ type ValuePlan struct {
 	// op replaces Apply and unlock for hot paths that must not allocate a
 	// closure per call.
 	op planOp
+	// num is the integer to install when isNum is set (see PlanInteger).
+	num   int64
+	isNum bool
 }
 
 type planOp interface {
@@ -18,17 +22,12 @@ type planOp interface {
 	release()
 }
 
-// PlanString is the plan that installs the string v.
-func PlanString(v CompactString) ValuePlan {
-	return ValuePlan{Size: v.SizeOf(), op: installCompact(v)}
+// PlanInteger is the plan that installs the integer n as a string. Its text
+// is written into the entry itself, with no value built beforehand.
+func PlanInteger(n int64) ValuePlan {
+	var text [20]byte
+	return ValuePlan{Size: CompactStringSize(len(strconv.AppendInt(text[:0], n, 10))), num: n, isNum: true}
 }
-
-// installCompact is the plan op installing a string built beforehand; one
-// pointer wide, it converts to planOp without allocating.
-type installCompact CompactString
-
-func (o installCompact) apply() Value { return CompactString(o) }
-func (installCompact) release()       {}
 
 // ApplyValuePlan runs a write against key's current value. Like Redis'
 // lookupKeyWrite it reaps an expired key and refreshes the key's access time
@@ -114,7 +113,7 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 			unlock()
 			return err
 		}
-		if plan.Apply == nil && plan.op == nil {
+		if plan.Apply == nil && plan.op == nil && !plan.isNum {
 			// A write that changes nothing still looked the key up.
 			if live {
 				previous.Touch()
@@ -157,13 +156,29 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 			continue
 		}
 		var value Value
-		if plan.op != nil {
+		var entry *Entry
+		if plan.isNum {
+			var text [20]byte
+			num := strconv.AppendInt(text[:0], plan.num, 10)
+			if options == nil && snapshot == nil && len(key) <= inlineKeyMax {
+				entry = newEntryText(key, num, StringEncAuto)
+				value = entry.Value
+			} else {
+				value = NewCompactString(num, StringEncAuto)
+			}
+		} else if plan.op != nil {
 			value = plan.op.apply()
 		} else {
 			value = plan.Apply()
 		}
-		var entry *Entry
-		if snapshot != nil {
+		if entry != nil {
+			if live {
+				previous.carryTo(entry)
+				entry.Touch()
+			} else {
+				entry.setAccess(newAccess(nowUnix()))
+			}
+		} else if snapshot != nil {
 			entry = snapshot.rehomeWith(key, value)
 		} else if options != nil {
 			entry = newEntryFor(key, value)
@@ -190,7 +205,7 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 		} else {
 			entry = newEntryFor(key, value)
 		}
-		actual, _ := shard.installAt(hash, slot, key, entry, plan.op != nil || plan.unlock != nil)
+		actual, _ := shard.installAt(hash, slot, key, entry, plan.op != nil || plan.isNum || plan.unlock != nil)
 		if reserved {
 			s.trackMemory(actual - delta)
 		} else {

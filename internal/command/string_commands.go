@@ -406,12 +406,6 @@ func cmdDECRBY(ctx *Context) error {
 
 var errDecrementOverflow = errors.New("ERR decrement would overflow")
 
-// integerString is the stored form of the integer n, built in one allocation.
-func integerString(n int64) store.CompactString {
-	var num [20]byte
-	return store.NewCompactString(strconv.AppendInt(num[:0], n, 10), store.StringEncAuto)
-}
-
 func incrBy(ctx *Context, incr int64) error {
 	if ctx.ArgCount() < 1 {
 		return ctx.WriteError(ErrWrongArgCount)
@@ -434,7 +428,7 @@ func incrBy(ctx *Context, incr int64) error {
 			}
 			newVal = cur + incr
 		}
-		return store.PlanString(integerString(newVal)), nil
+		return store.PlanInteger(newVal), nil
 	})
 	if err != nil {
 		return ctx.WriteError(err)
