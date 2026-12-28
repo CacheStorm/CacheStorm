@@ -1,6 +1,9 @@
 package store
 
-import "unsafe"
+import (
+	"strings"
+	"unsafe"
+)
 
 // An entry in the keyspace holds its key: the bytes follow the Entry in the
 // same allocation, up to inlineKeyMax of them, and a longer key is a string
@@ -68,7 +71,7 @@ func (e *Entry) bytesAt(at, n int) []byte {
 // newEntryHolding returns an entry of value to be installed under key.
 func newEntryHolding(key string, value Value) *Entry {
 	if len(key) > inlineKeyMax {
-		e := &longKeyEntry{key: key}
+		e := &longKeyEntry{key: strings.Clone(key)}
 		e.Value = value
 		e.access.Store(longKey << keyLenShift)
 		return &e.Entry

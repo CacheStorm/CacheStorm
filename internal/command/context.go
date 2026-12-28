@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/cachestorm/cachestorm/internal/acl"
 	"github.com/cachestorm/cachestorm/internal/resp"
@@ -129,6 +130,8 @@ type Context struct {
 	// admitted is the command Router.Admit found and let through; Execute
 	// then skips the checks Admit made.
 	admitted *CommandDef
+	// Dispatch, when set, is the connection's memory of its last command.
+	Dispatch *Dispatch
 
 	// CanDefer is set by a connection that runs AfterGate: once the
 	// command's effects are recorded and its write ordering locks released,
@@ -293,6 +296,26 @@ func NewConnectionContext(cmd string, args [][]byte, s *store.Store, w *resp.Wri
 // ResetConnectionContext makes ctx the context of a new command on a
 // connection, as NewConnectionContext does, so a connection can reuse one
 // Context for all its commands. Nothing may keep ctx once its command ran.
+// Dispatch remembers what the last command of a connection looked up by
+// its name, as a pipeline mostly repeats one command.
+type Dispatch struct {
+	hot  *routerHot
+	name string
+	def  *CommandDef
+	// TraitName and Traits are the server's traits of the last name it
+	// asked about.
+	TraitName string
+	Traits    uint8
+}
+
+// SoleFirstKey is the function SoleFirstKey for the command of ctx.
+func (ctx *Context) SoleFirstKey() (key []byte, ok bool) {
+	if d := ctx.admitted; d != nil && d.traits != nil && d.traits.name == ctx.Command {
+		return d.traits.soleFirstKey(ctx.Args)
+	}
+	return SoleFirstKey(ctx.Command, ctx.Args)
+}
+
 func ResetConnectionContext(ctx *Context, cmd string, args [][]byte, s *store.Store, w *resp.Writer, clientID int64, remoteAddr string, tx *Transaction, now time.Time) {
 	*ctx = Context{
 		Command:     cmd,
@@ -499,6 +522,17 @@ func (ctx *Context) Arg(n int) []byte {
 
 func (ctx *Context) ArgString(n int) string {
 	return string(ctx.Arg(n))
+}
+
+// keyView is the command's key, its first argument, without a copy: a view
+// of the argument, which nothing changes. It is for commands that only look
+// the key up and store under it: an entry holds a copy of its key.
+func (ctx *Context) keyView() string {
+	k := ctx.Arg(0)
+	if len(k) == 0 {
+		return ""
+	}
+	return unsafe.String(&k[0], len(k))
 }
 
 func (ctx *Context) ArgCount() int {

@@ -18,7 +18,9 @@ type commandTraits struct {
 	// wholeValue: see wholeValueWriters.
 	wholeValue   bool
 	writeFlagged bool
-	statCache    atomic.Pointer[statCache]
+	// shape is where the command's keys sit in its arguments.
+	shape     keyShape
+	statCache atomic.Pointer[statCache]
 }
 
 func traitsOf(name string) *commandTraits {
@@ -39,7 +41,16 @@ func traitsOf(name string) *commandTraits {
 		readonly:     readonlyCommands[name],
 		wholeValue:   wholeValueWriters[name],
 		writeFlagged: writeFlagged[name],
+		shape:        keyShapeOf(name),
 	}
+}
+
+// soleFirstKey is SoleFirstKey for the command.
+func (t *commandTraits) soleFirstKey(args [][]byte) (key []byte, ok bool) {
+	if len(args) == 0 || t.shape != keyShapeFirst {
+		return nil, false
+	}
+	return args[0], true
 }
 
 // traitsFor returns the traits of name, the command d was registered as.

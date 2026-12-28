@@ -18,6 +18,18 @@ type planOp interface {
 	release()
 }
 
+// PlanString is the plan that installs the string v.
+func PlanString(v CompactString) ValuePlan {
+	return ValuePlan{Size: v.SizeOf(), op: installCompact(v)}
+}
+
+// installCompact is the plan op installing a string built beforehand; one
+// pointer wide, it converts to planOp without allocating.
+type installCompact CompactString
+
+func (o installCompact) apply() Value { return CompactString(o) }
+func (installCompact) release()       {}
+
 // ApplyValuePlan runs a write against key's current value. Like Redis'
 // lookupKeyWrite it reaps an expired key and refreshes the key's access time
 // without counting a keyspace hit or miss.
@@ -33,7 +45,12 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 	overshoot := false
 	for {
 		shard.mu.Lock()
-		previous := shard.data.get(key)
+		hash := hashKey(key)
+		slot := shard.data.slot(hash, key)
+		var previous *Entry
+		if slot != nil {
+			previous = *slot
+		}
 		live := previous != nil && !previous.IsExpired()
 		if previous != nil && !live && !s.passiveExpiry.Load() && (options == nil || !options.Overwrite) {
 			shard.mu.Unlock()
@@ -173,7 +190,7 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 		} else {
 			entry = newEntryFor(key, value)
 		}
-		actual, _ := shard.installLocked(key, entry, plan.op != nil || plan.unlock != nil)
+		actual, _ := shard.installAt(hash, slot, key, entry, plan.op != nil || plan.unlock != nil)
 		if reserved {
 			s.trackMemory(actual - delta)
 		} else {

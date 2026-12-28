@@ -704,7 +704,7 @@ func (s *Server) installCommitHooks() {
 	}
 	s.router.SetCommitHooks(checkPersistence, func(ctx *command.Context, db int, cmd string, args [][]byte) error {
 		upperCmd := strings.ToUpper(cmd)
-		if !persistedCommand(upperCmd, args) {
+		if !traitsIn(ctx.Dispatch, upperCmd).has(ntWrite) && !scriptPersisted(upperCmd, args) {
 			return nil
 		}
 		s.invalidateTracked(ctx.ClientID, upperCmd, args)

@@ -70,10 +70,15 @@ func (s *Shard) setLocked(key string, entry *Entry) (int64, *Entry) {
 
 // installLocked is setLocked, told whether the caller holds the value's lock.
 func (s *Shard) installLocked(key string, entry *Entry, held bool) (int64, *Entry) {
-	oldMem, oldTag := int64(0), int64(0)
 	h := hashKey(key)
+	return s.installAt(h, s.data.slot(h, key), key, entry, held)
+}
+
+// installAt is installLocked, told key's hash and its slot in the table, nil
+// when it has none.
+func (s *Shard) installAt(h uint64, slot **Entry, key string, entry *Entry, held bool) (int64, *Entry) {
+	oldMem, oldTag := int64(0), int64(0)
 	var old *Entry
-	slot := s.data.slot(h, key)
 	exists := slot != nil
 	if exists {
 		old = *slot

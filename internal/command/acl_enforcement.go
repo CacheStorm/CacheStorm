@@ -438,11 +438,7 @@ func aclKeysForCommand(cmd string, args [][]byte) []string {
 // building CommandKeys. It agrees with CommandKeys.
 func AllArgsAreKeys(cmd string, args [][]byte) bool {
 	cmd = CanonicalName(cmd)
-	if keyShapeOf(cmd) != keyShapeAll {
-		return false
-	}
-	_, named := aclNamedKeys(cmd, args)
-	return !named
+	return keyShapeOf(cmd) == keyShapeAll
 }
 
 // SoleFirstKey returns the key of a command whose only key is its first
@@ -451,9 +447,6 @@ func AllArgsAreKeys(cmd string, args [][]byte) bool {
 func SoleFirstKey(cmd string, args [][]byte) (key []byte, ok bool) {
 	cmd = CanonicalName(cmd)
 	if len(args) == 0 || keyShapeOf(cmd) != keyShapeFirst {
-		return nil, false
-	}
-	if _, named := aclNamedKeys(cmd, args); named {
 		return nil, false
 	}
 	return args[0], true
@@ -470,6 +463,8 @@ const (
 	// argument alone (two keys, a numkeys count, keys after a keyword), so
 	// a command the switch does not name takes its keys from them.
 	keyShapeSpecs
+	// keyShapeNamed: aclNamedKeys works the command's keys out.
+	keyShapeNamed
 )
 
 // keysBySpecs returns the keys cmd's Redis key specs find in args.
@@ -498,14 +493,16 @@ func keysBySpecs(cmd string, args [][]byte) ([]string, bool) {
 // command's keys are worked out for every command a connection runs.
 var keyShapes sync.Map
 
-// keyShapeOf classifies where the keys of a command the switch in
-// aclKeysForCommand does not name sit in its arguments.
+// keyShapeOf classifies where a command's keys sit in its arguments.
 func keyShapeOf(cmd string) keyShape {
 	if v, ok := keyShapes.Load(cmd); ok {
 		return v.(keyShape)
 	}
 	shape := keyShapeFirst
+	_, named := aclNamedKeys(cmd, nil)
 	switch {
+	case named:
+		shape = keyShapeNamed
 	case aclMSETCommands[cmd]:
 		shape = keyShapeMSET
 	case aclAllArgsCommands[cmd]:

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Every command costs the server a quarter to a third less CPU.** A command that has arrived whole is read in one pass over the buffer in place of two, with its key and argument list in one allocation; what a command's name decides is looked up once; the read deadline is set once for a pipeline; `INCR` and its kin find their key once in place of three times; and the server is compiled with a profile of common commands (`cmd/cachestorm/default.pgo`, which `scripts/pgo-profile.py` makes, and `go build ./cmd/cachestorm` uses by itself). One connection with pipelines of 64 commands on one key, in microseconds of server CPU a command: `GET` 1.10, 1.63 before (Redis 8.12 0.70), `SET` 1.70, 2.33 before (0.83), `INCR` 1.67, 2.23 before (0.70), `HSET` 1.90, 2.63 before (0.93), `ZADD` 1.60, 2.20 before (0.80); it runs 554,000 `INCR` a second, 378,000 before (898,000).
 - **Combining big sorted sets is faster.** A sorted set of more than 128 members keeps each member with its score in one block of memory that never changes, found through a table and an order that point to it, so the result of a command shares members with the sets it was made of. Over sets of 100,000 members, in ms, with Redis 8.12 in brackets: `ZUNIONSTORE` of two that share half 62 to 75, 135 before (116), with a set of 1,000 2.5, 94 before (30), `ZDIFFSTORE` 29, 37 before (37), `ZINTERCARD` 15, 23 before (8), `ZRANGESTORE` of the whole set 6, 32 before (7).
 - **Big sorted sets take about half the memory**: 57 to 60 bytes a member with members of 15 bytes, 103 to 169 before (Redis 8.12 34), and `used_memory` and `maxmemory` count them so.
 - **JSON documents take a third to a quarter of the memory**, about what they take in Redis 8.12: a document of 11,000 records (1.9 MB of text) 6.0 MB, 20.5 before (Redis 5.8), an array of 250,000 integers 7.8 MB, 31.6 before (3.3). A value takes 24 bytes in place of 120, and objects that follow each other with the same keys share the list of them.
@@ -16,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`HIGHLIGHT` and `SUMMARIZE` cost three to four times less.** The query is read once for the page in place of once for each document, and a field's text is compared with its indexed words in place. A page of 100 documents of 60 to 300 words takes 2.1 ms of CPU highlighted, 8.1 before (Redis 8.12 0.9), one of 10 0.38, 1.1 before (0.36). Where a prefix, suffix or fuzzy query matches several words of a document, the ones marked are more often those Redis marks.
 - **A server with little data collects garbage less often**: the heap may grow by 32 MB between two collections, where it was half of the data, which one large request could fill. The server returns the memory when it is idle, as before. A `GOGC` in the environment is left alone.
 - **`ZRANDMEMBER` picks from a big sorted set evenly.** It drew from Go's map, which favours some members a little.
+
+### Fixed
+- `INCR`, `DECR`, `INCRBY` and `DECRBY` no longer count in `keyspace_hits` and `keyspace_misses`, as in Redis, where a write's lookup does not.
 
 ## [0.5.3] - 2026-12-28
 

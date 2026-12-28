@@ -139,15 +139,15 @@ func stripeOf[K string | []byte](key K) int {
 }
 
 // planWrite works out the hold a write of cmd needs, without locking.
-func (g *writeGate) planWrite(h *gateHold, ctx *command.Context) *gateHold {
+func (g *writeGate) planWrite(h *gateHold, ctx *command.Context, t nameTraits) *gateHold {
 	cmd, args := ctx.Command, ctx.Args
 	h.reset(g, false, false)
 	if cmd == "INVALIDATE" && g.planInvalidate(h, ctx) {
 		return h
 	}
-	if exclusiveWrites[cmd] || globalRead(cmd, args) {
+	if t.has(ntExclusive) || globalRead(cmd, args) {
 		h.exclusive = true
-	} else if key, ok := command.SoleFirstKey(cmd, args); ok {
+	} else if key, ok := ctx.SoleFirstKey(); ok {
 		h.stripes = append(h.inline[:0], stripeOf(key))
 	} else if len(args) > 0 && command.AllArgsAreKeys(cmd, args) {
 		keyStripes(h, args, argStripe)
@@ -267,7 +267,7 @@ func (g *writeGate) planRead(h *gateHold, ctx *command.Context) *gateHold {
 	if h.exclusive {
 		return h
 	}
-	if key, ok := command.SoleFirstKey(ctx.Command, ctx.Args); ok {
+	if key, ok := ctx.SoleFirstKey(); ok {
 		h.stripes = append(h.inline[:0], stripeOf(key))
 	} else if command.AllArgsAreKeys(ctx.Command, ctx.Args) {
 		keyStripes(h, ctx.Args, argStripe)
@@ -630,7 +630,7 @@ func (s *Server) refuseOnReplica(ctx *command.Context) bool {
 }
 
 func (s *Server) holdGate(ctx *command.Context) func() {
-	h := s.planGate(ctx, &gateHold{})
+	h := s.planGate(ctx, traitsOfName(ctx.Command), &gateHold{})
 	if h == nil {
 		return func() {}
 	}
@@ -665,9 +665,9 @@ func (s *Server) freezeCommandTime(ctx *command.Context) func() {
 	return s.dbs.FreezeExpiry(ms)
 }
 
-// planGate fills h with the hold ctx's command needs and returns it,
+// planGate fills h with the hold ctx's command, whose traits are t, needs and returns it,
 // unlocked, or returns nil when the command runs without the gate.
-func (s *Server) planGate(ctx *command.Context, h *gateHold) *gateHold {
+func (s *Server) planGate(ctx *command.Context, t nameTraits, h *gateHold) *gateHold {
 	if s == nil {
 		return nil
 	}
@@ -678,12 +678,11 @@ func (s *Server) planGate(ctx *command.Context, h *gateHold) *gateHold {
 	// The write gate is taken by every command recorded in the AOF and the
 	// replication stream, by EXEC, which runs them, and by the exclusive
 	// writes.
-	t := traitsOfName(ctx.Command)
 	if t.has(ntUngated) || command.ScriptControl(ctx.Command, ctx.Args) || s.router.ShutdownBesideScript(ctx.Command, ctx.Args) {
 		return nil
 	}
 	if t.has(ntWrite|ntExclusive) || ctx.Command == "EXEC" || scriptPersisted(ctx.Command, ctx.Args) {
-		return s.gate.planWrite(h, ctx)
+		return s.gate.planWrite(h, ctx, t)
 	}
 	return s.gate.planRead(h, ctx)
 }

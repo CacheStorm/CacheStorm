@@ -75,7 +75,7 @@ func (t *commandTraits) reaccountWrittenKeys(ctx *Context, failed bool) {
 		return
 	}
 	if len(indexes) == 0 {
-		if key, ok := SoleFirstKey(ctx.Command, ctx.Args); ok {
+		if key, ok := t.soleFirstKey(ctx.Args); ok {
 			ctx.Store.ReaccountKey(key)
 			return
 		}

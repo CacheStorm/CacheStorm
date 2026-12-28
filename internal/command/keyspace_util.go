@@ -30,10 +30,18 @@ func parseRedisInt(b []byte) (int64, bool) {
 	if b[i] < '1' || b[i] > '9' {
 		return 0, false
 	}
-	for j := i + 1; j < n; j++ {
-		if b[j] < '0' || b[j] > '9' {
+	var abs int64
+	for _, c := range b[i:] {
+		if c < '0' || c > '9' {
 			return 0, false
 		}
+		abs = abs*10 + int64(c-'0')
+	}
+	if n-i <= 18 {
+		if i == 1 {
+			abs = -abs
+		}
+		return abs, true
 	}
 	v, err := strconv.ParseInt(string(b), 10, 64)
 	if err != nil {

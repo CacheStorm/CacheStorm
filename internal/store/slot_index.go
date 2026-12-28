@@ -28,7 +28,7 @@ func (x *slotIndex) add(key string) {
 	if s.keys == nil {
 		s.keys = make(map[string]struct{})
 	}
-	s.keys[key] = struct{}{}
+	s.keys[strings.Clone(key)] = struct{}{}
 	s.mu.Unlock()
 }
 

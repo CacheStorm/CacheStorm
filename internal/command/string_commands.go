@@ -95,7 +95,6 @@ func cmdSET(ctx *Context) error {
 		return ctx.WriteError(ErrWrongArgCount)
 	}
 
-	key := ctx.ArgString(0)
 	value := ctx.Arg(1)
 
 	opts, tags, err := splitSetTags(ctx.Args[2:])
@@ -113,6 +112,11 @@ func cmdSET(ctx *Context) error {
 		}
 	}
 	ctx.setTags = tags
+	key := ctx.keyView()
+	if len(tags) > 0 {
+		// The tag index keeps the key.
+		key = ctx.ArgString(0)
+	}
 	return setGenericIf(ctx, key, value, flags, expireArg != nil, whenMs, match)
 }
 
@@ -413,34 +417,30 @@ func incrBy(ctx *Context, incr int64) error {
 		return ctx.WriteError(ErrWrongArgCount)
 	}
 
-	key := ctx.ArgString(0)
-	entry, exists := ctx.Store.Peek(key)
-
-	if exists {
-		data, ok := stringValueOf(entry.Value)
-		if !ok {
-			return ctx.WriteError(store.ErrWrongType)
+	key := ctx.keyView()
+	newVal := incr
+	err := ctx.Store.ApplyValuePlan(key, func(current store.Value) (store.ValuePlan, error) {
+		if current != nil {
+			data, ok := stringValueOf(current)
+			if !ok {
+				return store.ValuePlan{}, store.ErrWrongType
+			}
+			cur, ok := parseRedisInt(data)
+			if !ok {
+				return store.ValuePlan{}, ErrNotInteger
+			}
+			if (incr > 0 && cur > math.MaxInt64-incr) || (incr < 0 && cur < math.MinInt64-incr) {
+				return store.ValuePlan{}, ErrOverflow
+			}
+			newVal = cur + incr
 		}
-		cur, ok := parseRedisInt(data)
-		if !ok {
-			return ctx.WriteError(ErrNotInteger)
-		}
-		if (incr > 0 && cur > math.MaxInt64-incr) || (incr < 0 && cur < math.MinInt64-incr) {
-			return ctx.WriteError(ErrOverflow)
-		}
-		newVal := cur + incr
-		if err := ctx.Store.Set(key, integerString(newVal), store.SetOptions{KeepTTL: true, KeepTags: true}); err != nil {
-			return ctx.WriteError(err)
-		}
-		ctx.notify(store.NotifyString, "incrby", key)
-		return ctx.WriteInteger(newVal)
-	}
-
-	if err := ctx.Store.Set(key, integerString(incr), store.SetOptions{}); err != nil {
+		return store.PlanString(integerString(newVal)), nil
+	})
+	if err != nil {
 		return ctx.WriteError(err)
 	}
 	ctx.notify(store.NotifyString, "incrby", key)
-	return ctx.WriteInteger(incr)
+	return ctx.WriteInteger(newVal)
 }
 
 func cmdAPPEND(ctx *Context) error {

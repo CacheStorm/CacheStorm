@@ -505,6 +505,19 @@ func (r *Router) Unregister(name string) {
 	r.mu.Unlock()
 }
 
+// lookup is Get for the command of ctx, whose name is canonical.
+func (r *Router) lookup(ctx *Context) (*CommandDef, bool) {
+	hot, d := r.hotState(), ctx.Dispatch
+	if d != nil && d.hot == hot && d.name == ctx.Command {
+		return d.def, true
+	}
+	cmd, ok := hot.commands[CanonicalName(ctx.Command)]
+	if ok && d != nil {
+		d.hot, d.name, d.def = hot, ctx.Command, cmd
+	}
+	return cmd, ok
+}
+
 func (r *Router) Get(name string) (*CommandDef, bool) {
 	cmd, ok := r.hotState().commands[CanonicalName(name)]
 	return cmd, ok
@@ -778,7 +791,7 @@ func (r *Router) Admit(ctx *Context) (refused bool, err error) {
 }
 
 func (r *Router) admit(ctx *Context) (*CommandDef, bool, error) {
-	cmd, ok := r.Get(ctx.Command)
+	cmd, ok := r.lookup(ctx)
 	if !ok {
 		// Redis refuses to run a transaction once a command failed to queue.
 		if ctx.Transaction != nil && ctx.Transaction.IsActive() {

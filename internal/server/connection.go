@@ -40,8 +40,8 @@ type connectionOptions struct {
 }
 
 type Connection struct {
-	traitName  string
-	traitBits  nameTraits
+	// dispatch is what the last command looked up by its name.
+	dispatch   command.Dispatch
 	metricSlot store.CommandSlot
 	// fd is the socket's file descriptor, -1 when it has none (CLIENT LIST);
 	// readBufSize and writeBufSize are the sizes of its buffers.
@@ -120,6 +120,9 @@ type Connection struct {
 	replConf command.ReplicaConf
 	// handler serves the connection once a command (PSYNC) took it over.
 	handler command.ConnHandler
+	// lastEnd is when the previous command of the running batch ended,
+	// zero when the clock has to be read.
+	lastEnd time.Time
 	// remoteAddr caches conn.RemoteAddr().String() for the command contexts.
 	remoteAddr string
 
@@ -461,7 +464,11 @@ func (c *Connection) nextCommand() (string, [][]byte, error) {
 	}
 	unauth := !c.authenticated && c.router.RequirePass() != ""
 	c.reader.SetUnauthenticated(unauth)
-	cmd, args, err := c.reader.ReadClientCommand()
+	cmd, args, whole := c.reader.ReadBufferedCommand()
+	var err error
+	if !whole {
+		cmd, args, err = c.reader.ReadClientCommand()
+	}
 	if err != nil || unauth || c.bufReader == nil || !c.batchable(cmd) {
 		return cmd, args, err
 	}
@@ -470,14 +477,17 @@ func (c *Connection) nextCommand() (string, [][]byte, error) {
 		if n == 0 {
 			break
 		}
-		buf, perr := c.bufReader.Peek(n)
-		if perr != nil || !resp.HasCompleteNonEmptyCommand(buf) {
-			break
-		}
-		next, nargs, nerr := c.reader.ReadClientCommand()
-		if nerr != nil {
-			c.pendErr = nerr
-			break
+		next, nargs, whole := c.reader.ReadBufferedCommand()
+		if !whole {
+			buf, perr := c.bufReader.Peek(n)
+			if perr != nil || !resp.HasCompleteNonEmptyCommand(buf) {
+				break
+			}
+			var nerr error
+			if next, nargs, nerr = c.reader.ReadClientCommand(); nerr != nil {
+				c.pendErr = nerr
+				break
+			}
 		}
 		c.pend = append(c.pend, pendingCommand{cmd: next, args: nargs})
 		if !c.batchable(next) {
@@ -797,6 +807,18 @@ func newConnection(id int64, conn net.Conn, s *store.Store, r *command.Router, p
 	return c
 }
 
+// armIdleDeadline sets how long the next read may wait. Redis never times
+// out a pub/sub client for idleness: it is expected to sit silently waiting
+// for messages. Without a configured read_timeout no client is, as with
+// Redis' timeout 0.
+func (c *Connection) armIdleDeadline() {
+	if idle := c.idleTimeout(); idle > 0 && !c.subscribed() {
+		c.conn.SetReadDeadline(time.Now().Add(idle))
+	} else {
+		c.conn.SetReadDeadline(time.Time{})
+	}
+}
+
 func (c *Connection) Handle() {
 	defer c.Close()
 	// The gate hold belongs to this goroutine: it is dropped here, not in
@@ -810,14 +832,9 @@ func (c *Connection) Handle() {
 		Msg("client connected")
 
 	for {
-		idle := c.idleTimeout()
-		if c.subscribed() || idle <= 0 {
-			// Redis never times out a pub/sub client for idleness: it is
-			// expected to sit silently waiting for messages. Without a
-			// configured read_timeout no client is, as with Redis' timeout 0.
-			c.conn.SetReadDeadline(time.Time{})
-		} else {
-			c.conn.SetReadDeadline(time.Now().Add(idle))
+		if !c.hasPending() {
+			// Within a parsed batch nothing is read before the next command.
+			c.armIdleDeadline()
 		}
 		// Checked after the deadline is armed: Drain sets the flag and then
 		// moves the deadline to now, so either this check sees the flag or
@@ -877,6 +894,7 @@ func (c *Connection) Handle() {
 		if c.srv != nil && c.srv.pauseActive() && !internalAuth(cmd, args) {
 			c.releaseGate()
 			c.srv.waitWhilePaused(cmd)
+			c.lastEnd = time.Time{}
 		}
 		if c.runCommand(cmd, args) {
 			// QUIT, a handoff or a write error ends the connection; replies
@@ -944,7 +962,11 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 				st = db
 			}
 		}
-		now := time.Now()
+		// Within a batch a command starts where the one before it ended.
+		now := c.lastEnd
+		if now.IsZero() {
+			now = time.Now()
+		}
 		c.noteCommand(cmd, args, now)
 		c.srv.feedMonitors(c, c.db, c.rawCmd, cmd, args)
 		out := c.writer
@@ -974,6 +996,7 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 		command.ResetConnectionContext(ctx, cmd, args, st, out, c.ID, c.remoteAddr, c.transaction, now)
 		ctx.DB = c.db
 		ctx.DBs = c.dbs
+		ctx.Dispatch = &c.dispatch
 		// Share the subscriber across commands so PubSub state persists
 		if c.subscriber != nil {
 			ctx.Subscriber = c.subscriber
@@ -1016,7 +1039,7 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 		c.sink.hold()
 		// executed reports that the router saw the command, and outStart
 		// is where its reply begins, for CLUSTER SLOT-STATS.
-		executed := false
+		executed, ranAfterGate := false, false
 		outStart := c.sink.pending() + c.writer.Buffered()
 		if busy := c.router.ScriptBusy(cmd, args); busy != "" {
 			// A script has run for busy-reply-threshold: Redis refuses
@@ -1041,7 +1064,7 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 			if c.heldGate == buf {
 				buf = &c.holds[1]
 			}
-			want := c.srv.planGate(ctx, buf)
+			want := c.srv.planGate(ctx, c.traits(cmd), buf)
 			ran := false
 			if want != nil {
 				if !c.heldGate.covers(want) {
@@ -1100,6 +1123,7 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 				// The command's effects are recorded; the rest (asking the
 				// other masters of a cluster) runs without the locks.
 				ctx.AfterGate = nil
+				ranAfterGate = true
 				c.releaseGate()
 				if aerr := after(); aerr != nil {
 					logger.Debug().Err(aerr).Int64("conn_id", c.ID).Msg("reply after the gate not written")
@@ -1147,6 +1171,10 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 		// The time a blocking command waited for data is not its own, as
 		// Redis times commands: its slow log entry and latency sample
 		// count only the time it ran.
+		c.lastEnd = time.Time{}
+		if c.hasPending() && !ranAfterGate {
+			c.lastEnd = end
+		}
 		waited := ctx.Waited()
 		elapsed := end.Sub(ctx.StartTime) - waited
 		if stopMerge == nil {
