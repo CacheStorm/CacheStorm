@@ -92,6 +92,8 @@ The tag workload on Redis 7.4.12 (`redis:7.4-alpine`, `--network host`, no persi
 | Memory per key, 16-byte value, untagged: allocated / RSS | 87 B / 86 B | 124 B / 136 B |
 | Memory per key, 16-byte value, one of 200 tags: allocated / RSS | 120 B / 117 B | 151 B / 186 B |
 
+Since 0.5.3 an untagged key of this shape takes about 95 B of live heap and one with a widely shared tag about 125 B: the keyspace is a hash table of CacheStorm's own, and an entry holds its key and a short value in one allocation.
+
 While Redis runs the script every other client waits, as it waits while CacheStorm's whole-gate invalidation runs; the waits follow the invalidation times above. Memory is where Redis is still ahead, on the key itself: a tag costs a key 25 bytes on CacheStorm and 33 on Redis, but an untagged string key 124 bytes against 87 (Go's map slot, the 48-byte entry and the separately allocated key and value), and the Go heap keeps more free memory around the live data than jemalloc does. Memory is measured after `MEMORY PURGE`, as the change in the allocator's figure (`used_memory_heap` on CacheStorm, `allocator_allocated` on Redis) and in RSS while 200,000 keys are added.
 
 `redis-benchmark` (from the same image, one million random keys, 50 clients, pipelines of 16) on the same run: SET 830k vs 436k/s, GET 878k vs 626k/s, INCR 876k vs 650k/s, LPUSH 552k vs 443k/s; `HSET`, which `redis-benchmark` sends to one hash, 450k vs 580k/s. On one hot key the 50 connections queue on one stripe of the write gate and most of the time goes to handing it from goroutine to goroutine, which single-threaded Redis never does.

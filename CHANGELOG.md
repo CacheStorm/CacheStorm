@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-28
+
+Highlights: a key takes a quarter to nearly a half less memory, pipelined reads are about 40% faster, searches and aggregations over many documents are several times faster, and `FT.SEARCH` no longer loses documents after chained renames, which is a reason for everyone who uses search to upgrade.
+
+### Upgrading from 0.5.2
+- AOF and RDB files of 0.5.2 load, and a replica of this version synchronizes with a master of 0.5.2. Upgrade the replicas before their master.
+- A user with ACL key rules needs write permission on every key of a tag to `INVALIDATE` it: give `%W~*` to a user who invalidates tags shared with others.
+- A `SCAN` cursor does not outlive the process that gave it: a scan under way during the upgrade starts again from 0.
+- `used_memory` is lower for the same data, so a server with `maxmemory` holds more keys before it evicts. Check alerts set on `used_memory`.
+
 ### Changed
 - **`INVALIDATE` respects ACL key rules**: a user who may not write every key of the tags gets `NOPERM`, and nothing is deleted, as `/api/invalidate` of the HTTP API answers. It deleted keys outside the user's rules. In a cluster the other masters are asked for the tags' keys before they are told to delete them, so such a user's `INVALIDATE` takes a round trip more per tag; for users who may write all keys nothing changes. A user who is to invalidate tags shared with others needs `%W~*`.
 - **Small collections take less memory.** Measured on a running server with 50,000 keys of 10 elements, in bytes per key including the key (Redis 7.4 in brackets): lists 348, 422 before (224); sorted sets with integer scores 348, 444 before (227), with other scores 427, 444 before (287); hashes 406, 452 before (291); sets 340, 372 before (223); sets of integers 245, 277 before (104). A list keeps its first block of elements in its own header, integer scores take one to eight bytes in place of eight, and what only large or scanned collections need is allocated when they need it. Popping from one end of a short list while pushing to the other, and changing the score of a member of a small sorted set, are about 40% faster; pushing to a list takes 10-20 ns more per element.
@@ -1678,7 +1688,8 @@ Highlights: the commands and data types Redis 8.0 to 8.10 added (vector sets, th
 
 ---
 
-[Unreleased]: https://github.com/cachestorm/cachestorm/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/cachestorm/cachestorm/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/cachestorm/cachestorm/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/cachestorm/cachestorm/compare/v0.5.1...v0.5.2
 [0.3.0]: https://github.com/cachestorm/cachestorm/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/cachestorm/cachestorm/compare/v0.2.3...v0.2.4
