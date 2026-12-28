@@ -1,232 +1,255 @@
 package store
 
 import (
-	"hash/maphash"
+	"encoding/binary"
+	"math"
 	"math/bits"
+	"slices"
+	"unsafe"
 )
 
-// strSet is the set of keys a tag has. A Go map[string]struct{} spends
-// about 55 bytes per member at the sizes tags have (its groups, control
-// bytes and a table at most 7/8 full right after it doubles); this set keeps
-// the 16-byte string headers in one slice, open-addressed with linear
-// probing and grown by half, so a member costs 18 to 28 bytes. Up to
-// strSetSmall members it is a plain slice searched in order, which is what
-// most tags (one entity's few cache entries) are.
+// strSet is the set of keys a tag has. The keys lie one after the other in
+// text, each behind its length, in the order they came; past strSetSmall of
+// them a table finds them by hash with five bytes a slot. A 16-byte key
+// takes about 26 bytes, where a slice of strings took 22 for the string's
+// header and kept the key's own 16, and the garbage collector has nothing
+// to look at in it.
 //
-// The empty string is a key like any other; an empty slot is a string of
-// length 0, so the empty key is recorded apart in hasEmpty.
+// The strings the set gives out are views into text. The bytes of a key
+// never change: a removed one is marked in its length, and closing the gaps
+// makes a new text. So the views stay good after the set changes or goes,
+// and hold the whole text in memory while they are held.
 //
 // It is not safe for concurrent use: the tag shard's lock guards it.
 type strSet struct {
-	slots    []string
-	n        int // members in slots
-	hashed   bool
-	hasEmpty bool
+	text  []byte
+	table *strTable
+	n     uint32
+	// gaps is how many bytes of text removed keys take.
+	gaps uint32
+}
+
+type strTable struct {
+	// at is where in text the key of a slot starts, ctrl what the slot
+	// holds: ctrlLive and seven bits of the hash, ctrlEmpty or ctrlDeleted.
+	at   []uint32
+	ctrl []uint8
+	// used counts the slots that are not empty.
+	used int
+	// more holds the keys that came when text was full.
+	more *strSet
 }
 
 const strSetSmall = 8
 
-var strSetSeed = maphash.MakeSeed()
+// strSetText is how long a set's text gets at most, for at to reach it.
+var strSetText = min(math.MaxUint32, math.MaxInt)
 
 func newStrSet() *strSet { return &strSet{} }
 
 // Len returns the number of members.
 func (s *strSet) Len() int {
-	if s.hasEmpty {
-		return s.n + 1
+	if s.table != nil && s.table.more != nil {
+		return int(s.n) + s.table.more.Len()
 	}
-	return s.n
+	return int(s.n)
 }
 
-func (s *strSet) home(key string) int {
-	h := maphash.String(strSetSeed, key)
-	hi, _ := bits.Mul64(h, uint64(len(s.slots)))
+// entry is the key at place at of text, where the next one starts, and
+// whether the key is still a member. A key's length is written doubled, with
+// the low bit set once it is removed.
+func (s *strSet) entry(at int) (key string, next int, live bool) {
+	head, w := uint64(s.text[at]), 1
+	if head >= 0x80 {
+		head, w = binary.Uvarint(s.text[at:])
+	}
+	size := int(head >> 1)
+	at += w
+	if size == 0 {
+		return "", at, head&1 == 0
+	}
+	return unsafe.String(&s.text[at], size), at + size, head&1 == 0
+}
+
+func entrySize(key string) int {
+	return (bits.Len64(uint64(len(key))<<1|1)+6)/7 + len(key)
+}
+
+func (t *strTable) home(h uint64) int {
+	hi, _ := bits.Mul64(h, uint64(len(t.ctrl)))
 	return int(hi)
 }
 
-// find returns the slot of key and whether it is there; when it is not,
-// the slot is where it would go (hashed sets only).
-func (s *strSet) find(key string) (int, bool) {
-	i := s.home(key)
-	for {
-		k := s.slots[i]
-		if len(k) == 0 {
-			return i, false
+// find returns where in text key is and its slot, -1 in a set without a
+// table, or false.
+func (s *strSet) find(key string) (at, slot int, ok bool) {
+	t := s.table
+	if t == nil {
+		for at := 0; at < len(s.text); {
+			k, next, live := s.entry(at)
+			if live && k == key {
+				return at, -1, true
+			}
+			at = next
 		}
-		if k == key {
-			return i, true
+		return 0, 0, false
+	}
+	h := hashKey(key)
+	want := uint8(ctrlOf(h))
+	for i := t.home(h); t.ctrl[i] != ctrlEmpty; {
+		if t.ctrl[i] == want {
+			if k, _, _ := s.entry(int(t.at[i])); k == key {
+				return int(t.at[i]), i, true
+			}
 		}
-		i++
-		if i == len(s.slots) {
+		if i++; i == len(t.ctrl) {
 			i = 0
 		}
 	}
+	return 0, 0, false
 }
 
 // Has reports whether key is a member.
 func (s *strSet) Has(key string) bool {
-	if key == "" {
-		return s.hasEmpty
+	if _, _, ok := s.find(key); ok {
+		return true
 	}
-	if !s.hashed {
-		for _, k := range s.slots[:s.n] {
-			if k == key {
-				return true
-			}
-		}
-		return false
-	}
-	_, ok := s.find(key)
-	return ok
+	return s.table != nil && s.table.more != nil && s.table.more.Has(key)
 }
 
 // Add adds key and reports whether it was new.
 func (s *strSet) Add(key string) bool {
-	if key == "" {
-		if s.hasEmpty {
-			return false
-		}
-		s.hasEmpty = true
-		return true
-	}
-	if !s.hashed {
-		for _, k := range s.slots[:s.n] {
-			if k == key {
-				return false
-			}
-		}
-		if s.n < strSetSmall {
-			s.slots = append(s.slots[:s.n], key)
-			s.n++
-			return true
-		}
-		s.rehash(strSetSmall * 2)
-	} else if (s.n+1)*8 > len(s.slots)*7 {
-		s.rehash(len(s.slots) + len(s.slots)/2)
-	}
-	i, ok := s.find(key)
-	if ok {
+	if s.Has(key) {
 		return false
 	}
-	s.slots[i] = key
+	size := entrySize(key)
+	if len(s.text)+size > cap(s.text) && int(s.gaps) > len(s.text)/4 {
+		s.pack()
+	}
+	if len(s.text)+size > strSetText {
+		if s.table == nil {
+			s.index(strSetSmall * 2)
+		}
+		if s.table.more == nil {
+			s.table.more = newStrSet()
+		}
+		return s.table.more.Add(key)
+	}
+	at := len(s.text)
+	s.text = binary.AppendUvarint(slices.Grow(s.text, size), uint64(len(key))<<1)
+	s.text = append(s.text, key...)
 	s.n++
+	switch t := s.table; {
+	case t == nil:
+		if s.n > strSetSmall {
+			s.index(strSetSmall * 2)
+		}
+	case (t.used+1)*8 > len(t.ctrl)*7:
+		s.index(max(int(s.n)*3/2, strSetSmall*2))
+	default:
+		t.place(hashKey(key), at)
+	}
 	return true
+}
+
+func (t *strTable) place(h uint64, at int) {
+	i := t.home(h)
+	for t.ctrl[i] >= ctrlLive {
+		if i++; i == len(t.ctrl) {
+			i = 0
+		}
+	}
+	if t.ctrl[i] == ctrlEmpty {
+		t.used++
+	}
+	t.ctrl[i], t.at[i] = uint8(ctrlOf(h)), uint32(at)
+}
+
+// index makes the table anew with size slots.
+func (s *strSet) index(size int) {
+	t := &strTable{at: make([]uint32, size), ctrl: make([]uint8, size)}
+	if s.table != nil {
+		t.more = s.table.more
+	}
+	s.table = t
+	for at := 0; at < len(s.text); {
+		key, next, live := s.entry(at)
+		if live {
+			t.place(hashKey(key), at)
+		}
+		at = next
+	}
 }
 
 // Remove removes key and reports whether it was a member.
 func (s *strSet) Remove(key string) bool {
-	if key == "" {
-		if !s.hasEmpty {
+	at, slot, ok := s.find(key)
+	if !ok {
+		if s.table == nil || s.table.more == nil || !s.table.more.Remove(key) {
 			return false
 		}
-		s.hasEmpty = false
+		if s.table.more.Len() == 0 {
+			s.table.more = nil
+		}
 		return true
 	}
-	if !s.hashed {
-		for i, k := range s.slots[:s.n] {
-			if k == key {
-				last := s.n - 1
-				s.slots[i] = s.slots[last]
-				s.slots[last] = ""
-				s.n--
-				return true
-			}
-		}
-		return false
+	if slot >= 0 {
+		s.table.ctrl[slot] = ctrlDeleted
 	}
-	i, ok := s.find(key)
-	if !ok {
-		return false
-	}
-	// Backward-shift deletion: move later members of the probe run into
-	// the gap when the gap lies between their home and their slot, so no
-	// tombstones are needed.
-	size := len(s.slots)
-	j := i
-	for {
-		j++
-		if j == size {
-			j = 0
-		}
-		k := s.slots[j]
-		if len(k) == 0 {
-			break
-		}
-		// k moves into the gap when the gap is no further from k's home
-		// than k's own slot, going round the table.
-		h := s.home(k)
-		if (j-h+size)%size >= (j-i+size)%size {
-			s.slots[i] = k
-			i = j
-		}
-	}
-	s.slots[i] = ""
+	s.text[at] |= 1
+	s.gaps += uint32(entrySize(key))
 	s.n--
-	if s.n <= strSetSmall/2 {
-		s.toSmall()
-	} else if s.n*4 < size && size > strSetSmall*2 {
-		s.rehash(max(strSetSmall*2, s.n*2))
+	if int(s.gaps) > len(s.text)/2 {
+		s.pack()
 	}
 	return true
 }
 
-// rehash moves the members to a hashed table of size slots.
-func (s *strSet) rehash(size int) {
-	old := s.slots
-	if !s.hashed {
-		old = old[:s.n]
-	}
-	s.slots = make([]string, size)
-	s.hashed = true
-	for _, k := range old {
-		if len(k) == 0 {
-			continue
+// pack closes the gaps in text, and makes the table fit.
+func (s *strSet) pack() {
+	text := make([]byte, 0, len(s.text)-int(s.gaps))
+	for at := 0; at < len(s.text); {
+		_, next, live := s.entry(at)
+		if live {
+			text = append(text, s.text[at:next]...)
 		}
-		i, _ := s.find(k)
-		s.slots[i] = k
+		at = next
 	}
-}
-
-// toSmall turns a hashed set with few members back into a plain slice.
-func (s *strSet) toSmall() {
-	small := make([]string, 0, strSetSmall)
-	for _, k := range s.slots {
-		if len(k) != 0 {
-			small = append(small, k)
-		}
+	s.text, s.gaps = text, 0
+	switch {
+	case s.table == nil:
+	case s.n <= strSetSmall/2 && s.table.more == nil:
+		s.table = nil
+	default:
+		s.index(max(int(s.n)*3/2, strSetSmall*2))
 	}
-	s.slots, s.hashed = small, false
 }
 
 // Range calls fn with every member until it returns false.
 func (s *strSet) Range(fn func(key string) bool) {
-	if s.hasEmpty && !fn("") {
-		return
-	}
-	slots := s.slots
-	if !s.hashed {
-		slots = slots[:s.n]
-	}
-	for _, k := range slots {
-		if len(k) != 0 && !fn(k) {
-			return
+	for ; s != nil; s = s.rest() {
+		for at := 0; at < len(s.text); {
+			key, next, live := s.entry(at)
+			if live && !fn(key) {
+				return
+			}
+			at = next
 		}
 	}
 }
 
+func (s *strSet) rest() *strSet {
+	if s.table == nil {
+		return nil
+	}
+	return s.table.more
+}
+
 // AppendTo appends the members to out.
 func (s *strSet) AppendTo(out []string) []string {
-	if s.hasEmpty {
-		out = append(out, "")
-	}
-	slots := s.slots
-	if !s.hashed {
-		return append(out, slots[:s.n]...)
-	}
-	for _, k := range slots {
-		if len(k) != 0 {
-			out = append(out, k)
-		}
-	}
+	s.Range(func(key string) bool {
+		out = append(out, key)
+		return true
+	})
 	return out
 }

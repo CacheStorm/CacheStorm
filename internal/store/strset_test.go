@@ -4,6 +4,7 @@ import (
 	"math/rand"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -11,7 +12,16 @@ import (
 // that cross the small and hashed forms both ways, the empty key included.
 func TestStrSetMatchesMapX(t *testing.T) {
 	r := rand.New(rand.NewSource(1))
+	most := strSetText
+	defer func() { strSetText = most }()
 	for round := 0; round < 40; round++ {
+		strSetText = most
+		if round%4 == 3 {
+			// The text is full early, and the rest goes to further sets.
+			strSetText = 100 + r.Intn(20000)
+		}
+		long := strings.Repeat("x", 100*(round%3))
+		var views, copies []string
 		s := newStrSet()
 		ref := map[string]struct{}{}
 		universe := 1 + r.Intn(3000)
@@ -19,6 +29,14 @@ func TestStrSetMatchesMapX(t *testing.T) {
 			key := ""
 			if r.Intn(500) != 0 {
 				key = "k" + strconv.Itoa(r.Intn(universe))
+				if len(key)%2 == 0 {
+					key += long[:min(len(long), 10*len(key))]
+				}
+			}
+			if op%4000 == 0 {
+				for _, v := range s.AppendTo(nil) {
+					views, copies = append(views, v), append(copies, strings.Clone(v))
+				}
 			}
 			_, had := ref[key]
 			if r.Intn(3) == 0 {
@@ -40,6 +58,9 @@ func TestStrSetMatchesMapX(t *testing.T) {
 			if !s.Has(k) {
 				t.Fatalf("round %d: lost %q", round, k)
 			}
+		}
+		if !slices.Equal(views, copies) {
+			t.Fatalf("round %d: keys given out earlier changed", round)
 		}
 		got := s.AppendTo(nil)
 		want := make([]string, 0, len(ref))
@@ -66,13 +87,48 @@ func TestStrSetShrinksX(t *testing.T) {
 	for i := 0; i < 5000; i++ {
 		s.Add("k" + strconv.Itoa(i))
 	}
-	if !s.hashed || len(s.slots) > 5000*2 {
-		t.Fatalf("hashed=%v slots=%d for 5000 members", s.hashed, len(s.slots))
+	if s.table == nil || len(s.table.ctrl) > 5000*2 {
+		t.Fatalf("%d members have no table, or a large one", s.Len())
 	}
 	for i := 0; i < 4998; i++ {
 		s.Remove("k" + strconv.Itoa(i))
 	}
-	if s.hashed || s.Len() != 2 || !s.Has("k4998") || !s.Has("k4999") {
-		t.Fatalf("after removing: hashed=%v len=%d", s.hashed, s.Len())
+	if s.table != nil || len(s.text) > 40 || s.Len() != 2 || !s.Has("k4998") || !s.Has("k4999") {
+		t.Fatalf("after removing: %d bytes of text, len=%d", len(s.text), s.Len())
+	}
+}
+
+func BenchmarkStrSet(b *testing.B) {
+	for _, size := range []int{4, 1000, 200000} {
+		keys := make([]string, size)
+		for i := range keys {
+			keys[i] = "key:10000" + strconv.Itoa(1000000+i)
+		}
+		b.Run("add/"+strconv.Itoa(size), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i += size {
+				s := newStrSet()
+				for _, k := range keys {
+					s.Add(k)
+				}
+			}
+		})
+		s := newStrSet()
+		for _, k := range keys {
+			s.Add(k)
+		}
+		b.Run("readd/"+strconv.Itoa(size), func(b *testing.B) {
+			for i := range b.N {
+				k := keys[i*7919%size]
+				s.Remove(k)
+				s.Add(k)
+			}
+		})
+		b.Run("list/"+strconv.Itoa(size), func(b *testing.B) {
+			out := make([]string, 0, size)
+			for i := 0; i < b.N; i += size {
+				out = s.AppendTo(out[:0])
+			}
+		})
 	}
 }
