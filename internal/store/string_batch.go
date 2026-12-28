@@ -35,7 +35,7 @@ func (s *Store) SetStringBatch(pairs []StringPair, nx bool) (bool, error) {
 func (s *Store) SetStringBatchOpts(pairs []StringPair, opts BatchSetOptions) (bool, error) {
 	nx := opts.NX
 	// keys are the distinct keys in first-seen order and vals[i] the last
-	// value given for keys[i], built straight in stored form. An MSET names
+	// value given for keys[i]. An MSET names
 	// a handful of keys, so they are matched by a scan rather than a map,
 	// and the shard indices likewise.
 	keys := make([]string, 0, len(pairs))
@@ -45,8 +45,10 @@ func (s *Store) SetStringBatchOpts(pairs []StringPair, opts BatchSetOptions) (bo
 		index = make(map[string]int, len(pairs))
 	}
 	indices := make([]int, 0, min(len(pairs), NumShards))
-	for _, pair := range pairs {
-		value := NewCompactString(pair.Data, StringEncAuto)
+	values := make([]StringValue, len(pairs))
+	for i, pair := range pairs {
+		values[i].Data = pair.Data
+		value := &values[i]
 		if _, err := validateStoreWrite(pair.Key, value); err != nil {
 			return false, err
 		}

@@ -70,10 +70,6 @@ func (s *Shard) setLocked(key string, entry *Entry) (int64, *Entry) {
 
 // installLocked is setLocked, told whether the caller holds the value's lock.
 func (s *Shard) installLocked(key string, entry *Entry, held bool) (int64, *Entry) {
-	if sv, ok := entry.Value.(*StringValue); ok && sv.Enc != StringEncRaw {
-		entry.Value = compactValue(sv)
-	}
-	entry.bind(s.plain)
 	oldMem, oldTag := int64(0), int64(0)
 	h := hashKey(key)
 	var old *Entry
@@ -85,8 +81,11 @@ func (s *Shard) installLocked(key string, entry *Entry, held bool) (int64, *Entr
 	if old != entry {
 		if entry.Key() != key {
 			entry = entry.rehome(key)
-			entry.bind(s.plain)
 		}
+		if sv, ok := entry.Value.(*StringValue); ok && sv.Enc != StringEncRaw {
+			entry.Value = compactValue(sv)
+		}
+		entry.bind(s.plain)
 		if exists {
 			s.subExpiry(old, old.ExpiresAt.Load())
 		}
@@ -95,7 +94,7 @@ func (s *Shard) installLocked(key string, entry *Entry, held bool) (int64, *Entr
 	if exists {
 		// Credit what was charged for the old entry, not its current size:
 		// in-place changes since the last reaccounting were never charged.
-		word := old.accounted.Load()
+		word := old.charge()
 		oldMem, oldTag = word&chargeMask, sizeTagOf(word)
 		s.memUsage -= oldMem
 	} else {
@@ -106,11 +105,11 @@ func (s *Shard) installLocked(key string, entry *Entry, held bool) (int64, *Entr
 	}
 
 	if old != entry {
-		entry.accounted.Store(0)
+		entry.setCharge(0)
 	}
 	word := accountWord(key, entry, held)
 	newMem := word & chargeMask
-	entry.accounted.Store(word)
+	entry.setCharge(word)
 	s.moveKeysize(oldTag, sizeTagOf(word))
 	s.memUsage += newMem
 	if !exists {
@@ -138,7 +137,7 @@ func (s *Shard) installLocked(key string, entry *Entry, held bool) (int64, *Entr
 // deleteLocked removes key and returns the bytes freed. The caller holds s.mu
 // and has checked that the key is present.
 func (s *Shard) deleteLocked(key string, entry *Entry) int64 {
-	word := entry.accounted.Load()
+	word := entry.charge()
 	mem := word & chargeMask
 	s.moveKeysize(sizeTagOf(word), 0)
 	s.memUsage -= mem
@@ -164,7 +163,7 @@ func (s *Shard) deleteLocked(key string, entry *Entry) int64 {
 func reaccountIn[K string | []byte](s *Shard, key K) int64 {
 	s.mu.RLock()
 	entry, ok := s.data.lookup(viewOf(key))
-	same := ok && accountWord(key, entry, false) == entry.accounted.Load()
+	same := ok && accountWord(key, entry, false) == entry.charge()
 	s.mu.RUnlock()
 	if !ok || same {
 		return 0
@@ -183,7 +182,7 @@ func reaccountIn[K string | []byte](s *Shard, key K) int64 {
 // it was last accounted and returns the memory delta. The caller holds s.mu.
 func rechargeLocked[K string | []byte](s *Shard, key K, entry *Entry) int64 {
 	cur := accountWord(key, entry, false)
-	prev := entry.accounted.Swap(cur)
+	prev := entry.setCharge(cur)
 	s.moveKeysize(sizeTagOf(prev), sizeTagOf(cur))
 	if s.memOn {
 		s.trackMemLocked(string(key), prev, cur)

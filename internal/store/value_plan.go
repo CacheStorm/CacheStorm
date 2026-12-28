@@ -147,8 +147,7 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 		}
 		var entry *Entry
 		if snapshot != nil {
-			entry = snapshot.rehome(key)
-			entry.Value = value
+			entry = snapshot.rehomeWith(key, value)
 		} else if options != nil {
 			entry = newEntryFor(key, value)
 			if live {
@@ -168,8 +167,7 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 			if value == current {
 				entry = previous
 			} else {
-				entry = previous.rehome(key)
-				entry.Value = value
+				entry = previous.rehomeWith(key, value)
 			}
 			entry.Touch()
 		} else {

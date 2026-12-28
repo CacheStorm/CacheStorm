@@ -5,13 +5,26 @@ import (
 	"unsafe"
 )
 
+// FrozenString is a string value that is not changed in place: a
+// CompactString or an InlineString. Its Bytes are shared and must not be
+// modified.
+type FrozenString interface {
+	Value
+	Bytes() []byte
+	Encoding() StringEncoding
+	// MarkRaw gives the string the raw encoding in place, as Redis' bit
+	// writes do to a string they leave unchanged. The caller holds the
+	// shard lock.
+	MarkRaw()
+}
+
 // CompactString is a string value that is not changed in place, held in a
 // single allocation: one encoding byte, the length as a uvarint, then the
 // bytes. Being one pointer it converts to a Value without allocating, so a
 // key set with SET costs one small pointer-free object for its value, where
 // a *StringValue costs a 32-byte header plus a second allocation for the
-// bytes. setLocked stores every string that is not raw in this form; a
-// command that changes a string builds a new *StringValue, as it already
+// bytes. setLocked stores every string that is not raw in this form, or as
+// an InlineString when it is short; a command that changes a string builds a new *StringValue, as it already
 // must for one that is not raw.
 type CompactString struct{ p *byte }
 
@@ -74,6 +87,8 @@ func StringOf(v Value) ([]byte, StringEncoding, bool) {
 	switch s := v.(type) {
 	case *StringValue:
 		return s.Data, s.Enc, true
+	case InlineString:
+		return s.Bytes(), s.Encoding(), true
 	case CompactString:
 		enc, b := s.parts()
 		return b, enc, true
@@ -90,20 +105,18 @@ func compactValue(v Value) Value {
 	return v
 }
 
-// MarkRaw gives the string the raw encoding in place, as Redis' bit writes
-// do to a string they leave unchanged. The caller holds the shard lock.
+// MarkRaw implements FrozenString.
 func (c CompactString) MarkRaw() { *c.p = byte(StringEncRaw) }
 
 // AsStringValue returns a string value in either form as a *StringValue.
-// For a CompactString it is a new header over the shared bytes, which the
+// For a FrozenString it is a new header over the shared bytes, which the
 // caller must not modify; it is for readers that want one shape.
 func AsStringValue(v Value) (*StringValue, bool) {
 	switch s := v.(type) {
 	case *StringValue:
 		return s, true
-	case CompactString:
-		enc, b := s.parts()
-		return &StringValue{Data: b, Enc: enc}, true
+	case FrozenString:
+		return &StringValue{Data: s.Bytes(), Enc: s.Encoding()}, true
 	}
 	return nil, false
 }

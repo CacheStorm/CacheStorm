@@ -91,7 +91,7 @@ func (s *Shard) startMemLocked() {
 	}
 	s.memOn, s.memhist = true, new(KeysizeHist)
 	for key, e := range s.data.all() {
-		s.memMoveLocked(key, 0, e.accounted.Load())
+		s.memMoveLocked(key, 0, e.charge())
 	}
 }
 

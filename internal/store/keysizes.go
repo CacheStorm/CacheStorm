@@ -18,7 +18,7 @@ const (
 	KeysizeTypes = 6
 	KeysizeBins  = 50
 
-	chargeBits = 52
+	chargeBits = 46
 	chargeMask = 1<<chargeBits - 1
 )
 
@@ -26,7 +26,20 @@ const (
 // and bin.
 type KeysizeHist [KeysizeTypes][KeysizeBins]int64
 
-func (e *Entry) charged() int64 { return e.accounted.Load() & chargeMask }
+// charge is what the shard last accounted for the entry: its footprint and
+// its keysizes tag, without what the word's top byte says of its value (see
+// InlineString).
+func (e *Entry) charge() int64 { return int64(e.accounted.Load() &^ textMask) }
+
+// setCharge records charge and returns the one before. The caller holds the
+// shard lock.
+func (e *Entry) setCharge(charge int64) int64 {
+	old := e.accounted.Load()
+	e.accounted.Store(old&textMask | uint64(charge))
+	return int64(old &^ textMask)
+}
+
+func (e *Entry) charged() int64 { return e.charge() & chargeMask }
 
 func sizeTagOf(word int64) int64 { return word >> chargeBits }
 
@@ -37,7 +50,7 @@ func sizeTagOf(word int64) int64 { return word >> chargeBits }
 func accountWord[K string | []byte](key K, entry *Entry, held bool) int64 {
 	tag, ok := sizeTag(entry.Value, held)
 	if !ok {
-		tag = sizeTagOf(entry.accounted.Load())
+		tag = sizeTagOf(entry.charge())
 	}
 	// A collection's size is read without its lock from counters a writer
 	// updates one after the other, so a read beside a write can be off for
@@ -70,6 +83,8 @@ func sizeTag(v Value, held bool) (int64, bool) {
 	switch v := v.(type) {
 	case *StringValue:
 		n = len(v.Data)
+	case InlineString:
+		n = v.len()
 	case CompactString:
 		n = len(v.Bytes())
 	case *HyperLogLogValue:

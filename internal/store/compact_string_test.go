@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 )
 
@@ -44,8 +45,16 @@ func TestCompactStringRoundTrip(t *testing.T) {
 	}
 	if e, _ := s.Get("plain"); e == nil {
 		t.Fatal("plain missing")
+	} else if _, ok := e.Value.(InlineString); !ok {
+		t.Fatalf("plain stored as %T, want InlineString", e.Value)
+	}
+	if err := s.Set("long", &StringValue{Data: make([]byte, 100)}, SetOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Get("long"); e == nil {
+		t.Fatal("long missing")
 	} else if _, ok := e.Value.(CompactString); !ok {
-		t.Fatalf("plain stored as %T, want CompactString", e.Value)
+		t.Fatalf("long stored as %T, want CompactString", e.Value)
 	}
 	if e, _ := s.Get("raw"); e == nil || e.Value != Value(raw) {
 		t.Fatal("a raw string was not kept as its *StringValue")
@@ -60,5 +69,43 @@ func TestCompactStringAllocations(t *testing.T) {
 		_ = v
 	}); n != 1 {
 		t.Fatalf("NewCompactString made %.0f allocations, want 1", n)
+	}
+}
+
+// A short string is held by its entry with its key, in every size of both,
+// and is copied when the entry is given another key.
+func TestInlineStrings(t *testing.T) {
+	for n := range inlineKeyMax + 3 {
+		for size := range inlineTextMax + 3 {
+			key, text := strings.Repeat("k", n), []byte(strings.Repeat("v", size))
+			enc := StringEncoding(n % 3)
+			if enc == StringEncRaw {
+				enc = StringEncAuto
+			}
+			e := newEntryFor(key, &StringValue{Data: text, Enc: enc})
+			_, inline := e.Value.(InlineString)
+			if inline != (n <= inlineKeyMax && size <= inlineTextMax) {
+				t.Fatalf("a key of %d and a value of %d bytes: inline %v", n, size, inline)
+			}
+			if !inline {
+				continue
+			}
+			e.Touch()
+			if e.setCharge(chargeMask|0x3FF<<chargeBits) != 0 || e.charged() != chargeMask || sizeTagOf(e.charge()) != 0x3FF {
+				t.Fatal("the charge is not what was set")
+			}
+			v := e.Value.(FrozenString)
+			if e.Key() != key || v.String() != string(text) || v.Encoding() != enc || v.SizeOf() != int64(size)+24 {
+				t.Fatalf("a key of %d and a value of %d bytes: %q, %q, encoding %d", n, size, e.Key(), v, v.Encoding())
+			}
+			v.MarkRaw()
+			moved := e.rehome("moved")
+			if m := moved.Value.(InlineString); m.e != moved || m.String() != string(text) || m.Encoding() != StringEncRaw || moved.charge() != 0 {
+				t.Fatalf("moved: %q, encoding %d, charge %d", m, m.Encoding(), moved.charge())
+			}
+			if e.charged() != chargeMask || moved.Key() != "moved" {
+				t.Fatal("moving changed the entry or lost the key")
+			}
+		}
 	}
 }

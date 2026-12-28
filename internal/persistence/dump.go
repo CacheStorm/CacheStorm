@@ -56,7 +56,7 @@ func appendDumpValue(out []byte, value store.Value) ([]byte, uint16, error) {
 	case *store.StringValue:
 		out = append(out, 0)
 		bytesStr(v.Data)
-	case store.CompactString:
+	case store.FrozenString:
 		out = append(out, 0)
 		bytesStr(v.Bytes())
 	case *store.ListValue:

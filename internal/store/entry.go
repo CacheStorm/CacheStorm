@@ -579,8 +579,10 @@ type Entry struct {
 	ExpiresAt atomic.Int64
 	// accounted is the footprint (MemoryUsage plus key overhead) the shard
 	// last charged for this entry. Removal credits exactly this much, and
-	// Store.Reaccount charges the difference after an in-place change.
-	accounted atomic.Int64
+	// Store.Reaccount charges the difference after an in-place change. The
+	// top byte describes a string value held inline (InlineString); charge
+	// and setCharge leave it out.
+	accounted atomic.Uint64
 }
 
 func NewEntry(value Value) *Entry {
@@ -731,9 +733,11 @@ func (e *Entry) bind(plain *entryMeta) {
 
 // rehome returns a new entry for the same value with the same metadata, to
 // be installed under key.
-func (e *Entry) rehome(key string) *Entry {
-	n := newKeyEntry(key)
-	n.Value = e.Value
+func (e *Entry) rehome(key string) *Entry { return e.rehomeWith(key, e.Value) }
+
+// rehomeWith is rehome with value in place of the entry's own.
+func (e *Entry) rehomeWith(key string, value Value) *Entry {
+	n := newEntryHolding(key, value)
 	if tags := e.TagList(); len(tags) > 0 {
 		n.meta.Store(sharedMeta(nil, tags))
 	}

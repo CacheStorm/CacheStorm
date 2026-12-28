@@ -118,7 +118,7 @@ func prepareBitmapValue(value store.Value, prepare func([]byte) (store.ValuePlan
 		return prepare(nil)
 	case *store.StringValue:
 		return prepare(v.Data)
-	case store.CompactString:
+	case store.FrozenString:
 		return prepare(v.Bytes())
 	case *BitmapValue:
 		v.mu.RLock()
@@ -137,7 +137,7 @@ func markRawString(v store.Value) {
 	switch sv := v.(type) {
 	case *store.StringValue:
 		sv.Enc = store.StringEncRaw
-	case store.CompactString:
+	case store.FrozenString:
 		sv.MarkRaw()
 	}
 }

@@ -183,7 +183,7 @@ func cmdCacheExport(ctx *Context) error {
 					entryData = append(entryData,
 						resp.BulkString("value"), resp.BulkBytes(v.Data),
 					)
-				case store.CompactString:
+				case store.FrozenString:
 					entryData = append(entryData,
 						resp.BulkString("value"), resp.BulkBytes(v.Bytes()),
 					)

@@ -263,7 +263,7 @@ const (
 // its compact encoding.
 func getEncoding(v store.Value) string {
 	switch val := v.(type) {
-	case store.CompactString:
+	case store.FrozenString:
 		sv, _ := store.AsStringValue(val)
 		return getEncoding(sv)
 	case *store.StringValue:

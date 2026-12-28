@@ -4,8 +4,9 @@ import "unsafe"
 
 // An entry in the keyspace holds its key: the bytes follow the Entry in the
 // same allocation, up to inlineKeyMax of them, and a longer key is a string
-// there. The key's length is in the top byte of the access word, so a key
-// of 16 bytes and its entry take 64 bytes together.
+// there. The key's length is in the top byte of the access word. A short
+// string value follows the key (InlineString), so a key of 16 bytes and its
+// value of 16 take 80 bytes together.
 
 const (
 	inlineKeyMax = 112
@@ -28,7 +29,8 @@ type keyedEntry[T any] struct {
 	_ T
 }
 
-// allocEntry returns an empty entry with room for a key of n bytes.
+// allocEntry returns an empty entry with room for n bytes behind it, at
+// most inlineKeyMax + inlineTextMax.
 func allocEntry(n int) *Entry {
 	switch (n + 15) / 16 {
 	case 0:
@@ -46,30 +48,55 @@ func allocEntry(n int) *Entry {
 	case 6:
 		return &new(keyedEntry[[96]byte]).Entry
 	case 7:
-		return &new(keyedEntry[[inlineKeyMax]byte]).Entry
+		return &new(keyedEntry[[112]byte]).Entry
+	case 8:
+		return &new(keyedEntry[[128]byte]).Entry
+	case 9:
+		return &new(keyedEntry[[144]byte]).Entry
+	case 10:
+		return &new(keyedEntry[[160]byte]).Entry
+	case 11:
+		return &new(keyedEntry[[176]byte]).Entry
 	}
-	return &new(longKeyEntry).Entry
+	panic("store: no entry of that size")
 }
 
-// newKeyEntry returns an entry holding key, without a value.
-func newKeyEntry(key string) *Entry {
-	e := allocEntry(len(key))
+func (e *Entry) bytesAt(at, n int) []byte {
+	return unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(e), keyOffset+uintptr(at))), n)
+}
+
+// newEntryHolding returns an entry of value to be installed under key.
+func newEntryHolding(key string, value Value) *Entry {
 	if len(key) > inlineKeyMax {
-		(*longKeyEntry)(unsafe.Pointer(e)).key = key
+		e := &longKeyEntry{key: key}
+		e.Value = value
 		e.access.Store(longKey << keyLenShift)
-		return e
+		return &e.Entry
 	}
+	text, enc, inline := inlineText(value)
+	if !inline {
+		text = nil
+	}
+	e := allocEntry(len(key) + len(text))
 	if len(key) > 0 {
-		copy(unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(e), keyOffset)), len(key)), key)
+		copy(e.bytesAt(0, len(key)), key)
 	}
 	e.access.Store(uint64(len(key)) << keyLenShift)
+	if !inline {
+		e.Value = value
+		return e
+	}
+	if len(text) > 0 {
+		copy(e.bytesAt(len(key), len(text)), text)
+	}
+	e.accounted.Store(textHead(len(text), enc))
+	e.Value = InlineString{e}
 	return e
 }
 
 // newEntryFor is NewEntry of an entry to be installed under key.
 func newEntryFor(key string, value Value) *Entry {
-	e := newKeyEntry(key)
-	e.Value = value
+	e := newEntryHolding(key, value)
 	e.setAccess(newAccess(nowUnix()))
 	return e
 }

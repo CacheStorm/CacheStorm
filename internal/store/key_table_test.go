@@ -72,7 +72,7 @@ func TestKeyTableAgainstMap(t *testing.T) {
 			key := keys[r.Intn(len(keys))]
 			h := hashKey(key)
 			if r.Intn(100) < grow {
-				e := newKeyEntry(key)
+				e := newEntryHolding(key, nil)
 				if slot := table.slot(h, key); slot != nil {
 					*slot = e
 				} else {
@@ -105,7 +105,7 @@ func TestKeyTablePresize(t *testing.T) {
 		want := map[string]*Entry{}
 		for i := range n {
 			key := strconv.Itoa(i)
-			e := newKeyEntry(key)
+			e := newEntryHolding(key, nil)
 			table.insert(hashKey(key), e)
 			want[key] = e
 		}
@@ -125,7 +125,7 @@ func TestKeyTableScanWhileResizing(t *testing.T) {
 		stay := 1 + r.Intn(3000)
 		for i := range stay {
 			key := "stay" + strconv.Itoa(i)
-			table.insert(hashKey(key), newKeyEntry(key))
+			table.insert(hashKey(key), newEntryHolding(key, nil))
 		}
 		var passing []string
 		seen := map[string]int{}
@@ -148,7 +148,7 @@ func TestKeyTableScanWhileResizing(t *testing.T) {
 			for range r.Intn(300) {
 				if growing {
 					key := "pass" + strconv.Itoa(r.Int())
-					table.insert(hashKey(key), newKeyEntry(key))
+					table.insert(hashKey(key), newEntryHolding(key, nil))
 					passing = append(passing, key)
 				} else if len(passing) > 0 {
 					key := passing[len(passing)-1]
@@ -203,7 +203,7 @@ func BenchmarkKeyTable(b *testing.B) {
 		var table keyTable
 		for i := range keys {
 			keys[i] = "key:10000" + strconv.Itoa(1000000+i*7919%size)
-			entries[i] = newKeyEntry(keys[i])
+			entries[i] = newEntryHolding(keys[i], nil)
 			m[keys[i]] = entries[i]
 			if table.get(keys[i]) == nil {
 				table.insert(hashKey(keys[i]), entries[i])

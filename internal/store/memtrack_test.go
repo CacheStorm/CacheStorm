@@ -17,7 +17,7 @@ func recountMemory(s *Store) (KeysizeHist, map[int]int64) {
 	for _, sh := range &s.shards {
 		sh.mu.RLock()
 		for key, e := range sh.data.all() {
-			w := e.accounted.Load()
+			w := e.charge()
 			if t := memTypeOf(w); t >= 0 {
 				h[t][memBin(w&chargeMask)]++
 			}
