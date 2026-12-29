@@ -155,6 +155,14 @@ func (t *keyTable) lookup(key string) (*Entry, bool) {
 	return e, e != nil
 }
 
+// lookupAt is lookup of a key whose hash is h.
+func (t *keyTable) lookupAt(h uint64, key string) (*Entry, bool) {
+	if slot := t.slot(h, key); slot != nil {
+		return *slot, true
+	}
+	return nil, false
+}
+
 // insert adds e, whose key has hash h and is not in the table.
 func (t *keyTable) insert(h uint64, e *Entry) {
 	if t.dir == nil {

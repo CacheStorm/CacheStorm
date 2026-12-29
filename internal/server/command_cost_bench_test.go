@@ -104,6 +104,8 @@ func BenchmarkCommandCost(b *testing.B) {
 			}
 			return []string{"LPOP", "list"}
 		}},
+		{"RPUSHKEYS", func(i int) []string { return []string{"RPUSH", fmt.Sprintf("list:%012d", i*61), "xxx"} }},
+		{"SADDKEYS", func(i int) []string { return []string{"SADD", fmt.Sprintf("set:%012d", i*61), "xxx"} }},
 		{"PING", func(int) []string { return []string{"PING"} }},
 	} {
 		b.Run(bc.name, func(b *testing.B) {

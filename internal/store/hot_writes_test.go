@@ -82,3 +82,55 @@ func TestHashPairsAgainstMapX(t *testing.T) {
 		}
 	}
 }
+
+// PushList against a slice, from both ends and past one block, with the
+// elements overwritten afterwards; what is charged is what the list takes.
+func TestPushListAgainstSliceX(t *testing.T) {
+	r := rand.New(rand.NewSource(5))
+	for range 20 {
+		s := NewStore()
+		var want []string
+		for range 300 {
+			left := r.Intn(2) == 0
+			var els [][]byte
+			for range 1 + r.Intn(6) {
+				el := strings.Repeat(string(rune('a'+r.Intn(26))), r.Intn(1+r.Intn(300)))
+				els = append(els, []byte(el))
+				if left {
+					want = append([]string{el}, want...)
+				} else {
+					want = append(want, el)
+				}
+			}
+			n, err := s.PushList("l", els, left)
+			if err != nil || n != len(want) {
+				t.Fatalf("length %d, want %d (%v)", n, len(want), err)
+			}
+			for _, el := range els {
+				for i := range el {
+					el[i] = '#'
+				}
+			}
+		}
+		entry, _ := s.Get("l")
+		list := entry.Value.(*ListValue)
+		for i, el := range list.Elements() {
+			if string(el) != want[i] {
+				t.Fatalf("element %d: %q, want %q", i, el, want[i])
+			}
+		}
+		if size, again := list.SizeOf(), list.Clone().SizeOf(); size != again {
+			t.Fatalf("size %d, counted anew %d", size, again)
+		}
+		if d := reaccountIn(s.shards[s.shardIndex("l")], "l"); d != 0 {
+			t.Fatalf("the list was charged %d too little", d)
+		}
+	}
+	s := NewStore()
+	if err := s.Set("str", &StringValue{Data: []byte("x")}, SetOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PushList("str", [][]byte{[]byte("a")}, false); err != ErrWrongType {
+		t.Fatal(err)
+	}
+}

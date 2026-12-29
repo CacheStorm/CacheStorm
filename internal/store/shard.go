@@ -166,8 +166,9 @@ func (s *Shard) deleteLocked(key string, entry *Entry) int64 {
 // reaccountIn charges the change in key's footprint since it was last
 // accounted; a []byte key is looked up without being copied.
 func reaccountIn[K string | []byte](s *Shard, key K) int64 {
+	h := hashKey(viewOf(key))
 	s.mu.RLock()
-	entry, ok := s.data.lookup(viewOf(key))
+	entry, ok := s.data.lookupAt(h, viewOf(key))
 	same := ok && accountWord(key, entry, false) == entry.charge()
 	s.mu.RUnlock()
 	if !ok || same {
@@ -176,7 +177,7 @@ func reaccountIn[K string | []byte](s *Shard, key K) int64 {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	entry, ok = s.data.lookup(viewOf(key))
+	entry, ok = s.data.lookupAt(h, viewOf(key))
 	if !ok {
 		return 0
 	}

@@ -18,6 +18,9 @@ type ValuePlan struct {
 	// text is the string to install when isText is set.
 	text   []byte
 	isText bool
+	// admitted is set for a write that maxmemory was checked for before it
+	// ran: it may take memory past the limit, and the next one is refused.
+	admitted bool
 }
 
 type planOp interface {
@@ -141,7 +144,7 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 			oldMem = previous.charged()
 		}
 		delta := newMem - oldMem
-		reserved := s.memTracker != nil && !s.clock.loading.Load()
+		reserved := s.memTracker != nil && !s.clock.loading.Load() && !plan.admitted
 		if reserved && !s.memTracker.TryReserve(delta) && (!overshoot || !s.memTracker.TryReserveBlessed(delta)) {
 			tooLarge := !s.memTracker.withinLimit(newMem)
 			unlock()

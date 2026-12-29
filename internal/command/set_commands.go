@@ -66,10 +66,13 @@ func cmdSADD(ctx *Context) error {
 	// The logically expired members are removed first, each with its SREM:
 	// a member added again must not silently take the place of one that a
 	// replica or the AOF would keep with its old expiry.
-	if set, err := peekSet(ctx, key); err == nil {
-		sweepSet(ctx, key, set)
+	added, expiring, err := ctx.Store.AddLastingSetMembers(key, members)
+	if expiring {
+		if set, err := peekSet(ctx, key); err == nil {
+			sweepSet(ctx, key, set)
+		}
+		added, err = ctx.Store.AddSetMembers(key, members)
 	}
-	added, err := ctx.Store.AddSetMembers(key, members)
 	if err != nil {
 		return ctx.WriteError(err)
 	}

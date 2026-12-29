@@ -299,6 +299,18 @@ func (v *ListValue) PushFront(items ...[]byte) {
 	v.noteAdded(items...)
 }
 
+// pushEachFront prepends els one after the other, so that the last becomes
+// the head. The caller holds the value's lock.
+func (v *ListValue) pushEachFront(els [][]byte) {
+	v.makeRoom(totalLen(els), len(els))
+	batch := listBatch(els)
+	for _, el := range els {
+		v.l.pushFront(el, batch)
+		batch -= listEntrySize(len(el))
+	}
+	v.noteAdded(els...)
+}
+
 func totalLen(items [][]byte) int {
 	n := 0
 	for _, el := range items {

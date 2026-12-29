@@ -64,29 +64,7 @@ func listPush(ctx *Context, left bool) error {
 	}
 
 	key := ctx.ArgString(0)
-	argCount := ctx.ArgCount() - 1
-	push := func(list *store.ListValue) {
-		// The list copies the elements.
-		var few [4][]byte
-		items := few[:0]
-		if argCount > len(few) {
-			items = make([][]byte, 0, argCount)
-		}
-		if left {
-			// LPUSH inserts in reverse order: the last argument ends up at the head.
-			for i := argCount; i > 0; i-- {
-				items = append(items, ctx.Arg(i))
-			}
-			list.PushFront(items...)
-			return
-		}
-		list.PushBack(append(items, ctx.Args[1:]...)...)
-	}
-	list, created, err := lockOrInstall(ctx, key, func() *store.ListValue {
-		list := &store.ListValue{}
-		push(list)
-		return list
-	})
+	length, err := ctx.Store.PushList(key, ctx.Args[1:], left)
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -94,18 +72,8 @@ func listPush(ctx *Context, left bool) error {
 	if left {
 		event = "lpush"
 	}
-	if created {
-		ctx.notify(store.NotifyList, event, key)
-		return ctx.WriteInteger(int64(argCount))
-	}
-
-	push(list)
-	length := int64(list.Len())
-	list.Unlock()
-
 	ctx.notify(store.NotifyList, event, key)
-	ctx.Store.KeyNotifier().NotifyKey(key)
-	return ctx.WriteInteger(length)
+	return ctx.WriteInteger(int64(length))
 }
 
 func cmdLPUSH(ctx *Context) error {

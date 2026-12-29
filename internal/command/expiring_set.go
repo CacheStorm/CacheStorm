@@ -151,8 +151,12 @@ func sweepSet(ctx *Context, key string, set *store.SetValue) bool {
 	if set == nil {
 		return false
 	}
-	now, next := setMemberClock(ctx), set.NextMemberExpiry()
-	if now == 0 || next == 0 || next >= now {
+	next := set.NextMemberExpiry()
+	if next == 0 {
+		return false
+	}
+	now := setMemberClock(ctx)
+	if now == 0 || next >= now {
 		return false
 	}
 	_, deleted := ctx.Store.ReapSetMembers(key, nil, now)

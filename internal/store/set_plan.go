@@ -6,8 +6,18 @@ import (
 )
 
 func (s *Store) AddSetMembers(key string, members []string) (int, error) {
-	added := 0
-	err := s.ApplyValuePlan(key, func(value Value) (ValuePlan, error) {
+	added, _, err := s.addSetMembers(key, members, true)
+	return added, err
+}
+
+// AddLastingSetMembers is AddSetMembers for a set none of whose members
+// expires. It leaves any other set as it is and reports that instead.
+func (s *Store) AddLastingSetMembers(key string, members []string) (added int, expiring bool, err error) {
+	return s.addSetMembers(key, members, false)
+}
+
+func (s *Store) addSetMembers(key string, members []string, anySet bool) (added int, expiring bool, err error) {
+	err = s.ApplyValuePlan(key, func(value Value) (ValuePlan, error) {
 		var set *SetValue
 		if value == nil {
 			set = &SetValue{}
@@ -17,6 +27,9 @@ func (s *Store) AddSetMembers(key string, members []string) (int, error) {
 			if !ok {
 				return ValuePlan{}, ErrWrongType
 			}
+		}
+		if expiring = !anySet && set.NextMemberExpiry() != 0; expiring {
+			return ValuePlan{}, nil
 		}
 		set.SizeOf()
 		set.Lock()
@@ -46,9 +59,9 @@ func (s *Store) AddSetMembers(key string, members []string) (int, error) {
 		}, unlock: set.Unlock}, nil
 	})
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return added, nil
+	return added, expiring, nil
 }
 
 // freshMembers returns the members the set does not hold yet, each once.
