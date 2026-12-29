@@ -65,22 +65,26 @@ func listPush(ctx *Context, left bool) error {
 
 	key := ctx.ArgString(0)
 	argCount := ctx.ArgCount() - 1
-	list, created, err := lockOrInstall(ctx, key, func() *store.ListValue {
-		elements := make([][]byte, argCount)
-		for i := 0; i < argCount; i++ {
-			if left {
-				// LPUSH inserts in reverse order: the last argument ends up at the head.
-				elements[i] = ctx.Arg(argCount - i)
-			} else {
-				elements[i] = ctx.Arg(i + 1)
-			}
+	push := func(list *store.ListValue) {
+		// The list copies the elements.
+		var few [4][]byte
+		items := few[:0]
+		if argCount > len(few) {
+			items = make([][]byte, 0, argCount)
 		}
-		list := &store.ListValue{}
 		if left {
-			list.PushFront(elements...)
-		} else {
-			list.PushBack(elements...)
+			// LPUSH inserts in reverse order: the last argument ends up at the head.
+			for i := argCount; i > 0; i-- {
+				items = append(items, ctx.Arg(i))
+			}
+			list.PushFront(items...)
+			return
 		}
+		list.PushBack(append(items, ctx.Args[1:]...)...)
+	}
+	list, created, err := lockOrInstall(ctx, key, func() *store.ListValue {
+		list := &store.ListValue{}
+		push(list)
 		return list
 	})
 	if err != nil {
@@ -95,19 +99,7 @@ func listPush(ctx *Context, left bool) error {
 		return ctx.WriteInteger(int64(argCount))
 	}
 
-	if left {
-		items := make([][]byte, argCount)
-		for i := 0; i < argCount; i++ {
-			items[i] = ctx.Arg(argCount - i)
-		}
-		list.PushFront(items...)
-	} else {
-		items := make([][]byte, argCount)
-		for i := 0; i < argCount; i++ {
-			items[i] = ctx.Arg(i + 1)
-		}
-		list.PushBack(items...)
-	}
+	push(list)
 	length := int64(list.Len())
 	list.Unlock()
 
@@ -227,7 +219,10 @@ func listPopGeneric(ctx *Context, left bool) error {
 		count = list.Len()
 	}
 	var popped [][]byte
-	if left {
+	var one []byte
+	if !hasCount {
+		one = list.PopOne(left)
+	} else if left {
 		popped = list.PopFront(count)
 	} else {
 		popped = list.PopBack(count)
@@ -241,7 +236,7 @@ func listPopGeneric(ctx *Context, left bool) error {
 	}
 
 	if !hasCount {
-		return ctx.WriteBulkBytes(popped[0])
+		return ctx.WriteBulkBytes(one)
 	}
 	items := make([]*resp.Value, len(popped))
 	for i, v := range popped {

@@ -27,11 +27,13 @@ func TestLentArgsAreCopiedX(t *testing.T) {
 			k, f, v := fmt.Sprintf("k%d:%d", size, i), fmt.Sprintf("field%d", i), fmt.Sprintf("value%d", i)
 			write = append(write, []string{"SET", k, v}, []string{"SET", k + long, v + long},
 				[]string{"HSET", fmt.Sprintf("h%d", size), f, v}, []string{"SADD", fmt.Sprintf("s%d", size), f},
-				[]string{"ZADD", fmt.Sprintf("z%d", size), fmt.Sprint(i), f}, []string{"HINCRBY", fmt.Sprintf("n%d", size), f, "7"})
+				[]string{"ZADD", fmt.Sprintf("z%d", size), fmt.Sprint(i), f}, []string{"HINCRBY", fmt.Sprintf("n%d", size), f, "7"},
+				[]string{"RPUSH", fmt.Sprintf("l%d", size), f}, []string{"LPUSH", fmt.Sprintf("l%d", size), "front", f + long})
 			read = append(read, []string{"GET", k}, []string{"GET", k + long},
 				[]string{"HGET", fmt.Sprintf("h%d", size), f}, []string{"SISMEMBER", fmt.Sprintf("s%d", size), f},
-				[]string{"ZSCORE", fmt.Sprintf("z%d", size), f}, []string{"HGET", fmt.Sprintf("n%d", size), f})
-			want = append(want, v, v+long, v, "1", fmt.Sprint(i), "7")
+				[]string{"ZSCORE", fmt.Sprintf("z%d", size), f}, []string{"HGET", fmt.Sprintf("n%d", size), f},
+				[]string{"LINDEX", fmt.Sprintf("l%d", size), fmt.Sprint(2*size + i)}, []string{"LINDEX", fmt.Sprintf("l%d", size), fmt.Sprint(2 * (size - 1 - i))})
+			want = append(want, v, v+long, v, "1", fmt.Sprint(i), "7", f, f+long)
 		}
 		pipelineX(t, c, write...)
 		pipelineX(t, c, []string{"PING"}, []string{"SET", "other", long})

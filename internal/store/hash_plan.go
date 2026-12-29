@@ -115,20 +115,32 @@ func (s *Store) ApplyHashPairs(key string, nx bool, args [][]byte) (int, error) 
 			op.keep = append(op.keep, i)
 		}
 		size := hash.SizeOf()
+		single := len(op.keep) == 1 && hash.dict == nil && !hash.HasFieldTTLs()
 		for _, i := range op.keep {
-			field, val := pairs[2*i], pairs[2*i+1]
+			field, val := viewOf(pairs[2*i]), pairs[2*i+1]
 			// d is the change to the size counter, at the map form's rates;
 			// est what the hash grows by in its current form.
 			var d, est int64
-			if old, exists := hash.Get(string(field)); exists {
+			var old []byte
+			var exists bool
+			if single {
+				op.at, exists = hash.find(field)
+				op.found, op.looked = exists, true
+				if exists {
+					old = hash.lpVal(op.at)
+				}
+			} else {
+				old, exists = hash.Get(field)
+			}
+			if exists {
 				d = int64(len(val)) - int64(len(old))
 				est = d
-				if hash.expiredAt(string(field), now) {
+				if hash.expiredAt(field, now) {
 					added++
 				}
 			} else {
-				d = hashFieldSize(string(field), val)
-				est = hash.fieldCost(string(field), val)
+				d = hashFieldSize(field, val)
+				est = hash.fieldCost(field, val)
 				added++
 			}
 			if est > 0 && est > math.MaxInt64-size {
@@ -152,6 +164,10 @@ type hashSetOp struct {
 	deltas   []int64
 	keepBuf  [8]int
 	deltaBuf [8]int64
+	// With looked set, at and found are what find returned for the only
+	// field.
+	at            lpEntry
+	found, looked bool
 }
 
 var hashSetOpPool = sync.Pool{New: func() any {
@@ -206,14 +222,17 @@ func (op *hashSetOp) apply() Value {
 		}
 	}
 	for k, i := range op.keep {
-		field := string(op.pairs[2*i])
+		field, value := viewOf(op.pairs[2*i]), op.pairs[2*i+1]
 		hash.clearFieldTTL(field)
-		value := op.pairs[2*i+1]
-		if hash.dict != nil {
-			// The table keeps the value; the listpack copies it.
-			value = bytes.Clone(value)
+		switch {
+		case hash.dict != nil:
+			// The table keeps what it is given; the listpack copies it.
+			hash.put(string(op.pairs[2*i]), bytes.Clone(value))
+		case op.looked && len(op.keep) == len(op.pairs)/2:
+			hash.putAt(op.at, op.found, field, value)
+		default:
+			hash.put(field, value)
 		}
-		hash.put(field, value)
 		hash.size.add(op.deltas[k])
 	}
 	return hash
@@ -222,7 +241,7 @@ func (op *hashSetOp) apply() Value {
 // release unlocks the hash and returns op to the pool.
 func (op *hashSetOp) release() {
 	op.hash.Unlock()
-	op.hash, op.pairs = nil, nil
+	op.hash, op.pairs, op.looked = nil, nil, false
 	if cap(op.keep) > len(op.keepBuf) {
 		op.keep, op.deltas = op.keepBuf[:0], op.deltaBuf[:0]
 	} else {

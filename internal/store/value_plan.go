@@ -65,6 +65,7 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 		if live && !s.clock.loading.Load() && !s.passiveExpiry.Load() {
 			if h, ok := previous.Value.(*HashValue); ok && h.HasFieldTTLs() {
 				if now := s.clock.now(); h.fieldsDue(now) {
+					key := previous.Key()
 					fields, deleted, delta := s.reapHashFieldsLocked(shard, key, previous, h, now, 0)
 					if deleted {
 						shard.mu.Unlock()

@@ -144,16 +144,28 @@ func (v *HashValue) Has(field string) bool {
 }
 
 func (v *HashValue) find(field string) (lpEntry, bool) {
-	var found lpEntry
-	ok := false
-	v.lpEach(func(e lpEntry) bool {
-		if e.fe-e.fs == len(field) && string(v.lp[e.fs:e.fe]) == field {
-			found, ok = e, true
-			return false
+	lp := v.lp
+	for off := 0; off < len(lp); {
+		e := lpEntry{start: off}
+		n := int(lp[off])
+		if off++; n >= 0x80 {
+			u, k := binary.Uvarint(lp[e.start:])
+			n, off = int(u), e.start+k
 		}
-		return true
-	})
-	return found, ok
+		e.fs = off
+		e.fe = off + n
+		n = int(lp[e.fe])
+		if off = e.fe + 1; n >= 0x80 {
+			u, k := binary.Uvarint(lp[e.fe:])
+			n, off = int(u), e.fe+k
+		}
+		e.vs, e.end = off, off+n
+		if e.fe-e.fs == len(field) && string(lp[e.fs:e.fe]) == field {
+			return e, true
+		}
+		off = e.end
+	}
+	return lpEntry{}, false
 }
 
 // lpSplice returns a new buffer: lp with lp[from:to] replaced by ins.
@@ -216,7 +228,13 @@ func (v *HashValue) put(field string, val []byte) ([]byte, bool) {
 		}
 		return old, ok
 	}
-	if e, ok := v.find(field); ok {
+	e, ok := v.find(field)
+	return v.putAt(e, ok, field, val)
+}
+
+// putAt is put for a packed hash in which find returned e and ok for field.
+func (v *HashValue) putAt(e lpEntry, ok bool, field string, val []byte) ([]byte, bool) {
+	if ok {
 		old := v.lpVal(e)
 		// A new buffer, not an overwrite: readers may still hold slices
 		// of the old one after they release the lock.

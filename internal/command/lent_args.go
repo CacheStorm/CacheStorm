@@ -12,7 +12,7 @@ var lentArgs = map[string]bool{
 	"HGET": true, "HSET": true, "HMGET": true, "HGETALL": true, "HDEL": true, "HEXISTS": true, "HLEN": true, "HINCRBY": true,
 	"SADD": true, "SREM": true, "SISMEMBER": true, "SCARD": true, "SMEMBERS": true,
 	"ZADD": true, "ZREM": true, "ZSCORE": true, "ZINCRBY": true, "ZCARD": true, "ZRANGE": true, "ZRANK": true,
-	"LLEN": true, "LRANGE": true, "LPOP": true, "RPOP": true,
+	"LLEN": true, "LRANGE": true, "LPOP": true, "RPOP": true, "LPUSH": true, "RPUSH": true,
 }
 
 // LendsArgs reports whether the command called name is one of lentArgs.

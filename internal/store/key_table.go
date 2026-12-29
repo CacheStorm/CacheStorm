@@ -43,6 +43,8 @@ const (
 	// which leaves an empty one to end every lookup.
 	groupKeys   = groupSlots - 1
 	segmentKeys = 1024
+	// keptGroups is the size up to which an emptied table is kept.
+	keptGroups = 2
 
 	ctrlEmpty   = 0x00
 	ctrlDeleted = 0x01
@@ -203,6 +205,13 @@ func (t *keyTable) remove(h uint64, key string) {
 	s.live--
 	t.n--
 	switch {
+	case t.n == 0 && len(t.dir) == 1 && len(s.groups) <= keptGroups:
+		// A key that comes and goes, a queue filled and emptied, finds the
+		// table there.
+		for i := range s.groups {
+			s.groups[i].ctrl = 0
+		}
+		s.used = 0
 	case t.n == 0:
 		*t = keyTable{}
 	case s.live == 0:

@@ -47,7 +47,7 @@ func getHash(ctx *Context, key string) (*store.HashValue, error) {
 }
 
 func applyHashSetFields(ctx *Context, nx bool) (int, error) {
-	return ctx.Store.ApplyHashPairs(ctx.ArgString(0), nx, ctx.Args[1:])
+	return ctx.Store.ApplyHashPairs(ctx.keyView(), nx, ctx.Args[1:])
 }
 
 func cmdHSET(ctx *Context) error {
@@ -60,7 +60,9 @@ func cmdHSET(ctx *Context) error {
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	ctx.notifyFields("hset", ctx.ArgString(0), ctx.pairFields(ctx.Args[1:]))
+	if ctx.Store.Notifying(store.NotifyHash) || ctx.wantsSubkeys() {
+		ctx.notifyFields("hset", ctx.ArgString(0), ctx.pairFields(ctx.Args[1:]))
+	}
 	return ctx.WriteInteger(int64(added))
 }
 

@@ -343,6 +343,20 @@ func (v *ListValue) pop(n int, front bool) [][]byte {
 	return out
 }
 
+// PopOne removes and returns the first element, or the last. The list is not
+// empty. The caller holds the value's lock.
+func (v *ListValue) PopOne(front bool) []byte {
+	var el []byte
+	if front {
+		el = v.l.popFront()
+	} else {
+		el = v.l.popBack()
+	}
+	v.noteRemoved(el)
+	v.settle()
+	return el
+}
+
 // PopBack removes and returns up to n elements from the tail, last element
 // first. The caller holds the value's lock.
 func (v *ListValue) PopBack(n int) [][]byte {
