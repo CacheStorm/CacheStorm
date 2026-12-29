@@ -7,28 +7,27 @@ import "sync/atomic"
 // heap these structures take (Go map groups, order slices, rankedSet nodes, the
 // packed buffers of small hashes, sets and sorted sets), so used_memory and
 // maxmemory track what the process really holds: within about a fifth for
-// collections of one to two hundred elements. The size counter of a hash, set
-// or sorted set counts at the map form's rates and adj corrects it to the form
-// the collection is in.
+// collections of one to two hundred elements. The size of a hash, set or
+// sorted set is counted at the map form's rates and shifted to the form the
+// collection is in (formSize).
 const (
-	listBaseSize      = 112
+	listBaseSize      = 80
 	listElemOverhead  = 4
-	hashBaseSize      = 450
+	hashBaseSize      = 418
 	hashFieldOverhead = 88
-	setBaseSize       = 337
+	setBaseSize       = 305
 	setMemberOverhead = 45
-	zsetBaseSize      = 1200
+	zsetBaseSize      = 1168
 	zsetMemberOverhd  = 44
 	streamBaseSize    = 48
 	// The compact forms: a packed hash or listpack set costs its struct
 	// and a few bytes per element besides the bytes themselves, an intset
-	// and a packed sorted set their buffer; adj holds the difference from
-	// the map form.
-	hashPackedBase     = 120
+	// and a packed sorted set their buffer.
+	hashPackedBase     = 88
 	hashPackedOverhead = 4
-	setCompactBase     = 120
+	setCompactBase     = 88
 	setListpackOverhd  = 3
-	zsetPackedBase     = 112
+	zsetPackedBase     = 80
 )
 
 func listElemSize(el []byte) int64 { return int64(len(el)) + listElemOverhead }
@@ -77,6 +76,90 @@ func (c *sizeCounter) load() (int64, bool) {
 	return v - 1, true
 }
 
+// formSize is a sizeCounter for a collection with more than one form. Its
+// elements are counted at the map form's rates, and the difference to what
+// they take in the form the collection is in is part of the figure, known
+// from the start.
+type formSize struct {
+	// v is the figure times two, plus one once the elements are counted:
+	// before that it is the difference alone.
+	v atomic.Int64
+}
+
+// add applies a delta at the map form's rates, as sizeCounter's does.
+func (c *formSize) add(delta int64) {
+	if delta != 0 && c.v.Load()&1 != 0 {
+		c.v.Add(delta * 2)
+	}
+}
+
+// shift applies a change of the difference. The caller holds the value's
+// write lock.
+func (c *formSize) shift(delta int64) {
+	if delta != 0 {
+		c.v.Add(delta * 2)
+	}
+}
+
+// load returns the figure and whether the elements are counted.
+func (c *formSize) load() (int64, bool) {
+	v := c.v.Load()
+	return v >> 1, v&1 != 0
+}
+
+// count adds n, the size of all elements at the map form's rates, and returns
+// the figure. The caller holds the value's lock, read or write: of readers
+// counting at once the first one's is taken.
+func (c *formSize) count(n int64) int64 {
+	for {
+		v := c.v.Load()
+		if v&1 != 0 {
+			return v >> 1
+		}
+		if c.v.CompareAndSwap(v, v+n*2+1) {
+			return v>>1 + n
+		}
+	}
+}
+
+func (c *formSize) set(n int64)      { c.v.Store(n*2 + 1) }
+func (c *formSize) copy(o *formSize) { c.v.Store(o.v.Load()) }
+
+// formShift is the difference in the hash's size for the form it is in.
+func (v *HashValue) formShift() int64 {
+	if v.dict != nil {
+		return hashBaseSize - hashPackedBase
+	}
+	return int64(v.lpN) * (hashPackedOverhead - hashFieldOverhead)
+}
+
+func (v *SetValue) formShift() int64 {
+	switch {
+	case v.dict != nil:
+		return setBaseSize - setCompactBase
+	case v.enc != setEncIntset:
+		return int64(v.lpN) * (setListpackOverhd - setMemberOverhead)
+	}
+	n := int64(v.lpSize)
+	v.RangeTransient(func(m string) bool {
+		n -= setMemberSize(m)
+		return true
+	})
+	return n
+}
+
+func (v *SortedSetValue) formShift() int64 {
+	if v.ranked != nil {
+		return zsetBaseSize - zsetPackedBase
+	}
+	n := int64(v.zlSize)
+	v.zlEach(func(_ int, e zlEntry) bool {
+		n -= int64(e.me-e.ms) + zsetMemberOverhd
+		return true
+	})
+	return n
+}
+
 // RecountSize is what SizeOf maintains, counted from scratch for the form
 // the hash is in. The caller holds the value's lock.
 func (v *HashValue) RecountSize() int64 {
@@ -103,7 +186,7 @@ func (v *SetValue) RecountSize() int64 {
 		}
 		return n
 	case v.enc == setEncIntset:
-		return setCompactBase + int64(len(v.lp))
+		return setCompactBase + int64(len(v.lp()))
 	}
 	n := int64(setCompactBase)
 	v.Range(func(m string) bool {
@@ -117,7 +200,7 @@ func (v *SetValue) RecountSize() int64 {
 // the set is in. The caller holds the value's lock.
 func (v *SortedSetValue) RecountSize() int64 {
 	if v.ranked == nil {
-		return zsetPackedBase + int64(len(v.zl))
+		return zsetPackedBase + int64(len(v.zl()))
 	}
 	n := int64(zsetBaseSize)
 	for m := range v.All() {
@@ -142,7 +225,7 @@ func (v *SetValue) memberCost(member string) int64 {
 		return setMemberSize(member)
 	}
 	if n, ok := setInteger(member); ok && v.enc == setEncIntset {
-		return int64(intset(v.lp).growth(n))
+		return int64(intset(v.lp()).growth(n))
 	}
 	if int64(len(member)) > setMaxListpackValue.Load() || int64(v.Card()) >= min(setMaxListpackEntries.Load(), setLpMax) {
 		// The member moves the set to its map form.

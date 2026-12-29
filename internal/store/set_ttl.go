@@ -142,12 +142,12 @@ func MemberExpired(at, now int64) bool { return at != 0 && now != 0 && at < now 
 // HasExpireSupport reports whether the set can hold member expiries as it is:
 // it is a listpackex, or a hash table that was given the expiry metadata. The
 // caller holds the value's lock.
-func (v *SetValue) HasExpireSupport() bool { return v.ttl.Load() != nil }
+func (v *SetValue) HasExpireSupport() bool { return v.ttls() != nil }
 
 // NextMemberExpiry returns the earliest member expiry, 0 when no member has
 // one. It does not need the value's lock.
 func (v *SetValue) NextMemberExpiry() int64 {
-	if t := v.ttl.Load(); t != nil {
+	if t := v.ttls(); t != nil {
 		return t.min.Load()
 	}
 	return 0
@@ -156,7 +156,7 @@ func (v *SetValue) NextMemberExpiry() int64 {
 // MemberExpireAt returns member's expiry in unix milliseconds, 0 when it
 // has none (or is not in the set). The caller holds the value's lock.
 func (v *SetValue) MemberExpireAt(member string) int64 {
-	if t := v.ttl.Load(); t != nil {
+	if t := v.ttls(); t != nil {
 		return t.get(member)
 	}
 	return 0
@@ -165,7 +165,7 @@ func (v *SetValue) MemberExpireAt(member string) int64 {
 // MemberExpiries returns a copy of the member expiries, nil when no member
 // has one. The caller holds the value's lock.
 func (v *SetValue) MemberExpiries() map[string]int64 {
-	t := v.ttl.Load()
+	t := v.ttls()
 	if t == nil || len(t.at) == 0 {
 		return nil
 	}
@@ -188,7 +188,7 @@ func (v *SetValue) HasLive(member string, now int64) bool {
 // RangeLive is Range without the members logically expired at now. The
 // caller holds the value's lock.
 func (v *SetValue) RangeLive(now int64, fn func(member string) bool) {
-	t := v.ttl.Load()
+	t := v.ttls()
 	if t == nil || len(t.at) == 0 || now == 0 || t.min.Load() >= now {
 		v.Range(fn)
 		return
@@ -204,7 +204,7 @@ func (v *SetValue) RangeLive(now int64, fn func(member string) bool) {
 // LiveCard is the number of members not logically expired at now. The
 // caller holds the value's lock.
 func (v *SetValue) LiveCard(now int64) int {
-	t := v.ttl.Load()
+	t := v.ttls()
 	if t == nil || len(t.at) == 0 || now == 0 || t.min.Load() >= now {
 		return v.Card()
 	}
@@ -222,7 +222,7 @@ func (v *SetValue) LiveCard(now int64) int {
 // order, any other set a hash table with the expiry metadata. The caller
 // holds the value's write lock.
 func (v *SetValue) ConvertToExpireEncoding() {
-	if v.ttl.Load() != nil {
+	if v.ttls() != nil {
 		return
 	}
 	if v.enc == setEncIntset || v.enc == setEncListpack {
@@ -236,13 +236,13 @@ func (v *SetValue) ConvertToExpireEncoding() {
 				v.toDict()
 			}
 			v.enc = setEncListpackEx
-			v.ttl.Store(newSetMemberTTLs())
+			v.setTTLs(newSetMemberTTLs())
 			v.invalidateScan()
 			return
 		}
 	}
 	v.convertLocked()
-	v.ttl.Store(newSetMemberTTLs())
+	v.setTTLs(newSetMemberTTLs())
 	v.invalidateScan()
 }
 
@@ -296,13 +296,13 @@ func (v *SetValue) SetMemberExpire(member string, at int64) bool {
 	if !v.Has(member) {
 		return false
 	}
-	t := v.ttl.Load()
+	t := v.ttls()
 	if t == nil {
 		if at == 0 {
 			return true
 		}
 		v.ConvertToExpireEncoding()
-		t = v.ttl.Load()
+		t = v.ttls()
 	}
 	if t.get(member) == at {
 		return true
@@ -332,10 +332,10 @@ func (v *SetValue) AddMemberEx(member string, at int64) bool {
 		v.SetMemberExpire(member, at)
 		return false
 	}
-	if v.ttl.Load() == nil {
+	if v.ttls() == nil {
 		v.ConvertToExpireEncoding()
 	}
-	t := v.ttl.Load()
+	t := v.ttls()
 	if v.enc == setEncListpackEx {
 		if int64(len(v.order())) < setMaxListpackEntries.Load() && int64(len(member)) <= setMaxListpackValue.Load() {
 			v.dict[member] = struct{}{}
@@ -364,7 +364,7 @@ func (v *SetValue) AddMergeExpire(member string, at int64, farthest bool) bool {
 	if at == 0 {
 		return v.AddMember(member)
 	}
-	if v.ttl.Load() == nil {
+	if v.ttls() == nil {
 		v.ConvertToExpireEncoding()
 	}
 	if v.Has(member) {
@@ -377,7 +377,7 @@ func (v *SetValue) AddMergeExpire(member string, at int64, farthest bool) bool {
 
 // dropTTL forgets the expiry of a member being removed.
 func (v *SetValue) dropTTL(member string) {
-	t := v.ttl.Load()
+	t := v.ttls()
 	if t == nil {
 		return
 	}
@@ -392,7 +392,7 @@ func (v *SetValue) dropTTL(member string) {
 // first and at most limit of them when limit > 0, and returns them. The
 // caller holds the value's write lock.
 func (v *SetValue) ExpireDue(now int64, limit int) []string {
-	t := v.ttl.Load()
+	t := v.ttls()
 	if t == nil || now == 0 {
 		return nil
 	}
@@ -427,13 +427,13 @@ func (v *SetValue) ExpireDue(now int64, limit int) []string {
 
 // cloneTTLsLocked gives dst the member expiries of v.
 func (v *SetValue) cloneTTLsLocked(dst *SetValue) {
-	if t := v.ttl.Load(); t != nil {
-		dst.ttl.Store(t.clone())
+	if t := v.ttls(); t != nil {
+		dst.setTTLs(t.clone())
 	}
 }
 
 func (v *SetValue) ttlSizeLocked() int64 {
-	if t := v.ttl.Load(); t != nil {
+	if t := v.ttls(); t != nil {
 		return int64(len(t.at)) * setMemberTTLOverhead
 	}
 	return 0
@@ -443,7 +443,7 @@ func (v *SetValue) ttlSizeLocked() int64 {
 // rest as a new listpackex, adding the kept members in keep's order with
 // their expiries.
 func (v *SetValue) keepOnlyEx(keep []string) {
-	t := v.ttl.Load()
+	t := v.ttls()
 	ats := make([]int64, len(keep))
 	for i, m := range keep {
 		ats[i] = t.get(m)
@@ -451,8 +451,8 @@ func (v *SetValue) keepOnlyEx(keep []string) {
 	v.ClearMembers()
 	v.enc = setEncListpackEx
 	v.dict = make(map[string]struct{}, len(keep))
-	v.adj.Store(setBaseSize - setCompactBase)
-	v.ttl.Store(newSetMemberTTLs())
+	v.size.shift(setBaseSize - setCompactBase)
+	v.setTTLs(newSetMemberTTLs())
 	for i, m := range keep {
 		v.AddMemberEx(m, ats[i])
 	}
@@ -469,9 +469,9 @@ func NewLoadedSetWithTTLs(members []string, ats []int64, listpackEx bool) *SetVa
 	if listpackEx && int64(len(members)) <= setMaxListpackEntries.Load() {
 		v.enc = setEncListpackEx
 		v.dict = make(map[string]struct{}, len(members))
-		v.adj.Store(setBaseSize - setCompactBase)
+		v.size.shift(setBaseSize - setCompactBase)
 		t := newSetMemberTTLs()
-		v.ttl.Store(t)
+		v.setTTLs(t)
 		for i, m := range members {
 			m = strings.Clone(m)
 			v.dict[m] = struct{}{}
@@ -485,9 +485,9 @@ func NewLoadedSetWithTTLs(members []string, ats []int64, listpackEx bool) *SetVa
 	}
 	v.enc = setEncHashtable
 	v.dict = make(map[string]struct{}, len(members))
-	v.adj.Store(setBaseSize - setCompactBase)
+	v.size.shift(setBaseSize - setCompactBase)
 	t := newSetMemberTTLs()
-	v.ttl.Store(t)
+	v.setTTLs(t)
 	for i, m := range members {
 		m = strings.Clone(m)
 		v.dict[m] = struct{}{}
@@ -509,7 +509,7 @@ func (v *SetValue) IsListpackEx() bool { return v.enc == setEncListpackEx }
 // they rebuild a listpackex in the same order. The caller holds the value's
 // lock.
 func (v *SetValue) ExpiryGroups() (ats []int64, groups [][]string) {
-	t := v.ttl.Load()
+	t := v.ttls()
 	if t == nil || len(t.at) == 0 {
 		return nil, nil
 	}

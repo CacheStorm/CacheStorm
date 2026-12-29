@@ -72,7 +72,7 @@ func (t *hashFieldTTLs) settle() {
 // FieldExpireAt returns field's expiry in unix milliseconds, 0 when it has
 // none. The caller holds the value's lock.
 func (v *HashValue) FieldExpireAt(field string) int64 {
-	t := v.ttl.Load()
+	t := v.ttls()
 	if t == nil {
 		return 0
 	}
@@ -86,7 +86,7 @@ func (v *HashValue) SetFieldExpireAt(field string, at int64) {
 		return
 	}
 	v.UseFieldTTLs()
-	t := v.ttl.Load()
+	t := v.ttls()
 	old, had := t.at[field]
 	if had && old == at {
 		// Redis 8.12 leaves the field where it is (8.10 reinserted it).
@@ -104,7 +104,7 @@ func (v *HashValue) SetFieldExpireAt(field string, at int64) {
 // PersistField removes field's expiry and reports whether it had one. The
 // caller holds the value's write lock.
 func (v *HashValue) PersistField(field string) bool {
-	t := v.ttl.Load()
+	t := v.ttls()
 	if t == nil {
 		return false
 	}
@@ -124,7 +124,7 @@ func (v *HashValue) HasFieldTTLs() bool { return v.NextFieldExpiry() != 0 }
 
 // NextFieldExpiry returns the earliest field expiry (unix ms), 0 when none.
 func (v *HashValue) NextFieldExpiry() int64 {
-	if t := v.ttl.Load(); t != nil {
+	if t := v.ttls(); t != nil {
 		return t.next.Load()
 	}
 	return 0
@@ -135,20 +135,20 @@ func (v *HashValue) NextFieldExpiry() int64 {
 // run on it, whether or not a field gets an expiry. The caller holds the
 // value's write lock.
 func (v *HashValue) UseFieldTTLs() {
-	if v.ttl.Load() == nil {
-		v.ttl.Store(&hashFieldTTLs{at: make(map[string]int64)})
+	if v.ttls() == nil {
+		v.setTTLs(&hashFieldTTLs{at: make(map[string]int64)})
 	}
 }
 
 // FieldTTLsUsed reports whether HEXPIRE or a kin ever ran on the hash,
 // which is what makes Redis report the listpackex encoding. The
 // caller holds the value's lock.
-func (v *HashValue) FieldTTLsUsed() bool { return v.ttl.Load() != nil }
+func (v *HashValue) FieldTTLsUsed() bool { return v.ttls() != nil }
 
 // FieldExpiries returns a copy of the field expiries, nil when no field has
 // one. The caller holds the value's lock.
 func (v *HashValue) FieldExpiries() map[string]int64 {
-	t := v.ttl.Load()
+	t := v.ttls()
 	if t == nil || len(t.at) == 0 {
 		return nil
 	}
@@ -189,7 +189,7 @@ func (v *HashValue) LiveField(field string, now int64) ([]byte, bool) {
 
 // expiredAt reports whether field has an expiry at or before now (> 0).
 func (v *HashValue) expiredAt(field string, now int64) bool {
-	t := v.ttl.Load()
+	t := v.ttls()
 	if t == nil || now <= 0 {
 		return false
 	}
@@ -228,7 +228,7 @@ func (v *HashValue) fieldsDue(now int64) bool {
 // most limit of them when limit > 0, and returns their names. The caller
 // holds the value's write lock.
 func (v *HashValue) ExpireDueFields(now int64, limit int) []string {
-	t := v.ttl.Load()
+	t := v.ttls()
 	if t == nil {
 		return nil
 	}
@@ -251,7 +251,7 @@ func (v *HashValue) ExpireDueFields(now int64, limit int) []string {
 // clearFieldTTL drops field's expiry, if any, when the field is overwritten
 // or deleted. The caller holds the value's write lock.
 func (v *HashValue) clearFieldTTL(field string) {
-	t := v.ttl.Load()
+	t := v.ttls()
 	if t == nil {
 		return
 	}
@@ -263,7 +263,7 @@ func (v *HashValue) clearFieldTTL(field string) {
 }
 
 func (v *HashValue) ttlSizeLocked() int64 {
-	t := v.ttl.Load()
+	t := v.ttls()
 	if t == nil {
 		return 0
 	}
@@ -271,7 +271,7 @@ func (v *HashValue) ttlSizeLocked() int64 {
 }
 
 func (v *HashValue) cloneTTLsLocked(dst *HashValue) {
-	from := v.ttl.Load()
+	from := v.ttls()
 	if from == nil {
 		return
 	}
@@ -282,7 +282,7 @@ func (v *HashValue) cloneTTLsLocked(dst *HashValue) {
 	}
 	heap.Init(&t.heap)
 	t.settle()
-	dst.ttl.Store(t)
+	dst.setTTLs(t)
 }
 
 // liveView returns a copy of the hash without the fields expired at now, for
@@ -300,7 +300,7 @@ func (v *HashValue) liveView(now int64) *HashValue {
 		out.put(f, val)
 		return true
 	})
-	from := v.ttl.Load()
+	from := v.ttls()
 	if from != nil {
 		t := &hashFieldTTLs{at: make(map[string]int64)}
 		for f, at := range from.at {
@@ -311,7 +311,7 @@ func (v *HashValue) liveView(now int64) *HashValue {
 		}
 		heap.Init(&t.heap)
 		t.settle()
-		out.ttl.Store(t)
+		out.setTTLs(t)
 	}
 	return out
 }

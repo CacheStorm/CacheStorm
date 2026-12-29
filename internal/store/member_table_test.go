@@ -98,8 +98,8 @@ func TestSortedSetOfEntriesIsWhatPutMakes(t *testing.T) {
 			put.Put(e.Member, e.Score)
 		}
 		of := NewSortedSetOf(entries)
-		if string(of.zl) != string(put.zl) || of.zn != put.zn || (of.ranked == nil) != (put.ranked == nil) {
-			t.Fatalf("%d entries: %q (%d), Put makes %q (%d)", len(entries), of.zl, of.zn, put.zl, put.zn)
+		if string(of.zl()) != string(put.zl()) || of.zn != put.zn || (of.ranked == nil) != (put.ranked == nil) {
+			t.Fatalf("%d entries: %q (%d), Put makes %q (%d)", len(entries), of.zl(), of.zn, put.zl(), put.zn)
 		}
 		if of.SizeOf() != put.SizeOf() || !slices.Equal(of.GetAllEntries(), put.GetAllEntries()) {
 			t.Fatalf("%d entries: size %d and %d", len(entries), of.SizeOf(), put.SizeOf())

@@ -42,20 +42,20 @@ type lpEntry struct {
 
 func (v *HashValue) lpAt(off int) lpEntry {
 	e := lpEntry{start: off}
-	n, k := binary.Uvarint(v.lp[off:])
+	n, k := binary.Uvarint(v.lp()[off:])
 	e.fs = off + k
 	e.fe = e.fs + int(n)
-	n, k = binary.Uvarint(v.lp[e.fe:])
+	n, k = binary.Uvarint(v.lp()[e.fe:])
 	e.vs = e.fe + k
 	e.end = e.vs + int(n)
 	return e
 }
 
 func (v *HashValue) lpField(e lpEntry) string {
-	return unsafe.String(&v.lp[e.fs], e.fe-e.fs)
+	return unsafe.String(&v.lp()[e.fs], e.fe-e.fs)
 }
 
-func (v *HashValue) lpVal(e lpEntry) []byte { return v.lp[e.vs:e.end:e.end] }
+func (v *HashValue) lpVal(e lpEntry) []byte { return v.lp()[e.vs:e.end:e.end] }
 
 func lpAppend(buf []byte, field string, val []byte) []byte {
 	buf = binary.AppendUvarint(buf, uint64(len(field)))
@@ -66,7 +66,7 @@ func lpAppend(buf []byte, field string, val []byte) []byte {
 
 // lpEach calls fn on each entry until it returns false.
 func (v *HashValue) lpEach(fn func(e lpEntry) bool) {
-	for off := 0; off < len(v.lp); {
+	for off := 0; off < len(v.lp()); {
 		e := v.lpAt(off)
 		if !fn(e) {
 			return
@@ -91,7 +91,7 @@ func SetHashListpackLimits(entries, value int64) {
 func NewHash(n int) *HashValue {
 	if n > hashSmallMax {
 		v := &HashValue{dict: make(map[string][]byte, n)}
-		v.adj.Store(hashBaseSize - hashPackedBase)
+		v.size.shift(hashBaseSize - hashPackedBase)
 		return v
 	}
 	return &HashValue{}
@@ -144,7 +144,7 @@ func (v *HashValue) Has(field string) bool {
 }
 
 func (v *HashValue) find(field string) (lpEntry, bool) {
-	lp := v.lp
+	lp := v.lp()
 	for off := 0; off < len(lp); {
 		e := lpEntry{start: off}
 		n := int(lp[off])
@@ -170,10 +170,10 @@ func (v *HashValue) find(field string) (lpEntry, bool) {
 
 // lpSplice returns a new buffer: lp with lp[from:to] replaced by ins.
 func (v *HashValue) lpSplice(from, to int, ins []byte) {
-	buf := make([]byte, 0, len(v.lp)-(to-from)+len(ins))
-	buf = append(buf, v.lp[:from]...)
+	buf := make([]byte, 0, len(v.lp())-(to-from)+len(ins))
+	buf = append(buf, v.lp()[:from]...)
 	buf = append(buf, ins...)
-	v.lp = append(buf, v.lp[to:]...)
+	v.setLp(append(buf, v.lp()[to:]...))
 }
 
 // Range calls fn for every field, in Redis' order while the hash is small,
@@ -234,29 +234,28 @@ func (v *HashValue) put(field string, val []byte) ([]byte, bool) {
 
 // putAt is put for a packed hash in which find returned e and ok for field.
 func (v *HashValue) putAt(e lpEntry, ok bool, field string, val []byte) ([]byte, bool) {
+	size := uvarintLen(len(field)) + len(field) + uvarintLen(len(val)) + len(val)
+	if len(v.lp())-(e.end-e.start)+size > hashSmallBytes || !ok && v.lpN >= hashSmallMax {
+		v.toDict()
+		return v.put(strings.Clone(field), slices.Clone(val))
+	}
 	if ok {
 		old := v.lpVal(e)
 		// A new buffer, not an overwrite: readers may still hold slices
 		// of the old one after they release the lock.
-		buf := make([]byte, 0, len(v.lp)-(e.end-e.start)+uvarintLen(len(field))+len(field)+uvarintLen(len(val))+len(val))
-		buf = append(buf, v.lp[:e.start]...)
+		buf := make([]byte, 0, len(v.lp())-(e.end-e.start)+size)
+		buf = append(buf, v.lp()[:e.start]...)
 		buf = lpAppend(buf, field, val)
-		v.lp = append(buf, v.lp[e.end:]...)
-		if len(v.lp) > hashSmallBytes {
-			v.toDict()
-		}
+		v.setLp(append(buf, v.lp()[e.end:]...))
 		return old, true
 	}
 	// An exact-size copy, as Redis reallocates a listpack: doubling
 	// would leave up to half of every small hash unused.
-	buf := make([]byte, len(v.lp), len(v.lp)+uvarintLen(len(field))+len(field)+uvarintLen(len(val))+len(val))
-	copy(buf, v.lp)
-	v.lp = lpAppend(buf, field, val)
+	buf := make([]byte, len(v.lp()), len(v.lp())+size)
+	copy(buf, v.lp())
+	v.setLp(lpAppend(buf, field, val))
 	v.lpN++
-	v.adj.Add(hashPackedOverhead - hashFieldOverhead)
-	if v.lpN > hashSmallMax || len(v.lp) > hashSmallBytes {
-		v.toDict()
-	}
+	v.size.shift(hashPackedOverhead - hashFieldOverhead)
 	v.noteCountLocked()
 	return nil, false
 }
@@ -277,41 +276,42 @@ func (v *HashValue) del(field string) ([]byte, bool) {
 	old := v.lpVal(e)
 	v.lpSplice(e.start, e.end, nil)
 	v.lpN--
-	v.adj.Add(hashFieldOverhead - hashPackedOverhead)
+	v.size.shift(hashFieldOverhead - hashPackedOverhead)
 	return old, true
 }
 
 func (v *HashValue) toDict() {
-	v.dict = make(map[string][]byte, v.lpN*2)
+	v.size.shift(hashBaseSize - hashPackedBase - v.formShift())
+	v.dict = make(map[string][]byte, int(v.lpN)*2)
 	if !v.big {
-		v.setOrder(make([]string, 0, v.lpN*2))
+		v.setOrder(make([]string, 0, int(v.lpN)*2))
 	}
 	v.lpEach(func(e lpEntry) bool {
-		f := string(v.lp[e.fs:e.fe])
+		f := string(v.lp()[e.fs:e.fe])
 		v.dict[f] = v.lpVal(e)
 		if !v.big {
 			v.setOrder(append(v.order(), f))
 		}
 		return true
 	})
-	v.lp, v.lpN = nil, 0
-	v.adj.Store(hashBaseSize - hashPackedBase)
+	v.setLp(nil)
+	v.lpN = 0
 }
 
 // SetOrder puts the fields, every field of the hash, in that order, for
 // code that loaded them in another. The caller holds the value's write lock.
 func (v *HashValue) SetOrder(fields []string) {
 	if v.dict == nil {
-		buf := make([]byte, 0, len(v.lp))
+		buf := make([]byte, 0, len(v.lp()))
 		n := 0
 		for _, f := range fields {
 			if e, ok := v.find(f); ok {
-				buf = append(buf, v.lp[e.start:e.end]...)
+				buf = append(buf, v.lp()[e.start:e.end]...)
 				n++
 			}
 		}
 		if n == int(v.lpN) {
-			v.lp = buf
+			v.setLp(buf)
 		}
 	} else if !v.big {
 		v.setOrder(append([]string(nil), fields...))
@@ -415,7 +415,7 @@ func (v *HashValue) moveFieldLocked(from, to int) {
 		return
 	}
 	var moved lpEntry
-	target, i := len(v.lp), 0
+	target, i := len(v.lp()), 0
 	v.lpEach(func(e lpEntry) bool {
 		if i == from {
 			moved = e
@@ -426,11 +426,11 @@ func (v *HashValue) moveFieldLocked(from, to int) {
 		i++
 		return true
 	})
-	entry := v.lp[moved.start:moved.end]
+	entry := v.lp()[moved.start:moved.end]
 	if target < moved.start {
-		v.lp = slices.Concat(v.lp[:target], entry, v.lp[target:moved.start], v.lp[moved.end:])
+		v.setLp(slices.Concat(v.lp()[:target], entry, v.lp()[target:moved.start], v.lp()[moved.end:]))
 	} else {
-		v.lp = slices.Concat(v.lp[:moved.start], v.lp[moved.end:target], entry, v.lp[target:])
+		v.setLp(slices.Concat(v.lp()[:moved.start], v.lp()[moved.end:target], entry, v.lp()[target:]))
 	}
 }
 
@@ -479,8 +479,8 @@ func NewLoadedHash(items []string) (*HashValue, bool) {
 			buf = binary.AppendUvarint(buf, uint64(len(items[i+1])))
 			buf = append(buf, items[i+1]...)
 		}
-		v.lp, v.lpN = buf, int32(n)
-		v.adj.Store(int64(n) * (hashPackedOverhead - hashFieldOverhead))
+		v.setLp(buf)
+		v.lpN = uint16(n)
 	} else {
 		v.dict = make(map[string][]byte, n)
 		v.setOrder(make([]string, 0, n))
@@ -490,9 +490,8 @@ func NewLoadedHash(items []string) (*HashValue, bool) {
 			v.dict[f] = []byte(items[i+1])
 			v.setOrder(append(v.order(), f))
 		}
-		v.adj.Store(hashBaseSize - hashPackedBase)
 	}
-	v.size.set(size)
+	v.size.set(size + v.formShift())
 	if tooLong || int64(n) > hashListpackEntries.Load() {
 		v.convertLocked()
 	}

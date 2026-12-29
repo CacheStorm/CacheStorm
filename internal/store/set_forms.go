@@ -82,7 +82,7 @@ func (v *SetValue) Encoding() string { return setEncodingNames[v.enc] }
 // NewSetFrom returns a set of members with no encoding. It keeps the map.
 func NewSetFrom(members map[string]struct{}) *SetValue {
 	v := &SetValue{dict: members}
-	v.adj.Store(setBaseSize - setCompactBase)
+	v.size.shift(setBaseSize - setCompactBase)
 	return v
 }
 
@@ -137,7 +137,7 @@ func (v *SetValue) integersFitListpack() bool {
 	if v.dict != nil {
 		first, last = v.order()[0], v.order()[len(v.order())-1]
 	} else {
-		ints := intset(v.lp)
+		ints := intset(v.lp())
 		first, last = strconv.FormatInt(ints.at(0), 10), strconv.FormatInt(ints.at(ints.Len()-1), 10)
 	}
 	return int64(max(len(first), len(last))) <= limit
@@ -170,10 +170,10 @@ func (v *SetValue) PrepareAdd(first string, n int) {
 
 // create gives an empty set the encoding for n members, of which first is one.
 func (v *SetValue) create(first string, n int) {
+	v.size.shift(-v.formShift())
 	v.dict = nil
 	v.setOrder(nil)
-	v.ttl.Store(nil)
-	v.adj.Store(0)
+	v.setTTLs(nil)
 	_, integer := setInteger(first)
 	switch {
 	case integer && int64(n) <= setMaxIntsetEntries.Load():
@@ -191,7 +191,7 @@ func (v *SetValue) Card() int {
 	case v.dict != nil:
 		return len(v.dict)
 	case v.enc == setEncIntset:
-		return intset(v.lp).Len()
+		return intset(v.lp()).Len()
 	}
 	return int(v.lpN)
 }
@@ -203,16 +203,16 @@ func (v *SetValue) Has(member string) bool {
 	case v.dict != nil:
 		_, ok := v.dict[member]
 		return ok
-	case len(v.lp) == 0:
+	case len(v.lp()) == 0:
 		return false
 	case v.enc == setEncIntset:
 		n, ok := setInteger(member)
 		if ok {
-			_, ok = intset(v.lp).search(n)
+			_, ok = intset(v.lp()).search(n)
 		}
 		return ok
 	}
-	start, _ := findPacked(v.lp, member)
+	start, _ := findPacked(v.lp(), member)
 	return start >= 0
 }
 
@@ -261,7 +261,7 @@ func (v *SetValue) Range(fn func(member string) bool) {
 		v.RangeTransient(fn)
 		return
 	}
-	ints := intset(v.lp)
+	ints := intset(v.lp())
 	for i := range ints.Len() {
 		if !fn(strconv.FormatInt(ints.at(i), 10)) {
 			return
@@ -286,7 +286,7 @@ func (v *SetValue) RangeTransient(fn func(member string) bool) {
 			}
 		}
 	case v.enc == setEncIntset:
-		ints := intset(v.lp)
+		ints := intset(v.lp())
 		var buf []byte
 		for i := range ints.Len() {
 			if buf == nil {
@@ -298,9 +298,9 @@ func (v *SetValue) RangeTransient(fn func(member string) bool) {
 			}
 		}
 	default:
-		for off := 0; off < len(v.lp); {
-			start, end := nextPacked(v.lp, off)
-			if !fn(packedText(v.lp, start, end)) {
+		for off := 0; off < len(v.lp()); {
+			start, end := nextPacked(v.lp(), off)
+			if !fn(packedText(v.lp(), start, end)) {
 				return
 			}
 			off = end
@@ -348,6 +348,11 @@ func (v *SetValue) addNewLocked(member string) {
 	default:
 		v.convertLocked()
 	}
+	if v.dict == nil && v.enc != setEncIntset &&
+		(v.lpN >= setLpMax || len(v.lp())+uvarintLen(len(member))+len(member) > setLpBytes) {
+		v.toDict()
+		member = strings.Clone(member)
+	}
 
 	switch {
 	case v.dict != nil:
@@ -362,15 +367,15 @@ func (v *SetValue) addNewLocked(member string) {
 		return
 	case v.enc == setEncIntset:
 		n, _ := setInteger(member)
-		i, _ := intset(v.lp).search(n)
-		grown := intset(v.lp).insert(i, n)
-		v.adj.Add(int64(len(grown)-len(v.lp)) - setMemberSize(member))
-		v.lp = grown
+		i, _ := intset(v.lp()).search(n)
+		grown := intset(v.lp()).insert(i, n)
+		v.size.shift(int64(len(grown)-len(v.lp())) - setMemberSize(member))
+		v.setLp(grown)
 	default:
-		buf := make([]byte, 0, len(v.lp)+uvarintLen(len(member))+len(member))
-		v.lp = appendPacked(append(buf, v.lp...), member)
+		buf := make([]byte, 0, len(v.lp())+uvarintLen(len(member))+len(member))
+		v.setLp(appendPacked(append(buf, v.lp()...), member))
 		v.lpN++
-		v.adj.Add(setListpackOverhd - setMemberOverhead)
+		v.size.shift(setListpackOverhd - setMemberOverhead)
 	}
 	v.spillLarge()
 }
@@ -390,28 +395,28 @@ func (v *SetValue) removeLocked(member string) bool {
 		}
 		delete(v.dict, member)
 		return true
-	case len(v.lp) == 0:
+	case len(v.lp()) == 0:
 		return false
 	case v.enc == setEncIntset:
 		n, ok := setInteger(member)
 		if !ok {
 			return false
 		}
-		i, ok := intset(v.lp).search(n)
+		i, ok := intset(v.lp()).search(n)
 		if !ok {
 			return false
 		}
-		shrunk := intset(v.lp).remove(i)
-		v.adj.Add(int64(len(shrunk)-len(v.lp)) + setMemberSize(member))
-		v.lp = shrunk
+		shrunk := intset(v.lp()).remove(i)
+		v.size.shift(int64(len(shrunk)-len(v.lp())) + setMemberSize(member))
+		v.setLp(shrunk)
 	default:
-		from, to := findPacked(v.lp, member)
+		from, to := findPacked(v.lp(), member)
 		if from < 0 {
 			return false
 		}
-		v.lp = append(append(make([]byte, 0, len(v.lp)-(to-from)), v.lp[:from]...), v.lp[to:]...)
+		v.setLp(append(append(make([]byte, 0, len(v.lp())-(to-from)), v.lp()[:from]...), v.lp()[to:]...))
 		v.lpN--
-		v.adj.Add(setMemberOverhead - setListpackOverhd)
+		v.size.shift(setMemberOverhead - setListpackOverhd)
 	}
 	return true
 }
@@ -445,8 +450,9 @@ func (v *SetValue) integersToListpack() {
 			buf = appendPacked(buf, m)
 			return true
 		})
-		v.lp, v.lpN = buf, int32(count)
-		v.adj.Store(int64(count) * (setListpackOverhd - setMemberOverhead))
+		v.size.shift(int64(count)*(setListpackOverhd-setMemberOverhead) - v.formShift())
+		v.setLp(buf)
+		v.lpN = uint16(count)
 	}
 	v.enc = setEncListpack
 	v.spillLarge()
@@ -457,8 +463,8 @@ func (v *SetValue) spillLarge() {
 	if v.dict != nil {
 		return
 	}
-	if v.enc == setEncIntset && intset(v.lp).Len() > setIntsMax ||
-		v.enc != setEncIntset && (v.lpN > setLpMax || len(v.lp) > setLpBytes) {
+	if v.enc == setEncIntset && intset(v.lp()).Len() > setIntsMax ||
+		v.enc != setEncIntset && (v.lpN > setLpMax || len(v.lp()) > setLpBytes) {
 		v.toDict()
 	}
 }
@@ -477,17 +483,18 @@ func (v *SetValue) toDict() {
 		order = append(order, m)
 		dict[m] = struct{}{}
 	}
+	v.size.shift(setBaseSize - setCompactBase - v.formShift())
 	v.dict = dict
 	v.setOrder(order)
-	v.lp, v.lpN = nil, 0
-	v.adj.Store(setBaseSize - setCompactBase)
+	v.setLp(nil)
+	v.lpN = 0
 }
 
 // convertLocked makes a hash table of the set. Members with equal expiries
 // expire in the order they had.
 func (v *SetValue) convertLocked() {
 	v.toDict()
-	if t := v.ttl.Load(); t != nil && v.enc == setEncListpackEx {
+	if t := v.ttls(); t != nil && v.enc == setEncListpackEx {
 		t.renumber(v.order())
 	}
 	v.enc = setEncHashtable
@@ -534,13 +541,11 @@ func (v *SetValue) become(next *SetValue, members []string) {
 		next.AddMember(m)
 	}
 	next.SizeOf()
-	size, _ := next.size.load()
 	v.dict = next.dict
 	v.setOrder(next.order())
-	v.lp, v.lpN = next.lp, next.lpN
+	v.lpData, v.lpSize, v.lpN = next.lpData, next.lpSize, next.lpN
 	v.enc = next.enc
-	v.adj.Store(next.adj.Load())
-	v.size.set(size)
+	v.size.copy(&next.size)
 	v.invalidateScan()
 }
 
@@ -557,13 +562,23 @@ func (v *SetValue) SetListpackOrder(members []string) {
 		size += uvarintLen(len(m)) + len(m)
 	}
 	next := NewListpackSet()
-	next.lp = make([]byte, 0, size)
-	for _, m := range members {
-		next.lp = appendPacked(next.lp, m)
+	if len(members) > setLpMax || size > setLpBytes {
+		order := make([]string, len(members))
+		next.dict = make(map[string]struct{}, len(members))
+		for i, m := range members {
+			order[i] = strings.Clone(m)
+			next.dict[order[i]] = struct{}{}
+		}
+		next.setOrder(order)
+	} else {
+		buf := make([]byte, 0, size)
+		for _, m := range members {
+			buf = appendPacked(buf, m)
+		}
+		next.setLp(buf)
+		next.lpN = uint16(len(members))
 	}
-	next.lpN = int32(len(members))
-	next.adj.Store(int64(len(members)) * (setListpackOverhd - setMemberOverhead))
-	next.spillLarge()
+	next.size.shift(next.formShift())
 	v.become(next, nil)
 }
 

@@ -122,10 +122,10 @@ func TestListKeepsItsPackedSize(t *testing.T) {
 				v.Rotate(rng.Intn(2) == 0, rng.Intn(2) == 0)
 			}
 			fresh := NewListFrom(v.Elements())
-			if v.packed != fresh.packed || v.Len() != fresh.Len() {
-				t.Fatalf("limit %d step %d: packed %d for %d elements, counted %d for %d", limit, step, v.packed, v.Len(), fresh.packed, fresh.Len())
+			if v.packedElems() != fresh.packedElems() || v.Len() != fresh.Len() {
+				t.Fatalf("limit %d step %d: packed %d for %d elements, counted %d for %d", limit, step, v.packedElems(), v.Len(), fresh.packedElems(), fresh.Len())
 			}
-			if v.Encoding() == "listpack" && fresh.Encoding() == "quicklist" && v.packed < listCountedBytes/2 {
+			if v.Encoding() == "listpack" && fresh.Encoding() == "quicklist" && v.packedElems() < listCountedBytes/2 {
 				t.Fatalf("limit %d step %d: a list over the limit is a listpack", limit, step)
 			}
 			seen[v.Encoding()]++

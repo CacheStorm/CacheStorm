@@ -58,7 +58,12 @@ func init() {
 }
 
 // SetProtoMaxBulkLen sets the largest argument a client command may have.
-func SetProtoMaxBulkLen(n int64) { protoMaxBulkLen.Store(n) }
+//
+// A list holds the length of its elements in 32 bits, so no argument may be
+// longer than fits there.
+func SetProtoMaxBulkLen(n int64) { protoMaxBulkLen.Store(min(n, longestBulk)) }
+
+const longestBulk = math.MaxUint32 - 1<<16
 
 // SetQueryBufferLimit sets the largest command a client may send.
 func SetQueryBufferLimit(n int64) { queryBufferLimit.Store(n) }

@@ -113,24 +113,26 @@ func (v *StringValue) Clone() Value {
 }
 
 type HashValue struct {
-	lp   []byte
-	dict map[string][]byte
 	mu   sync.RWMutex
-	size sizeCounter
-	// adj corrects size, counted at the map form's rates, to the form the
-	// hash is in.
-	adj atomic.Int64
-	// ttl holds the field expiries; nil until a field is first given one.
-	ttl atomic.Pointer[hashFieldTTLs]
+	size formSize
+	dict map[string][]byte
 	// The order in collectionExtras lists the fields in Redis' listpack
 	// order while the hash is a map and big is false (see hash_order.go).
 	collectionExtras
-	// The small fields share one word: lp's field count, whether the hash
-	// is past the listpack limits, and whether it was deleted.
-	lpN  int32
-	big  bool
-	dead bool
+	// lpData and lpSize are the packed buffer (see lp) and lpN its fields;
+	// they share a word with whether the hash is past the listpack limits
+	// and whether it was deleted.
+	lpData *byte
+	lpSize uint32
+	lpN    uint16
+	big    bool
+	dead   bool
 }
+
+// lp is the buffer of a packed hash (see hash_order.go).
+func (v *HashValue) lp() []byte { return unsafe.Slice(v.lpData, v.lpSize) }
+
+func (v *HashValue) setLp(buf []byte) { v.lpData, v.lpSize = unsafe.SliceData(buf), uint32(len(buf)) }
 
 func (v *HashValue) Lock()    { v.mu.Lock() }
 func (v *HashValue) Unlock()  { v.mu.Unlock() }
@@ -148,7 +150,7 @@ func (v *HashValue) markDeadLocked()   { v.dead = true }
 func (v *HashValue) Type() DataType { return DataTypeHash }
 func (v *HashValue) SizeOf() int64 {
 	if n, ok := v.size.load(); ok {
-		return hashPackedBase + n + v.adj.Load()
+		return hashPackedBase + n
 	}
 	v.mu.RLock()
 	defer v.mu.RUnlock()
@@ -158,8 +160,7 @@ func (v *HashValue) SizeOf() int64 {
 		return true
 	})
 	n += v.ttlSizeLocked()
-	v.size.set(n)
-	return hashPackedBase + n + v.adj.Load()
+	return hashPackedBase + v.size.count(n)
 }
 
 // SetField stores val under field, dropping any expiry the field had, as
@@ -218,9 +219,10 @@ func (v *HashValue) Clone() Value {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	cloned := &HashValue{big: v.big}
-	cloned.adj.Store(v.adj.Load())
+	cloned.size.copy(&v.size)
 	if v.dict == nil {
-		cloned.lp, cloned.lpN = append([]byte(nil), v.lp...), v.lpN
+		cloned.setLp(slices.Clone(v.lp()))
+		cloned.lpN = v.lpN
 	} else {
 		cloned.dict = make(map[string][]byte, len(v.dict))
 		for k, val := range v.dict {
@@ -238,11 +240,12 @@ type ListValue struct {
 	l    listChunks
 	mu   sync.RWMutex
 	size sizeCounter
-	// packed is what the elements take packed into one block, and quick
+	// packedLow and packedHigh are the bits of packedElems, and quick is
 	// whether the list counts as a quicklist (see list_encoding.go).
-	packed int64
-	quick  bool
-	dead   bool
+	packedLow  uint32
+	packedHigh uint16
+	quick      bool
+	dead       bool
 }
 
 // NewListFrom returns a list of elems.
@@ -459,7 +462,8 @@ func (v *ListValue) Trim(start, stop int) {
 // ReplaceElements installs elems as the whole list, for the commands that
 // rebuild it. The caller holds the value's write lock.
 func (v *ListValue) ReplaceElements(elems [][]byte) {
-	v.l, v.packed, v.quick = listChunks{}, 0, false
+	v.l, v.quick = listChunks{}, false
+	v.setPackedElems(0)
 	v.size.set(0)
 	for _, el := range elems {
 		v.AppendLoaded(el)
@@ -481,32 +485,32 @@ func (v *ListValue) String() string {
 func (v *ListValue) Clone() Value {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	return &ListValue{l: v.l.clone(), packed: v.packed, quick: v.quick}
+	return &ListValue{l: v.l.clone(), packedLow: v.packedLow, packedHigh: v.packedHigh, quick: v.quick}
 }
 
 type SetValue struct {
+	mu   sync.RWMutex
+	size formSize
 	// dict holds a set in the hashtable form; a set Redis would hold as an
 	// intset or listpack, and small enough, is in lp instead: the packed
 	// intset bytes (see set_intset.go) or the listpack (see set_forms.go).
 	dict map[string]struct{}
-	lp   []byte
-	// ttl holds the member expiries of a set that can hold them (a
-	// listpackex or a hash table with the expiry metadata), nil otherwise.
-	ttl  atomic.Pointer[setMemberTTLs]
-	mu   sync.RWMutex
-	size sizeCounter
-	// adj corrects size, counted at the map form's rates, to the form the
-	// set is in.
-	adj atomic.Int64
 	// The order in collectionExtras is, for an intset, listpack or
 	// listpackex kept in dict, its member order.
 	collectionExtras
-	// The small fields share one word: lp's member count, the encoding
-	// Redis would hold the set in, and whether the set was deleted.
-	lpN  int32
-	enc  setEncoding
-	dead bool
+	// lpData and lpSize are lp, and lpN is the member count of a listpack;
+	// they share a word with the encoding Redis would hold the set in and
+	// whether the set was deleted.
+	lpData *byte
+	lpSize uint32
+	lpN    uint16
+	enc    setEncoding
+	dead   bool
 }
+
+func (v *SetValue) lp() []byte { return unsafe.Slice(v.lpData, v.lpSize) }
+
+func (v *SetValue) setLp(buf []byte) { v.lpData, v.lpSize = unsafe.SliceData(buf), uint32(len(buf)) }
 
 func (v *SetValue) Lock()    { v.mu.Lock() }
 func (v *SetValue) Unlock()  { v.mu.Unlock() }
@@ -524,7 +528,7 @@ func (v *SetValue) markDeadLocked()   { v.dead = true }
 func (v *SetValue) Type() DataType { return DataTypeSet }
 func (v *SetValue) SizeOf() int64 {
 	if n, ok := v.size.load(); ok {
-		return setCompactBase + n + v.adj.Load()
+		return setCompactBase + n
 	}
 	v.mu.RLock()
 	defer v.mu.RUnlock()
@@ -533,8 +537,7 @@ func (v *SetValue) SizeOf() int64 {
 		n += setMemberSize(k)
 		return true
 	})
-	v.size.set(n)
-	return setCompactBase + n + v.adj.Load()
+	return setCompactBase + v.size.count(n)
 }
 func (v *SetValue) AddMember(member string) bool {
 	if v.Has(member) {
@@ -555,11 +558,11 @@ func (v *SetValue) RemoveMember(member string) bool {
 	return true
 }
 func (v *SetValue) ClearMembers() {
-	v.dict, v.lp, v.lpN = nil, nil, 0
+	v.dict, v.lpN = nil, 0
+	v.setLp(nil)
 	v.enc = setEncNone
 	v.setOrder(nil)
-	v.ttl.Store(nil)
-	v.adj.Store(0)
+	v.setTTLs(nil)
 	v.size.set(0)
 	v.invalidateScan()
 }
@@ -580,8 +583,8 @@ func (v *SetValue) Clone() Value {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	cloned := &SetValue{enc: v.enc, lpN: v.lpN}
-	cloned.adj.Store(v.adj.Load())
-	cloned.lp = append([]byte(nil), v.lp...)
+	cloned.size.copy(&v.size)
+	cloned.setLp(slices.Clone(v.lp()))
 	if v.dict != nil {
 		cloned.dict = make(map[string]struct{}, len(v.dict))
 		for k := range v.dict {

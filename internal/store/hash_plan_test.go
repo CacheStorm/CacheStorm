@@ -151,7 +151,7 @@ func TestHashPlanEvictionReentersAndReselects(t *testing.T) {
 	s := NewStore()
 	// The hash and the victim fit; a 400-byte field does not without
 	// evicting the victim.
-	s.ConfigureMemory(1100, EvictionAllKeysLRU, 70, 90, 128)
+	s.ConfigureMemory(1060, EvictionAllKeysLRU, 70, 90, 128)
 	if err := s.Set("h", NewHashFrom(map[string][]byte{"f": []byte("old")}), SetOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -208,13 +208,10 @@ func TestApplyHashPairsLastValueWinsAndCountsNewFields(t *testing.T) {
 	if added, _ := s.ApplyHashPairs("h", true, [][]byte{[]byte("f"), []byte("x")}); added != 0 {
 		t.Fatal("NX overwrote an existing field")
 	}
-	var want int64
 	h.RLock()
-	for k, v := range h.All() {
-		want += hashFieldSize(k, v)
-	}
+	want := h.RecountSize()
 	h.RUnlock()
-	if got, ok := h.size.load(); !ok || got != want {
-		t.Fatalf("tracked size %d, recomputed %d", got, want)
+	if _, ok := h.size.load(); !ok || h.SizeOf() != want {
+		t.Fatalf("tracked size %d, recomputed %d", h.SizeOf(), want)
 	}
 }

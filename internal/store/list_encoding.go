@@ -42,18 +42,29 @@ func (v *ListValue) makeRoom(bytes, n int) {
 	v.quick = v.packedSize()+int64(bytes) > size || int64(v.l.len()+n) > count
 }
 
-func (v *ListValue) packedSize() int64 { return packedHeader + v.packed }
+// packedElems is what the elements take packed into one block.
+func (v *ListValue) packedElems() int64 {
+	return int64(v.packedHigh)<<32 | int64(v.packedLow)
+}
+
+func (v *ListValue) setPackedElems(n int64) {
+	v.packedLow, v.packedHigh = uint32(n), uint16(n>>32)
+}
+
+func (v *ListValue) packedSize() int64 { return packedHeader + v.packedElems() }
 
 // noteAdded counts elements that were added.
 func (v *ListValue) noteAdded(els ...[]byte) {
+	n := v.packedElems()
 	for _, el := range els {
-		v.packed += int64(packedElemSize(el))
+		n += int64(packedElemSize(el))
 		v.size.add(listElemSize(el))
 	}
+	v.setPackedElems(n)
 }
 
 func (v *ListValue) noteRemoved(el []byte) {
-	v.packed -= int64(packedElemSize(el))
+	v.setPackedElems(v.packedElems() - int64(packedElemSize(el)))
 	v.size.add(-listElemSize(el))
 }
 

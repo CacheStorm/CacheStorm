@@ -13,17 +13,17 @@ func TestEntryFitsThirtyTwoBytes(t *testing.T) {
 	}
 }
 
-// Go allocates in classes of 96, 112 and 128 bytes: one more word in one of
+// Go allocates in classes of 48, 64 and 80 bytes: one more word in one of
 // these costs every key of its type 16.
-func TestCollectionsFitNinetySixBytes(t *testing.T) {
+func TestCollectionsFitSixtyFourBytes(t *testing.T) {
 	for name, n := range map[string]uintptr{
 		"ListValue":      unsafe.Sizeof(ListValue{}),
 		"HashValue":      unsafe.Sizeof(HashValue{}),
 		"SetValue":       unsafe.Sizeof(SetValue{}),
 		"SortedSetValue": unsafe.Sizeof(SortedSetValue{}),
 	} {
-		if n > 96 {
-			t.Errorf("%s is %d bytes, want at most 96", name, n)
+		if n > 64 {
+			t.Errorf("%s is %d bytes, want at most 64", name, n)
 		}
 	}
 }
