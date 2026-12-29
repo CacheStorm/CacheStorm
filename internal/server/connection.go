@@ -44,6 +44,11 @@ type Connection struct {
 	dispatch   command.Dispatch
 	metricSlot store.CommandSlot
 	tally      batchTally
+	// steady is set while ctx is that of a command marked ntTallied, which
+	// changes nothing about the connection, and the connection is in no
+	// state that makes a command special: the next such command only has to
+	// replace what belongs to the call (see followCommand).
+	steady bool
 	// fd is the socket's file descriptor, -1 when it has none (CLIENT LIST);
 	// readBufSize and writeBufSize are the sizes of its buffers.
 	fd           int
@@ -300,7 +305,9 @@ type commandRun struct {
 	captured *bytes.Buffer
 	// tally counts the command for its pipeline, nil for one that is
 	// counted directly.
-	tally    *tallyEntry
+	tally *tallyEntry
+	// followed marks a command begun by followCommand.
+	followed bool
 	suppress bool
 	blocking bool
 	// executed reports that the router saw the command, and outStart is
@@ -571,6 +578,7 @@ func (c *Connection) nextCommand() (string, [][]byte, error) {
 		return cmd, args, nil
 	}
 	c.pend, c.pendHead = c.pend[:0], 0
+	c.reader.ReturnArgs()
 	if err := c.pendErr; err != nil {
 		c.pendErr = nil
 		return "", nil, err
@@ -1036,7 +1044,13 @@ func (c *Connection) Handle() {
 // crossProtocolAttack reports whether cmd is the first word of an HTTP
 // request line or header Redis refuses, POST and Host:, in any case.
 func crossProtocolAttack(cmd string) bool {
-	return strings.EqualFold(cmd, "POST") || strings.EqualFold(cmd, "HOST:")
+	switch len(cmd) {
+	case 4:
+		return strings.EqualFold(cmd, "POST")
+	case 5:
+		return strings.EqualFold(cmd, "HOST:")
+	}
+	return false
 }
 
 func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
@@ -1199,6 +1213,12 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 
 // beginCommand sets up the connection's context and run for a command.
 func (c *Connection) beginCommand(cmd string, args [][]byte) {
+	traits := c.traits(cmd)
+	if c.steady && traits.has(ntTallied) {
+		c.followCommand(cmd, args, traits)
+		return
+	}
+	c.steady = false
 	c.run = commandRun{cmd: cmd, args: args}
 	run := &c.run
 	st := c.store
@@ -1224,7 +1244,6 @@ func (c *Connection) beginCommand(cmd string, args [][]byte) {
 	if !replyCmd {
 		c.replySkip = false
 	}
-	traits := c.traits(cmd)
 	run.blocking = traits.has(ntBlocking)
 	if run.blocking && !run.suppress {
 		run.captured = &bytes.Buffer{}
@@ -1237,8 +1256,19 @@ func (c *Connection) beginCommand(cmd string, args [][]byte) {
 	if c.remoteAddr == "" {
 		c.remoteAddr = c.conn.RemoteAddr().String()
 	}
-	ctx := &c.ctx
-	command.ResetConnectionContext(ctx, cmd, args, st, out, c.ID, c.remoteAddr, c.transaction, now)
+	run.out = out
+	c.fillContext(&c.ctx, st, now)
+	if traits.has(ntTallied) {
+		run.tally = c.tallyOf(cmd, traits.has(ntWrite))
+		c.ctx.Tally = &run.tally.calls
+	} else {
+		c.flushTally()
+	}
+}
+
+// fillContext makes ctx the context of the running command.
+func (c *Connection) fillContext(ctx *command.Context, st *store.Store, now time.Time) {
+	command.ResetConnectionContext(ctx, c.run.cmd, c.run.args, st, c.run.out, c.ID, c.remoteAddr, c.transaction, now)
 	ctx.DB = c.db
 	ctx.DBs = c.dbs
 	ctx.Dispatch = &c.dispatch
@@ -1253,13 +1283,38 @@ func (c *Connection) beginCommand(cmd string, args [][]byte) {
 	ctx.ReplConf = &c.replConf
 	ctx.ClusterConn = &c.clusterConn
 	ctx.CanDefer = true
-	run.out = out
-	if !traits.has(ntTallied) {
-		c.flushTally()
-	} else if run.tally = c.tallyOf(cmd, traits.has(ntWrite)); run.tally != nil {
-		ctx.Tally = &run.tally.calls
+}
+
+// followCommand is beginCommand for a command that finds the connection
+// steady: everything ctx says of the connection still holds.
+func (c *Connection) followCommand(cmd string, args [][]byte, traits nameTraits) {
+	c.run = commandRun{cmd: cmd, args: args, out: c.writer, followed: true}
+	st := c.store
+	if c.dbs != nil {
+		if db := c.dbs.DB(c.db); db != nil {
+			st = db
+		}
+	}
+	now := c.lastEnd
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if !c.hasPending() {
+		// CLIENT LIST shows the last command of a pipeline.
+		c.noteCommand(cmd, args, now)
+	}
+	c.srv.feedMonitors(c, c.db, c.rawCmd, cmd, args)
+	c.ctx.Follow(cmd, args, st, now)
+	c.run.tally = c.tallyOf(cmd, traits.has(ntWrite))
+	c.ctx.Tally = &c.run.tally.calls
+	if checkFollowed != nil {
+		checkFollowed(c)
 	}
 }
+
+// checkFollowed, when a test sets it, looks at every context followCommand
+// made.
+var checkFollowed func(c *Connection)
 
 // keepState carries what a command changed on its context, which is made
 // afresh for the next one, back onto the connection. It reports whether the
@@ -1400,8 +1455,11 @@ func (c *Connection) finishCommand() (quit bool) {
 			c.plugins.RunAfterHooks(ctx)
 		}
 	}
-	if !run.plain && c.keepState() {
-		return true
+	if !run.plain && !run.followed {
+		if c.keepState() {
+			return true
+		}
+		c.steady = run.tally != nil && c.subscriber == nil && !c.replyOff && !c.replySkip && !run.suppress && !c.transaction.IsActive()
 	}
 
 	// Count the command against the connection so CONNECTION.INFO can
@@ -1462,6 +1520,9 @@ func (c *Connection) watchDisconnect() (<-chan struct{}, func()) {
 	if c.bufReader == nil || c.bufReader.Buffered() > 0 {
 		return nil, nil
 	}
+	// The peek may read into the buffer earlier commands of the pipeline had
+	// their arguments in. They have run, and a blocking command lends none.
+	c.reader.ReturnArgs()
 	gone := make(chan struct{})
 	stopped := make(chan struct{})
 	exited := make(chan struct{})

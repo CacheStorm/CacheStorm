@@ -15,6 +15,9 @@ type ValuePlan struct {
 	// num is the integer to install when isNum is set (see PlanInteger).
 	num   int64
 	isNum bool
+	// text is the string to install when isText is set.
+	text   []byte
+	isText bool
 }
 
 type planOp interface {
@@ -53,8 +56,9 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 		live := previous != nil && !previous.IsExpired()
 		if previous != nil && !live && !s.passiveExpiry.Load() && (options == nil || !options.Overwrite) {
 			shard.mu.Unlock()
-			if s.DeleteIfExpired(key) {
-				s.DeleteVersion(key)
+			// Hooks may keep the key; the entry's own does not change.
+			if gone := previous.Key(); s.DeleteIfExpired(gone) {
+				s.DeleteVersion(gone)
 			}
 			continue
 		}
@@ -113,7 +117,7 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 			unlock()
 			return err
 		}
-		if plan.Apply == nil && plan.op == nil && !plan.isNum {
+		if plan.Apply == nil && plan.op == nil && !plan.isNum && !plan.isText {
 			// A write that changes nothing still looked the key up.
 			if live {
 				previous.Touch()
@@ -166,12 +170,19 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 			} else {
 				value = NewCompactString(num, StringEncAuto)
 			}
+		} else if plan.isText {
+			if snapshot == nil && len(key) <= inlineKeyMax && len(plan.text) <= inlineTextMax {
+				entry = newEntryText(key, plan.text, StringEncAuto)
+				value = entry.Value
+			} else {
+				value = NewCompactString(plan.text, StringEncAuto)
+			}
 		} else if plan.op != nil {
 			value = plan.op.apply()
 		} else {
 			value = plan.Apply()
 		}
-		if entry != nil {
+		if entry != nil && options == nil {
 			if live {
 				previous.carryTo(entry)
 				entry.Touch()
@@ -181,7 +192,11 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 		} else if snapshot != nil {
 			entry = snapshot.rehomeWith(key, value)
 		} else if options != nil {
-			entry = newEntryFor(key, value)
+			if entry == nil {
+				entry = newEntryFor(key, value)
+			} else {
+				entry.setAccess(newAccess(nowUnix()))
+			}
 			if live {
 				entry.inheritAccess(previous)
 			}
@@ -205,7 +220,7 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 		} else {
 			entry = newEntryFor(key, value)
 		}
-		actual, _ := shard.installAt(hash, slot, key, entry, plan.op != nil || plan.isNum || plan.unlock != nil)
+		actual, _ := shard.installAt(hash, slot, key, entry, plan.op != nil || plan.isNum || plan.isText || plan.unlock != nil)
 		if reserved {
 			s.trackMemory(actual - delta)
 		} else {

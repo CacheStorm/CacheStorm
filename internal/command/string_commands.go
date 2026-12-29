@@ -241,7 +241,7 @@ func setGenericIf(ctx *Context, key string, value []byte, flags int, hasExpire b
 	if hasExpire {
 		opts.ExpireAtMS = whenMs
 	}
-	if err := ctx.replaceKey(key, &store.StringValue{Data: value}, opts); err != nil {
+	if err := ctx.replaceWith(key, store.DataTypeString, opts, func(opts store.SetOptions) error { return ctx.Store.SetText(key, value, opts) }); err != nil {
 		if errors.Is(err, store.ErrKeyExists) || errors.Is(err, store.ErrKeyNotFound) {
 			return abort()
 		}

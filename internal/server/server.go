@@ -529,7 +529,7 @@ func New(cfg *config.Config) (result *Server, retErr error) {
 	for name := range s.router.Commands() {
 		names = append(names, name)
 	}
-	resp.InternCommandNames(names)
+	resp.InternCommandNames(names, command.LendsArgs)
 
 	// Database 0 is s.store; the others are created on first use and share
 	// its Pub/Sub hub, memory tracker and hooks, configured above.
@@ -703,7 +703,7 @@ func (s *Server) installCommitHooks() {
 		checkPersistence = func(_ string, _ [][]byte) error { return s.persistenceError() }
 	}
 	s.router.SetCommitHooks(checkPersistence, func(ctx *command.Context, db int, cmd string, args [][]byte) error {
-		upperCmd := strings.ToUpper(cmd)
+		upperCmd := command.CanonicalName(cmd)
 		if !traitsIn(ctx.Dispatch, upperCmd).has(ntWrite) && !scriptPersisted(upperCmd, args) {
 			return nil
 		}

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -291,6 +292,8 @@ func (kn *KeyNotifier) NotifyKey(key string) {
 	kn.mu.Lock()
 	waiters := kn.waiters[key]
 	if len(waiters) > 0 {
+		// The tables keep the key, which may be a view of an argument.
+		key = strings.Clone(key)
 		kept := waiters[:0]
 		consumerWoken := false
 		if tok, busy := kn.inflight[key]; busy && time.Since(tok.since) < inflightGrace {

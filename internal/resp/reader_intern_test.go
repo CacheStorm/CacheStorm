@@ -11,7 +11,7 @@ import (
 // matched against the interned names, so a known name allocates nothing
 // and earlier commands keep their names and arguments.
 func TestCommandNamesAreInterned(t *testing.T) {
-	InternCommandNames([]string{"SET", "GET"})
+	InternCommandNames([]string{"SET", "GET"}, func(string) bool { return false })
 	defer commandNames.Store(nil)
 	input := "*3\r\n$3\r\nset\r\n$1\r\nk\r\n$1\r\nv\r\n" +
 		"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n" +

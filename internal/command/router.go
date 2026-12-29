@@ -808,7 +808,7 @@ func (r *Router) admit(ctx *Context) (*CommandDef, bool, error) {
 	}
 
 	// Enforce authentication if requirepass is set
-	upperCmd := strings.ToUpper(ctx.Command)
+	upperCmd := CanonicalName(ctx.Command)
 	if r.RequirePass() != "" && !ctx.IsAuthenticated() && !noAuthCommands[upperCmd] {
 		recordRejected(ctx.Command, ctx.Args)
 		return nil, true, reject(ctx, "NOAUTH Authentication required.")

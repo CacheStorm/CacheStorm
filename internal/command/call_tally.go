@@ -1,6 +1,9 @@
 package command
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // tallyQuick is how many microseconds a call may take to be counted in a
 // CallTally: the histogram slots of the calls below it are kept apart.
@@ -63,11 +66,13 @@ func (c *CallTally) Flush() {
 
 // PipelineCounted lists the commands whose calls may be counted once per
 // pipeline: they work on the keys their arguments name, so they neither read
-// the statistics nor run other commands that could.
+// the statistics nor run other commands that could. They change nothing
+// about the connection either, which leaves out WATCH and the commands of
+// shard channels.
 func PipelineCounted() []string {
 	var names []string
 	for name, spec := range redisCommandSpecs {
-		if spec.FirstKey > 0 && !hasSubcommands(name) {
+		if spec.FirstKey > 0 && !hasSubcommands(name) && !slices.Contains(spec.Categories, "pubsub") && !slices.Contains(spec.Categories, "transaction") {
 			names = append(names, name)
 		}
 	}

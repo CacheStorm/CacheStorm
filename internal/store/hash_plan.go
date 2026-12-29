@@ -208,7 +208,12 @@ func (op *hashSetOp) apply() Value {
 	for k, i := range op.keep {
 		field := string(op.pairs[2*i])
 		hash.clearFieldTTL(field)
-		hash.put(field, op.pairs[2*i+1])
+		value := op.pairs[2*i+1]
+		if hash.dict != nil {
+			// The table keeps the value; the listpack copies it.
+			value = bytes.Clone(value)
+		}
+		hash.put(field, value)
 		hash.size.add(op.deltas[k])
 	}
 	return hash

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -372,7 +373,9 @@ func (w *WatchTable) Unwatch(key string) {
 // touchLocked bumps key's version if it is watched. Caller holds mu.
 func (w *WatchTable) touchLocked(key string) {
 	if w.refs[key] > 0 {
-		w.versions[key] = versionStamp.Add(1)
+		// The map takes the string it is given for its key also when it has
+		// the key, and this one may be a view of a command's argument.
+		w.versions[strings.Clone(key)] = versionStamp.Add(1)
 	}
 }
 
@@ -649,6 +652,21 @@ func (s *Store) Set(key string, value Value, opts SetOptions) error {
 			return ValuePlan{Size: size, op: (*installString)(sv)}, nil
 		}
 		return ValuePlan{Size: size, Apply: func() Value { return value }}, nil
+	})
+}
+
+// SetText is Set of a string of the given bytes, which it copies.
+func (s *Store) SetText(key string, text []byte, opts SetOptions) error {
+	if len(key) > MaxKeySize {
+		return ErrKeyTooLarge
+	}
+	size := CompactStringSize(len(text))
+	if size > MaxValueSize {
+		return ErrValueTooLarge
+	}
+	opts.Tags = append([]string(nil), opts.Tags...)
+	return s.applyValuePlan(key, &opts, nil, func(Value) (ValuePlan, error) {
+		return ValuePlan{Size: size, text: text, isText: true}, nil
 	})
 }
 

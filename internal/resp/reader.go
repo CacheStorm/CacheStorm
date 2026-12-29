@@ -75,20 +75,33 @@ type Reader struct {
 	// name holds a command's name while it is looked up among the
 	// interned names, so a known name costs no allocation.
 	name []byte
+	// lent holds the arguments given out of the read buffer, see
+	// ReturnArgs.
+	lent *lentArgs
 }
 
 // commandNames maps a command name, as clients send it in upper or lower
 // case, to one shared string.
-var commandNames atomic.Pointer[map[string]string]
+var commandNames atomic.Pointer[map[string]knownName]
+
+type knownName struct {
+	name string
+	// lends is set for a command that takes its arguments from the read
+	// buffer.
+	lends bool
+}
 
 // InternCommandNames sets the command names a client command's name is
-// matched against, so reading a known name allocates nothing.
-func InternCommandNames(names []string) {
-	m := make(map[string]string, 2*len(names))
+// matched against, so reading a known name allocates nothing. lends tells
+// which commands keep nothing of their arguments but copies of their own:
+// ReadBufferedCommand gives those the bytes in the read buffer.
+func InternCommandNames(names []string, lends func(name string) bool) {
+	m := make(map[string]knownName, 2*len(names))
 	for _, n := range names {
-		m[n] = n
-		m[strings.ToLower(n)] = n
-		m[strings.ToUpper(n)] = n
+		known := knownName{name: n, lends: lends(n)}
+		m[n] = known
+		m[strings.ToLower(n)] = known
+		m[strings.ToUpper(n)] = known
 	}
 	commandNames.Store(&m)
 }
@@ -320,13 +333,15 @@ func (r *Reader) readMultiBulk(client bool) (string, [][]byte, error) {
 	return name, args[1:], nil
 }
 
-func internedName(b []byte) string {
+func internedName(b []byte) string { return lookupName(b).name }
+
+func lookupName(b []byte) knownName {
 	if m := commandNames.Load(); m != nil {
 		if n, ok := (*m)[string(b)]; ok {
 			return n
 		}
 	}
-	return string(b)
+	return knownName{name: string(b)}
 }
 
 // readCommandBulk reads one bulk-string argument. A large argument is read

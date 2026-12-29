@@ -72,5 +72,8 @@ func (t *commandTraits) argumentError(args [][]byte) error {
 			return arityError(t.name)
 		}
 	}
+	if t.container == nil {
+		return nil
+	}
 	return subcommandError(t.container, t.name, args)
 }

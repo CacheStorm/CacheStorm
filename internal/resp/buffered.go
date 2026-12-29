@@ -1,6 +1,9 @@
 package resp
 
-import "bytes"
+import (
+	"bytes"
+	"sync"
+)
 
 // maxBufferedArgs bounds the arguments, the name included, of a command
 // ReadBufferedCommand reads; a longer one is left to ReadClientCommand.
@@ -11,6 +14,10 @@ const maxBufferedArgs = 32
 // nothing is consumed, for anything else: a command still arriving, an inline
 // or empty one, a long one, and one ReadClientCommand would refuse. That
 // reads it, or says what is wrong with it.
+//
+// The arguments of a command that lends (see InternCommandNames) are in the
+// read buffer: they hold until ReturnArgs, before which nothing more may be
+// read into the buffer.
 func (r *Reader) ReadBufferedCommand() (name string, args [][]byte, whole bool) {
 	if r.unauthenticated {
 		return "", nil, false
@@ -43,8 +50,14 @@ func (r *Reader) ReadBufferedCommand() (name string, args [][]byte, whole bool) 
 	if int64(pos) > queryBufferLimit.Load() {
 		return "", nil, false
 	}
-	name = internedName(buf[spans[0].from:spans[0].to])
-	if count > 1 {
+	known := lookupName(buf[spans[0].from:spans[0].to])
+	name = known.name
+	if known.lends {
+		args = r.lend(count - 1)
+		for i := range args {
+			args[i] = buf[spans[i+1].from:spans[i+1].to:spans[i+1].to]
+		}
+	} else if count > 1 {
 		args = argsWithKey(count-1, buf[spans[1].from:spans[1].to])
 		for i := 2; i < count; i++ {
 			args[i-1] = bytes.Clone(buf[spans[i].from:spans[i].to:spans[i].to])
@@ -112,4 +125,51 @@ func argsWithKey(n int, key []byte) [][]byte {
 	}
 	args[0] = room[:copy(room, key):len(key)]
 	return args
+}
+
+// lentArgs is the memory of the argument lists given out until ReturnArgs.
+// Idle connections hold none.
+type lentArgs struct{ list [][]byte }
+
+// maxPooledLent is the longest list kept for reuse.
+const maxPooledLent = 1024
+
+var lentPool = sync.Pool{New: func() any { return &lentArgs{list: make([][]byte, 0, 64)} }}
+
+func (r *Reader) lend(n int) [][]byte {
+	if r.lent == nil {
+		r.lent = lentPool.Get().(*lentArgs)
+	}
+	from := len(r.lent.list)
+	for range n {
+		r.lent.list = append(r.lent.list, nil)
+	}
+	return r.lent.list[from : from+n : from+n]
+}
+
+// SpoilReturnedArgs makes ReturnArgs overwrite the arguments it takes back,
+// so that a test notices whatever still uses them.
+var SpoilReturnedArgs bool
+
+// ReturnArgs ends the use of the arguments ReadBufferedCommand gave out of
+// the read buffer. The caller has run their commands.
+func (r *Reader) ReturnArgs() {
+	l := r.lent
+	if l == nil {
+		return
+	}
+	r.lent = nil
+	if SpoilReturnedArgs {
+		for _, a := range l.list {
+			for i := range a {
+				a[i] = '#'
+			}
+		}
+	}
+	if cap(l.list) > maxPooledLent {
+		return
+	}
+	clear(l.list)
+	l.list = l.list[:0]
+	lentPool.Put(l)
 }

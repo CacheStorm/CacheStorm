@@ -28,12 +28,7 @@ var (
 var subscriberID atomic.Int64
 
 type Context struct {
-	// timeSnapshot is the unix millisecond the commands of a transaction or
-	// script all see, set when the first of
-	// them runs.
-	timeSnapshot int64
-	// profiled, when FT.PROFILE sets it, is given FT.AGGREGATE's flow.
-	profiled *profiledFlow
+	perCall
 
 	Command       string
 	Args          [][]byte
@@ -80,19 +75,9 @@ type Context struct {
 	// commands it runs reply in RESP3.
 	scriptRESP3 bool
 
-	FromMaster bool
-	// jsonEvents are the keys a JSON command announces when it ends
-	// without an error, and jsonMatched marks a write RedisJSON announces
-	// although it changed nothing (see jsonWrite).
-	jsonEvents   []string
-	jsonMatched  bool
+	FromMaster   bool
 	Replaying    bool
 	LegacyReplay bool
-	// DeferSync is set when more pipelined commands of the connection
-	// follow: under appendfsync always the fsync before their replies go
-	// out covers this command's writes too, instead of one of its own.
-	DeferSync bool
-
 	// InExec is set while EXEC runs a queued command. A blocking command
 	// must not wait inside a transaction: Redis answers it as if the timeout
 	// had already expired.
@@ -102,6 +87,65 @@ type Context struct {
 	// away, so a blocking command can stop waiting for it.
 	Done <-chan struct{}
 
+	// router is the router dispatching this command, recorded by
+	// Router.Execute so EXEC runs its queue through the same handlers.
+	router *Router
+
+	// Dispatch, when set, is the connection's memory of its last command.
+	Dispatch *Dispatch
+
+	// CanDefer is set by a connection that runs AfterGate: once the
+	// command's effects are recorded and its write ordering locks released,
+	// it calls AfterGate, which writes the reply. A cluster-wide tag
+	// command does its local part under the locks and asks the other
+	// masters in AfterGate, as waiting on the network while holding them
+	// would stall every writer (and two nodes asking each other at once
+	// would wait on each other).
+	CanDefer bool
+	// Refuses tells which commands this caller may not run, not from a
+	// script either. nil refuses none.
+	Refuses func(cmd string) bool
+
+	// ReplConf holds what REPLCONF told this connection; it belongs to the
+	// connection and outlives the per-command Context.
+	ReplConf *ReplicaConf
+
+	// Handoff is set by PSYNC/SYNC: once the command returns, the connection
+	// hands its socket to it and passes every later command to the handler it
+	// returns instead of the router.
+	Handoff func(conn net.Conn) ConnHandler
+
+	// DB is the index of the selected database, the one Store is.
+	DB int
+	// DBs holds every database, so SELECT, MOVE, COPY ... DB, SWAPDB and
+	// FLUSHALL can reach the others. nil means Store is the only database.
+	DBs *store.Databases
+
+	// ClusterConn is the connection's cluster state (READONLY, ASKING and
+	// the routing of the running command); nil without a connection.
+	ClusterConn *ClusterConn
+}
+
+// perCall is the part of a Context that belongs to one call of a command;
+// the rest a connection may keep for its next one, see Follow.
+type perCall struct {
+	// timeSnapshot is the unix millisecond the commands of a transaction or
+	// script all see, set when the first of
+	// them runs.
+	timeSnapshot int64
+	// profiled, when FT.PROFILE sets it, is given FT.AGGREGATE's flow.
+	profiled *profiledFlow
+
+	// jsonEvents are the keys a JSON command announces when it ends
+	// without an error, and jsonMatched marks a write RedisJSON announces
+	// although it changed nothing (see jsonWrite).
+	jsonEvents  []string
+	jsonMatched bool
+	// DeferSync is set when more pipelined commands of the connection
+	// follow: under appendfsync always the fsync before their replies go
+	// out covers this command's writes too, instead of one of its own.
+	DeferSync bool
+
 	// passKey and passReady record the key a blocking pop was woken for,
 	// so the wakeup can be passed to the next waiter (see passWakeup).
 	passKey   string
@@ -109,10 +153,6 @@ type Context struct {
 	passToken store.WakeToken
 	// passing is set while passKey holds a key; the empty key is a key.
 	passing bool
-
-	// router is the router dispatching this command, recorded by
-	// Router.Execute so EXEC runs its queue through the same handlers.
-	router *Router
 
 	// BeforeWait and AfterWait, when set, bracket the time a blocking
 	// command waits for data, so the connection can release the write
@@ -129,23 +169,8 @@ type Context struct {
 
 	// admitted is the command Router.Admit found and let through; Execute
 	// then skips the checks Admit made.
-	admitted *CommandDef
-	// Dispatch, when set, is the connection's memory of its last command.
-	Dispatch *Dispatch
-
-	// CanDefer is set by a connection that runs AfterGate: once the
-	// command's effects are recorded and its write ordering locks released,
-	// it calls AfterGate, which writes the reply. A cluster-wide tag
-	// command does its local part under the locks and asks the other
-	// masters in AfterGate, as waiting on the network while holding them
-	// would stall every writer (and two nodes asking each other at once
-	// would wait on each other).
-	CanDefer  bool
+	admitted  *CommandDef
 	AfterGate func() error
-
-	// Refuses tells which commands this caller may not run, not from a
-	// script either. nil refuses none.
-	Refuses func(cmd string) bool
 
 	// setTags are the tags SET's TAGS option gives the key.
 	setTags []string
@@ -166,15 +191,6 @@ type Context struct {
 	// a script may run, but every write it attempts is refused.
 	ReplicaReadOnly bool
 
-	// ReplConf holds what REPLCONF told this connection; it belongs to the
-	// connection and outlives the per-command Context.
-	ReplConf *ReplicaConf
-
-	// Handoff is set by PSYNC/SYNC: once the command returns, the connection
-	// hands its socket to it and passes every later command to the handler it
-	// returns instead of the router.
-	Handoff func(conn net.Conn) ConnHandler
-
 	// propagate replaces what the command records in the AOF and the
 	// replication stream when propagateSet is true; an empty list records
 	// nothing.
@@ -192,16 +208,6 @@ type Context struct {
 	// wakeAfter, while EXEC runs its queue, collects the wakeups of blocked
 	// clients its commands trigger, delivered once the queue has run.
 	wakeAfter *[]func()
-
-	// DB is the index of the selected database, the one Store is.
-	DB int
-	// DBs holds every database, so SELECT, MOVE, COPY ... DB, SWAPDB and
-	// FLUSHALL can reach the others. nil means Store is the only database.
-	DBs *store.Databases
-
-	// ClusterConn is the connection's cluster state (READONLY, ASKING and
-	// the routing of the running command); nil without a connection.
-	ClusterConn *ClusterConn
 
 	// keys caches CommandKeys for keysCmd and keysArgs, which the gate, the
 	// memory accounting and client tracking each need once per command.
@@ -335,6 +341,16 @@ func ResetConnectionContext(ctx *Context, cmd string, args [][]byte, s *store.St
 		Transaction: tx,
 		ClientID:    clientID,
 		RemoteAddr:  remoteAddr,
+	}
+}
+
+// Follow makes ctx, the context a connection ran a command with that changed
+// nothing about the connection, the context of its next command.
+func (ctx *Context) Follow(cmd string, args [][]byte, s *store.Store, now time.Time) {
+	ctx.perCall = perCall{}
+	ctx.Command, ctx.Args, ctx.StartTime = cmd, args, now
+	if ctx.Store != s {
+		ctx.Store = s
 	}
 }
 
@@ -534,8 +550,9 @@ func (ctx *Context) ArgString(n int) string {
 }
 
 // keyView is the command's key, its first argument, without a copy: a view
-// of the argument, which nothing changes. It is for commands that only look
-// the key up and store under it: an entry holds a copy of its key.
+// of the argument, good while the command runs (see LendsArgs). It is for
+// commands that only look the key up and store under it: an entry holds a
+// copy of its key.
 func (ctx *Context) keyView() string {
 	k := ctx.Arg(0)
 	if len(k) == 0 {
@@ -699,14 +716,18 @@ func (ctx *Context) pairFields(pairs [][]byte) []string {
 // replaceKey stores value at key: replacing a live key
 // announces "overwritten", and "type_changed" when the type differs.
 func (ctx *Context) replaceKey(key string, value store.Value, opts store.SetOptions) error {
+	return ctx.replaceWith(key, value.Type(), opts, func(opts store.SetOptions) error { return ctx.Store.Set(key, value, opts) })
+}
+
+func (ctx *Context) replaceWith(key string, kind store.DataType, opts store.SetOptions, set func(store.SetOptions) error) error {
 	if !ctx.Store.Notifying(store.NotifyOverwritten | store.NotifyTypeChanged) {
-		return ctx.Store.Set(key, value, opts)
+		return set(opts)
 	}
 	var old store.DataType
 	opts.Replaced = &old
-	if err := ctx.Store.Set(key, value, opts); err != nil {
+	if err := set(opts); err != nil {
 		return err
 	}
-	ctx.Store.NotifyOverwrite(key, old, value.Type())
+	ctx.Store.NotifyOverwrite(key, old, kind)
 	return nil
 }
