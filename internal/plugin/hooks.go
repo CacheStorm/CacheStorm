@@ -19,6 +19,13 @@ type AfterCommandHook interface {
 	AfterCommand(ctx *command.Context)
 }
 
+// CountCommandsHook counts commands that ran. Unlike AfterCommandHook it is
+// told of the equal commands of a pipeline at once.
+type CountCommandsHook interface {
+	Plugin
+	CountCommands(name string, n int64)
+}
+
 type OnEvictHook interface {
 	Plugin
 	OnEvict(key string, value interface{})

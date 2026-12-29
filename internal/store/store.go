@@ -518,12 +518,13 @@ func (s *Store) Get(key string) (*Entry, bool) {
 // key is found without copying it to a string. Expired keys and hashes with
 // field TTLs take Get's path.
 func (s *Store) GetBytes(key []byte) (*Entry, bool) {
-	shard := s.shards[fnv32a(key)&ShardMask]
+	idx := fnv32a(key) & ShardMask
+	shard := s.shards[idx]
 	shard.mu.RLock()
 	entry, ok := shard.data.lookup(viewOf(key))
 	shard.mu.RUnlock()
 	if !ok {
-		GlobalMetrics.RecordMiss()
+		GlobalMetrics.RecordMiss(idx)
 		return nil, false
 	}
 	if entry.IsExpired() {
@@ -533,7 +534,7 @@ func (s *Store) GetBytes(key []byte) (*Entry, bool) {
 		return s.get(string(key), false, true)
 	}
 	entry.Touch()
-	GlobalMetrics.RecordHit()
+	GlobalMetrics.RecordHit(idx)
 	return entry, true
 }
 
@@ -577,13 +578,13 @@ func (s *Store) get(key string, write, touch bool) (*Entry, bool) {
 
 	entry, exists := shard.Get(key)
 	if !exists {
-		GlobalMetrics.RecordMiss()
+		GlobalMetrics.RecordMiss(idx)
 		return nil, false
 	}
 
 	if entry.IsExpired() {
 		if s.passiveExpiry.Load() {
-			GlobalMetrics.RecordMiss()
+			GlobalMetrics.RecordMiss(idx)
 			return nil, false
 		}
 		mem, reaped := s.reapExpired(shard, key, entry)
@@ -595,7 +596,7 @@ func (s *Store) get(key string, write, touch bool) (*Entry, bool) {
 		s.fireExpire(key, entry.Value)
 		// A lookup of an expired key counts as a miss too (reapExpired
 		// counted the expiration).
-		GlobalMetrics.RecordMiss()
+		GlobalMetrics.RecordMiss(idx)
 		return nil, false
 	}
 
@@ -605,7 +606,7 @@ func (s *Store) get(key string, write, touch bool) (*Entry, bool) {
 			return s.get(key, write, touch)
 		}
 		if !live {
-			GlobalMetrics.RecordMiss()
+			GlobalMetrics.RecordMiss(idx)
 			return nil, false
 		}
 		entry = settled
@@ -614,7 +615,7 @@ func (s *Store) get(key string, write, touch bool) (*Entry, bool) {
 	if touch {
 		entry.Touch()
 	}
-	GlobalMetrics.RecordHit()
+	GlobalMetrics.RecordHit(idx)
 	return entry, true
 }
 
@@ -690,7 +691,7 @@ func (s *Store) GetOrCreate(key string, create func() Value) (Value, bool, error
 	err = s.applyValuePlan(key, nil, nil, func(current Value) (ValuePlan, error) {
 		if current != nil {
 			// The empty plan records the access.
-			GlobalMetrics.RecordHit()
+			GlobalMetrics.RecordHit(s.shardIndex(key))
 			result = current
 			created = false
 			return ValuePlan{}, nil

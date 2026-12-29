@@ -12,6 +12,9 @@ const (
 	ntBlocking
 	ntExclusive
 	ntUngated
+	// ntTallied marks a command a pipeline counts for itself, see
+	// batchTally.
+	ntTallied
 )
 
 var nameTraitTable = func() map[string]nameTraits {
@@ -24,6 +27,11 @@ var nameTraitTable = func() map[string]nameTraits {
 			if on {
 				m[name] |= bit
 			}
+		}
+	}
+	for _, name := range command.PipelineCounted() {
+		if !m[name].has(ntBlocking) {
+			m[name] |= ntTallied
 		}
 	}
 	return m

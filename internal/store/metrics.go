@@ -15,8 +15,8 @@ type Metrics struct {
 	TotalCommands     atomic.Int64
 	TotalReads        atomic.Int64
 	TotalWrites       atomic.Int64
-	TotalHits         atomic.Int64
-	TotalMisses       atomic.Int64
+	TotalHits         SpreadCount
+	TotalMisses       SpreadCount
 	TotalEvictions    atomic.Int64
 	TotalExpirations  atomic.Int64
 	ExpiredSubkeys    atomic.Int64
@@ -57,6 +57,9 @@ type LatencyTracker struct {
 	Buckets []atomic.Int64
 }
 
+// latencyBucketNs is the width of a LatencyTracker bucket.
+const latencyBucketNs = 1_000_000
+
 func NewLatencyTracker() *LatencyTracker {
 	lt := &LatencyTracker{
 		Buckets: make([]atomic.Int64, 16),
@@ -66,28 +69,29 @@ func NewLatencyTracker() *LatencyTracker {
 }
 
 func (lt *LatencyTracker) Record(latencyNs int64) {
-	lt.Count.Add(1)
-	lt.Total.Add(latencyNs)
+	lt.recordN(1, latencyNs, latencyNs, latencyNs)
+}
+
+// recordN counts n latencies that all fall in one bucket.
+func (lt *LatencyTracker) recordN(n, total, shortest, longest int64) {
+	lt.Count.Add(n)
+	lt.Total.Add(total)
 
 	for {
 		current := lt.Min.Load()
-		if latencyNs >= current || lt.Min.CompareAndSwap(current, latencyNs) {
+		if shortest >= current || lt.Min.CompareAndSwap(current, shortest) {
 			break
 		}
 	}
 
 	for {
 		current := lt.Max.Load()
-		if latencyNs <= current || lt.Max.CompareAndSwap(current, latencyNs) {
+		if longest <= current || lt.Max.CompareAndSwap(current, longest) {
 			break
 		}
 	}
 
-	bucket := latencyNs / 1_000_000
-	if bucket > 15 {
-		bucket = 15
-	}
-	lt.Buckets[bucket].Add(1)
+	lt.Buckets[min(longest/latencyBucketNs, 15)].Add(n)
 }
 
 func (lt *LatencyTracker) Stats() map[string]interface{} {
@@ -154,6 +158,54 @@ type CommandSlot struct {
 // RecordCommandIn is RecordCommand, looking the command up only when it is
 // not the one slot last recorded or the statistics were reset since.
 func (m *Metrics) RecordCommandIn(slot *CommandSlot, cmd string, latencyNs int64) {
+	st := m.statIn(slot, cmd)
+	m.TotalCommands.Add(1)
+	st.count.Add(1)
+	st.latency.Record(latencyNs)
+}
+
+// CommandTally counts runs of one command until RecordTally adds them to the
+// shared statistics. It is not safe for concurrent use.
+type CommandTally struct {
+	n, total, shortest, longest int64
+}
+
+// Add counts a run, or reports false when it took so long that it has to be
+// recorded on its own.
+func (t *CommandTally) Add(latencyNs int64) bool {
+	if latencyNs < 0 || latencyNs >= latencyBucketNs {
+		return false
+	}
+	if t.n == 0 || latencyNs < t.shortest {
+		t.shortest = latencyNs
+	}
+	t.longest = max(t.longest, latencyNs)
+	t.n++
+	t.total += latencyNs
+	return true
+}
+
+// RecordTally records the runs of cmd counted in t and empties it. It
+// returns how many there were.
+func (m *Metrics) RecordTally(slot *CommandSlot, cmd string, write bool, t *CommandTally) int64 {
+	n := t.n
+	if n == 0 {
+		return 0
+	}
+	st := m.statIn(slot, cmd)
+	m.TotalCommands.Add(n)
+	st.count.Add(n)
+	st.latency.recordN(n, t.total, t.shortest, t.longest)
+	if write {
+		m.TotalWrites.Add(n)
+	} else {
+		m.TotalReads.Add(n)
+	}
+	*t = CommandTally{}
+	return n
+}
+
+func (m *Metrics) statIn(slot *CommandSlot, cmd string) *commandStat {
 	all := m.commands.Load()
 	if slot.st == nil || slot.all != all || slot.name != cmd {
 		st := (*all)[cmd]
@@ -162,9 +214,7 @@ func (m *Metrics) RecordCommandIn(slot *CommandSlot, cmd string, latencyNs int64
 		}
 		*slot = CommandSlot{name: cmd, all: all, st: st}
 	}
-	m.TotalCommands.Add(1)
-	slot.st.count.Add(1)
-	slot.st.latency.Record(latencyNs)
+	return slot.st
 }
 
 func (m *Metrics) addCommand(cmd string) *commandStat {
@@ -192,12 +242,14 @@ func (m *Metrics) RecordWrite() {
 	m.TotalWrites.Add(1)
 }
 
-func (m *Metrics) RecordHit() {
-	m.TotalHits.Add(1)
+// RecordHit counts a lookup that found its key in shard.
+func (m *Metrics) RecordHit(shard uint32) {
+	m.TotalHits.Add(shard, 1)
 }
 
-func (m *Metrics) RecordMiss() {
-	m.TotalMisses.Add(1)
+// RecordMiss counts a lookup that did not find its key in shard.
+func (m *Metrics) RecordMiss(shard uint32) {
+	m.TotalMisses.Add(shard, 1)
 }
 
 func (m *Metrics) RecordEviction() {
@@ -284,8 +336,8 @@ func (m *Metrics) Reset() {
 	m.ReadEvents.Store(0)
 	m.WriteEvents.Store(0)
 	m.TotalWrites.Store(0)
-	m.TotalHits.Store(0)
-	m.TotalMisses.Store(0)
+	m.TotalHits.Reset()
+	m.TotalMisses.Reset()
 	m.TotalEvictions.Store(0)
 	m.TotalExpirations.Store(0)
 	m.ExpiredSubkeys.Store(0)

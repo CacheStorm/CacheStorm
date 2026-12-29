@@ -5,9 +5,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
-
-	"github.com/cachestorm/cachestorm/internal/command"
 )
 
 // Regression: counter values were rendered via string(rune(n)), which emits
@@ -37,12 +34,10 @@ func TestExportPrometheusRendersNumbers(t *testing.T) {
 	}
 }
 
-func TestAfterCommandCountsCommandWithDuration(t *testing.T) {
+func TestCountCommandsExportsCounter(t *testing.T) {
 	p := New(true)
 
-	ctx := command.NewContext("SET", [][]byte{[]byte("k"), []byte("v")}, nil, nil)
-	ctx.StartTime = time.Now()
-	p.AfterCommand(ctx)
+	p.CountCommands("SET", 1)
 
 	out := p.ExportPrometheus()
 	if !strings.Contains(out, `cachestorm_commands_total{command="SET"} 1`+"\n") {
@@ -75,7 +70,7 @@ func TestSetCountersExportPrometheus(t *testing.T) {
 
 // Counting runs from many goroutines at once, including the first sighting
 // of a name, without a lock or a race on the counter table.
-func TestAfterCommandConcurrent(t *testing.T) {
+func TestCountCommandsConcurrent(t *testing.T) {
 	p := New(true)
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
@@ -84,7 +79,7 @@ func TestAfterCommandConcurrent(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < 1000; i++ {
 				name := "CMD" + strconv.Itoa(i%10)
-				p.AfterCommand(command.NewContext(name, nil, nil, nil))
+				p.CountCommands(name, 1)
 			}
 		}(g)
 	}

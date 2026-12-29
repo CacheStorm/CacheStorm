@@ -450,9 +450,9 @@ func TestMetricsRecordReadWrite(t *testing.T) {
 
 func TestMetricsRecordHitMiss(t *testing.T) {
 	m := NewMetrics()
-	m.RecordHit()
-	m.RecordHit()
-	m.RecordMiss()
+	m.RecordHit(3)
+	m.RecordHit(3)
+	m.RecordMiss(4)
 
 	if m.TotalHits.Load() != 2 {
 		t.Errorf("expected 2 hits, got %d", m.TotalHits.Load())
@@ -489,7 +489,7 @@ func TestMetricsSnapshot(t *testing.T) {
 	m := NewMetrics()
 	m.RecordConnection()
 	m.RecordCommand("GET", 1_000_000)
-	m.RecordHit()
+	m.RecordHit(3)
 
 	snapshot := m.Snapshot()
 
@@ -505,7 +505,7 @@ func TestMetricsReset(t *testing.T) {
 	m := NewMetrics()
 	m.RecordConnection()
 	m.RecordCommand("GET", 1_000_000)
-	m.RecordHit()
+	m.RecordHit(3)
 	m.Reset()
 
 	if m.TotalConnections.Load() != 0 {

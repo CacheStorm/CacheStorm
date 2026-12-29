@@ -155,7 +155,11 @@ func (t *commandTraits) recordCall(ctx *Context, d time.Duration, failed bool) {
 		return
 	}
 	usec := int64(d / time.Microsecond)
-	if !failed && t.writeFlagged && (!ctx.propagateSet || len(ctx.propagate) > 0) {
+	dirtied := !failed && t.writeFlagged && (!ctx.propagateSet || len(ctx.propagate) > 0)
+	if ctx.Tally != nil && !failed && ctx.Tally.add(st, usec, dirtied) {
+		return
+	}
+	if dirtied {
 		dirty.Add(1)
 	}
 	st.calls.Add(1)
@@ -166,12 +170,16 @@ func (t *commandTraits) recordCall(ctx *Context, d time.Duration, failed bool) {
 	if !commandStats.tracking.Load() {
 		return
 	}
+	st.histogram().record(usec * 1000)
+}
+
+func (st *commandStat) histogram() *latencyHistogram {
 	h := st.hist.Load()
 	if h == nil {
 		st.hist.CompareAndSwap(nil, new(latencyHistogram))
 		h = st.hist.Load()
 	}
-	h.record(usec * 1000)
+	return h
 }
 
 // RecordRejected counts a call of cmd the server refused before it ran.

@@ -43,6 +43,7 @@ type Connection struct {
 	// dispatch is what the last command looked up by its name.
 	dispatch   command.Dispatch
 	metricSlot store.CommandSlot
+	tally      batchTally
 	// fd is the socket's file descriptor, -1 when it has none (CLIENT LIST);
 	// readBufSize and writeBufSize are the sizes of its buffers.
 	fd           int
@@ -297,6 +298,9 @@ type commandRun struct {
 	// for a blocking command, or nowhere when CLIENT REPLY suppresses it.
 	out      *resp.Writer
 	captured *bytes.Buffer
+	// tally counts the command for its pipeline, nil for one that is
+	// counted directly.
+	tally    *tallyEntry
 	suppress bool
 	blocking bool
 	// executed reports that the router saw the command, and outStart is
@@ -389,7 +393,7 @@ func (c *Connection) countQueuedRun(stripe int) int {
 	pend := c.pend[c.pendHead:]
 	for i := range pend {
 		cmd, args := command.CanonicalName(pend[i].cmd), pend[i].args
-		if c.traits(cmd) != ntWrite || globalRead(cmd, args) {
+		if c.traits(cmd)&^ntTallied != ntWrite || globalRead(cmd, args) {
 			return i
 		}
 		if key, ok := c.ctx.SoleFirstKeyOf(cmd, args); !ok || stripeOf(key) != stripe {
@@ -1219,7 +1223,8 @@ func (c *Connection) beginCommand(cmd string, args [][]byte) {
 	if !replyCmd {
 		c.replySkip = false
 	}
-	run.blocking = c.traits(cmd).has(ntBlocking)
+	traits := c.traits(cmd)
+	run.blocking = traits.has(ntBlocking)
 	if run.blocking && !run.suppress {
 		run.captured = &bytes.Buffer{}
 		out = resp.NewWriter(run.captured)
@@ -1248,6 +1253,11 @@ func (c *Connection) beginCommand(cmd string, args [][]byte) {
 	ctx.ClusterConn = &c.clusterConn
 	ctx.CanDefer = true
 	run.out = out
+	if !traits.has(ntTallied) {
+		c.flushTally()
+	} else if run.tally = c.tallyOf(cmd, traits.has(ntWrite)); run.tally != nil {
+		ctx.Tally = &run.tally.calls
+	}
 }
 
 // keepState carries what a command changed on its context, which is made
@@ -1379,14 +1389,11 @@ func (c *Connection) finishCommand() (quit bool) {
 	// gets no command stats, slow log entry or hooks, so a client
 	// sending endless made-up names cannot grow those tables.
 	if !errors.Is(run.err, command.ErrUnknownCommand) {
-		store.GlobalMetrics.RecordCommandIn(&c.metricSlot, cmd, elapsed.Nanoseconds())
+		if run.tally == nil || !run.tally.runs.Add(elapsed.Nanoseconds()) {
+			c.countRun(cmd, elapsed)
+		}
 		if store.GlobalSlowLog.AddRunIfSlow(elapsed, cmd, ctx.Args, ctx.RemoteAddr, ctx.ClientName, waited > 0) {
 			command.RecordSlowlogEntry(cmd, ctx.Args, elapsed)
-		}
-		if c.traits(cmd).has(ntWrite) {
-			store.GlobalMetrics.RecordWrite()
-		} else {
-			store.GlobalMetrics.RecordRead()
 		}
 		if c.plugins != nil {
 			c.plugins.RunAfterHooks(ctx)
@@ -1421,6 +1428,7 @@ func (c *Connection) finishCommand() (quit bool) {
 		// does not read its replies would keep it, and every other
 		// client, waiting.
 		c.releaseGate()
+		c.flushTally()
 		if err := c.sink.release(); err != nil {
 			return true
 		}
@@ -1487,6 +1495,7 @@ func (c *Connection) recoverPanic() {
 }
 
 func (c *Connection) Close() {
+	c.flushTally()
 	// Stop reporting the connection: it is gone. The tracker forgets it
 	// first, under its lock, so no invalidation reaches the subscriber
 	// released below.

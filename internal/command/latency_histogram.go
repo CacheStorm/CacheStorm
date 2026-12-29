@@ -38,9 +38,11 @@ func latencySlotEnd(slot int) int64 {
 	return int64(slot-above*latencySteps+1)<<above - 1
 }
 
-func (h *latencyHistogram) record(ns int64) {
-	h.slots[latencySlot(min(max(ns, 1), latencyLongest))].Add(1)
-	h.total.Add(1)
+func (h *latencyHistogram) record(ns int64) { h.recordN(ns, 1) }
+
+func (h *latencyHistogram) recordN(ns, n int64) {
+	h.slots[latencySlot(min(max(ns, 1), latencyLongest))].Add(n)
+	h.total.Add(n)
 }
 
 // percentile is a duration that p percent of those counted do not exceed, 0

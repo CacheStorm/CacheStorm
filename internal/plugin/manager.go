@@ -13,15 +13,16 @@ type Manager struct {
 	plugins       []Plugin
 	beforeHooks   []BeforeCommandHook
 	afterHooks    []AfterCommandHook
+	countHooks    []CountCommandsHook
 	evictHooks    []OnEvictHook
 	expireHooks   []OnExpireHook
 	tagHooks      []OnTagInvalidateHook
 	startupHooks  []OnStartupHook
 	shutdownHooks []OnShutdownHook
-	// before and after publish beforeHooks and afterHooks to the command
-	// path, which runs them for every command without taking mu or copying.
+	// before, after and count publish their hooks to the command path, which runs them for every command without taking mu or copying.
 	before atomic.Pointer[[]BeforeCommandHook]
 	after  atomic.Pointer[[]AfterCommandHook]
+	count  atomic.Pointer[[]CountCommandsHook]
 }
 
 func NewManager() *Manager {
@@ -52,6 +53,11 @@ func (m *Manager) Register(p Plugin) error {
 		m.afterHooks = append(m.afterHooks, hook)
 		hooks := slices.Clip(m.afterHooks)
 		m.after.Store(&hooks)
+	}
+	if hook, ok := p.(CountCommandsHook); ok {
+		m.countHooks = append(m.countHooks, hook)
+		hooks := slices.Clip(m.countHooks)
+		m.count.Store(&hooks)
 	}
 	if hook, ok := p.(OnEvictHook); ok {
 		m.evictHooks = append(m.evictHooks, hook)
@@ -120,6 +126,17 @@ func (m *Manager) RunAfterHooks(ctx *command.Context) {
 	}
 	for _, hook := range *hooks {
 		hook.AfterCommand(ctx)
+	}
+}
+
+// RunCountHooks tells the plugins that count commands of n runs of name.
+func (m *Manager) RunCountHooks(name string, n int64) {
+	hooks := m.count.Load()
+	if hooks == nil {
+		return
+	}
+	for _, hook := range *hooks {
+		hook.CountCommands(name, n)
 	}
 }
 

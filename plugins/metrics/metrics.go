@@ -84,16 +84,16 @@ func (m *MetricsPlugin) BeforeCommand(ctx *command.Context) error {
 	return nil
 }
 
-func (m *MetricsPlugin) AfterCommand(ctx *command.Context) {
+func (m *MetricsPlugin) CountCommands(name string, n int64) {
 	if !m.enabled {
 		return
 	}
 
-	n := m.metrics.commands()[ctx.Command]
-	if n == nil {
-		n = m.metrics.addCommand(ctx.Command)
+	total := m.metrics.commands()[name]
+	if total == nil {
+		total = m.metrics.addCommand(name)
 	}
-	n.Add(1)
+	total.Add(n)
 }
 
 func (m *MetricsPlugin) RecordHit() {
@@ -230,4 +230,4 @@ func (m *MetricsPlugin) GetMetrics() map[string]interface{} {
 	}
 }
 
-var _ plugin.AfterCommandHook = (*MetricsPlugin)(nil)
+var _ plugin.CountCommandsHook = (*MetricsPlugin)(nil)

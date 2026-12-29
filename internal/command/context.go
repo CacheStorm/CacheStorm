@@ -181,6 +181,9 @@ type Context struct {
 	propagate           []ExecutedCommand
 	propagateSet        bool
 	writeEffectsHandled bool
+	// Tally counts the command's call for the pipeline it is part of; nil
+	// when it is counted directly.
+	Tally *CallTally
 	// hashEvents are the hash events the command published, kept for the
 	// search indexes when there are any: RediSearch 8.12 reindexes a key
 	// by the fields its events named.
