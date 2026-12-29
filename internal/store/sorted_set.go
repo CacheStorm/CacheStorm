@@ -40,7 +40,7 @@ func (v *SortedSetValue) setZl(buf []byte) {
 
 // rankedSet is a big set's members, found by name and by rank.
 type rankedSet struct {
-	table memberTable
+	table textTable
 	order orderTree
 }
 
@@ -190,7 +190,7 @@ func NewSortedSetOf(entries []SortedEntry) *SortedSetValue {
 	items := make([]orderItem, len(entries))
 	for i := range entries {
 		node := newMemberNode(entries[i].Member, entries[i].Score)
-		v.ranked.table.insert(hashKey(entries[i].Member), node)
+		v.ranked.table.insert(hashKey(entries[i].Member), &node.text)
 		items[i] = itemOf(node)
 	}
 	v.ranked.order = *newOrderTree(items)
@@ -217,9 +217,11 @@ func (v *SortedSetValue) Rescored(score func(float64) float64) *SortedSetValue {
 	c := &SortedSetValue{ranked: &rankedSet{table: v.ranked.table.clone()}}
 	c.size.copy(&v.size)
 	items := make([]orderItem, 0, v.Card())
-	c.ranked.table.each(func(slot **memberNode) bool {
-		*slot = newMemberNode((*slot).member(), score((*slot).score))
-		items = append(items, itemOf(*slot))
+	c.ranked.table.each(func(slot **nodeText) bool {
+		old := memberOf(*slot)
+		node := newMemberNode(old.member(), score(old.score))
+		*slot = &node.text
+		items = append(items, itemOf(node))
 		return true
 	})
 	c.ranked.order = *newOrderTree(items)
@@ -238,18 +240,19 @@ func (v *SortedSetValue) MergedWith(others iter.Seq2[string, float64], add func(
 		slot := table.slot(h, member)
 		if slot == nil {
 			node := newMemberNode(member, score)
-			table.insert(h, node)
+			table.insert(h, &node.text)
 			added = append(added, itemOf(node))
 			c.size.add(zsetMemberSize(member))
 			continue
 		}
-		old := *slot
+		old := memberOf(*slot)
 		score = add(score, old.score)
 		if math.Float64bits(score) == math.Float64bits(old.score) {
 			continue
 		}
-		*slot = newMemberNode(member, score)
-		gone, added = append(gone, itemOf(old)), append(added, itemOf(*slot))
+		node := newMemberNode(member, score)
+		*slot = &node.text
+		gone, added = append(gone, itemOf(old)), append(added, itemOf(node))
 	}
 	c.ranked.order.change(gone, added)
 	return c
@@ -263,7 +266,7 @@ func (v *SortedSetValue) Without(others iter.Seq[string]) *SortedSetValue {
 	for member := range others {
 		h := hashKey(member)
 		if slot := c.ranked.table.slot(h, member); slot != nil {
-			gone = append(gone, itemOf(*slot))
+			gone = append(gone, itemOf(memberOf(*slot)))
 			c.ranked.table.remove(h, member)
 			c.size.add(-zsetMemberSize(member))
 		}
@@ -360,8 +363,8 @@ func (v *SortedSetValue) All() iter.Seq2[string, float64] {
 			})
 			return
 		}
-		v.ranked.table.each(func(slot **memberNode) bool {
-			return yield((*slot).member(), (*slot).score)
+		v.ranked.table.each(func(slot **nodeText) bool {
+			return yield((*slot).string(), memberOf(*slot).score)
 		})
 	}
 }
@@ -406,7 +409,7 @@ func (v *SortedSetValue) Remove(member string) bool {
 		if slot == nil {
 			return false
 		}
-		v.ranked.order.remove((*slot).entry())
+		v.ranked.order.remove(memberOf(*slot).entry())
 		v.ranked.table.remove(h, member)
 	}
 	v.size.add(-zsetMemberSize(member))
@@ -421,8 +424,8 @@ func (v *SortedSetValue) GetScore(member string) (float64, bool) {
 		}
 		return 0, false
 	}
-	if node := v.ranked.table.get(member); node != nil {
-		return node.score, true
+	if text := v.ranked.table.get(member); text != nil {
+		return memberOf(text).score, true
 	}
 	return 0, false
 }
@@ -491,16 +494,17 @@ func (v *SortedSetValue) Put(member string, score float64) bool {
 	} else {
 		h, r := hashKey(member), v.ranked
 		if slot := r.table.slot(h, member); slot != nil {
-			old := *slot
+			old := memberOf(*slot)
 			if old.score != score {
-				*slot = newMemberNode(member, score)
+				node := newMemberNode(member, score)
+				*slot = &node.text
 				r.order.remove(old.entry())
-				r.order.insert(itemOf(*slot))
+				r.order.insert(itemOf(node))
 			}
 			return false
 		}
 		node := newMemberNode(member, score)
-		r.table.insert(h, node)
+		r.table.insert(h, &node.text)
 		r.order.insert(itemOf(node))
 	}
 	v.size.add(zsetMemberSize(member))
@@ -515,7 +519,7 @@ func (v *SortedSetValue) toRanked() {
 	items := make([]orderItem, 0, v.zn)
 	v.zlEach(func(_ int, e zlEntry) bool {
 		node := newMemberNode(viewOf(v.zl()[e.ms:e.me]), v.zlScore(e))
-		r.table.insert(hashKey(node.member()), node)
+		r.table.insert(hashKey(node.member()), &node.text)
 		items = append(items, itemOf(node))
 		return true
 	})

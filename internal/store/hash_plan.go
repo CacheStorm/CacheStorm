@@ -115,10 +115,10 @@ func (s *Store) ApplyHashPairs(key string, nx bool, args [][]byte) (int, error) 
 			op.keep = append(op.keep, i)
 		}
 		size := hash.SizeOf()
-		single := len(op.keep) == 1 && hash.dict == nil && !hash.HasFieldTTLs()
+		single := len(op.keep) == 1 && hash.wide == nil && !hash.HasFieldTTLs()
 		for _, i := range op.keep {
 			field, val := viewOf(pairs[2*i]), pairs[2*i+1]
-			// d is the change to the size counter, at the map form's rates;
+			// d is the change to the size counter, at the table form's rates;
 			// est what the hash grows by in its current form.
 			var d, est int64
 			var old []byte
@@ -127,7 +127,7 @@ func (s *Store) ApplyHashPairs(key string, nx bool, args [][]byte) (int, error) 
 				op.at, exists = hash.find(field)
 				op.found, op.looked = exists, true
 				if exists {
-					old = hash.lpVal(op.at)
+					old = hash.lp().val(op.at)
 				}
 			} else {
 				old, exists = hash.Get(field)
@@ -224,13 +224,9 @@ func (op *hashSetOp) apply() Value {
 	for k, i := range op.keep {
 		field, value := viewOf(op.pairs[2*i]), op.pairs[2*i+1]
 		hash.clearFieldTTL(field)
-		switch {
-		case hash.dict != nil:
-			// The table keeps what it is given; the listpack copies it.
-			hash.put(string(op.pairs[2*i]), bytes.Clone(value))
-		case op.looked && len(op.keep) == len(op.pairs)/2:
+		if op.looked && len(op.keep) == len(op.pairs)/2 {
 			hash.putAt(op.at, op.found, field, value)
-		default:
+		} else {
 			hash.put(field, value)
 		}
 		hash.size.add(op.deltas[k])

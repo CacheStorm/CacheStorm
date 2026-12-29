@@ -121,7 +121,7 @@ func TestSetMoveAdmissionMetadataAndDuplicateDestination(t *testing.T) {
 
 func TestSetMoveRejectedGrowthAndSourceCredit(t *testing.T) {
 	s := NewStore()
-	s.ConfigureMemory(1300, EvictionNoEviction, 70, 90, 5)
+	s.ConfigureMemory(1100, EvictionNoEviction, 70, 90, 5)
 	member := strings.Repeat("m", 700)
 	if err := s.Set("s", NewSetFrom(map[string]struct{}{member: {}}), SetOptions{Tags: []string{"tag"}, ExpireAtMS: 4102444800000}); err != nil {
 		t.Fatal(err)
@@ -145,7 +145,7 @@ func TestSetMoveRejectedGrowthAndSourceCredit(t *testing.T) {
 func TestSetMoveEvictionReleasesLocksAndReselects(t *testing.T) {
 	for _, remove := range []bool{false, true} {
 		s := NewStore()
-		s.ConfigureMemory(1540, EvictionAllKeysLRU, 70, 90, 128)
+		s.ConfigureMemory(1250, EvictionAllKeysLRU, 70, 90, 128)
 		member := strings.Repeat("m", 500)
 		if _, err := s.AddSetMembers("s", []string{member, "n"}); err != nil {
 			t.Fatal(err)

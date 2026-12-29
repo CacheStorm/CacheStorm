@@ -10,15 +10,11 @@ import (
 )
 
 // Random members for SRANDMEMBER, HRANDFIELD, ZRANDMEMBER and SPOP. A
-// collection is a slice, where any member is as near as another, or a Go map,
-// which can only be walked, from a place that Go picks.
-//
-// Drawing one member from a map walks a random number of steps, up to
-// drawSteps, since where Go starts is not even over the members. When so many
-// are wanted that this would cost more than one walk over the whole map, that
-// walk is what is done, and the choice is then exactly even.
+// collection draws one member at a time, each as likely as another, which costs
+// about as much as going past drawSteps members does: when more are wanted
+// than that pays for, one walk over the whole collection is what is done.
 
-const drawSteps = 64
+const drawSteps = 16
 
 // maxRandRepeats bounds the reply of a negative random-member count.
 const maxRandRepeats = 1000000
@@ -38,33 +34,31 @@ func parseRandCount(arg string) (int64, error) {
 	return count, nil
 }
 
-// pickKey draws a key of dict or, when that is nil, one of the items all
-// lists.
-func pickKey[V any](dict map[string]V, all func() []string) (string, bool) {
-	if dict != nil {
-		return drawKey(dict)
-	}
-	items := all()
-	if len(items) == 0 {
-		return "", false
-	}
-	return items[rand.Intn(len(items))], true
+// drawn is a hash or set, which the caller has locked.
+type drawn interface {
+	size() int
+	draw() string
+	each(fn func(key string) bool)
 }
 
-// pickKeys picks count different keys of a collection given as pickKey's is,
-// or all of them when it has no more, in random order; or for a negative
-// count, draws that many.
-func pickKeys[V any](dict map[string]V, all func() []string, count int64) []string {
-	if dict == nil {
-		items := all()
-		picked := pickIndexes(len(items), count)
-		out := make([]string, len(picked))
-		for i, at := range picked {
-			out[i] = items[at]
-		}
-		return out
-	}
-	n := int64(len(dict))
+type drawnHash struct{ *store.HashValue }
+
+func (h drawnHash) size() int    { return h.Len() }
+func (h drawnHash) draw() string { field, _ := h.Draw(); return field }
+func (h drawnHash) each(fn func(string) bool) {
+	h.Range(func(field string, _ []byte) bool { return fn(field) })
+}
+
+type drawnSet struct{ *store.SetValue }
+
+func (s drawnSet) size() int                 { return s.Card() }
+func (s drawnSet) draw() string              { member, _ := s.Draw(); return member }
+func (s drawnSet) each(fn func(string) bool) { s.Range(fn) }
+
+// pickKeys picks count different keys of c, or all of them when it has no
+// more, in random order; or for a negative count, draws that many.
+func pickKeys(c drawn, count int64) []string {
+	n := int64(c.size())
 	if n == 0 || count == 0 {
 		return nil
 	}
@@ -73,14 +67,15 @@ func pickKeys[V any](dict map[string]V, all func() []string, count int64) []stri
 		out := make([]string, draws)
 		if draws < n/drawSteps {
 			for i := range out {
-				out[i], _ = drawKey(dict)
+				out[i] = c.draw()
 			}
 			return out
 		}
 		keys := make([]string, 0, n)
-		for key := range dict {
+		c.each(func(key string) bool {
 			keys = append(keys, key)
-		}
+			return true
+		})
 		for i := range out {
 			out[i] = keys[rand.Intn(len(keys))]
 		}
@@ -88,10 +83,10 @@ func pickKeys[V any](dict map[string]V, all func() []string, count int64) []stri
 	}
 	count = min(count, n)
 	out := make([]string, 0, count)
-	if count < n/drawSteps {
+	if count <= n/drawSteps {
 		seen := make(map[string]struct{}, count)
 		for int64(len(out)) < count {
-			key, _ := drawKey(dict)
+			key := c.draw()
 			if _, again := seen[key]; !again {
 				seen[key] = struct{}{}
 				out = append(out, key)
@@ -100,14 +95,13 @@ func pickKeys[V any](dict map[string]V, all func() []string, count int64) []stri
 		return out
 	}
 	// Each key is taken with the chance that the rest of the keys leaves it.
-	for key := range dict {
+	c.each(func(key string) bool {
 		if rand.Int63n(n) < count-int64(len(out)) {
-			if out = append(out, key); int64(len(out)) == count {
-				break
-			}
+			out = append(out, key)
 		}
 		n--
-	}
+		return int64(len(out)) < count
+	})
 	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
 	return out
 }
@@ -137,41 +131,6 @@ func pickIndexes(n int, count int64) []int {
 		}
 	}
 	return out
-}
-
-// drawKey draws one key of dict.
-func drawKey[V any](dict map[string]V) (key string, ok bool) {
-	if len(dict) == 0 {
-		return "", false
-	}
-	steps := rand.Intn(min(len(dict), drawSteps))
-	for key = range dict {
-		if steps == 0 {
-			break
-		}
-		steps--
-	}
-	return key, true
-}
-
-func setItems(set *store.SetValue) func() []string {
-	return func() []string {
-		items := make([]string, 0, set.Card())
-		for member := range set.All() {
-			items = append(items, member)
-		}
-		return items
-	}
-}
-
-func hashItems(hash *store.HashValue) func() []string {
-	return func() []string {
-		items := make([]string, 0, hash.Len())
-		for field := range hash.All() {
-			items = append(items, field)
-		}
-		return items
-	}
 }
 
 // cmdZRANDMEMBER is ZRANDMEMBER key [count [WITHSCORES]].

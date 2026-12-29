@@ -3,9 +3,9 @@ package store
 import (
 	"encoding/binary"
 	"iter"
+	"math/rand/v2"
 	"slices"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"unsafe"
 )
@@ -19,9 +19,9 @@ import (
 // encodingWith, but for the results of commands, which start anew. One that
 // was made without the commands has none.
 //
-// The forms are a buffer, lp, for a small intset or listpack, and a map, dict,
-// for the others. The map of an intset, listpack or listpackex has the
-// members in order beside it.
+// The forms are a buffer, lp, for a small intset or listpack, and a table for
+// the others. The table of an intset, listpack or listpackex has the members in
+// order beside it.
 
 type setEncoding uint8
 
@@ -36,7 +36,8 @@ const (
 var setEncodingNames = [...]string{"", "intset", "listpack", "listpackex", "hashtable"}
 
 // The buffer forms are searched from end to end or copied by a change, so a
-// larger set, which the limits below can allow, gets a map.
+// larger set, which the limits below can allow, gets a
+// table.
 const (
 	setIntsMax = 512
 	setLpMax   = 128
@@ -79,9 +80,19 @@ func setInteger(s string) (int64, bool) {
 // The caller holds the value's lock.
 func (v *SetValue) Encoding() string { return setEncodingNames[v.enc] }
 
-// NewSetFrom returns a set of members with no encoding. It keeps the map.
+// NewSetFrom returns a set of members with no encoding.
 func NewSetFrom(members map[string]struct{}) *SetValue {
-	v := &SetValue{dict: members}
+	v := newTableSet(len(members))
+	for m := range members {
+		v.table.addText(m)
+	}
+	return v
+}
+
+// newTableSet returns an empty set in the table form, with room for n members.
+func newTableSet(n int) *SetValue {
+	v := &SetValue{table: &textTable{}}
+	v.table.presize(n)
 	v.size.shift(setBaseSize - setCompactBase)
 	return v
 }
@@ -93,7 +104,7 @@ func NewIntsetSet() *SetValue { return &SetValue{enc: setEncIntset} }
 func NewListpackSet() *SetValue { return &SetValue{enc: setEncListpack} }
 
 func newHashtableSet(size int) *SetValue {
-	v := NewSetFrom(make(map[string]struct{}, size))
+	v := newTableSet(size)
 	v.enc = setEncHashtable
 	return v
 }
@@ -134,7 +145,7 @@ func (v *SetValue) integersFitListpack() bool {
 		return true
 	}
 	first, last := "", ""
-	if v.dict != nil {
+	if v.table != nil {
 		first, last = v.order()[0], v.order()[len(v.order())-1]
 	} else {
 		ints := intset(v.lp())
@@ -171,7 +182,7 @@ func (v *SetValue) PrepareAdd(first string, n int) {
 // create gives an empty set the encoding for n members, of which first is one.
 func (v *SetValue) create(first string, n int) {
 	v.size.shift(-v.formShift())
-	v.dict = nil
+	v.table = nil
 	v.setOrder(nil)
 	v.setTTLs(nil)
 	_, integer := setInteger(first)
@@ -188,8 +199,8 @@ func (v *SetValue) create(first string, n int) {
 // Card is the number of members. The caller holds the value's lock.
 func (v *SetValue) Card() int {
 	switch {
-	case v.dict != nil:
-		return len(v.dict)
+	case v.table != nil:
+		return v.table.n
 	case v.enc == setEncIntset:
 		return intset(v.lp()).Len()
 	}
@@ -200,9 +211,8 @@ func (v *SetValue) Card() int {
 // lock.
 func (v *SetValue) Has(member string) bool {
 	switch {
-	case v.dict != nil:
-		_, ok := v.dict[member]
-		return ok
+	case v.table != nil:
+		return v.table.get(member) != nil
 	case len(v.lp()) == 0:
 		return false
 	case v.enc == setEncIntset:
@@ -257,7 +267,7 @@ func packedText(buf []byte, start, end int) string {
 // Range calls fn for each member, in the encoding's order when it has one,
 // until fn returns false. The caller holds the value's lock.
 func (v *SetValue) Range(fn func(member string) bool) {
-	if v.dict != nil || v.enc != setEncIntset {
+	if v.table != nil || v.enc != setEncIntset {
 		v.RangeTransient(fn)
 		return
 	}
@@ -273,18 +283,14 @@ func (v *SetValue) Range(fn func(member string) bool) {
 // returns: the members of an intset are all written in one buffer.
 func (v *SetValue) RangeTransient(fn func(member string) bool) {
 	switch {
-	case v.dict != nil && len(v.order()) == len(v.dict):
+	case v.table != nil && len(v.order()) == v.table.n:
 		for _, m := range v.order() {
 			if !fn(m) {
 				return
 			}
 		}
-	case v.dict != nil:
-		for m := range v.dict {
-			if !fn(m) {
-				return
-			}
-		}
+	case v.table != nil:
+		v.table.each(func(slot **nodeText) bool { return fn((*slot).string()) })
 	case v.enc == setEncIntset:
 		ints := intset(v.lp())
 		var buf []byte
@@ -312,9 +318,24 @@ func (v *SetValue) RangeTransient(fn func(member string) bool) {
 // change the set meanwhile.
 func (v *SetValue) All() iter.Seq[string] { return v.Range }
 
-// Dict is the map of a set held in one, nil for the others. The caller holds
-// the value's lock and does not change the map.
-func (v *SetValue) Dict() map[string]struct{} { return v.dict }
+// Draw returns a member chosen at random, each as likely as another, and
+// whether there is one. The caller holds the value's lock.
+func (v *SetValue) Draw() (string, bool) {
+	n := v.Card()
+	switch {
+	case n == 0:
+		return "", false
+	case v.table != nil:
+		return v.table.draw().string(), true
+	case v.enc == setEncIntset:
+		return strconv.FormatInt(intset(v.lp()).at(rand.IntN(n)), 10), true
+	}
+	start, end := nextPacked(v.lp(), 0)
+	for range rand.IntN(n) {
+		start, end = nextPacked(v.lp(), end)
+	}
+	return packedText(v.lp(), start, end), true
+}
 
 // Map is a copy of the members.
 func (v *SetValue) Map() map[string]struct{} {
@@ -336,7 +357,7 @@ func (v *SetValue) SaveOrder() []string {
 }
 
 // addNewLocked adds a member that is not in the set, but for its size at the
-// map form's rate.
+// table form's rate.
 func (v *SetValue) addNewLocked(member string) {
 	if v.enc == setEncNone && v.Card() == 0 {
 		v.create(member, 1)
@@ -348,15 +369,14 @@ func (v *SetValue) addNewLocked(member string) {
 	default:
 		v.convertLocked()
 	}
-	if v.dict == nil && v.enc != setEncIntset &&
+	if v.table == nil && v.enc != setEncIntset &&
 		(v.lpN >= setLpMax || len(v.lp())+uvarintLen(len(member))+len(member) > setLpBytes) {
-		v.toDict()
-		member = strings.Clone(member)
+		v.toTable()
 	}
 
 	switch {
-	case v.dict != nil:
-		v.dict[member] = struct{}{}
+	case v.table != nil:
+		member = v.table.addText(member)
 		switch v.enc {
 		case setEncIntset:
 			i, _ := v.findOrdered(member)
@@ -384,8 +404,9 @@ func (v *SetValue) addNewLocked(member string) {
 // form's rate, and reports whether it was there.
 func (v *SetValue) removeLocked(member string) bool {
 	switch {
-	case v.dict != nil:
-		if _, ok := v.dict[member]; !ok {
+	case v.table != nil:
+		h := hashKey(member)
+		if v.table.slot(h, member) == nil {
 			return false
 		}
 		if len(v.order()) > 0 {
@@ -393,7 +414,7 @@ func (v *SetValue) removeLocked(member string) bool {
 				v.setOrder(slices.Delete(v.order(), i, i+1))
 			}
 		}
-		delete(v.dict, member)
+		v.table.remove(h, member)
 		return true
 	case len(v.lp()) == 0:
 		return false
@@ -443,7 +464,7 @@ func (v *SetValue) findOrdered(member string) (int, bool) {
 
 // integersToListpack makes a listpack of an intset.
 func (v *SetValue) integersToListpack() {
-	if v.dict == nil {
+	if v.table == nil {
 		var buf []byte
 		count := v.Card()
 		v.RangeTransient(func(m string) bool {
@@ -458,33 +479,31 @@ func (v *SetValue) integersToListpack() {
 	v.spillLarge()
 }
 
-// spillLarge gives a set too large for its buffer a map.
+// spillLarge gives a set too large for its buffer a table.
 func (v *SetValue) spillLarge() {
-	if v.dict != nil {
+	if v.table != nil {
 		return
 	}
 	if v.enc == setEncIntset && intset(v.lp()).Len() > setIntsMax ||
 		v.enc != setEncIntset && (v.lpN > setLpMax || len(v.lp()) > setLpBytes) {
-		v.toDict()
+		v.toTable()
 	}
 }
 
-// toDict puts a set in the map form. It keeps its encoding and order.
-func (v *SetValue) toDict() {
-	if v.dict != nil {
+// toTable puts a set in the table form. It keeps its encoding and order.
+func (v *SetValue) toTable() {
+	if v.table != nil {
 		return
 	}
 	order := make([]string, 0, v.Card()+1)
-	dict := make(map[string]struct{}, v.Card()+1)
-	for m := range v.All() {
-		if v.enc != setEncIntset {
-			m = strings.Clone(m)
-		}
-		order = append(order, m)
-		dict[m] = struct{}{}
-	}
+	table := &textTable{}
+	table.presize(v.Card() + 1)
+	v.RangeTransient(func(m string) bool {
+		order = append(order, table.addText(m))
+		return true
+	})
 	v.size.shift(setBaseSize - setCompactBase - v.formShift())
-	v.dict = dict
+	v.table = table
 	v.setOrder(order)
 	v.setLp(nil)
 	v.lpN = 0
@@ -493,7 +512,7 @@ func (v *SetValue) toDict() {
 // convertLocked makes a hash table of the set. Members with equal expiries
 // expire in the order they had.
 func (v *SetValue) convertLocked() {
-	v.toDict()
+	v.toTable()
 	if t := v.ttls(); t != nil && v.enc == setEncListpackEx {
 		t.renumber(v.order())
 	}
@@ -535,13 +554,10 @@ func (v *SetValue) KeepOnly(keep []string) {
 // members are added to it. The strings may be of v's buffer.
 func (v *SetValue) become(next *SetValue, members []string) {
 	for _, m := range members {
-		if next.dict != nil && v.dict == nil {
-			m = strings.Clone(m)
-		}
 		next.AddMember(m)
 	}
 	next.SizeOf()
-	v.dict = next.dict
+	v.table = next.table
 	v.setOrder(next.order())
 	v.lpData, v.lpSize, v.lpN = next.lpData, next.lpSize, next.lpN
 	v.enc = next.enc
@@ -564,10 +580,10 @@ func (v *SetValue) SetListpackOrder(members []string) {
 	next := NewListpackSet()
 	if len(members) > setLpMax || size > setLpBytes {
 		order := make([]string, len(members))
-		next.dict = make(map[string]struct{}, len(members))
+		next.table = &textTable{}
+		next.table.presize(len(members))
 		for i, m := range members {
-			order[i] = strings.Clone(m)
-			next.dict[order[i]] = struct{}{}
+			order[i] = next.table.addText(m)
 		}
 		next.setOrder(order)
 	} else {
@@ -591,7 +607,7 @@ func NewLoadedSet(members []string) *SetValue {
 		v = newHashtableSet(len(members))
 	}
 	for _, m := range members {
-		v.AddMember(strings.Clone(m))
+		v.AddMember(m)
 	}
 	return v
 }

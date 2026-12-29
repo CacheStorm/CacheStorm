@@ -11,7 +11,7 @@ type ScanSnapshot struct {
 }
 
 // collectionExtras is what few hashes, sets and sorted sets have: the order of
-// the members of one held as a map though Redis would hold it packed, the
+// the members of a set held in a table though Redis would hold it packed, the
 // ScanSnapshot of one being scanned, until it changes, and the expiries of
 // fields or members. The others only pay for the pointer.
 type collectionExtras struct {

@@ -115,11 +115,11 @@ func (v *StringValue) Clone() Value {
 type HashValue struct {
 	mu   sync.RWMutex
 	size formSize
-	dict map[string][]byte
-	// The order in collectionExtras lists the fields in Redis' listpack
-	// order while the hash is a map and big is false (see hash_order.go).
+	// wide holds the fields of a hash too large to be packed in lp.
+	wide *wideHash
 	collectionExtras
-	// lpData and lpSize are the packed buffer (see lp) and lpN its fields;
+	// lpData and lpSize are the packed buffer (see lp) and lpN its fields,
+	// or those in the chunks of wide;
 	// they share a word with whether the hash is past the listpack limits
 	// and whether it was deleted.
 	lpData *byte
@@ -130,7 +130,7 @@ type HashValue struct {
 }
 
 // lp is the buffer of a packed hash (see hash_order.go).
-func (v *HashValue) lp() []byte { return unsafe.Slice(v.lpData, v.lpSize) }
+func (v *HashValue) lp() packedFields { return unsafe.Slice(v.lpData, v.lpSize) }
 
 func (v *HashValue) setLp(buf []byte) { v.lpData, v.lpSize = unsafe.SliceData(buf), uint32(len(buf)) }
 
@@ -220,17 +220,11 @@ func (v *HashValue) Clone() Value {
 	defer v.mu.RUnlock()
 	cloned := &HashValue{big: v.big}
 	cloned.size.copy(&v.size)
-	if v.dict == nil {
+	cloned.lpN = v.lpN
+	if v.wide == nil {
 		cloned.setLp(slices.Clone(v.lp()))
-		cloned.lpN = v.lpN
 	} else {
-		cloned.dict = make(map[string][]byte, len(v.dict))
-		for k, val := range v.dict {
-			cloned.dict[k] = append([]byte(nil), val...)
-		}
-	}
-	if v.order() != nil {
-		cloned.setOrder(append([]string(nil), v.order()...))
+		cloned.wide = v.wide.clone()
 	}
 	v.cloneTTLsLocked(cloned)
 	return cloned
@@ -491,12 +485,12 @@ func (v *ListValue) Clone() Value {
 type SetValue struct {
 	mu   sync.RWMutex
 	size formSize
-	// dict holds a set in the hashtable form; a set Redis would hold as an
+	// table holds a set in the hashtable form; a set Redis would hold as an
 	// intset or listpack, and small enough, is in lp instead: the packed
 	// intset bytes (see set_intset.go) or the listpack (see set_forms.go).
-	dict map[string]struct{}
+	table *textTable
 	// The order in collectionExtras is, for an intset, listpack or
-	// listpackex kept in dict, its member order.
+	// listpackex kept in table, its member order.
 	collectionExtras
 	// lpData and lpSize are lp, and lpN is the member count of a listpack;
 	// they share a word with the encoding Redis would hold the set in and
@@ -558,7 +552,7 @@ func (v *SetValue) RemoveMember(member string) bool {
 	return true
 }
 func (v *SetValue) ClearMembers() {
-	v.dict, v.lpN = nil, 0
+	v.table, v.lpN = nil, 0
 	v.setLp(nil)
 	v.enc = setEncNone
 	v.setOrder(nil)
@@ -585,11 +579,9 @@ func (v *SetValue) Clone() Value {
 	cloned := &SetValue{enc: v.enc, lpN: v.lpN}
 	cloned.size.copy(&v.size)
 	cloned.setLp(slices.Clone(v.lp()))
-	if v.dict != nil {
-		cloned.dict = make(map[string]struct{}, len(v.dict))
-		for k := range v.dict {
-			cloned.dict[k] = struct{}{}
-		}
+	if v.table != nil {
+		table := v.table.clone()
+		cloned.table = &table
 	}
 	if v.order() != nil {
 		cloned.setOrder(append([]string(nil), v.order()...))

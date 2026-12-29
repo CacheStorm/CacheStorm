@@ -23,6 +23,8 @@ func TestNewLoadedHashMatchesIncrementalBuild(t *testing.T) {
 		{"packed limit", hashSmallMax, 8},
 		{"past packed limit", hashSmallMax + 1, 8},
 		{"large", 300, 8},
+		{"chunk limit", 512, 8},
+		{"past the listpack", 513, 8},
 		{"value past listpack-value", 5, 100},
 		{"past packed bytes", 40, 500},
 	} {
@@ -44,8 +46,8 @@ func TestNewLoadedHashMatchesIncrementalBuild(t *testing.T) {
 			}
 			want.SetOrder(order)
 
-			if (got.dict == nil) != (want.dict == nil) || got.Big() != want.Big() || got.Len() != want.Len() {
-				t.Fatalf("form: packed %v/%v big %v/%v len %d/%d", got.dict == nil, want.dict == nil, got.Big(), want.Big(), got.Len(), want.Len())
+			if got.formShift() != want.formShift() || got.Big() != want.Big() || got.Len() != want.Len() {
+				t.Fatalf("form: shift %v/%v big %v/%v len %d/%d", got.formShift(), want.formShift(), got.Big(), want.Big(), got.Len(), want.Len())
 			}
 			if g, w := fieldOrder(got), fieldOrder(want); !slices.Equal(g, w) {
 				t.Fatalf("order:\n got %v\nwant %v", g, w)

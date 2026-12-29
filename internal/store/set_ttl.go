@@ -4,7 +4,6 @@ import (
 	"container/heap"
 	"slices"
 	"sort"
-	"strings"
 	"sync/atomic"
 )
 
@@ -12,7 +11,7 @@ import (
 // and SADDEX. A set holds member expiries once it is in an encoding that can:
 // Redis' listpackex, a listpack of (member, expiry) pairs ordered by expiry
 // with the members without one at the end, or a hash table given the expiry
-// metadata. SetValue keeps a listpackex in its map form with order in Redis'
+// metadata. SetValue keeps a listpackex in its table form with order in Redis'
 // listpackex order, and both kinds hold the expiries in ttl.
 //
 // A member whose expiry is before the command time is logically expired:
@@ -232,9 +231,7 @@ func (v *SetValue) ConvertToExpireEncoding() {
 			fits = false
 		}
 		if fits {
-			if v.dict == nil || len(v.order()) != len(v.dict) {
-				v.toDict()
-			}
+			v.toTable()
 			v.enc = setEncListpackEx
 			v.setTTLs(newSetMemberTTLs())
 			v.invalidateScan()
@@ -338,7 +335,7 @@ func (v *SetValue) AddMemberEx(member string, at int64) bool {
 	t := v.ttls()
 	if v.enc == setEncListpackEx {
 		if int64(len(v.order())) < setMaxListpackEntries.Load() && int64(len(member)) <= setMaxListpackValue.Load() {
-			v.dict[member] = struct{}{}
+			member = v.table.addText(member)
 			v.size.add(setMemberSize(member))
 			v.putTTL(t, member, at)
 			v.setOrder(slices.Insert(v.order(), v.placeFor(t, at), member))
@@ -347,7 +344,7 @@ func (v *SetValue) AddMemberEx(member string, at int64) bool {
 		}
 		v.convertLocked()
 	}
-	v.dict[member] = struct{}{}
+	v.table.addText(member)
 	v.size.add(setMemberSize(member))
 	v.putTTL(t, member, at)
 	v.invalidateScan()
@@ -450,7 +447,7 @@ func (v *SetValue) keepOnlyEx(keep []string) {
 	}
 	v.ClearMembers()
 	v.enc = setEncListpackEx
-	v.dict = make(map[string]struct{}, len(keep))
+	v.table = &textTable{}
 	v.size.shift(setBaseSize - setCompactBase)
 	v.setTTLs(newSetMemberTTLs())
 	for i, m := range keep {
@@ -468,13 +465,13 @@ func NewLoadedSetWithTTLs(members []string, ats []int64, listpackEx bool) *SetVa
 	v := &SetValue{}
 	if listpackEx && int64(len(members)) <= setMaxListpackEntries.Load() {
 		v.enc = setEncListpackEx
-		v.dict = make(map[string]struct{}, len(members))
+		v.table = &textTable{}
+		v.table.presize(len(members))
 		v.size.shift(setBaseSize - setCompactBase)
 		t := newSetMemberTTLs()
 		v.setTTLs(t)
 		for i, m := range members {
-			m = strings.Clone(m)
-			v.dict[m] = struct{}{}
+			m = v.table.addText(m)
 			v.setOrder(append(v.order(), m))
 			if ats[i] != 0 {
 				t.put(m, ats[i])
@@ -484,13 +481,13 @@ func NewLoadedSetWithTTLs(members []string, ats []int64, listpackEx bool) *SetVa
 		return v
 	}
 	v.enc = setEncHashtable
-	v.dict = make(map[string]struct{}, len(members))
+	v.table = &textTable{}
+	v.table.presize(len(members))
 	v.size.shift(setBaseSize - setCompactBase)
 	t := newSetMemberTTLs()
 	v.setTTLs(t)
 	for i, m := range members {
-		m = strings.Clone(m)
-		v.dict[m] = struct{}{}
+		m = v.table.addText(m)
 		if ats[i] != 0 {
 			t.put(m, ats[i])
 		}

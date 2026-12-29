@@ -577,7 +577,7 @@ func cmdHRANDFIELD(ctx *Context) error {
 			return ctx.WriteNullBulkString()
 		}
 		hash.RLock()
-		picked, found := pickKey(hash.Dict(), hashItems(hash))
+		picked, found := hash.Draw()
 		hash.RUnlock()
 		if !found {
 			return ctx.WriteNullBulkString()
@@ -616,7 +616,7 @@ func cmdHRANDFIELD(ctx *Context) error {
 		chosen := map[string]bool(nil)
 		if count < int64(hash.Len()) {
 			chosen = make(map[string]bool, count)
-			for _, f := range pickKeys(hash.Dict(), hashItems(hash), count) {
+			for _, f := range pickKeys(drawnHash{hash}, count) {
 				chosen[f] = true
 			}
 		}
@@ -630,7 +630,7 @@ func cmdHRANDFIELD(ctx *Context) error {
 			return true
 		})
 	} else {
-		picked = pickKeys(hash.Dict(), hashItems(hash), count)
+		picked = pickKeys(drawnHash{hash}, count)
 	}
 	w := ctx.Writer
 	pairs := withValues && w.IsRESP3()

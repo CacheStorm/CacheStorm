@@ -109,8 +109,8 @@ func TestSortedSetOfEntriesIsWhatPutMakes(t *testing.T) {
 
 func TestMemberTableAgainstAMap(t *testing.T) {
 	rng := rand.New(rand.NewSource(9))
-	var table memberTable
-	model := map[string]*memberNode{}
+	var table textTable
+	model := map[string]*nodeText{}
 	for step := range 60000 {
 		m := strconv.Itoa(rng.Intn(9000))
 		h := hashKey(m)
@@ -118,7 +118,7 @@ func TestMemberTableAgainstAMap(t *testing.T) {
 		if slot := table.slot(h, m); (slot != nil) != (model[m] != nil) || slot != nil && *slot != model[m] {
 			t.Fatalf("step %d: %s is not what was put there", step, m)
 		} else if slot == nil && (grow || rng.Intn(4) == 0) {
-			model[m] = newMemberNode(m, 1)
+			model[m] = &newMemberNode(m, 1).text
 			table.insert(h, model[m])
 		} else if slot != nil && !grow {
 			table.remove(h, m)
@@ -128,9 +128,9 @@ func TestMemberTableAgainstAMap(t *testing.T) {
 			continue
 		}
 		copied := table.clone()
-		for _, each := range []*memberTable{&table, &copied} {
-			seen := map[string]*memberNode{}
-			each.each(func(slot **memberNode) bool { seen[(*slot).member()] = *slot; return true })
+		for _, each := range []*textTable{&table, &copied} {
+			seen := map[string]*nodeText{}
+			each.each(func(slot **nodeText) bool { seen[(*slot).string()] = *slot; return true })
 			if !maps.Equal(seen, model) || each.n != len(model) {
 				t.Fatalf("step %d: %d members walked, %d counted, want %d", step, len(seen), each.n, len(model))
 			}

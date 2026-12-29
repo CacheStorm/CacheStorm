@@ -239,7 +239,7 @@ func cmdSPOP(ctx *Context) error {
 	}
 
 	if !withCount {
-		if member, ok := pickKey(set.Dict(), setItems(set)); ok {
+		if member, ok := set.Draw(); ok {
 			set.RemoveMember(member)
 			isEmpty := set.Card() == 0
 			set.Unlock()
@@ -284,7 +284,7 @@ func cmdSPOP(ctx *Context) error {
 
 	members := make([]*resp.Value, 0, count)
 	popped := make([]string, 0, count)
-	for _, member := range pickKeys(set.Dict(), setItems(set), int64(count)) {
+	for _, member := range pickKeys(drawnSet{set}, int64(count)) {
 		members = append(members, resp.BulkString(member))
 		popped = append(popped, member)
 	}
@@ -391,7 +391,7 @@ func cmdSRANDMEMBER(ctx *Context) error {
 
 	set.RLock()
 	if !withCount {
-		member, ok := pickKey(set.Dict(), setItems(set))
+		member, ok := set.Draw()
 		set.RUnlock()
 		if !ok {
 			return ctx.WriteNullBulkString()
@@ -414,7 +414,7 @@ func cmdSRANDMEMBER(ctx *Context) error {
 	case count > 0 && set.Encoding() == "listpack":
 		// A sample of a listpack comes in the listpack's order.
 		chosen := make(map[string]bool, count)
-		for _, m := range pickKeys(set.Dict(), setItems(set), count) {
+		for _, m := range pickKeys(drawnSet{set}, count) {
 			chosen[m] = true
 		}
 		set.Range(func(m string) bool {
@@ -424,7 +424,7 @@ func cmdSRANDMEMBER(ctx *Context) error {
 			return true
 		})
 	default:
-		picked = pickKeys(set.Dict(), setItems(set), count)
+		picked = pickKeys(drawnSet{set}, count)
 	}
 	set.RUnlock()
 	result := make([]*resp.Value, len(picked))
