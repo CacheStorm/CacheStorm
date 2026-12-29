@@ -937,8 +937,9 @@ func (c *Connection) armIdleDeadline() {
 
 func (c *Connection) Handle() {
 	defer c.Close()
-	// The gate hold belongs to this goroutine: it is dropped here, not in
-	// Close, which shutdown may call from another goroutine.
+	// The gate hold and the tally belong to this goroutine: they are dropped
+	// here, not in Close, which shutdown may call from another goroutine.
+	defer c.flushTally()
 	defer c.releaseGate()
 	defer c.recoverPanic()
 
@@ -1495,7 +1496,6 @@ func (c *Connection) recoverPanic() {
 }
 
 func (c *Connection) Close() {
-	c.flushTally()
 	// Stop reporting the connection: it is gone. The tracker forgets it
 	// first, under its lock, so no invalidation reaches the subscriber
 	// released below.
