@@ -46,7 +46,7 @@ func setFieldTTL(t *testing.T, s *Store, key string, at int64, fields ...string)
 	if !ok {
 		t.Fatalf("%s missing", key)
 	}
-	h := entry.Value.(*HashValue)
+	h := entry.Value().(*HashValue)
 	h.Lock()
 	for _, f := range fields {
 		h.SetFieldExpireAt(f, at)
@@ -179,7 +179,7 @@ func TestHashFieldLazyExpiryOnRead(t *testing.T) {
 	if !ok {
 		t.Fatal("h must still exist")
 	}
-	h := entry.Value.(*HashValue)
+	h := entry.Value().(*HashValue)
 	h.RLock()
 	n := h.Len()
 	h.RUnlock()
@@ -232,7 +232,7 @@ func TestHashFieldWriteTreatsExpiredFieldAsAbsent(t *testing.T) {
 		t.Fatalf("HSETNX on an expired field: added %d, err %v", added, err)
 	}
 	entry, _ := s.Get("h")
-	h := entry.Value.(*HashValue)
+	h := entry.Value().(*HashValue)
 	h.RLock()
 	defer h.RUnlock()
 	if string(h.Field("a")) != "new" || h.FieldExpireAt("a") != 0 {
@@ -246,7 +246,7 @@ func TestHashFieldWriteToFullyExpiredHashRecreatesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry, _ := s.Get("h")
-	old := entry.Value.(*HashValue)
+	old := entry.Value().(*HashValue)
 	old.Lock()
 	old.SetFieldExpireAt("a", time.Now().UnixMilli()-1)
 	old.Unlock()
@@ -254,7 +254,7 @@ func TestHashFieldWriteToFullyExpiredHashRecreatesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry, _ = s.Get("h")
-	h := entry.Value.(*HashValue)
+	h := entry.Value().(*HashValue)
 	if h == old || h.Len() != 1 {
 		t.Fatalf("the write must create a fresh hash, got %v", h.Fields())
 	}
@@ -273,7 +273,7 @@ func TestHashFieldPassiveStoreHidesWithoutDeleting(t *testing.T) {
 	if !ok {
 		t.Fatal("h must exist")
 	}
-	view := entry.Value.(*HashValue)
+	view := entry.Value().(*HashValue)
 	if _, ok := view.Get("a"); ok || view.Len() != 1 {
 		t.Fatalf("a replica must hide the expired field: %v", view.Fields())
 	}
@@ -282,7 +282,7 @@ func TestHashFieldPassiveStoreHidesWithoutDeleting(t *testing.T) {
 	}
 	s.clock.loading.Store(true)
 	entry, _ = s.Get("h")
-	if entry.Value.(*HashValue).Len() != 2 {
+	if entry.Value().(*HashValue).Len() != 2 {
 		t.Fatal("the master's stream sees the field until its HDEL arrives")
 	}
 	s.clock.loading.Store(false)
@@ -350,7 +350,7 @@ func TestHashFieldActiveExpiryIsBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry, _ := s.Get("big")
-	h := entry.Value.(*HashValue)
+	h := entry.Value().(*HashValue)
 	past := time.Now().UnixMilli() - 1
 	h.Lock()
 	for i := 0; i < 3*hashFieldActiveBudget; i++ {

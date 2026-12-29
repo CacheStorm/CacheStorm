@@ -74,7 +74,7 @@ func TestShardedRDBEncodeMatchesSerial(t *testing.T) {
 			}
 			_ = want.ForEachLive(func(key string, e *store.Entry) error {
 				g, ok := got.Get(key)
-				if _, empty := e.Value.(*store.ListValue); empty && e.Value.(*store.ListValue).Len() == 0 {
+				if _, empty := e.Value().(*store.ListValue); empty && e.Value().(*store.ListValue).Len() == 0 {
 					if ok {
 						t.Fatalf("db %d: empty list %q was saved", db, key)
 					}
@@ -83,8 +83,8 @@ func TestShardedRDBEncodeMatchesSerial(t *testing.T) {
 				if !ok {
 					t.Fatalf("db %d: %q lost", db, key)
 				}
-				a, _ := persistence.EncodeDump(e.Value)
-				b, _ := persistence.EncodeDump(g.Value)
+				a, _ := persistence.EncodeDump(e.Value())
+				b, _ := persistence.EncodeDump(g.Value())
 				if !bytes.Equal(a, b) || e.ExpiresAt.Load() != g.ExpiresAt.Load() {
 					t.Fatalf("db %d: %q differs after the round trip", db, key)
 				}

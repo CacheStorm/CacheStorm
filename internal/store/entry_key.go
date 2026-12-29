@@ -5,11 +5,12 @@ import (
 	"unsafe"
 )
 
-// An entry in the keyspace holds its key: the bytes follow the Entry in the
-// same allocation, up to inlineKeyMax of them, and a longer key is a string
-// there. The key's length is in the top byte of the access word. A short
-// string value follows the key (InlineString), so a key of 16 bytes and its
-// value of 16 take 80 bytes together.
+// An entry in the keyspace holds its key and its value in one allocation.
+// A short string lies there itself (InlineString): the Entry, the key and
+// the text, 64 bytes for a key of 16 and a value of 16. Any other value is a
+// pointer behind the Entry, and the key follows that (entryHolder). A key
+// past inlineKeyMax is a string in its place. The key's length is in the top
+// byte of the access word.
 
 const (
 	inlineKeyMax = 112
@@ -19,60 +20,105 @@ const (
 	keyLenShift = 56
 	keyLenMask  = 0xFF << keyLenShift
 
-	keyOffset = unsafe.Sizeof(Entry{})
+	textKeyOffset   = unsafe.Sizeof(Entry{})
+	holderKeyOffset = unsafe.Sizeof(entryHolder{})
 )
 
-type longKeyEntry struct {
+// entryHolder is an entry whose value is not an InlineString: data is the
+// second word of the value's interface (see setValue).
+type entryHolder struct {
 	Entry
+	data unsafe.Pointer
+}
+
+type longKeyEntry struct {
+	entryHolder
 	key string
 }
 
-type keyedEntry[T any] struct {
+type keyedText[T any] struct {
 	Entry
 	_ T
 }
 
-// allocEntry returns an empty entry with room for n bytes behind it, at
-// most inlineKeyMax + inlineTextMax.
-func allocEntry(n int) *Entry {
+type keyedHolder[T any] struct {
+	entryHolder
+	_ T
+}
+
+// allocText returns an empty entry with room for n bytes behind it, at most
+// inlineKeyMax + inlineTextMax.
+func allocText(n int) *Entry {
 	switch (n + 15) / 16 {
 	case 0:
 		return new(Entry)
 	case 1:
-		return &new(keyedEntry[[16]byte]).Entry
+		return &new(keyedText[[16]byte]).Entry
 	case 2:
-		return &new(keyedEntry[[32]byte]).Entry
+		return &new(keyedText[[32]byte]).Entry
 	case 3:
-		return &new(keyedEntry[[48]byte]).Entry
+		return &new(keyedText[[48]byte]).Entry
 	case 4:
-		return &new(keyedEntry[[64]byte]).Entry
+		return &new(keyedText[[64]byte]).Entry
 	case 5:
-		return &new(keyedEntry[[80]byte]).Entry
+		return &new(keyedText[[80]byte]).Entry
 	case 6:
-		return &new(keyedEntry[[96]byte]).Entry
+		return &new(keyedText[[96]byte]).Entry
 	case 7:
-		return &new(keyedEntry[[112]byte]).Entry
+		return &new(keyedText[[112]byte]).Entry
 	case 8:
-		return &new(keyedEntry[[128]byte]).Entry
+		return &new(keyedText[[128]byte]).Entry
 	case 9:
-		return &new(keyedEntry[[144]byte]).Entry
+		return &new(keyedText[[144]byte]).Entry
 	case 10:
-		return &new(keyedEntry[[160]byte]).Entry
+		return &new(keyedText[[160]byte]).Entry
 	case 11:
-		return &new(keyedEntry[[176]byte]).Entry
+		return &new(keyedText[[176]byte]).Entry
 	}
 	panic("store: no entry of that size")
 }
 
-func (e *Entry) bytesAt(at, n int) []byte {
-	return unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(e), keyOffset+uintptr(at))), n)
+// allocHolder returns an empty holder with room for a key of n bytes, at
+// most inlineKeyMax. The sizes fill the allocator's classes, 48 bytes and
+// every 16 from there.
+func allocHolder(n int) *entryHolder {
+	switch (n + 7) / 16 {
+	case 0:
+		return &new(keyedHolder[[8]byte]).entryHolder
+	case 1:
+		return &new(keyedHolder[[24]byte]).entryHolder
+	case 2:
+		return &new(keyedHolder[[40]byte]).entryHolder
+	case 3:
+		return &new(keyedHolder[[56]byte]).entryHolder
+	case 4:
+		return &new(keyedHolder[[72]byte]).entryHolder
+	case 5:
+		return &new(keyedHolder[[88]byte]).entryHolder
+	case 6:
+		return &new(keyedHolder[[104]byte]).entryHolder
+	case 7:
+		return &new(keyedHolder[[120]byte]).entryHolder
+	}
+	panic("store: no entry of that size")
+}
+
+func (e *Entry) keyOffset() uintptr {
+	if e.holdsText() {
+		return textKeyOffset
+	}
+	return holderKeyOffset
+}
+
+func (e *Entry) bytesAt(at uintptr, n int) []byte {
+	return unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(e), at)), n)
 }
 
 // newEntryHolding returns an entry of value to be installed under key.
 func newEntryHolding(key string, value Value) *Entry {
 	if len(key) > inlineKeyMax {
 		e := &longKeyEntry{key: strings.Clone(key)}
-		e.Value = value
+		e.setValue(value)
 		e.access.Store(longKey << keyLenShift)
 		return &e.Entry
 	}
@@ -80,28 +126,27 @@ func newEntryHolding(key string, value Value) *Entry {
 	if inline {
 		return newEntryText(key, text, enc)
 	}
-	e := allocEntry(len(key))
+	e := &allocHolder(len(key)).Entry
 	if len(key) > 0 {
-		copy(e.bytesAt(0, len(key)), key)
+		copy(e.bytesAt(holderKeyOffset, len(key)), key)
 	}
 	e.access.Store(uint64(len(key)) << keyLenShift)
-	e.Value = value
+	e.setValue(value)
 	return e
 }
 
 // newEntryText is newEntryHolding of a string of at most inlineTextMax bytes
 // under a key of at most inlineKeyMax.
 func newEntryText(key string, text []byte, enc StringEncoding) *Entry {
-	e := allocEntry(len(key) + len(text))
+	e := allocText(len(key) + len(text))
 	if len(key) > 0 {
-		copy(e.bytesAt(0, len(key)), key)
+		copy(e.bytesAt(textKeyOffset, len(key)), key)
 	}
 	e.access.Store(uint64(len(key)) << keyLenShift)
 	if len(text) > 0 {
-		copy(e.bytesAt(len(key), len(text)), text)
+		copy(e.bytesAt(textKeyOffset+uintptr(len(key)), len(text)), text)
 	}
 	e.accounted.Store(textHead(len(text), enc))
-	e.Value = InlineString{e}
 	return e
 }
 
@@ -122,7 +167,7 @@ func (e *Entry) Key() string {
 	case longKey:
 		return (*longKeyEntry)(unsafe.Pointer(e)).key
 	default:
-		return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(e), keyOffset)), int(n))
+		return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(e), e.keyOffset())), int(n))
 	}
 }
 

@@ -94,7 +94,7 @@ func getTDigest(ctx *Context, key string) (*tdigestSketch, error) {
 	if !exists {
 		return nil, nil
 	}
-	td, ok := entry.Value.(*tdigestSketch)
+	td, ok := entry.Value().(*tdigestSketch)
 	if !ok {
 		return nil, store.ErrWrongType
 	}

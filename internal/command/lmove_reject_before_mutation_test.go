@@ -34,7 +34,7 @@ func listState(s *store.Store, key string) string {
 	if !exists {
 		return "<missing>"
 	}
-	list, ok := entry.Value.(*store.ListValue)
+	list, ok := entry.Value().(*store.ListValue)
 	if !ok {
 		return "<wrongtype>"
 	}

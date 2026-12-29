@@ -37,7 +37,7 @@ func readRateLimiter(ctx *Context, key string) (*rateLimiter, error) {
 	if !ok {
 		return nil, errNoRateLimiter
 	}
-	h, ok := entry.Value.(*store.HashValue)
+	h, ok := entry.Value().(*store.HashValue)
 	if !ok {
 		return nil, errNotRateLimiter
 	}

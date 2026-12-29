@@ -628,7 +628,7 @@ func cmdSCAN(ctx *Context) error {
 		if pattern != "" && !matchPattern(k, pattern) {
 			continue
 		}
-		if typeName != "" && !strings.EqualFold(redisTypeName(entries[i].Value), typeName) {
+		if typeName != "" && !strings.EqualFold(redisTypeName(entries[i].Value()), typeName) {
 			continue
 		}
 		kept = append(kept, k)
@@ -873,7 +873,7 @@ func sortLookupValue(ctx *Context, pattern, elem string) (string, bool) {
 		return "", false
 	}
 	if hasField {
-		hv, ok := entry.Value.(*store.HashValue)
+		hv, ok := entry.Value().(*store.HashValue)
 		if !ok {
 			return "", false
 		}
@@ -886,7 +886,7 @@ func sortLookupValue(ctx *Context, pattern, elem string) (string, bool) {
 		}
 		return string(v), true
 	}
-	data, ok := stringValueOf(entry.Value)
+	data, ok := stringValueOf(entry.Value())
 	if !ok {
 		return "", false
 	}
@@ -976,7 +976,7 @@ func doSort(ctx *Context, readOnly bool) error {
 	// Redis looks the key up once the options parsed.
 	entry, exists := ctx.Store.Get(key)
 	if exists {
-		switch entry.Value.(type) {
+		switch entry.Value().(type) {
 		case *store.ListValue, *store.SetValue, *store.SortedSetValue:
 		default:
 			return ctx.WriteError(store.ErrWrongType)
@@ -992,7 +992,7 @@ func doSort(ctx *Context, readOnly bool) error {
 
 	var elements []string
 	isSet := false
-	switch v := entry.Value.(type) {
+	switch v := entry.Value().(type) {
 	// The command handlers mutate these collections under the value write
 	// lock (cmdRPUSH/cmdLPOP, cmdSADD/cmdSREM), so the copy must be taken
 	// under the matching read lock. No Store call happens inside these arms,

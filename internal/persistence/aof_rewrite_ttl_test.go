@@ -126,9 +126,9 @@ func TestAOFRewritePreservesValuesWithTTLControl(t *testing.T) {
 	if !ok {
 		t.Fatal("control: key \"plain\" missing after rewrite+replay")
 	}
-	sv, ok := store.AsStringValue(entry.Value)
+	sv, ok := store.AsStringValue(entry.Value())
 	if !ok {
-		t.Fatalf("control: value type = %T, want *store.StringValue", entry.Value)
+		t.Fatalf("control: value type = %T, want *store.StringValue", entry.Value())
 	}
 	if string(sv.Data) != "hello" {
 		t.Fatalf("control: value = %q, want %q", sv.Data, "hello")
@@ -138,8 +138,8 @@ func TestAOFRewritePreservesValuesWithTTLControl(t *testing.T) {
 	if !ok {
 		t.Fatal("control: hash key missing after rewrite+replay")
 	}
-	if _, ok := hashEntry.Value.(*store.HashValue); !ok {
-		t.Fatalf("control: hash value type = %T, want *store.HashValue", hashEntry.Value)
+	if _, ok := hashEntry.Value().(*store.HashValue); !ok {
+		t.Fatalf("control: hash value type = %T, want *store.HashValue", hashEntry.Value())
 	}
 	if dst.TTL("tagged") <= 0 {
 		t.Fatalf("control: hash TTL after rewrite = %v, want a live TTL", dst.TTL("tagged"))

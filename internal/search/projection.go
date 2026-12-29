@@ -54,7 +54,7 @@ func (p *Projection) Document(st *store.Store, doc *Document) *Document {
 		if !there {
 			return nil
 		}
-		hash, ok = entry.Value.(*store.HashValue)
+		hash, ok = entry.Value().(*store.HashValue)
 	}
 	if !ok || p.idx.JSON || len(doc.fields) < p.fields {
 		return p.idx.Content(st, doc.Key)

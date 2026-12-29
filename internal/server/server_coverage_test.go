@@ -1463,15 +1463,15 @@ func TestServerReplayAOF(t *testing.T) {
 	entry, exists := s.store.Get("aof_key1")
 	if !exists {
 		t.Error("expected aof_key1 to exist after replay")
-	} else if entry.Value.String() != "aof_val1" {
-		t.Errorf("expected aof_val1, got %s", entry.Value.String())
+	} else if entry.Value().String() != "aof_val1" {
+		t.Errorf("expected aof_val1, got %s", entry.Value().String())
 	}
 
 	entry2, exists := s.store.Get("aof_key2")
 	if !exists {
 		t.Error("expected aof_key2 to exist after replay")
-	} else if entry2.Value.String() != "aof_val2" {
-		t.Errorf("expected aof_val2, got %s", entry2.Value.String())
+	} else if entry2.Value().String() != "aof_val2" {
+		t.Errorf("expected aof_val2, got %s", entry2.Value().String())
 	}
 }
 
@@ -2438,7 +2438,7 @@ func TestNewServerWithExistingAOF(t *testing.T) {
 	// Verify AOF data was loaded
 	entry, exists := s.store.Get("aof_key")
 	if exists && entry != nil {
-		t.Logf("AOF key loaded: %s", entry.Value.String())
+		t.Logf("AOF key loaded: %s", entry.Value().String())
 	}
 }
 

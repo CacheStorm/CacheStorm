@@ -130,7 +130,7 @@ func lookupValue[T store.Value](ctx *Context, key string) (T, bool, error) {
 	if !exists {
 		return zero, false, nil
 	}
-	v, ok := entry.Value.(T)
+	v, ok := entry.Value().(T)
 	if !ok {
 		return zero, false, store.ErrWrongType
 	}

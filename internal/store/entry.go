@@ -99,7 +99,12 @@ const (
 )
 
 func (v *StringValue) Type() DataType { return DataTypeString }
-func (v *StringValue) SizeOf() int64  { return int64(len(v.Data)) + 24 }
+func (v *StringValue) SizeOf() int64 {
+	if v.Enc == StringEncRaw {
+		return RawStringSize(len(v.Data))
+	}
+	return CompactStringSize(len(v.Data))
+}
 func (v *StringValue) String() string { return string(v.Data) }
 func (v *StringValue) Clone() Value {
 	cloned := make([]byte, len(v.Data))
@@ -591,10 +596,10 @@ func (v *SetValue) Clone() Value {
 }
 
 type Entry struct {
-	Value Value
 	// meta holds what few entries need: the owning store's loading flag and
 	// the key's tags. Untagged entries of a store share one, so the field
-	// costs a pointer and Entry fits a 48-byte allocation.
+	// costs a pointer. The key and the value follow the Entry in its
+	// allocation (see entry_key.go).
 	meta atomic.Pointer[entryMeta]
 	// access is the key's last access and LFU counter (see access.go).
 	access atomic.Uint64
@@ -606,13 +611,14 @@ type Entry struct {
 	// accounted is the footprint (MemoryUsage plus key overhead) the shard
 	// last charged for this entry. Removal credits exactly this much, and
 	// Store.Reaccount charges the difference after an in-place change. The
-	// top byte describes a string value held inline (InlineString); charge
-	// and setCharge leave it out.
+	// top byte describes the value (entry_value.go); charge and setCharge
+	// leave it out.
 	accounted atomic.Uint64
 }
 
 func NewEntry(value Value) *Entry {
-	e := &Entry{Value: value}
+	e := &allocHolder(0).Entry
+	e.setValue(value)
 	e.access.Store(newAccess(nowUnix()))
 	return e
 }
@@ -759,7 +765,7 @@ func (e *Entry) bind(plain *entryMeta) {
 
 // rehome returns a new entry for the same value with the same metadata, to
 // be installed under key.
-func (e *Entry) rehome(key string) *Entry { return e.rehomeWith(key, e.Value) }
+func (e *Entry) rehome(key string) *Entry { return e.rehomeWith(key, e.Value()) }
 
 // rehomeWith is rehome with value in place of the entry's own.
 func (e *Entry) rehomeWith(key string, value Value) *Entry {
@@ -797,8 +803,9 @@ func (e *Entry) IsExpired() bool {
 }
 
 // EntryOverhead is what a key costs besides its name, its slot in the
-// shard's table (footprint adds both), its value and its tags: the Entry.
-const EntryOverhead = 48
+// shard's table (footprint adds both), its value and its tags: the Entry
+// and the pointer to the value.
+const EntryOverhead = 40
 
 func entryMetadataSize(tags []string) int64 {
 	size := int64(EntryOverhead)
@@ -809,7 +816,7 @@ func entryMetadataSize(tags []string) int64 {
 }
 
 func (e *Entry) MemoryUsage() int64 {
-	return entryMetadataSize(e.TagList()) + e.Value.SizeOf()
+	return entryMetadataSize(e.TagList()) + e.Value().SizeOf()
 }
 
 func (e *Entry) SetTTL(ttl time.Duration) {

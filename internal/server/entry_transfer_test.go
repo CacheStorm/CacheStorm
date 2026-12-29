@@ -128,7 +128,7 @@ func TestEntryTransfersPersistOnlyAcceptedEffects(t *testing.T) {
 				t.Fatal(err)
 			}
 			entry, ok = restored.dbs.DB(1).Get("renamed")
-			if !ok || entry.Value.String() != strings.Repeat("s", 2200) || entry.ExpiresAt.Load() != 4102444800000 || !reflect.DeepEqual(entry.TagList(), []string{"tag"}) || restored.store.Exists("src") || restored.store.Exists("renamed") || restored.store.Exists("rejected") {
+			if !ok || entry.Value().String() != strings.Repeat("s", 2200) || entry.ExpiresAt.Load() != 4102444800000 || !reflect.DeepEqual(entry.TagList(), []string{"tag"}) || restored.store.Exists("src") || restored.store.Exists("renamed") || restored.store.Exists("rejected") {
 				t.Fatal("restart diverged from accepted transfers")
 			}
 		})
@@ -148,7 +148,7 @@ func TestHistoricalOversizedCopyRemainsReplayable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if entry, ok := s.store.Get("src"); !ok || entry.Value.String() != "kept" || !s.store.Exists("after") || s.store.KeyCount() != 2 {
+	if entry, ok := s.store.Get("src"); !ok || entry.Value().String() != "kept" || !s.store.Exists("after") || s.store.KeyCount() != 2 {
 		t.Fatal("historical no-op copy changed recovered data")
 	}
 }

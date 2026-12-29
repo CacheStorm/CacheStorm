@@ -658,7 +658,7 @@ func TestCmdRESTORE_Success(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	entry, ok := s.Get("newkey")
-	if !ok || entry.Value.String() != "hello" {
+	if !ok || entry.Value().String() != "hello" {
 		t.Fatal("RESTORE did not store hello")
 	}
 

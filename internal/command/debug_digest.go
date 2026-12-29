@@ -61,11 +61,11 @@ type rlocker interface {
 
 // entry appends the value of e and whether it expires.
 func (d *digest) entry(e *store.Entry) {
-	if data, ok := stringValueOf(e.Value); ok {
+	if data, ok := stringValueOf(e.Value()); ok {
 		d.appendUint32(digestString)
 		d.append(data)
 	} else {
-		d.collection(e.Value)
+		d.collection(e.Value())
 	}
 	if e.ExpiresAt.Load() != 0 {
 		d.add([]byte(digestKeyExpires))

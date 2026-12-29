@@ -166,7 +166,7 @@ func (w *RDBWriter) writeDatabaseStore(f io.Writer, db int, st *store.Store) err
 
 func (w *RDBWriter) writeEntry(f io.Writer, key string, entry *store.Entry) error {
 	var hashSnap *hashSnapshot
-	if h, ok := entry.Value.(*store.HashValue); ok && h.HasFieldTTLs() {
+	if h, ok := entry.Value().(*store.HashValue); ok && h.HasFieldTTLs() {
 		snap := snapshotHash(h)
 		if len(snap.fields) == 0 {
 			return nil
@@ -174,7 +174,7 @@ func (w *RDBWriter) writeEntry(f io.Writer, key string, entry *store.Entry) erro
 		hashSnap = &snap
 	}
 	var setSnap *setSnapshot
-	if sv, ok := entry.Value.(*store.SetValue); ok {
+	if sv, ok := entry.Value().(*store.SetValue); ok {
 		sv.RLock()
 		if sv.HasExpireSupport() {
 			snap := snapshotSet(sv)
@@ -182,11 +182,11 @@ func (w *RDBWriter) writeEntry(f io.Writer, key string, entry *store.Entry) erro
 		}
 		sv.RUnlock()
 	}
-	switch entry.Value.(type) {
+	switch entry.Value().(type) {
 	case *store.StringValue, store.FrozenString, *store.ListValue, *store.SetValue, *store.HashValue, *store.SortedSetValue, *store.GeoValue, *store.JSONValue, *store.StreamValue, *store.TimeSeriesValue:
 	default:
-		if _, ok := entry.Value.(store.RedisStringValue); !ok {
-			return fmt.Errorf("unsupported snapshot value %T for key %q", entry.Value, key)
+		if _, ok := entry.Value().(store.RedisStringValue); !ok {
+			return fmt.Errorf("unsupported snapshot value %T for key %q", entry.Value(), key)
 		}
 	}
 	if tags := entry.TagList(); len(tags) > 0 {
@@ -212,7 +212,7 @@ func (w *RDBWriter) writeEntry(f io.Writer, key string, entry *store.Entry) erro
 		}
 	}
 
-	valueType := w.getValueType(entry.Value)
+	valueType := w.getValueType(entry.Value())
 	if hashSnap != nil && hashSnap.anyTTL {
 		valueType = rdbTypeHashTTL
 	}
@@ -233,7 +233,7 @@ func (w *RDBWriter) writeEntry(f io.Writer, key string, entry *store.Entry) erro
 	if setSnap != nil {
 		return w.writeSetSnapshot(f, setSnap)
 	}
-	return w.writeValue(f, entry.Value, valueType)
+	return w.writeValue(f, entry.Value(), valueType)
 }
 
 func (w *RDBWriter) getValueType(v store.Value) int {

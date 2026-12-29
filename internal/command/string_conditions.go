@@ -54,7 +54,7 @@ func cmdDIGEST(ctx *Context) error {
 	if !ok {
 		return ctx.WriteNullBulkString()
 	}
-	cur, isString := stringValueOf(entry.Value)
+	cur, isString := stringValueOf(entry.Value())
 	if !isString {
 		return ctx.WriteError(store.ErrWrongType)
 	}
@@ -87,7 +87,7 @@ func cmdDELEX(ctx *Context) error {
 		ctx.PropagateAs()
 		return ctx.WriteInteger(0)
 	}
-	cur, isString := stringValueOf(entry.Value)
+	cur, isString := stringValueOf(entry.Value())
 	if !isString {
 		return ctx.WriteError(errors.New("ERR Key should be of string type if conditions are specified"))
 	}

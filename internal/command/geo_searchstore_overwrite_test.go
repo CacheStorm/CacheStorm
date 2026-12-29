@@ -45,11 +45,11 @@ func TestGeoSearchStoreReplacesDestination(t *testing.T) {
 			case "repeat", "ttl", "empty", "missing-source":
 				checkCount(run("GEOSEARCHSTORE", dest, src, "FROMMEMBER", "Catania", "BYRADIUS", "200", "km"), 2)
 				entry, ok := s.Get(dest)
-				if !ok || entry.Value.(*store.SortedSetValue).Card() != 2 {
+				if !ok || entry.Value().(*store.SortedSetValue).Card() != 2 {
 					t.Fatal("fresh destination control must contain both cities")
 				}
 				if mode == "ttl" {
-					if err := s.Set(dest, entry.Value, store.SetOptions{TTL: time.Hour}); err != nil {
+					if err := s.Set(dest, entry.Value(), store.SetOptions{TTL: time.Hour}); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -75,9 +75,9 @@ func TestGeoSearchStoreReplacesDestination(t *testing.T) {
 			if !ok {
 				t.Fatal("destination missing")
 			}
-			geo, ok := entry.Value.(*store.SortedSetValue)
+			geo, ok := entry.Value().(*store.SortedSetValue)
 			if !ok {
-				t.Fatalf("destination type = %T, want SortedSetValue", entry.Value)
+				t.Fatalf("destination type = %T, want SortedSetValue", entry.Value())
 			}
 			if geo.Card() != 1 {
 				t.Errorf("destination has %d members, want only Catania; stale members survived overwrite", geo.Card())
@@ -90,7 +90,7 @@ func TestGeoSearchStoreReplacesDestination(t *testing.T) {
 			}
 			if dest != src {
 				entry, ok := s.Get(src)
-				if !ok || entry.Value.(*store.SortedSetValue).Card() != 2 {
+				if !ok || entry.Value().(*store.SortedSetValue).Card() != 2 {
 					t.Error("search modified the source")
 				}
 			}

@@ -58,10 +58,10 @@ func TestWriteRedisRDBLoadsBack(t *testing.T) {
 	if _, ok := dbs.DB(0).Get("l"); !ok {
 		t.Fatal("list lost")
 	}
-	if e, ok := dbs.DB(0).Get("j"); !ok || string(e.Value.(*store.JSONValue).Bytes()) != `{"a":1}` {
+	if e, ok := dbs.DB(0).Get("j"); !ok || string(e.Value().(*store.JSONValue).Bytes()) != `{"a":1}` {
 		t.Fatal("JSON document lost")
 	}
-	if e, ok := dbs.DB(2).Get("h"); !ok || e.Value.(*store.HashValue).FieldExpireAt("a") != 4102444800000 {
+	if e, ok := dbs.DB(2).Get("h"); !ok || e.Value().(*store.HashValue).FieldExpireAt("a") != 4102444800000 {
 		t.Fatal("hash with a field expiration lost")
 	}
 	if r.AuxFields["repl-stream-db"] != "2" || r.AuxFields["repl-offset"] != "7" {
@@ -107,10 +107,10 @@ func TestRedisRDBExtensionsLoadBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := dbs.DB(0)
-	if e, ok := db.Get("j"); !ok || string(e.Value.(*store.JSONValue).Bytes()) != `{"a":[1,2]}` {
+	if e, ok := db.Get("j"); !ok || string(e.Value().(*store.JSONValue).Bytes()) != `{"a":[1,2]}` {
 		t.Fatal("JSON document lost")
 	}
-	if e, ok := db.Get("ts"); !ok || len(e.Value.(*store.TimeSeriesValue).Samples) != 1 {
+	if e, ok := db.Get("ts"); !ok || len(e.Value().(*store.TimeSeriesValue).Samples) != 1 {
 		t.Fatal("time series lost")
 	}
 	if e, ok := db.Get("tagged"); !ok || strings.Join(e.TagList(), ",") != "red,blue" {
@@ -228,7 +228,7 @@ func TestLoadRedisJSONModuleValues(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s lost", key)
 		}
-		if got := string(e.Value.(*store.JSONValue).Bytes()); got != want {
+		if got := string(e.Value().(*store.JSONValue).Bytes()); got != want {
 			t.Fatalf("%s = %s, want %s", key, got, want)
 		}
 	}

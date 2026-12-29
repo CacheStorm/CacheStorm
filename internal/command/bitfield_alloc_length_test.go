@@ -30,7 +30,7 @@ func rawLen(t *testing.T, s *store.Store, key string) int {
 	if !exists {
 		return -1
 	}
-	bm, ok := entry.Value.(*BitmapValue)
+	bm, ok := entry.Value().(*BitmapValue)
 	if !ok {
 		return -2
 	}

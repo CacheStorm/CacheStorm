@@ -41,7 +41,7 @@ func RDB(storeFailure, verify bool) []auditResult {
 	auditMust(persistence.NewRDBReader(dst).Load(path))
 	entry, ok := dst.Get("k")
 	results := []auditResult{{"control: complete snapshot restores key", true, ok && func() bool {
-		b, _, ok := store.StringOf(entry.Value)
+		b, _, ok := store.StringOf(entry.Value())
 		return ok && string(b) == strings.Repeat("v", 128)
 	}()}}
 	if !storeFailure {

@@ -170,7 +170,7 @@ func setGenericIf(ctx *Context, key string, value []byte, flags int, hasExpire b
 	oldFound := false
 	if flags&strOptGET != 0 {
 		if entry, exists := ctx.Store.Get(key); exists {
-			data, ok := stringValueOf(entry.Value)
+			data, ok := stringValueOf(entry.Value())
 			if !ok {
 				return ctx.WriteError(store.ErrWrongType)
 			}
@@ -203,7 +203,7 @@ func setGenericIf(ctx *Context, key string, value []byte, flags int, hasExpire b
 				return abort()
 			}
 		} else {
-			cur, ok := stringValueOf(entry.Value)
+			cur, ok := stringValueOf(entry.Value())
 			if !ok {
 				return ctx.WriteError(store.ErrWrongType)
 			}
@@ -285,7 +285,7 @@ func cmdGET(ctx *Context) error {
 		return ctx.WriteNullBulkString()
 	}
 
-	data, ok := stringValueOf(entry.Value)
+	data, ok := stringValueOf(entry.Value())
 	if !ok {
 		return ctx.WriteError(store.ErrWrongType)
 	}
@@ -361,7 +361,7 @@ func cmdMGET(ctx *Context) error {
 			w.WriteNullItem()
 			continue
 		}
-		data, ok := stringValueOf(entry.Value)
+		data, ok := stringValueOf(entry.Value())
 		if !ok {
 			w.WriteNullItem()
 			continue
@@ -452,14 +452,14 @@ func cmdAPPEND(ctx *Context) error {
 		newData = suffix
 	} else {
 		enc = store.StringEncRaw
-		cur, ok := stringValueOf(entry.Value)
+		cur, ok := stringValueOf(entry.Value())
 		if !ok {
 			return ctx.WriteError(store.ErrWrongType)
 		}
 		if int64(len(cur))+int64(len(suffix)) > store.MaxValueSize {
 			return ctx.WriteError(errStringTooLong)
 		}
-		newData = append(growString(entry.Value, cur, len(cur)+len(suffix)), suffix...)
+		newData = append(growString(entry.Value(), cur, len(cur)+len(suffix)), suffix...)
 	}
 
 	if err := ctx.Store.Set(key, &store.StringValue{Data: newData, Enc: enc}, store.SetOptions{KeepTTL: true, KeepTags: true}); err != nil {
@@ -480,7 +480,7 @@ func cmdSTRLEN(ctx *Context) error {
 		return ctx.WriteInteger(0)
 	}
 
-	data, ok := stringValueOf(entry.Value)
+	data, ok := stringValueOf(entry.Value())
 	if !ok {
 		return ctx.WriteError(store.ErrWrongType)
 	}
@@ -514,7 +514,7 @@ func cmdGETRANGE(ctx *Context) error {
 		return ctx.WriteBulkString("")
 	}
 
-	data, ok := stringValueOf(entry.Value)
+	data, ok := stringValueOf(entry.Value())
 	if !ok {
 		return ctx.WriteError(store.ErrWrongType)
 	}
@@ -567,11 +567,11 @@ func cmdSETRANGE(ctx *Context) error {
 	var cur []byte
 	var curValue store.Value
 	if exists {
-		data, ok := stringValueOf(entry.Value)
+		data, ok := stringValueOf(entry.Value())
 		if !ok {
 			return ctx.WriteError(store.ErrWrongType)
 		}
-		cur, curValue = data, entry.Value
+		cur, curValue = data, entry.Value()
 	}
 	// Writing nothing changes nothing: Redis replies with the current length
 	// and does not create a missing key.
@@ -680,7 +680,7 @@ func cmdGETSET(ctx *Context) error {
 	var data []byte
 	if exists {
 		var ok bool
-		data, ok = stringValueOf(entry.Value)
+		data, ok = stringValueOf(entry.Value())
 		if !ok {
 			return ctx.WriteError(store.ErrWrongType)
 		}
@@ -709,7 +709,7 @@ func cmdGETDEL(ctx *Context) error {
 		return ctx.WriteNullBulkString()
 	}
 
-	data, ok := stringValueOf(entry.Value)
+	data, ok := stringValueOf(entry.Value())
 	if !ok {
 		return ctx.WriteError(store.ErrWrongType)
 	}
@@ -740,7 +740,7 @@ func cmdGETEX(ctx *Context) error {
 		ctx.PropagateAs()
 		return ctx.WriteNullBulkString()
 	}
-	data, ok := stringValueOf(entry.Value)
+	data, ok := stringValueOf(entry.Value())
 	if !ok {
 		return ctx.WriteError(store.ErrWrongType)
 	}
@@ -789,7 +789,7 @@ func cmdINCRBYFLOAT(ctx *Context) error {
 	entry, exists := ctx.Store.Peek(key)
 	current := new(big.Float).SetPrec(longDoublePrec)
 	if exists {
-		data, ok := stringValueOf(entry.Value)
+		data, ok := stringValueOf(entry.Value())
 		if !ok {
 			return ctx.WriteError(store.ErrWrongType)
 		}
@@ -895,7 +895,7 @@ func cmdLCS(ctx *Context) error {
 		if !ok {
 			continue
 		}
-		data, isStr := stringValueOf(entry.Value)
+		data, isStr := stringValueOf(entry.Value())
 		if !isStr {
 			return ctx.WriteError(errLCSWrongType)
 		}

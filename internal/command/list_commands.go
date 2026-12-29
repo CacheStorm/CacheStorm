@@ -48,7 +48,7 @@ func getList(ctx *Context, key string) (*store.ListValue, error) {
 		return nil, nil
 	}
 
-	list, ok := entry.Value.(*store.ListValue)
+	list, ok := entry.Value().(*store.ListValue)
 	if !ok {
 		return nil, store.ErrWrongType
 	}

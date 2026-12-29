@@ -91,9 +91,9 @@ func TestGeoSearchStoreStoreDist(t *testing.T) {
 				t.Fatalf("destination %s missing", dest)
 			}
 			if !tc.storeDist {
-				geo, isGeo := entry.Value.(*store.SortedSetValue)
+				geo, isGeo := entry.Value().(*store.SortedSetValue)
 				if !isGeo {
-					t.Fatalf("without STOREDIST destination type = %T, want SortedSetValue", entry.Value)
+					t.Fatalf("without STOREDIST destination type = %T, want SortedSetValue", entry.Value())
 				}
 				if geo.Card() != 2 {
 					t.Fatalf("destination has %d members, want 2", geo.Card())
@@ -101,9 +101,9 @@ func TestGeoSearchStoreStoreDist(t *testing.T) {
 				return
 			}
 
-			zset, isZset := entry.Value.(*store.SortedSetValue)
+			zset, isZset := entry.Value().(*store.SortedSetValue)
 			if !isZset {
-				t.Fatalf("STOREDIST destination type = %T, want SortedSetValue with distances as scores", entry.Value)
+				t.Fatalf("STOREDIST destination type = %T, want SortedSetValue with distances as scores", entry.Value())
 			}
 			for member, want := range tc.wantScores {
 				gotScore, exists := zset.GetScore(member)

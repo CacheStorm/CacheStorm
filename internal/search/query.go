@@ -161,7 +161,7 @@ type loadFailure struct {
 // the values, without tokenizing the text.
 func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Document, *loadFailure) {
 	var kept *loadFailure
-	value := entry.Value
+	value := entry.Value()
 	doc := &Document{Key: key, entry: entry, value: value, full: full, fields: make([]docField, len(idx.Fields))}
 	values := make([][]string, len(idx.Fields))
 	var jsonVecs [][]*store.JNode

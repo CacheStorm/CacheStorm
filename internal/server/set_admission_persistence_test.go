@@ -58,7 +58,7 @@ func TestSetAdmissionPersistenceX(t *testing.T) {
 					t.Fatalf("refusal changed journal: %q", reply)
 				}
 				entry, _ := s.store.Get("s")
-				set := entry.Value.(*store.SetValue)
+				set := entry.Value().(*store.SetValue)
 				if set.Card() != 1 || entry.ExpiresAt.Load() != 4102444800000 || len(entry.TagList()) != 1 {
 					t.Fatal("refusal changed live set/metadata")
 				}
@@ -99,7 +99,7 @@ func TestSetAdmissionPersistenceX(t *testing.T) {
 				if !ok {
 					t.Fatal("accepted set lost")
 				}
-				set = entry.Value.(*store.SetValue)
+				set = entry.Value().(*store.SetValue)
 				if ok := set.Has(member); !ok || restored.store.Exists("absent") || restored.store.MemUsage() != restored.store.MemoryTracker().Usage() {
 					t.Fatal("restart diverged")
 				}

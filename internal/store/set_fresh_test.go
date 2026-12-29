@@ -28,7 +28,7 @@ func TestAddSetMembersCountsDuplicatesOnce(t *testing.T) {
 		t.Fatalf("long list = %d, want 20", n)
 	}
 	v, _ := s.Get("k")
-	set := v.Value.(*SetValue)
+	set := v.Value().(*SetValue)
 	set.RLock()
 	defer set.RUnlock()
 	if set.Card() != 23 {

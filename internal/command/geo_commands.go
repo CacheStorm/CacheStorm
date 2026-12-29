@@ -35,7 +35,7 @@ func geoPoints(ctx *Context, key string, members ...string) (points map[string]s
 		return nil, false, nil
 	}
 	points = make(map[string]store.GeoPoint, len(members))
-	switch value := entry.Value.(type) {
+	switch value := entry.Value().(type) {
 	case *store.GeoValue:
 		for _, member := range members {
 			if point, found := value.Get(member); found {
@@ -118,7 +118,7 @@ options:
 		nonfinite = nonfinite || math.IsNaN(point.Lon) || math.IsNaN(point.Lat)
 	}
 	if entry, ok := ctx.Store.Get(key); ok {
-		if legacy, ok := entry.Value.(*store.GeoValue); ok {
+		if legacy, ok := entry.Value().(*store.GeoValue); ok {
 			_, valid := legacy.SortedSet()
 			nonfinite = nonfinite || !valid
 		}

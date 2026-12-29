@@ -37,7 +37,7 @@ func streamsInfo(ctx *Context) string {
 			var hist [3][store.KeysizeBins]int64
 			any := false
 			err := s.ForEachLive(func(_ string, e *store.Entry) error {
-				st, ok := e.Value.(*store.StreamValue)
+				st, ok := e.Value().(*store.StreamValue)
 				if !ok {
 					return nil
 				}

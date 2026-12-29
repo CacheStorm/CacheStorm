@@ -169,7 +169,7 @@ func (s *Store) SetStringBatchOpts(pairs []StringPair, opts BatchSetOptions) (bo
 					if replaced == nil {
 						replaced = make(map[string]DataType)
 					}
-					replaced[key] = previous.Value.Type()
+					replaced[key] = previous.Value().Type()
 				}
 			}
 			change, previous := shard.setLocked(key, entry)

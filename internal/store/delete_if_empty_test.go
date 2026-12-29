@@ -27,7 +27,7 @@ func TestDeleteIfEmptyOnlyRemovesTheSameEmptyValue(t *testing.T) {
 	if s.DeleteIfEmpty("k", l) {
 		t.Fatal("deleted a key that no longer holds the emptied value")
 	}
-	if e, ok := s.Get("k"); !ok || e.Value != other {
+	if e, ok := s.Get("k"); !ok || e.Value() != other {
 		t.Fatal("the replacing value is gone")
 	}
 

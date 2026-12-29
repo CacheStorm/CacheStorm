@@ -141,7 +141,7 @@ func (s *Store) ConfigureMemory(maxMemory int64, policy EvictionPolicy, warningP
 	s.memTracker = NewMemoryTracker(maxMemory, warningPct, criticalPct)
 	s.evictor = NewEvictionController(policy, maxMemory, s, s.memTracker, sampleSize)
 	s.evictor.SetOnEvict(func(key string, entry *Entry) {
-		s.fireEvict(key, entry.Value)
+		s.fireEvict(key, entry.Value())
 	})
 }
 
@@ -285,7 +285,7 @@ func (s *Store) DeleteIfExpired(key string) bool {
 
 	s.trackMemory(-mem)
 	s.TouchKey(key)
-	s.fireExpire(key, entry.Value)
+	s.fireExpire(key, entry.Value())
 	GlobalMetrics.RecordExpiration()
 	return true
 }
@@ -533,7 +533,7 @@ func (s *Store) GetBytes(key []byte) (*Entry, bool) {
 	if entry.IsExpired() {
 		return s.get(string(key), false, true)
 	}
-	if h, isHash := entry.Value.(*HashValue); isHash && h.HasFieldTTLs() {
+	if h, isHash := entry.Value().(*HashValue); isHash && h.HasFieldTTLs() {
 		return s.get(string(key), false, true)
 	}
 	entry.Touch()
@@ -596,14 +596,14 @@ func (s *Store) get(key string, write, touch bool) (*Entry, bool) {
 		}
 		s.trackMemory(-mem)
 		s.DeleteVersion(key) // Clean up version to prevent memory leak
-		s.fireExpire(key, entry.Value)
+		s.fireExpire(key, entry.Value())
 		// A lookup of an expired key counts as a miss too (reapExpired
 		// counted the expiration).
 		GlobalMetrics.RecordMiss(idx)
 		return nil, false
 	}
 
-	if h, ok := entry.Value.(*HashValue); ok && h.HasFieldTTLs() {
+	if h, ok := entry.Value().(*HashValue); ok && h.HasFieldTTLs() {
 		settled, live, retry := s.settleHashFields(shard, key, entry, h, write)
 		if retry {
 			return s.get(key, write, touch)
@@ -697,7 +697,7 @@ func (s *Store) published(key string, value Value) {
 // as Set. The existing value is returned whatever its type: the caller checks.
 func (s *Store) GetOrCreate(key string, create func() Value) (Value, bool, error) {
 	if entry, ok := s.Get(key); ok {
-		return entry.Value, false, nil
+		return entry.Value(), false, nil
 	}
 	value := create()
 	size, err := validateStoreWrite(key, value)
@@ -747,7 +747,7 @@ func (s *Store) DeleteIfEmpty(key string, v Value) bool {
 	shard := s.shards[s.shardIndex(key)]
 	shard.mu.Lock()
 	entry, exists := shard.data.lookup(key)
-	if !exists || entry.Value != v {
+	if !exists || entry.Value() != v {
 		shard.mu.Unlock()
 		return false
 	}
@@ -791,14 +791,14 @@ func (s *Store) SetEntry(key string, entry *Entry) error {
 	if len(key) > MaxKeySize {
 		return ErrKeyTooLarge
 	}
-	if entry == nil || entry.Value == nil {
+	if entry == nil || entry.Value() == nil {
 		return ErrWrongType
 	}
 	entry = entry.rehome("")
 	entry.SetTags(append([]string(nil), entry.TagList()...))
-	size := entry.Value.SizeOf()
+	size := entry.Value().SizeOf()
 	return s.applyValuePlan(key, nil, entry, func(Value) (ValuePlan, error) {
-		return ValuePlan{Size: size, Apply: func() Value { return entry.Value }}, nil
+		return ValuePlan{Size: size, Apply: func() Value { return entry.Value() }}, nil
 	})
 }
 
@@ -1181,11 +1181,11 @@ func (s *Store) Exists(key string) bool {
 		// event contract wires OnExpire to the plugin dispatchers in
 		// internal/server. Without it, a key reaped by EXISTS was removed
 		// silently, so a registered plugin never learned it had expired.
-		s.fireExpire(key, entry.Value)
+		s.fireExpire(key, entry.Value())
 		return false
 	}
 
-	if h, ok := entry.Value.(*HashValue); ok && h.HasFieldTTLs() {
+	if h, ok := entry.Value().(*HashValue); ok && h.HasFieldTTLs() {
 		_, live, retry := s.settleHashFields(shard, key, entry, h, false)
 		if retry {
 			return s.Exists(key)
@@ -1201,7 +1201,7 @@ func (s *Store) Type(key string) DataType {
 	if !exists {
 		return DataType(0)
 	}
-	return entry.Value.Type()
+	return entry.Value().Type()
 }
 
 func (s *Store) TTL(key string) time.Duration {

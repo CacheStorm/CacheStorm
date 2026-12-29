@@ -82,7 +82,7 @@ func TestMSetNXAtomicErrorX(t *testing.T) {
 	checkGet(t, "exhausted leaves nothing", "b3", "")
 	checkGet(t, "exhausted leaves nothing", "c4", "")
 	if _, exists := s.Get("a1"); exists {
-		t.Errorf("FAIL atomicity: a1 exists after failed MSETNX: %s", func() string { v, _ := s.Get("a1"); return fmt.Sprintf("%v", v.Value) }())
+		t.Errorf("FAIL atomicity: a1 exists after failed MSETNX: %s", func() string { v, _ := s.Get("a1"); return fmt.Sprintf("%v", v.Value()) }())
 	}
 	checkErr(t, "mset control", run(t, "MSET", "m1", big, "m2", big), oom)
 }

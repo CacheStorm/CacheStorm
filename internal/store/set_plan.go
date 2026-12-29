@@ -118,7 +118,7 @@ func (s *Store) moveSetMember(srcKey, dstKey, member string) (bool, error) {
 			}
 			return false, nil
 		}
-		src, ok := source.Value.(*SetValue)
+		src, ok := source.Value().(*SetValue)
 		if !ok {
 			unlockEntries()
 			return false, ErrWrongType
@@ -132,7 +132,7 @@ func (s *Store) moveSetMember(srcKey, dstKey, member string) (bool, error) {
 		}
 		dst := &SetValue{}
 		if live {
-			dst, ok = previous.Value.(*SetValue)
+			dst, ok = previous.Value().(*SetValue)
 			if !ok {
 				unlockEntries()
 				return false, ErrWrongType

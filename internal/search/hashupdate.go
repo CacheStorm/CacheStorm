@@ -83,7 +83,7 @@ func (idx *Index) HashUpdateFor(st *store.Store, key string, ev HashEvent) HashU
 	if !ok || entry.ExpiresAt.Load() != 0 {
 		return HashFull
 	}
-	h, ok := entry.Value.(*store.HashValue)
+	h, ok := entry.Value().(*store.HashValue)
 	if !ok || h.HasFieldTTLs() {
 		return HashFull
 	}

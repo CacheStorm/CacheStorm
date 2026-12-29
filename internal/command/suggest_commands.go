@@ -112,7 +112,7 @@ func getSuggest(ctx *Context, key string) (*suggestValue, error) {
 	if !exists {
 		return nil, nil
 	}
-	v, ok := entry.Value.(*suggestValue)
+	v, ok := entry.Value().(*suggestValue)
 	if !ok {
 		return nil, store.ErrWrongType
 	}

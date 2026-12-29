@@ -55,7 +55,7 @@ func TestBitmapGrowthFailurePreservesAOFAndWatch(t *testing.T) {
 				t.Fatal("rejected growth recorded AOF effects")
 			}
 			entry, ok := s.store.Get("k")
-			if !ok || entry.Value.String() != string([]byte{128}) || entry.ExpiresAt.Load() != deadline || len(entry.TagList()) != 1 || s.store.GetVersion("k") != version || s.store.MemoryTracker().Usage() != usage || s.store.MemUsage() != usage {
+			if !ok || entry.Value().String() != string([]byte{128}) || entry.ExpiresAt.Load() != deadline || len(entry.TagList()) != 1 || s.store.GetVersion("k") != version || s.store.MemoryTracker().Usage() != usage || s.store.MemUsage() != usage {
 				t.Fatal("rejected growth changed data, metadata, watch or accounting")
 			}
 		})
@@ -100,7 +100,7 @@ func TestBitmapAcceptedGrowthAndReadOnlyReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry, ok := restored.store.Get("k")
-	if !ok || entry.Value.String() != string([]byte{7, 0, 255, 253}) || entry.ExpiresAt.Load() != deadline || len(entry.TagList()) != 1 || restored.store.Exists("missing") {
+	if !ok || entry.Value().String() != string([]byte{7, 0, 255, 253}) || entry.ExpiresAt.Load() != deadline || len(entry.TagList()) != 1 || restored.store.Exists("missing") {
 		t.Fatal("bitmap history lost bytes, metadata or read-only effects")
 	}
 	if restored.store.MemoryTracker().Usage() != restored.store.MemUsage() {
@@ -130,11 +130,11 @@ func TestHistoricalBitfieldFramesRemainRecoverable(t *testing.T) {
 			}
 			for key, length := range map[string]int{"u64": 8, "uppercase": 1, "legacy-read": 0, "numeric": 1, "old-sat": 1} {
 				entry, ok := s.store.Get(key)
-				if !ok || len(entry.Value.String()) != length {
+				if !ok || len(entry.Value().String()) != length {
 					t.Fatalf("historical %s not restored", key)
 				}
 			}
-			if entry, _ := s.store.Get("old-sat"); entry.Value.String() != string([]byte{44}) {
+			if entry, _ := s.store.Get("old-sat"); entry.Value().String() != string([]byte{44}) {
 				t.Fatal("historical SET overflow behavior changed")
 			}
 			reader := persistence.NewAOFReader()
@@ -187,7 +187,7 @@ func TestRejectedBitmapGrowthEvictionInvalidatesReplicaCheckpoint(t *testing.T) 
 	if replica.store.Exists("spare") || !master.store.Exists("spare") {
 		t.Fatal("test did not cause a local eviction")
 	}
-	if entry, ok := replica.store.Get("target"); !ok || len(entry.Value.String()) != 200 {
+	if entry, ok := replica.store.Get("target"); !ok || len(entry.Value().String()) != 200 {
 		t.Fatal("the refused write changed or evicted the key it writes")
 	}
 	if _, ok := replica.repl.SavedState(); ok {
@@ -212,7 +212,7 @@ func TestBitfieldNormalizedEffectsKeepOverflowStateOnReplay(t *testing.T) {
 	expected := map[string]string{"sat": string([]byte{255}), "failed-growth": string([]byte{0}), "counter": string([]byte{0, 0, 44})}
 	for key, want := range expected {
 		entry, ok := s.store.Get(key)
-		if !ok || entry.Value.String() != want {
+		if !ok || entry.Value().String() != want {
 			t.Fatalf("initial %s wrong", key)
 		}
 	}
@@ -223,7 +223,7 @@ func TestBitfieldNormalizedEffectsKeepOverflowStateOnReplay(t *testing.T) {
 	}
 	for key, want := range expected {
 		entry, ok := restored.store.Get(key)
-		if !ok || entry.Value.String() != want {
+		if !ok || entry.Value().String() != want {
 			t.Fatalf("replay changed %s", key)
 		}
 	}

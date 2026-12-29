@@ -56,8 +56,8 @@ func TestBITOPRedis82Operations(t *testing.T) {
 			t.Errorf("%v: reply %v, want %d", tc.args, got, tc.n)
 		}
 		e, ok := s.Get("d")
-		if !ok || e.Value.String() != tc.want {
-			t.Errorf("%v: d = %q, want %q", tc.args, e.Value.String(), tc.want)
+		if !ok || e.Value().String() != tc.want {
+			t.Errorf("%v: d = %q, want %q", tc.args, e.Value().String(), tc.want)
 		}
 	}
 	if got := run("DIFF", "d", "nokey", "nokey2"); got.Int != 0 || s.Exists("d") {

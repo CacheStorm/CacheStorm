@@ -51,7 +51,7 @@ func TestGeoAddValidationPrecedesMutation(t *testing.T) {
 					t.Fatal("invalid input created or removed destination")
 				}
 				if existing {
-					geo := entry.Value.(*store.GeoValue)
+					geo := entry.Value().(*store.GeoValue)
 					if !reflect.DeepEqual(geo.Points, map[string]store.GeoPoint{"seed": {Lon: 0, Lat: 0}}) || entry.ExpiresAt.Load() != deadline || !reflect.DeepEqual(entry.TagList(), []string{"tag"}) {
 						t.Fatal("invalid input changed data or metadata")
 					}
@@ -92,7 +92,7 @@ func TestGeoAddMemoryAdmissionPrecedesGrowth(t *testing.T) {
 					t.Fatalf("oversized write accepted: %q", got)
 				}
 				entry, ok := s.Get("geo")
-				if ok != existing || (ok && entry.Value.(*store.SortedSetValue).Card() != 1) {
+				if ok != existing || (ok && entry.Value().(*store.SortedSetValue).Card() != 1) {
 					t.Fatal("rejected write changed members")
 				}
 				if records != 0 || s.GetVersion("geo") != version || s.MemUsage() != before || s.MemoryTracker().Usage() != before {
@@ -128,11 +128,11 @@ func TestGeoAddNoOpAndInPlaceUpdate(t *testing.T) {
 		t.Fatalf("duplicate updates=%q", got)
 	}
 	after, _ := s.Get("geo")
-	point := before.Value.(*store.SortedSetValue).Score("seed")
-	if before.Value != after.Value || point != store.GeoScore(2, 2) || records != 1 || s.GetVersion("geo") == version {
+	point := before.Value().(*store.SortedSetValue).Score("seed")
+	if before.Value() != after.Value() || point != store.GeoScore(2, 2) || records != 1 || s.GetVersion("geo") == version {
 		t.Fatal("update was not applied in place or missed effect tracking")
 	}
-	if s.MemUsage() != s.MemoryTracker().Usage() || !bytes.Contains([]byte(after.Value.String()), []byte("binary")) {
+	if s.MemUsage() != s.MemoryTracker().Usage() || !bytes.Contains([]byte(after.Value().String()), []byte("binary")) {
 		t.Fatal("published data or accounting mismatch")
 	}
 }

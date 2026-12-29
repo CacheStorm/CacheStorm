@@ -87,9 +87,9 @@ func TestSETRejectsNonPositiveExpiryLeavesExistingKey(t *testing.T) {
 	if !found {
 		t.Fatal("key was lost after the rejected SET")
 	}
-	sv, ok := store.AsStringValue(got.Value)
+	sv, ok := store.AsStringValue(got.Value())
 	if !ok {
-		t.Fatalf("key type changed to %T", got.Value)
+		t.Fatalf("key type changed to %T", got.Value())
 	}
 	if string(sv.Data) != "original" {
 		t.Fatalf("value = %q, want %q (the rejected SET must not apply)", sv.Data, "original")

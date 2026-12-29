@@ -39,7 +39,7 @@ func readCircuit(ctx *Context, key string) (*circuit, error) {
 }
 
 func circuitOf(entry *store.Entry) (*circuit, error) {
-	h, ok := entry.Value.(*store.HashValue)
+	h, ok := entry.Value().(*store.HashValue)
 	if !ok {
 		return nil, errNotCircuit
 	}

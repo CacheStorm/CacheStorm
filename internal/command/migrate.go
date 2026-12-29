@@ -255,7 +255,7 @@ func (m *migration) tagged() bool {
 }
 
 func (m *migration) appendRestore(buf []byte, k *movingKey, tags bool) ([]byte, error) {
-	value, err := persistence.EncodeDump(k.entry.Value)
+	value, err := persistence.EncodeDump(k.entry.Value())
 	if err != nil {
 		return nil, err
 	}

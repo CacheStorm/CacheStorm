@@ -60,7 +60,7 @@ func TestAOFRestoreKeepsDeadlineAndHistory(t *testing.T) {
 			if got.ExpiresAt.Load() != deadline {
 				t.Fatalf("deadline=%d want %d", got.ExpiresAt.Load(), deadline)
 			}
-			hash, ok := got.Value.(*store.HashValue)
+			hash, ok := got.Value().(*store.HashValue)
 			if !ok || string(hash.Field("before&")) != "one=\x00" {
 				t.Fatal("binary field lost")
 			}
@@ -88,7 +88,7 @@ func TestLegacyAOFPrivateRestoreMigrates(t *testing.T) {
 				t.Fatal(err)
 			}
 			value, ok := s.store.Get("k")
-			if !ok || value.Value.String() != "legacy" {
+			if !ok || value.Value().String() != "legacy" {
 				t.Fatal("private RESTORE lost")
 			}
 			reader := persistence.NewAOFReader()

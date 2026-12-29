@@ -117,9 +117,9 @@ func TestAOFRewriteRoundTripPreservesTypes(t *testing.T) {
 	if !ok {
 		t.Fatal("str:key missing after replay")
 	}
-	strOut, ok := store.AsStringValue(strEntry.Value)
+	strOut, ok := store.AsStringValue(strEntry.Value())
 	if !ok || string(strOut.Data) != "hello" {
-		t.Fatalf("str:key = %T %+v", strEntry.Value, strEntry.Value)
+		t.Fatalf("str:key = %T %+v", strEntry.Value(), strEntry.Value())
 	}
 
 	// Hash
@@ -127,9 +127,9 @@ func TestAOFRewriteRoundTripPreservesTypes(t *testing.T) {
 	if !ok {
 		t.Fatal("hash:key missing after replay")
 	}
-	hashOut, ok := hashEntry.Value.(*store.HashValue)
+	hashOut, ok := hashEntry.Value().(*store.HashValue)
 	if !ok {
-		t.Fatalf("hash:key type = %T, want *store.HashValue", hashEntry.Value)
+		t.Fatalf("hash:key type = %T, want *store.HashValue", hashEntry.Value())
 	}
 	if string(hashOut.Field("field1")) != "value1" || string(hashOut.Field("field2")) != "value2" {
 		t.Fatalf("hash fields = %+v", hashOut.Fields())
@@ -140,9 +140,9 @@ func TestAOFRewriteRoundTripPreservesTypes(t *testing.T) {
 	if !ok {
 		t.Fatal("list:key missing after replay")
 	}
-	listOut, ok := listEntry.Value.(*store.ListValue)
+	listOut, ok := listEntry.Value().(*store.ListValue)
 	if !ok {
-		t.Fatalf("list:key type = %T, want *store.ListValue", listEntry.Value)
+		t.Fatalf("list:key type = %T, want *store.ListValue", listEntry.Value())
 	}
 	if listOut.Len() != 3 ||
 		string(listOut.At(0)) != "a" || string(listOut.At(2)) != "c" {
@@ -154,9 +154,9 @@ func TestAOFRewriteRoundTripPreservesTypes(t *testing.T) {
 	if !ok {
 		t.Fatal("set:key missing after replay")
 	}
-	setOut, ok := setEntry.Value.(*store.SetValue)
+	setOut, ok := setEntry.Value().(*store.SetValue)
 	if !ok {
-		t.Fatalf("set:key type = %T, want *store.SetValue", setEntry.Value)
+		t.Fatalf("set:key type = %T, want *store.SetValue", setEntry.Value())
 	}
 	if ok := setOut.Has("m1"); !ok {
 		t.Fatalf("set members = %+v", setOut.Map())
@@ -170,9 +170,9 @@ func TestAOFRewriteRoundTripPreservesTypes(t *testing.T) {
 	if !ok {
 		t.Fatal("zset:key missing after replay")
 	}
-	zsetOut, ok := zsetEntry.Value.(*store.SortedSetValue)
+	zsetOut, ok := zsetEntry.Value().(*store.SortedSetValue)
 	if !ok {
-		t.Fatalf("zset:key type = %T, want *store.SortedSetValue", zsetEntry.Value)
+		t.Fatalf("zset:key type = %T, want *store.SortedSetValue", zsetEntry.Value())
 	}
 	if zsetOut.Score("alice") != 90.5 || zsetOut.Score("bob") != 85.25 {
 		t.Fatalf("zset members = %+v", zsetOut.Map())
@@ -183,9 +183,9 @@ func TestAOFRewriteRoundTripPreservesTypes(t *testing.T) {
 	if !ok {
 		t.Fatal("geo:sicily missing after replay")
 	}
-	geoOut, ok := geoEntry.Value.(*store.SortedSetValue)
+	geoOut, ok := geoEntry.Value().(*store.SortedSetValue)
 	if !ok {
-		t.Fatalf("geo:sicily type = %T, want *store.SortedSetValue", geoEntry.Value)
+		t.Fatalf("geo:sicily type = %T, want *store.SortedSetValue", geoEntry.Value())
 	}
 	if pal := geoOut.Score("palermo"); pal != store.GeoScore(13.361389, 38.115556) {
 		t.Fatalf("palermo = %+v", pal)
@@ -199,9 +199,9 @@ func TestAOFRewriteRoundTripPreservesTypes(t *testing.T) {
 	if !ok {
 		t.Fatal("json:doc missing after replay")
 	}
-	jsonOut, ok := jsonEntry.Value.(*store.JSONValue)
+	jsonOut, ok := jsonEntry.Value().(*store.JSONValue)
 	if !ok {
-		t.Fatalf("json:doc type = %T, want *store.JSONValue", jsonEntry.Value)
+		t.Fatalf("json:doc type = %T, want *store.JSONValue", jsonEntry.Value())
 	}
 	var got, want interface{}
 	if err := json.Unmarshal(jsonOut.Bytes(), &got); err != nil {
@@ -219,9 +219,9 @@ func TestAOFRewriteRoundTripPreservesTypes(t *testing.T) {
 	if !ok {
 		t.Fatal("stream:sensors missing after replay")
 	}
-	streamOut, ok := streamEntry.Value.(*store.StreamValue)
+	streamOut, ok := streamEntry.Value().(*store.StreamValue)
 	if !ok {
-		t.Fatalf("stream:sensors type = %T, want *store.StreamValue", streamEntry.Value)
+		t.Fatalf("stream:sensors type = %T, want *store.StreamValue", streamEntry.Value())
 	}
 	outEntries := streamOut.EntriesLocked()
 	if len(outEntries) != 2 || outEntries[0].ID != "1-1" || outEntries[1].ID != "1-2" {

@@ -33,7 +33,7 @@ func TestIncrLooksItsKeyUpToWrite(t *testing.T) {
 		if !ok {
 			t.Fatal("the key is gone")
 		}
-		if data, _ := stringValueOf(e.Value); string(data) != "6" || e.ExpiresAt.Load() != 1<<50 || len(e.TagList()) != 1 || e.Key() != key {
+		if data, _ := stringValueOf(e.Value()); string(data) != "6" || e.ExpiresAt.Load() != 1<<50 || len(e.TagList()) != 1 || e.Key() != key {
 			t.Fatalf("value %q, expiry %d, tags %q, key %.20q", data, e.ExpiresAt.Load(), e.TagList(), e.Key())
 		}
 	}

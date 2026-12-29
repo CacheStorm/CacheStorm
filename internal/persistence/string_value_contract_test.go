@@ -85,7 +85,7 @@ func TestLegacyHLLExplicitSerializationRetainsRegisters(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry, ok := restored.Get("key")
-	if !ok || entry.Value.String() != string(expected) {
+	if !ok || entry.Value().String() != string(expected) {
 		t.Fatal("RDB did not retain encoded registers")
 	}
 }

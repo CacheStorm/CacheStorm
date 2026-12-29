@@ -52,7 +52,7 @@ func lockExisting[T lockableCollection](ctx *Context, key string) (T, error) {
 		if !exists {
 			return zero, nil
 		}
-		t, ok := entry.Value.(T)
+		t, ok := entry.Value().(T)
 		if !ok {
 			return zero, store.ErrWrongType
 		}

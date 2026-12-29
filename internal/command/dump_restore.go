@@ -18,7 +18,7 @@ func cmdDUMP(ctx *Context) error {
 	if !ok {
 		return ctx.WriteNullBulkString()
 	}
-	payload, err := persistence.EncodeDump(entry.Value)
+	payload, err := persistence.EncodeDump(entry.Value())
 	if err != nil {
 		return ctx.WriteError(err)
 	}

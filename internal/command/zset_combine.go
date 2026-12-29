@@ -65,7 +65,7 @@ func findZInputs(ctx *Context, keys [][]byte) (*zInputs, error) {
 		if !ok {
 			continue
 		}
-		switch v := entry.Value.(type) {
+		switch v := entry.Value().(type) {
 		case *store.SortedSetValue:
 			in.list[i].zset = v
 		case *store.SetValue:

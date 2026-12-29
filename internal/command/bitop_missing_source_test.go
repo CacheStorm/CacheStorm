@@ -33,7 +33,7 @@ func destBytes(t *testing.T, s *store.Store, key string) string {
 	if !exists {
 		return "<missing>"
 	}
-	bm, ok := entry.Value.(*BitmapValue)
+	bm, ok := entry.Value().(*BitmapValue)
 	if !ok {
 		return "<notbitmap>"
 	}

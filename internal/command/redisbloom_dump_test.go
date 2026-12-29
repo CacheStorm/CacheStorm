@@ -48,7 +48,7 @@ func TestRestoreRedisTopKAndTDigest(t *testing.T) {
 	}
 	// Dumped again, the t-digest is byte for byte Redis's.
 	e, _ := s.Get("tdg")
-	again, err := persistence.EncodeDump(e.Value)
+	again, err := persistence.EncodeDump(e.Value())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -345,14 +345,14 @@ func encodeRDBShards(parts *RDBParts, shards []EntryShard, info *RedisRDBInfo) (
 // a value Redis has no type for without info.Extensions; out may then hold a
 // partial record the caller drops.
 func appendRDBEntry(out, scratch []byte, db int, key string, entry *store.Entry, info *RedisRDBInfo) (_, _ []byte, version uint16, skip bool, err error) {
-	ts, isSeries := entry.Value.(*store.TimeSeriesValue)
+	ts, isSeries := entry.Value().(*store.TimeSeriesValue)
 	if isSeries {
 		// Saved whole, with its source key and rules, as RedisTimeSeries
 		// saves a series while persisting. Redis 8 bundles RedisTimeSeries,
 		// so a Redis replica gets its series too.
 		scratch = appendTimeSeriesValue(scratch[:0], key, ts, true)
 	} else {
-		scratch, version, err = appendDumpValue(scratch[:0], entry.Value)
+		scratch, version, err = appendDumpValue(scratch[:0], entry.Value())
 	}
 	if err != nil {
 		// An empty collection, or a hash whose fields all expired, is no

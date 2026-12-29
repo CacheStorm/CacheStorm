@@ -20,7 +20,7 @@ func TestHashPlanPreservesIdentityAndMetadata(t *testing.T) {
 		return map[string][]byte{"a": make([]byte, 1200), "b": nil}, nil
 	})
 	after, _ := s.Get("h")
-	if err != nil || after != before || after.Value != hash || s.MemUsage() != usage || after.ExpiresAt.Load() != 4102444800000 || len(after.TagList()) != 1 {
+	if err != nil || after != before || after.Value() != hash || s.MemUsage() != usage || after.ExpiresAt.Load() != 4102444800000 || len(after.TagList()) != 1 {
 		t.Fatalf("replacement changed identity/metadata/budget: %v", err)
 	}
 	requireBatchAccountingX(t, s)
@@ -102,7 +102,7 @@ func TestHashPlanHoldsValueLockThroughAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry, _ := s.Get("h")
-	if entry.Value != hash || string(hash.Field("f")) != "old new" {
+	if entry.Value() != hash || string(hash.Field("f")) != "old new" {
 		t.Fatal("identity/data changed")
 	}
 	if !hash.mu.TryLock() {
@@ -198,7 +198,7 @@ func TestApplyHashPairsLastValueWinsAndCountsNewFields(t *testing.T) {
 		t.Fatalf("added with 20 pairs over 5 fields = %d, %v; want 5", added, err)
 	}
 	e, _ := s.Get("h")
-	h := e.Value.(*HashValue)
+	h := e.Value().(*HashValue)
 	h.RLock()
 	f, ka := string(h.Field("f")), string(h.Field("ka"))
 	h.RUnlock()

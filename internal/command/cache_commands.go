@@ -40,7 +40,7 @@ func cmdCacheBulkGet(ctx *Context) error {
 			entry, exists := ctx.Store.Get(key)
 			if exists {
 				var value []byte
-				data, _, ok := store.StringOf(entry.Value)
+				data, _, ok := store.StringOf(entry.Value())
 				if !ok {
 					continue
 				}
@@ -107,7 +107,7 @@ func cmdCacheStats(ctx *Context) error {
 	for _, key := range keys {
 		entry, exists := ctx.Store.Get(key)
 		if exists {
-			typeCounts[entry.Value.Type().String()]++
+			typeCounts[entry.Value().Type().String()]++
 			ttl := ctx.Store.GetTTL(key)
 			if ttl > 0 {
 				totalTTL += int64(ttl / time.Second)
@@ -175,10 +175,10 @@ func cmdCacheExport(ctx *Context) error {
 			if exists {
 				entryData := []*resp.Value{
 					resp.BulkString("key"), resp.BulkString(key),
-					resp.BulkString("type"), resp.BulkString(entry.Value.Type().String()),
+					resp.BulkString("type"), resp.BulkString(entry.Value().Type().String()),
 				}
 
-				switch v := entry.Value.(type) {
+				switch v := entry.Value().(type) {
 				case *store.StringValue:
 					entryData = append(entryData,
 						resp.BulkString("value"), resp.BulkBytes(v.Data),

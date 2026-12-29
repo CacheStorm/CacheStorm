@@ -149,8 +149,8 @@ func TestStoreSetEntry(t *testing.T) {
 	if !exists {
 		t.Fatal("key should exist")
 	}
-	if string(mustStringValue(t, e.Value).Data) != "value" {
-		t.Errorf("expected 'value', got '%s'", mustStringValue(t, e.Value).Data)
+	if string(mustStringValue(t, e.Value()).Data) != "value" {
+		t.Errorf("expected 'value', got '%s'", mustStringValue(t, e.Value()).Data)
 	}
 }
 
@@ -187,7 +187,7 @@ func TestStringValueMethods(t *testing.T) {
 		t.Errorf("expected DataTypeString, got %v", v.Type())
 	}
 
-	if v.SizeOf() != int64(len("hello"))+24 {
+	if v.SizeOf() != CompactStringSize(len("hello")) {
 		t.Errorf("unexpected size: %d", v.SizeOf())
 	}
 

@@ -134,7 +134,7 @@ func TestSetKeepTTLDoesNotRetainExpiredDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry, ok := s.Get("key")
-	if !ok || entry.Value.String() != "new" || entry.ExpiresAt.Load() != 0 {
+	if !ok || entry.Value().String() != "new" || entry.ExpiresAt.Load() != 0 {
 		t.Fatalf("EXPECTED: persistent replacement of logically absent key | ACTUAL: entry=%+v present=%v", entry, ok)
 	}
 }
@@ -179,7 +179,7 @@ func TestSetRejectedConditionsDoNotEvictOrChangeMetadata(t *testing.T) {
 		}
 	}
 	entry, ok := s.Get("key")
-	if !ok || entry.Value.String() != "original" || s.GetVersion("key") != version || s.MemUsage() != before || s.MemoryTracker().Usage() != before || len(s.GetTagIndex().GetKeys("kept")) != 1 || len(s.GetTagIndex().GetKeys("rejected")) != 0 {
+	if !ok || entry.Value().String() != "original" || s.GetVersion("key") != version || s.MemUsage() != before || s.MemoryTracker().Usage() != before || len(s.GetTagIndex().GetKeys("kept")) != 1 || len(s.GetTagIndex().GetKeys("rejected")) != 0 {
 		t.Fatal("rejection changed data, metadata, WATCH or accounting")
 	}
 }

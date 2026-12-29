@@ -39,7 +39,7 @@ func TestHashGrowthAdmissionPersistenceX(t *testing.T) {
 				run("ADDTAG", "h", "tag")
 				run("PEXPIREAT", "h", "4102444800000")
 				if numeric {
-					size := 949 - s.store.MemUsage() - (store.EntryOverhead + 24 + int64(len("p")) + 16)
+					size := 949 - s.store.MemUsage() - (store.EntryOverhead + 16 + int64(len("p")) + 16)
 					if got := run("SET", "p", strings.Repeat("p", int(size))); got != "+OK\r\n" {
 						t.Fatal(got)
 					}
@@ -64,7 +64,7 @@ func TestHashGrowthAdmissionPersistenceX(t *testing.T) {
 					t.Fatalf("rejection changed journal: %q", reply)
 				}
 				entry, _ := s.store.Get("h")
-				hash := entry.Value.(*store.HashValue)
+				hash := entry.Value().(*store.HashValue)
 				if string(hash.Field("f")) != initial || hash.Len() != 1 || entry.ExpiresAt.Load() != 4102444800000 || len(entry.TagList()) != 1 {
 					t.Fatal("rejected growth changed hash/metadata")
 				}
@@ -98,7 +98,7 @@ func TestHashGrowthAdmissionPersistenceX(t *testing.T) {
 				if !ok {
 					t.Fatal("hash lost on restart")
 				}
-				hash = entry.Value.(*store.HashValue)
+				hash = entry.Value().(*store.HashValue)
 				if string(hash.Field("f")) != want || hash.Len() != 1 || entry.ExpiresAt.Load() != 4102444800000 || len(entry.TagList()) != 1 || restored.store.MemUsage() != restored.store.MemoryTracker().Usage() {
 					t.Fatal("restart diverged from accepted effects")
 				}

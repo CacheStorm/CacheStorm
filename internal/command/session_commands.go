@@ -30,7 +30,7 @@ func readSession(ctx *Context, key string) (*store.HashValue, *store.Entry, erro
 	if !ok {
 		return nil, nil, nil
 	}
-	h, ok := entry.Value.(*store.HashValue)
+	h, ok := entry.Value().(*store.HashValue)
 	if !ok {
 		return nil, nil, errNotSession
 	}
@@ -300,7 +300,7 @@ func cmdSESSIONALL(ctx *Context) error {
 func sessionKeys(ctx *Context) []string {
 	var ids []string
 	_ = ctx.Store.ForEachLive(func(key string, e *store.Entry) error { //nolint:errcheck // the callback never fails
-		if h, ok := e.Value.(*store.HashValue); ok {
+		if h, ok := e.Value().(*store.HashValue); ok {
 			h.RLock()
 			_, marked := h.Get(sessionMarker)
 			h.RUnlock()

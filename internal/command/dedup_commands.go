@@ -59,7 +59,7 @@ func cmdDEDUPCHECK(ctx *Context) error {
 	if !ok {
 		return ctx.WriteInteger(0)
 	}
-	h, ok := entry.Value.(*store.HashValue)
+	h, ok := entry.Value().(*store.HashValue)
 	if !ok {
 		return ctx.WriteError(store.ErrWrongType)
 	}
@@ -116,7 +116,7 @@ func lockHashRead(ctx *Context, key string) (*store.HashValue, error) {
 	if !ok {
 		return nil, nil
 	}
-	h, ok := entry.Value.(*store.HashValue)
+	h, ok := entry.Value().(*store.HashValue)
 	if !ok {
 		return nil, store.ErrWrongType
 	}

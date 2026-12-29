@@ -63,9 +63,9 @@ func aofGroupStream(t *testing.T, s *store.Store, key string) *store.StreamValue
 	if !ok {
 		t.Fatalf("key %q missing", key)
 	}
-	sv, ok := entry.Value.(*store.StreamValue)
+	sv, ok := entry.Value().(*store.StreamValue)
 	if !ok {
-		t.Fatalf("key %q is %T, want *store.StreamValue", key, entry.Value)
+		t.Fatalf("key %q is %T, want *store.StreamValue", key, entry.Value())
 	}
 	return sv
 }

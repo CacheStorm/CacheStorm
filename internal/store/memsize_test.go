@@ -112,7 +112,7 @@ func TestSetEntryKeepsAccountingPerKey(t *testing.T) {
 		t.Errorf("SetEntry: %v", err)
 	}
 	s.Delete("short")
-	if got, want := s.MemUsage(), footprintOf("a-much-longer-key-name", entry.Value); got != want {
+	if got, want := s.MemUsage(), footprintOf("a-much-longer-key-name", entry.Value()); got != want {
 		t.Fatalf("MemUsage=%d, want %d", got, want)
 	}
 	if got := s.MemoryTracker().Usage(); got != s.MemUsage() {

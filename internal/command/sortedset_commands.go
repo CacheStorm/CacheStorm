@@ -69,7 +69,7 @@ func getSortedSet(ctx *Context, key string) (*store.SortedSetValue, error) {
 		return nil, nil
 	}
 
-	zset, ok := entry.Value.(*store.SortedSetValue)
+	zset, ok := entry.Value().(*store.SortedSetValue)
 	if !ok {
 		return nil, store.ErrWrongType
 	}

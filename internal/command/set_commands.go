@@ -44,7 +44,7 @@ func getSet(ctx *Context, key string) (*store.SetValue, error) {
 		return nil, nil
 	}
 
-	set, ok := entry.Value.(*store.SetValue)
+	set, ok := entry.Value().(*store.SetValue)
 	if !ok {
 		return nil, store.ErrWrongType
 	}

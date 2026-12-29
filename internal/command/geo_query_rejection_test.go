@@ -22,7 +22,7 @@ func TestGeoSearchStoreRejectsMissingMember(t *testing.T) {
 		t.Fatalf("EXPECTED: rejected missing center | ACTUAL: %q", got)
 	}
 	entry, ok := s.Get("dest")
-	if !ok || entry.Value.String() != "retained" {
+	if !ok || entry.Value().String() != "retained" {
 		t.Fatal("invalid search deleted or replaced destination")
 	}
 }

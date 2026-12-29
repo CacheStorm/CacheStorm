@@ -1,0 +1,95 @@
+package store
+
+import (
+	"sync"
+	"sync/atomic"
+	"unsafe"
+)
+
+// What an entry holds is in the top byte of its accounted word. A text has
+// its encoding in the two high bits and its length in the others
+// (InlineString). heldByPointer in the high bits stands for any other value,
+// whose pointer follows the Entry (entryHolder) and whose type is the other
+// six bits: a place in valueTypes, 0 for no value.
+const (
+	heldByPointer = 3
+	valueTypeMask = 1<<6 - 1
+)
+
+// ifaceWords is how a Value lies in memory: the word that stands for its
+// type, which never moves and is the same for all values of a type, and its
+// pointer.
+type ifaceWords struct {
+	typ, data unsafe.Pointer
+}
+
+// valueTypes holds the type words of the values seen so far, each in the
+// first free place from the one its address names. A place once taken does
+// not change.
+var (
+	valueTypes   [valueTypeMask + 1]atomic.Pointer[byte]
+	valueTypesMu sync.Mutex
+)
+
+func valueTypeIndex(typ unsafe.Pointer) uint64 {
+	if typ == nil {
+		return 0
+	}
+	for i := uintptr(typ) >> 4; ; i++ {
+		at := i & valueTypeMask
+		if at == 0 {
+			continue
+		}
+		switch unsafe.Pointer(valueTypes[at].Load()) {
+		case typ:
+			return uint64(at)
+		case nil:
+			return addValueType(typ, at)
+		}
+	}
+}
+
+func addValueType(typ unsafe.Pointer, at uintptr) uint64 {
+	valueTypesMu.Lock()
+	defer valueTypesMu.Unlock()
+	for range valueTypeMask + 1 {
+		if at != 0 {
+			p := unsafe.Pointer(valueTypes[at].Load())
+			if p == nil {
+				valueTypes[at].Store((*byte)(typ))
+				p = typ
+			}
+			if p == typ {
+				return uint64(at)
+			}
+		}
+		at = (at + 1) & valueTypeMask
+	}
+	panic("store: too many types of values")
+}
+
+func (e *Entry) holdsText() bool { return e.accounted.Load()>>rawShift != heldByPointer }
+
+// Value is what the entry holds.
+func (e *Entry) Value() Value {
+	word := e.accounted.Load()
+	if word>>rawShift != heldByPointer {
+		return InlineString{e}
+	}
+	words := ifaceWords{
+		typ:  unsafe.Pointer(valueTypes[word>>textShift&valueTypeMask].Load()),
+		data: (*entryHolder)(unsafe.Pointer(e)).data,
+	}
+	return *(*Value)(unsafe.Pointer(&words))
+}
+
+// setValue puts v, not an InlineString, into an entry made with room for it
+// that nobody else sees yet.
+func (e *Entry) setValue(v Value) {
+	if text, ok := v.(InlineString); ok {
+		v = NewCompactString(text.Bytes(), text.Encoding())
+	}
+	words := *(*ifaceWords)(unsafe.Pointer(&v))
+	(*entryHolder)(unsafe.Pointer(e)).data = words.data
+	e.accounted.Store(e.accounted.Load()&^textMask | (heldByPointer<<6|valueTypeIndex(words.typ))<<textShift)
+}

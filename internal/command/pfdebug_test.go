@@ -72,7 +72,7 @@ func TestHyperLogLogBytesMatchRedis(t *testing.T) {
 			t.Errorf("PFCOUNT %s = %q, want %d", key, got, count)
 		}
 		entry, _ := s.Get(key)
-		data, _ := stringValueOf(entry.Value)
+		data, _ := stringValueOf(entry.Value())
 		if got := sha1.Sum(data); len(data) != size || hex.EncodeToString(got[:]) != sum {
 			t.Errorf("%s has %d bytes with SHA-1 %x, want %d with %s", key, len(data), got, size, sum)
 		}

@@ -104,7 +104,7 @@ func TestRedis812SetTTLFile(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s missing", key)
 		}
-		return e.Value.(*store.SetValue)
+		return e.Value().(*store.SetValue)
 	}
 	long := strings.Repeat("x", 70)
 	for key, want := range map[string]string{
@@ -148,7 +148,7 @@ func TestSnapshotKeepsSetTTLs(t *testing.T) {
 	for _, key := range []string{"lp", "ht"} {
 		a, _ := src.Get(key)
 		b, ok := dst.Get(key)
-		if !ok || setTTLs(a.Value.(*store.SetValue)) != setTTLs(b.Value.(*store.SetValue)) {
+		if !ok || setTTLs(a.Value().(*store.SetValue)) != setTTLs(b.Value().(*store.SetValue)) {
 			t.Fatalf("%s: %v", key, b)
 		}
 	}

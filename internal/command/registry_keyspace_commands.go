@@ -930,7 +930,7 @@ func readBuffer(ctx *Context, name string) (*store.Entry, error) {
 	if !ok {
 		return nil, nil
 	}
-	if entry.Value.Type() != store.DataTypeString {
+	if entry.Value().Type() != store.DataTypeString {
 		return nil, store.ErrWrongType
 	}
 	return entry, nil

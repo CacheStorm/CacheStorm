@@ -156,11 +156,11 @@ func TestCommandReadIsolationX(t *testing.T) {
 		unlock := s.holdGate(ctx)
 		defer unlock()
 		first, _ := s.store.Get("k")
-		old := first.Value.String()
+		old := first.Value().String()
 		close(entered)
 		<-release
 		second, _ := s.store.Get("k")
-		done <- [2]string{old, second.Value.String()}
+		done <- [2]string{old, second.Value().String()}
 	}()
 	<-entered
 	if !tryGateReadWriteX(s, other, "control") {

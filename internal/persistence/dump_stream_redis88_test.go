@@ -150,7 +150,7 @@ func TestLoadRedis810RDBFile(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s not loaded", key)
 		}
-		h := e.Value.(*store.HashValue)
+		h := e.Value().(*store.HashValue)
 		if a, bb := string(h.Field("a")), string(h.Field("bb")); a != want[0] || bb != want[1] {
 			t.Fatalf("%s = a:%q bb:%q, want %v", key, a, bb, want)
 		}

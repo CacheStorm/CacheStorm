@@ -32,7 +32,7 @@ func TestSetGrowthX(t *testing.T) {
 			entry, exists := s.Get("s")
 			same := !exists
 			if !fresh && exists {
-				set := entry.Value.(*store.SetValue)
+				set := entry.Value().(*store.SetValue)
 				same = set.Card() == 1
 				kept := set.Has("kept")
 				same = same && kept && entry.ExpiresAt.Load() == 4102444800000 && len(entry.TagList()) == 1

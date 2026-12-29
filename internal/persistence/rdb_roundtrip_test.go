@@ -62,24 +62,24 @@ func TestRDBSaveLoadRoundTripAllTypes(t *testing.T) {
 	}
 
 	// String (no TTL)
-	sv, ok := store.AsStringValue(getEntry("string_plain").Value)
+	sv, ok := store.AsStringValue(getEntry("string_plain").Value())
 	if !ok || string(sv.Data) != "hello" {
-		t.Errorf("string_plain = %#v, want StringValue{hello}", getEntry("string_plain").Value)
+		t.Errorf("string_plain = %#v, want StringValue{hello}", getEntry("string_plain").Value())
 	}
 
 	// List — element order preserved
-	lv, ok := getEntry("list").Value.(*store.ListValue)
+	lv, ok := getEntry("list").Value().(*store.ListValue)
 	if !ok {
-		t.Fatalf("list type = %T, want *store.ListValue", getEntry("list").Value)
+		t.Fatalf("list type = %T, want *store.ListValue", getEntry("list").Value())
 	}
 	if lv.Len() != 3 || string(lv.At(0)) != "a" || string(lv.At(1)) != "b" || string(lv.At(2)) != "c" {
 		t.Errorf("list elements = %v, want [a b c]", lv.Elements())
 	}
 
 	// Set — all members present
-	sv2, ok := getEntry("set").Value.(*store.SetValue)
+	sv2, ok := getEntry("set").Value().(*store.SetValue)
 	if !ok {
-		t.Fatalf("set type = %T, want *store.SetValue", getEntry("set").Value)
+		t.Fatalf("set type = %T, want *store.SetValue", getEntry("set").Value())
 	}
 	for _, m := range []string{"x", "y", "z"} {
 		if ok := sv2.Has(m); !ok {
@@ -88,9 +88,9 @@ func TestRDBSaveLoadRoundTripAllTypes(t *testing.T) {
 	}
 
 	// Hash — all fields present with exact values
-	hv, ok := getEntry("hash").Value.(*store.HashValue)
+	hv, ok := getEntry("hash").Value().(*store.HashValue)
 	if !ok {
-		t.Fatalf("hash type = %T, want *store.HashValue", getEntry("hash").Value)
+		t.Fatalf("hash type = %T, want *store.HashValue", getEntry("hash").Value())
 	}
 	if string(hv.Field("f1")) != "v1" || string(hv.Field("f2")) != "v2" {
 		t.Errorf("hash fields = %v, want f1=v1 f2=v2", hv.Fields())
@@ -98,9 +98,9 @@ func TestRDBSaveLoadRoundTripAllTypes(t *testing.T) {
 
 	// SortedSet — members and scores preserved exactly (previously loaded
 	// back as a StringValue rendering).
-	zv, ok := getEntry("zset").Value.(*store.SortedSetValue)
+	zv, ok := getEntry("zset").Value().(*store.SortedSetValue)
 	if !ok {
-		t.Fatalf("zset type = %T, want *store.SortedSetValue", getEntry("zset").Value)
+		t.Fatalf("zset type = %T, want *store.SortedSetValue", getEntry("zset").Value())
 	}
 	if zv.Score("alice") != 90.5 || zv.Score("bob") != 85.25 || zv.Score("carol") != 77 {
 		t.Errorf("zset members = %#v, want alice=90.5 bob=85.25 carol=77", zv.Map())

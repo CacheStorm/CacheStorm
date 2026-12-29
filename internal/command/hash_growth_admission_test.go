@@ -26,7 +26,7 @@ func TestHashGrowthAdmissionX(t *testing.T) {
 						t.Fatal("CONTROL", err)
 					}
 					if numeric {
-						size := 949 - s.MemUsage() - (store.EntryOverhead + 24 + int64(len("p")) + 16)
+						size := 949 - s.MemUsage() - (store.EntryOverhead + 16 + int64(len("p")) + 16)
 						if err := s.Set("p", &store.StringValue{Data: make([]byte, size)}, store.SetOptions{}); err != nil {
 							t.Fatal("CONTROL filler", err)
 						}
@@ -45,7 +45,7 @@ func TestHashGrowthAdmissionX(t *testing.T) {
 				before, beforeOK := s.Get("h")
 				var snapshot map[string][]byte
 				if beforeOK {
-					snapshot = before.Value.Clone().(*store.HashValue).Fields()
+					snapshot = before.Value().Clone().(*store.HashValue).Fields()
 				}
 				usage := s.MemUsage()
 				version := s.WatchKey("h")
@@ -64,7 +64,7 @@ func TestHashGrowthAdmissionX(t *testing.T) {
 				after, afterOK := s.Get("h")
 				var fields map[string][]byte
 				if afterOK {
-					h := after.Value.(*store.HashValue)
+					h := after.Value().(*store.HashValue)
 					fields = h.Clone().(*store.HashValue).Fields()
 				}
 				same := beforeOK == afterOK && reflect.DeepEqual(fields, snapshot)

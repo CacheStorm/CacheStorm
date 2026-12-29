@@ -161,7 +161,7 @@ func TestSPOPKeepingFewMembersRebuildsTheSet(t *testing.T) {
 		}
 	}
 	entry, _ := s.Get("lp")
-	set := entry.Value.(*store.SetValue)
+	set := entry.Value().(*store.SetValue)
 	var order []string
 	set.Range(func(m string) bool { order = append(order, m); return true })
 	if len(order) != 2 {

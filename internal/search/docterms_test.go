@@ -194,7 +194,7 @@ func TestPostingsAfterChanges(t *testing.T) {
 			case 1:
 				to := fmt.Sprint("d", r.Intn(keys))
 				if entry, ok := st.Get(k); ok && to != k {
-					st.Set(to, entry.Value.Clone(), store.SetOptions{})
+					st.Set(to, entry.Value().Clone(), store.SetOptions{})
 					st.Delete(k)
 					idx.TouchRenamed(st, k, to)
 				}

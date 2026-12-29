@@ -67,7 +67,7 @@ func TestHashPairsAgainstMapX(t *testing.T) {
 			}
 		}
 		entry, _ := s.Get("h")
-		h := entry.Value.(*HashValue)
+		h := entry.Value().(*HashValue)
 		if h.Len() != len(want) {
 			t.Fatalf("%d fields, want %d", h.Len(), len(want))
 		}
@@ -113,7 +113,7 @@ func TestPushListAgainstSliceX(t *testing.T) {
 			}
 		}
 		entry, _ := s.Get("l")
-		list := entry.Value.(*ListValue)
+		list := entry.Value().(*ListValue)
 		for i, el := range list.Elements() {
 			if string(el) != want[i] {
 				t.Fatalf("element %d: %q, want %q", i, el, want[i])

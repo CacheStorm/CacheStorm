@@ -466,9 +466,7 @@ func (s *Store) settleHashFields(shard *Shard, key string, entry *Entry, h *Hash
 		if view.Len() == 0 {
 			return nil, false, false
 		}
-		e := entry.rehome("")
-		e.Value = view
-		return e, true, false
+		return entry.rehomeWith("", view), true, false
 	}
 	shard.mu.Lock()
 	if shard.data.get(key) != entry {
@@ -522,10 +520,10 @@ func (s *Store) expireHashFieldsOf(key string, now int64, limit int) int {
 		shard.mu.Unlock()
 		return 0
 	}
-	if set, isSet := entry.Value.(*SetValue); isSet {
+	if set, isSet := entry.Value().(*SetValue); isSet {
 		return s.expireSetMembersOf(shard, key, entry, set, now, limit)
 	}
-	h, ok := entry.Value.(*HashValue)
+	h, ok := entry.Value().(*HashValue)
 	if !ok || entry.IsExpired() {
 		shard.mu.Unlock()
 		return 0

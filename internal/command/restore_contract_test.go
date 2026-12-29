@@ -46,7 +46,7 @@ func TestDumpBinaryCollectionRoundTrip(t *testing.T) {
 				t.Fatal(result.Err)
 			}
 			target, ok := s.Get("target")
-			if !ok || !dumpValuesEqual(tc.value, target.Value) {
+			if !ok || !dumpValuesEqual(tc.value, target.Value()) {
 				t.Fatalf("roundtrip lost %s: %#v", tc.name, target)
 			}
 		})
@@ -181,8 +181,8 @@ func TestDumpKeepsNonRedisTypes(t *testing.T) {
 			t.Fatalf("RESTORE of %T: %s", value, r.Err)
 		}
 		entry, ok := s.GetShard("copy").Get("copy")
-		if !ok || entry.Value.Type() != value.Type() {
-			t.Fatalf("RESTORE of %T gave %T", value, entry.Value)
+		if !ok || entry.Value().Type() != value.Type() {
+			t.Fatalf("RESTORE of %T gave %T", value, entry.Value())
 		}
 	}
 }

@@ -655,7 +655,7 @@ func TestReadRDBAllOpcodes(t *testing.T) {
 	if !ok || entry == nil {
 		t.Fatal("expected 'plain_key'")
 	}
-	sv, _ := store.AsStringValue(entry.Value)
+	sv, _ := store.AsStringValue(entry.Value())
 	if sv == nil || string(sv.Data) != "plain_val" {
 		t.Errorf("expected 'plain_val'")
 	}
@@ -726,9 +726,9 @@ func TestReadEntryListType(t *testing.T) {
 	if !ok || entry == nil {
 		t.Fatal("expected 'mylist'")
 	}
-	lv, ok := entry.Value.(*store.ListValue)
+	lv, ok := entry.Value().(*store.ListValue)
 	if !ok {
-		t.Fatalf("expected ListValue, got %T", entry.Value)
+		t.Fatalf("expected ListValue, got %T", entry.Value())
 	}
 	if lv.Len() != 2 {
 		t.Errorf("expected 2 elements, got %d", lv.Len())
@@ -759,9 +759,9 @@ func TestReadEntrySetType(t *testing.T) {
 	if !ok || entry == nil {
 		t.Fatal("expected 'myset'")
 	}
-	sv, ok := entry.Value.(*store.SetValue)
+	sv, ok := entry.Value().(*store.SetValue)
 	if !ok {
-		t.Fatalf("expected SetValue, got %T", entry.Value)
+		t.Fatalf("expected SetValue, got %T", entry.Value())
 	}
 	if sv.Card() != 3 {
 		t.Errorf("expected 3 members, got %d", sv.Card())
@@ -793,9 +793,9 @@ func TestReadEntryHashType(t *testing.T) {
 	if !ok || entry == nil {
 		t.Fatal("expected 'myhash'")
 	}
-	hv, ok := entry.Value.(*store.HashValue)
+	hv, ok := entry.Value().(*store.HashValue)
 	if !ok {
-		t.Fatalf("expected HashValue, got %T", entry.Value)
+		t.Fatalf("expected HashValue, got %T", entry.Value())
 	}
 	if hv.Len() != 2 {
 		t.Errorf("expected 2 fields, got %d", hv.Len())
@@ -826,9 +826,9 @@ func TestReadEntryDefaultType(t *testing.T) {
 	if !ok || entry == nil {
 		t.Fatal("expected 'unknown_type_key'")
 	}
-	sv, ok := store.AsStringValue(entry.Value)
+	sv, ok := store.AsStringValue(entry.Value())
 	if !ok {
-		t.Fatalf("expected StringValue, got %T", entry.Value)
+		t.Fatalf("expected StringValue, got %T", entry.Value())
 	}
 	if string(sv.Data) != "some_value" {
 		t.Errorf("expected 'some_value', got '%s'", string(sv.Data))
@@ -910,7 +910,7 @@ func TestReadLengthEncoding4Byte(t *testing.T) {
 	if !ok || entry == nil {
 		t.Fatal("expected 'bkey'")
 	}
-	sv, _ := store.AsStringValue(entry.Value)
+	sv, _ := store.AsStringValue(entry.Value())
 	if sv == nil || len(sv.Data) != 20000 {
 		t.Errorf("expected value of length 20000, got %d", len(sv.Data))
 	}
@@ -1300,7 +1300,7 @@ func TestPersistenceManagerStartWithExistingRDB(t *testing.T) {
 	if !ok || entry == nil {
 		t.Fatal("expected 'initial_key' to be loaded from RDB on Start")
 	}
-	sv, _ := store.AsStringValue(entry.Value)
+	sv, _ := store.AsStringValue(entry.Value())
 	if sv == nil || string(sv.Data) != "initial_val" {
 		t.Error("expected 'initial_val'")
 	}
@@ -1547,7 +1547,7 @@ func TestRDBManualRoundTripMultipleTypes(t *testing.T) {
 	if e, ok := s.Get("greeting"); !ok || e == nil {
 		t.Error("expected 'greeting'")
 	} else {
-		sv, _ := store.AsStringValue(e.Value)
+		sv, _ := store.AsStringValue(e.Value())
 		if string(sv.Data) != "hello" {
 			t.Errorf("expected 'hello'")
 		}
@@ -1556,7 +1556,7 @@ func TestRDBManualRoundTripMultipleTypes(t *testing.T) {
 	if e, ok := s.Get("mylist"); !ok || e == nil {
 		t.Error("expected 'mylist'")
 	} else {
-		lv, _ := e.Value.(*store.ListValue)
+		lv, _ := e.Value().(*store.ListValue)
 		if lv.Len() != 3 {
 			t.Errorf("expected 3 list elements")
 		}
@@ -1565,7 +1565,7 @@ func TestRDBManualRoundTripMultipleTypes(t *testing.T) {
 	if e, ok := s.Get("myset"); !ok || e == nil {
 		t.Error("expected 'myset'")
 	} else {
-		sv, _ := e.Value.(*store.SetValue)
+		sv, _ := e.Value().(*store.SetValue)
 		if sv.Card() != 2 {
 			t.Errorf("expected 2 set members")
 		}
@@ -1574,7 +1574,7 @@ func TestRDBManualRoundTripMultipleTypes(t *testing.T) {
 	if e, ok := s.Get("myhash"); !ok || e == nil {
 		t.Error("expected 'myhash'")
 	} else {
-		hv, _ := e.Value.(*store.HashValue)
+		hv, _ := e.Value().(*store.HashValue)
 		if string(hv.Field("field")) != "value" {
 			t.Errorf("expected hash field='value'")
 		}

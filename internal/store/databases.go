@@ -231,7 +231,7 @@ func (s *Store) newSibling() *Store {
 		if s.evictor != nil {
 			n.evictor = newEvictionController(s.evictor.settings, n, s.memTracker)
 			n.evictor.SetOnEvict(func(key string, entry *Entry) {
-				n.fireEvict(key, entry.Value)
+				n.fireEvict(key, entry.Value())
 			})
 		}
 	}

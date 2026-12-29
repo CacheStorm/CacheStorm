@@ -36,7 +36,7 @@ func cmdPFDEBUG(ctx *Context) error {
 	if !ok {
 		return ctx.WriteError(errors.New("ERR The specified key does not exist"))
 	}
-	data, err := hllValueBytes(entry.Value)
+	data, err := hllValueBytes(entry.Value())
 	if err != nil {
 		return ctx.WriteError(err)
 	}
@@ -200,7 +200,7 @@ func decodeHLLValue(value store.Value) (*store.HLLState, error) {
 	return store.DecodeHLL(data)
 }
 func hllStringPlan(data []byte) store.ValuePlan {
-	return store.ValuePlan{Size: int64(len(data)) + 24, Apply: func() store.Value {
+	return store.ValuePlan{Size: store.RawStringSize(len(data)), Apply: func() store.Value {
 		return &store.StringValue{Data: data[:len(data):len(data)], Enc: store.StringEncRaw}
 	}}
 }
@@ -289,7 +289,7 @@ func cmdPFCOUNT(ctx *Context) error {
 			if !ok {
 				continue
 			}
-			state, err := decodeHLLValue(entry.Value)
+			state, err := decodeHLLValue(entry.Value())
 			if err != nil {
 				return ctx.WriteError(err)
 			}
@@ -355,7 +355,7 @@ func cmdPFMERGE(ctx *Context) error {
 		if !ok {
 			continue
 		}
-		state, err := decodeHLLValue(entry.Value)
+		state, err := decodeHLLValue(entry.Value())
 		if err != nil {
 			return ctx.WriteError(err)
 		}

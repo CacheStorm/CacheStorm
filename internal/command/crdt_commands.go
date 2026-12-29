@@ -211,7 +211,7 @@ func cmdCRDTGSETGET(ctx *Context) error {
 	if !ok {
 		return ctx.WriteArray([]*resp.Value{})
 	}
-	set, ok := entry.Value.(*store.SetValue)
+	set, ok := entry.Value().(*store.SetValue)
 	if !ok {
 		return ctx.WriteError(store.ErrWrongType)
 	}

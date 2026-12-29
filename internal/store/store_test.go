@@ -15,8 +15,8 @@ func TestStoreSetGet(t *testing.T) {
 		t.Fatal("key1 should exist")
 	}
 
-	if string(mustStringValue(t, entry.Value).Data) != "value1" {
-		t.Errorf("expected value1, got %s", mustStringValue(t, entry.Value).Data)
+	if string(mustStringValue(t, entry.Value()).Data) != "value1" {
+		t.Errorf("expected value1, got %s", mustStringValue(t, entry.Value()).Data)
 	}
 }
 
@@ -179,7 +179,7 @@ func TestHashOperations(t *testing.T) {
 		t.Fatal("hash1 should exist")
 	}
 
-	hv := entry.Value.(*HashValue)
+	hv := entry.Value().(*HashValue)
 	if string(hv.Field("field1")) != "value1" {
 		t.Errorf("expected value1, got %s", hv.Field("field1"))
 	}
@@ -196,7 +196,7 @@ func TestListOperations(t *testing.T) {
 		t.Fatal("list1 should exist")
 	}
 
-	lv := entry.Value.(*ListValue)
+	lv := entry.Value().(*ListValue)
 	if lv.Len() != 2 {
 		t.Errorf("expected 2 elements, got %d", lv.Len())
 	}
@@ -215,7 +215,7 @@ func TestSetOperations(t *testing.T) {
 		t.Fatal("set1 should exist")
 	}
 
-	sv := entry.Value.(*SetValue)
+	sv := entry.Value().(*SetValue)
 	if sv.Card() != 2 {
 		t.Errorf("expected 2 members, got %d", sv.Card())
 	}
@@ -234,7 +234,7 @@ func TestSortedSetOperations(t *testing.T) {
 		t.Fatal("zset1 should exist")
 	}
 
-	zv := entry.Value.(*SortedSetValue)
+	zv := entry.Value().(*SortedSetValue)
 	if zv.Card() != 2 {
 		t.Errorf("expected 2 members, got %d", zv.Card())
 	}

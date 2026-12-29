@@ -201,7 +201,7 @@ func (q *geoQuery) open(ctx *Context, key string) error {
 	if !ok {
 		return nil
 	}
-	switch v := entry.Value.(type) {
+	switch v := entry.Value().(type) {
 	case *store.SortedSetValue:
 		q.set = v
 		return nil

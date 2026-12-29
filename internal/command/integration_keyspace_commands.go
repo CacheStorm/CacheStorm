@@ -698,7 +698,7 @@ func cmdSEQUENCECURRENT(ctx *Context) error {
 }
 
 func sequenceValue(e *store.Entry) (int64, error) {
-	b, ok := stringValueOf(e.Value)
+	b, ok := stringValueOf(e.Value())
 	if !ok {
 		return 0, store.ErrWrongType
 	}
@@ -714,7 +714,7 @@ func setSequence(ctx *Context, value string) error {
 		return ctx.WriteError(ErrNotInteger)
 	}
 	if entry, ok := ctx.Store.Get(ctx.ArgString(0)); ok {
-		if _, ok := stringValueOf(entry.Value); !ok {
+		if _, ok := stringValueOf(entry.Value()); !ok {
 			return ctx.WriteError(store.ErrWrongType)
 		}
 	}

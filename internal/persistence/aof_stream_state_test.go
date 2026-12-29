@@ -52,7 +52,7 @@ func streamStateReplayX(t *testing.T, empty bool, lastID, floor string) *store.S
 	if !ok {
 		return nil
 	}
-	return entry.Value.(*store.StreamValue)
+	return entry.Value().(*store.StreamValue)
 }
 
 func TestAOFRewritePreservesStreamState(t *testing.T) {

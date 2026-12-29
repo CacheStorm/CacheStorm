@@ -114,7 +114,7 @@ func getJSON(ctx *Context, key string) (*store.JSONValue, error) {
 	if !exists {
 		return nil, nil
 	}
-	jv, ok := entry.Value.(*store.JSONValue)
+	jv, ok := entry.Value().(*store.JSONValue)
 	if !ok {
 		return nil, errJSONWrongKeyType
 	}

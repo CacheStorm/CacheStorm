@@ -293,7 +293,7 @@ func readTrie(ctx *Context, name string) (*store.SortedSetValue, error) {
 	if !ok {
 		return nil, nil
 	}
-	z, ok := entry.Value.(*store.SortedSetValue)
+	z, ok := entry.Value().(*store.SortedSetValue)
 	if !ok {
 		return nil, store.ErrWrongType
 	}

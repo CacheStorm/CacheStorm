@@ -38,7 +38,7 @@ func getHash(ctx *Context, key string) (*store.HashValue, error) {
 		return nil, nil
 	}
 
-	hash, ok := entry.Value.(*store.HashValue)
+	hash, ok := entry.Value().(*store.HashValue)
 	if !ok {
 		return nil, store.ErrWrongType
 	}

@@ -30,7 +30,7 @@ func readLock(ctx *Context, key string) (*lockState, error) {
 	if !ok {
 		return nil, nil
 	}
-	h, ok := entry.Value.(*store.HashValue)
+	h, ok := entry.Value().(*store.HashValue)
 	if !ok {
 		return nil, errNotALock
 	}

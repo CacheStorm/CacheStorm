@@ -472,11 +472,11 @@ func TestTimeSeriesSnapshotKeepsRules(t *testing.T) {
 	if !ok {
 		t.Fatal("series lost")
 	}
-	got := e.Value.(*store.TimeSeriesValue)
+	got := e.Value().(*store.TimeSeriesValue)
 	if len(got.Rules) != 1 || !reflect.DeepEqual(got.Rules[0], src.Rules[0]) {
 		t.Fatalf("rules = %+v, want %+v", got.Rules, src.Rules)
 	}
-	if e, _ := dbs.DB(0).Get("d"); e.Value.(*store.TimeSeriesValue).SourceKey != "s" {
+	if e, _ := dbs.DB(0).Get("d"); e.Value().(*store.TimeSeriesValue).SourceKey != "s" {
 		t.Fatal("source key lost")
 	}
 	back, err := DecodeDump(encodeTimeSeriesRestore("s", src))
@@ -535,7 +535,7 @@ func TestTimeSeriesRDBNegativeAlignAndStart(t *testing.T) {
 	if !ok {
 		t.Fatal("series lost")
 	}
-	got := e.Value.(*store.TimeSeriesValue)
+	got := e.Value().(*store.TimeSeriesValue)
 	byDest := map[string]store.TSRule{}
 	for _, r := range got.Rules {
 		byDest[r.Dest] = r
@@ -566,7 +566,7 @@ func TestTimeSeriesRDBNaNOnlyOpenBucketNoPhantom(t *testing.T) {
 			t.Fatal(err)
 		}
 		e, _ := dbs.DB(0).Get("s")
-		got := e.Value.(*store.TimeSeriesValue)
+		got := e.Value().(*store.TimeSeriesValue)
 		if got.Rules[0].Open.Count != 0 {
 			t.Fatalf("%s open bucket count = %d, want 0", agg, got.Rules[0].Open.Count)
 		}

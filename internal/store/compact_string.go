@@ -71,12 +71,24 @@ func (c CompactString) Encoding() StringEncoding { return StringEncoding(c.at(0)
 func (c CompactString) Type() DataType { return DataTypeString }
 
 // SizeOf matches *StringValue's for the same bytes, so a string is charged
-// the same in either form.
+// the same before and after it is stored.
 func (c CompactString) SizeOf() int64  { return CompactStringSize(len(c.Bytes())) }
 func (c CompactString) String() string { return string(c.Bytes()) }
 
-// CompactStringSize is SizeOf for a string of n bytes.
-func CompactStringSize(n int) int64 { return int64(n) + 24 }
+// CompactStringSize is SizeOf for a string of n bytes that is not raw. A
+// short one lies in its entry in place of a pointer (InlineString), and the
+// 8 bytes saved are about what rounding the entry up costs. A longer one has
+// a header and is rounded up itself.
+func CompactStringSize(n int) int64 {
+	if n <= inlineTextMax {
+		return int64(n)
+	}
+	return int64(n) + 16
+}
+
+// RawStringSize is SizeOf for a raw string of n bytes: a *StringValue and
+// its bytes, rounded up.
+func RawStringSize(n int) int64 { return int64(n) + 40 }
 
 // Clone returns a *StringValue copy, which the caller may change.
 func (c CompactString) Clone() Value {

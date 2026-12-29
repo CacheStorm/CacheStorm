@@ -805,7 +805,7 @@ func filedValues(f *Field, nums []float64) []float64 {
 // unchanged, a reloaded document when it changed, nil when it is gone.
 func (idx *Index) Fresh(st *store.Store, doc *Document) *Document {
 	entry, ok := st.Peek(doc.Key)
-	if ok && entry == doc.entry && entry.Value == doc.value && !hasFieldTTLs(entry.Value) {
+	if ok && entry == doc.entry && entry.Value() == doc.value && !hasFieldTTLs(entry.Value()) {
 		return doc
 	}
 	c := idx.cache(st)
@@ -814,7 +814,7 @@ func (idx *Index) Fresh(st *store.Store, doc *Document) *Document {
 	defer c.mu.Unlock()
 	var now *Document
 	if entry, ok = st.Peek(doc.Key); ok {
-		if d := c.docs[doc.Key]; d != nil && entry == d.entry && entry.Value == d.value && !hasFieldTTLs(entry.Value) {
+		if d := c.docs[doc.Key]; d != nil && entry == d.entry && entry.Value() == d.value && !hasFieldTTLs(entry.Value()) {
 			return d
 		}
 		now, _ = idx.Load(doc.Key, entry, false)

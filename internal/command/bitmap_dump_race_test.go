@@ -72,7 +72,7 @@ func TestBitmapCreationConversionAndBitopReportStoreFailure(t *testing.T) {
 				}
 				got, ok := s.Get("target")
 				if existing {
-					if !ok || got.Value.String() != "kept" {
+					if !ok || got.Value().String() != "kept" {
 						t.Fatal("rejected conversion replaced target")
 					}
 				} else if ok {

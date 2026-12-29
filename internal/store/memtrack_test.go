@@ -99,7 +99,7 @@ func TestMemoryTrackingMatchesRecount(t *testing.T) {
 		case op == 5:
 			// An in-place change, charged when the key is reaccounted.
 			if e, ok := s.Get(k); ok {
-				switch v := e.Value.(type) {
+				switch v := e.Value().(type) {
 				case *HashValue:
 					v.SetField("x"+strconv.Itoa(rng.Intn(100)), []byte(strings.Repeat("y", rng.Intn(500))))
 				case *ListValue:

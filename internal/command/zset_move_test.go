@@ -53,7 +53,7 @@ func TestZMoveIsAtomic(t *testing.T) {
 	total := 0
 	for _, key := range []string{"a", "b"} {
 		if e, ok := s.Get(key); ok {
-			for _, m := range e.Value.(*store.SortedSetValue).GetAllEntries() {
+			for _, m := range e.Value().(*store.SortedSetValue).GetAllEntries() {
 				seen[m.Member] = m.Score
 				total++
 			}

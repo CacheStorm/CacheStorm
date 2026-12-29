@@ -25,7 +25,7 @@ func TestSetPlanIdentityDuplicatesAndKeys(t *testing.T) {
 		t.Fatalf("add: %d %v", n, err)
 	}
 	after, _ := s.Get("s")
-	if after != before || after.Value != set || after.ExpiresAt.Load() != 4102444800000 || len(after.TagList()) != 1 {
+	if after != before || after.Value() != set || after.ExpiresAt.Load() != 4102444800000 || len(after.TagList()) != 1 {
 		t.Fatal("identity/metadata changed")
 	}
 	if n, err := s.AddSetMembers("missing", nil); n != 0 || err != nil || s.Exists("missing") {
@@ -99,7 +99,7 @@ func TestSetMoveAdmissionMetadataAndDuplicateDestination(t *testing.T) {
 	}
 	afterS, _ := s.Get("s")
 	afterD, _ := s.Get("d")
-	if afterS != src || afterD != dst || afterS.Value != a || afterD.Value != b || s.MemUsage() != before || afterD.ExpiresAt.Load() != 4102444800000 || len(afterD.TagList()) != 1 {
+	if afterS != src || afterD != dst || afterS.Value() != a || afterD.Value() != b || s.MemUsage() != before || afterD.ExpiresAt.Load() != 4102444800000 || len(afterD.TagList()) != 1 {
 		t.Fatal("net accounting/identity/metadata mismatch")
 	}
 	if _, err := s.AddSetMembers("s", []string{"m"}); err != nil {
@@ -179,7 +179,7 @@ func TestSetMoveEvictionReleasesLocksAndReselects(t *testing.T) {
 		}
 		if !remove {
 			e, _ := s.Get("s")
-			if found := e.Value.(*SetValue).Has("fromcallback"); !found {
+			if found := e.Value().(*SetValue).Has("fromcallback"); !found {
 				t.Fatal("callback field lost")
 			}
 		}
@@ -220,7 +220,7 @@ func TestSetMoveOppositeDirectionsAccounting(t *testing.T) {
 	total := 0
 	for _, key := range []string{"a", "b"} {
 		if e, ok := s.Get(key); ok {
-			total += e.Value.(*SetValue).Card()
+			total += e.Value().(*SetValue).Card()
 		}
 	}
 	if total != 2 {
@@ -270,7 +270,7 @@ func TestSetMoveErrorsReleaseLocks(t *testing.T) {
 		}
 	}
 	e, _ := s.Get("s")
-	set := e.Value.(*SetValue)
+	set := e.Value().(*SetValue)
 	if !set.mu.TryLock() {
 		t.Fatal("set lock leaked")
 	}

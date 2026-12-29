@@ -129,9 +129,9 @@ func TestAOFExpiryHistoryDoesNotDiscardEarlierMutations(t *testing.T) {
 			if !ok {
 				t.Fatal("live hash lost during replay")
 			}
-			hash, ok := entry.Value.(*store.HashValue)
+			hash, ok := entry.Value().(*store.HashValue)
 			if !ok {
-				t.Fatalf("wrong restored type: %T", entry.Value)
+				t.Fatalf("wrong restored type: %T", entry.Value())
 			}
 			if mode == "RECREATE" {
 				if hash.Len() != 1 || string(hash.Field("new")) != "three" {
@@ -183,7 +183,7 @@ func TestAOFExpiryPropagationThroughExecAndScript(t *testing.T) {
 			if !ok {
 				t.Fatal("operation did not store key")
 			}
-			deadline, value := entry.ExpiresAt.Load(), entry.Value.String()
+			deadline, value := entry.ExpiresAt.Load(), entry.Value().String()
 			stopReplServer(s)
 			time.Sleep(5 * time.Millisecond)
 			restored, err := newOwnedTestServer(t, cfg)
@@ -191,7 +191,7 @@ func TestAOFExpiryPropagationThroughExecAndScript(t *testing.T) {
 				t.Fatal(err)
 			}
 			entry, ok = restored.store.Get("k")
-			if !ok || entry.ExpiresAt.Load() != deadline || entry.Value.String() != value {
+			if !ok || entry.ExpiresAt.Load() != deadline || entry.Value().String() != value {
 				t.Fatalf("replay changed %s result", mode)
 			}
 		})

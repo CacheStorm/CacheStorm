@@ -74,7 +74,7 @@ func readArray(ctx *Context, key string) (*store.ArrayValue, error) {
 	if !ok {
 		return nil, nil
 	}
-	a, ok := entry.Value.(*store.ArrayValue)
+	a, ok := entry.Value().(*store.ArrayValue)
 	if !ok {
 		return nil, store.ErrWrongType
 	}
@@ -604,7 +604,7 @@ func cmdAROP(ctx *Context) error {
 		}
 		return ctx.WriteNull()
 	}
-	a, ok := entry.Value.(*store.ArrayValue)
+	a, ok := entry.Value().(*store.ArrayValue)
 	if !ok {
 		return ctx.WriteError(store.ErrWrongType)
 	}

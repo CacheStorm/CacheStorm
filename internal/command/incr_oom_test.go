@@ -24,7 +24,7 @@ func newOOMStore(t *testing.T) (*store.Store, *Router) {
 	if err := s.Set("filler", &store.StringValue{}, store.SetOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	length := int(9499 - s.MemUsage())
+	length := int(9499 - s.MemUsage() - (store.CompactStringSize(4096) - 4096))
 	if length <= 0 {
 		t.Fatal("memory-pressure setup changed")
 	}

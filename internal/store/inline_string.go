@@ -3,8 +3,8 @@ package store
 import "unsafe"
 
 // InlineString is a short string value held in the allocation of its entry,
-// behind the key (entry_key.go): a key set to 16 bytes takes 24 bytes less
-// than with a CompactString, and one allocation less. Its length and its
+// behind the key (entry_key.go): a key of 16 bytes set to 16 bytes takes 48
+// bytes less than with a CompactString, and one allocation less. Its length and its
 // encoding are in the top byte of the entry's accounted word. An entry's
 // Value of this type is always the entry's own string; it moves to another
 // entry by a copy (newEntryFor, rehomeWith).
@@ -39,7 +39,7 @@ func (s InlineString) Bytes() []byte {
 	if n == 0 {
 		return []byte{}
 	}
-	at := keyOffset + uintptr(s.e.access.Load()>>keyLenShift)
+	at := textKeyOffset + uintptr(s.e.access.Load()>>keyLenShift)
 	return unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(s.e), at)), n)
 }
 
@@ -62,7 +62,7 @@ func (s InlineString) Type() DataType { return DataTypeString }
 
 // SizeOf is a CompactString's for the same bytes, so a string is charged
 // the same in every form.
-func (s InlineString) SizeOf() int64  { return int64(s.len()) + 24 }
+func (s InlineString) SizeOf() int64  { return CompactStringSize(s.len()) }
 func (s InlineString) String() string { return string(s.Bytes()) }
 
 // Clone returns a *StringValue copy, which the caller may change.

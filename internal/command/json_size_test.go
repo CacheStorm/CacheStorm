@@ -43,7 +43,7 @@ func TestJSONSizeIsKeptThroughWrites(t *testing.T) {
 		if !ok {
 			continue
 		}
-		doc := entry.Value.(*store.JSONValue)
+		doc := entry.Value().(*store.JSONValue)
 		if got, want := doc.SizeOf(), doc.Root.HeapSize(); got != want {
 			t.Fatalf("step %d: size %d, counted %d", step, got, want)
 		}

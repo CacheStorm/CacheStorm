@@ -80,7 +80,7 @@ func lookupStream(ctx *Context, key string) (*store.StreamValue, error) {
 	if !exists {
 		return nil, nil
 	}
-	stream, ok := entry.Value.(*store.StreamValue)
+	stream, ok := entry.Value().(*store.StreamValue)
 	if !ok {
 		return nil, store.ErrWrongType
 	}

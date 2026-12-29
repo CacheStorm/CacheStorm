@@ -21,7 +21,7 @@ func TestSetWritesReportStoreRejection(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			size := 1899 - s.MemoryTracker().Usage() - (store.EntryOverhead + 24 + int64(len("filler")) + 16)
+			size := 1899 - s.MemoryTracker().Usage() - (store.EntryOverhead + 16 + int64(len("filler")) + 16)
 			if err := s.Set("filler", &store.StringValue{Data: make([]byte, size)}, store.SetOptions{}); err != nil {
 				t.Fatal(err)
 			}
@@ -41,7 +41,7 @@ func TestSetWritesReportStoreRejection(t *testing.T) {
 					t.Fatal("rejected write was acknowledged")
 				}
 				after, ok := s.Get("dst")
-				if !ok || after != before || after.ExpiresAt.Load() != math.MaxInt64 || string(mustStringValue(t, after.Value).Data) != "keep" {
+				if !ok || after != before || after.ExpiresAt.Load() != math.MaxInt64 || string(mustStringValue(t, after.Value()).Data) != "keep" {
 					t.Fatal("rejected write changed destination")
 				}
 				if _, ok := s.Get("new"); ok {

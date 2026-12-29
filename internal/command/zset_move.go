@@ -147,7 +147,7 @@ func peekSortedSet(ctx *Context, key string) (*store.SortedSetValue, error) {
 	if !ok {
 		return nil, nil
 	}
-	set, ok := entry.Value.(*store.SortedSetValue)
+	set, ok := entry.Value().(*store.SortedSetValue)
 	if !ok {
 		return nil, store.ErrWrongType
 	}

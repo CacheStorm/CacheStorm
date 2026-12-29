@@ -33,7 +33,7 @@ func TestBitmapGrowthRejectsMemoryBeforeMutation(t *testing.T) {
 				t.Fatalf("growth accepted beyond memory limit: %q", result)
 			}
 			got, ok := s.Get("k")
-			if !ok || got.ExpiresAt.Load() != deadline || len(got.TagList()) != 1 || got.TagList()[0] != "tag" || !bytes.Equal([]byte(got.Value.String()), []byte{128}) {
+			if !ok || got.ExpiresAt.Load() != deadline || len(got.TagList()) != 1 || got.TagList()[0] != "tag" || !bytes.Equal([]byte(got.Value().String()), []byte{128}) {
 				t.Fatal("rejected growth changed data or metadata")
 			}
 			if s.MemoryTracker().Usage() != before || s.MemUsage() != before {
@@ -64,7 +64,7 @@ func TestBitfieldReadAndInvalidSuffixDoNotCreateOrModify(t *testing.T) {
 		t.Fatalf("invalid suffix accepted: %q", got)
 	}
 	value, _ := s.Get("k")
-	if value.Value.String() != "original" {
+	if value.Value().String() != "original" {
 		t.Fatal("invalid suffix applied earlier write")
 	}
 }
@@ -109,7 +109,7 @@ func TestBitmapMaximumOffsetsRespectMemoryAdmission(t *testing.T) {
 		}
 	}
 	got, _ := s.Get("k")
-	if got.Value.String() != string([]byte{128}) || s.MemoryTracker().Usage() != s.MemUsage() {
+	if got.Value().String() != string([]byte{128}) || s.MemoryTracker().Usage() != s.MemUsage() {
 		t.Fatal("maximum offset changed data/accounting")
 	}
 }

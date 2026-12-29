@@ -94,7 +94,7 @@ func getTimeSeries(ctx *Context, key string, wrongType error) (*store.TimeSeries
 	if !exists {
 		return nil, nil
 	}
-	ts, ok := entry.Value.(*store.TimeSeriesValue)
+	ts, ok := entry.Value().(*store.TimeSeriesValue)
 	if !ok {
 		return nil, wrongType
 	}
@@ -1333,7 +1333,7 @@ func matchingSeries(ctx *Context, filters []tsFilter) ([]string, map[string]*sto
 	series := make(map[string]*store.TimeSeriesValue)
 	var keys []string
 	err := ctx.Store.ForEachLive(func(key string, entry *store.Entry) error {
-		ts, ok := entry.Value.(*store.TimeSeriesValue)
+		ts, ok := entry.Value().(*store.TimeSeriesValue)
 		if !ok {
 			return nil
 		}
@@ -1992,7 +1992,7 @@ func cmdTSQUERYLABELS(ctx *Context) error {
 		series = make(map[string]*store.TimeSeriesValue)
 		//nolint:errcheck // the callback never fails
 		ctx.Store.ForEachLive(func(key string, entry *store.Entry) error {
-			if ts, ok := entry.Value.(*store.TimeSeriesValue); ok {
+			if ts, ok := entry.Value().(*store.TimeSeriesValue); ok {
 				keys = append(keys, key)
 				series[key] = ts
 			}

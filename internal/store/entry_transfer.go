@@ -71,12 +71,12 @@ func (s *Store) Transfer(srcKey string, dst *Store, dstKey string, options Trans
 			unlock()
 			return false, nil
 		}
-		if _, noCopy := source.Value.(interface{ NoCopy() }); noCopy && options.Copy {
+		if _, noCopy := source.Value().(interface{ NoCopy() }); noCopy && options.Copy {
 			unlock()
 			return false, ErrModuleNoCopy
 		}
 		base := entryMetadataSize(source.TagList()) + int64(len(dstKey)) + 16
-		size := source.Value.SizeOf()
+		size := source.Value().SizeOf()
 		if size < 0 || size > math.MaxInt64-base {
 			unlock()
 			return false, ErrValueTooLarge
@@ -125,7 +125,7 @@ func (s *Store) Transfer(srcKey string, dst *Store, dstKey string, options Trans
 			continue
 		}
 		if live && options.Replaced != nil {
-			*options.Replaced = previous.Value.Type()
+			*options.Replaced = previous.Value().Type()
 		}
 		entry := source.rehome(dstKey)
 		// A key that arrives under a new name starts its
@@ -133,7 +133,7 @@ func (s *Store) Transfer(srcKey string, dst *Store, dstKey string, options Trans
 		entry.setAccess(newAccess(nowUnix()))
 		entry.SetTags(append([]string(nil), source.TagList()...))
 		if options.Copy {
-			entry = newEntryFor(dstKey, source.Value.Clone())
+			entry = newEntryFor(dstKey, source.Value().Clone())
 			entry.ExpiresAt.Store(source.ExpiresAt.Load())
 			entry.SetTags(append([]string(nil), source.TagList()...))
 		}
@@ -171,8 +171,8 @@ func (s *Store) Transfer(srcKey string, dst *Store, dstKey string, options Trans
 			s.TouchKey(srcKey)
 			s.keyNotifier.NotifyKey(srcKey)
 		}
-		dst.published(dstKey, entry.Value)
-		if emptyCollection(entry.Value) {
+		dst.published(dstKey, entry.Value())
+		if emptyCollection(entry.Value()) {
 			dst.keyNotifier.NotifyKey(dstKey)
 		}
 		return true, nil

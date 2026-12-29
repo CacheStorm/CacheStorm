@@ -79,9 +79,9 @@ func checkMemAccounting(t *testing.T, s *store.Store, step string) {
 		if !ok {
 			continue
 		}
-		ref := refValueSize(entry.Value)
-		if got := entry.Value.SizeOf(); got != ref {
-			t.Fatalf("after %s: %s (%T) SizeOf=%d, recount=%d", step, key, entry.Value, got, ref)
+		ref := refValueSize(entry.Value())
+		if got := entry.Value().SizeOf(); got != ref {
+			t.Fatalf("after %s: %s (%T) SizeOf=%d, recount=%d", step, key, entry.Value(), got, ref)
 		}
 		fp := int64(store.EntryOverhead) + ref + int64(len(key)) + 16
 		for _, tag := range entry.TagList() {

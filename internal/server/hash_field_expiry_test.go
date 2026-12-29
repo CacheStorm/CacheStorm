@@ -19,7 +19,7 @@ func rawHashFields(st *store.Store, key string) []string {
 	if !ok {
 		return nil
 	}
-	h, ok := entry.Value.(*store.HashValue)
+	h, ok := entry.Value().(*store.HashValue)
 	if !ok {
 		return nil
 	}

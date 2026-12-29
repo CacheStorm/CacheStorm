@@ -528,7 +528,7 @@ func TestAuditFix2CChainValidate(t *testing.T) {
 	// The blocks are fields of the chain's hash; tampering rewrites them.
 	block := func(i int) *Block {
 		e, _ := s.Get(name)
-		h := e.Value.(*store.HashValue)
+		h := e.Value().(*store.HashValue)
 		h.RLock()
 		v, _ := h.Get(strconv.Itoa(i))
 		h.RUnlock()

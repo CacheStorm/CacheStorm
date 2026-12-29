@@ -231,10 +231,10 @@ func cmdDebugObject(ctx *Context) error {
 
 	var sb strings.Builder
 	sb.WriteString("Value at:")
-	fmt.Fprintf(&sb, "%p", entry.Value)
+	fmt.Fprintf(&sb, "%p", entry.Value())
 	sb.WriteString(" refcount:1 ")
 	sb.WriteString("encoding:")
-	sb.WriteString(getEncoding(entry.Value))
+	sb.WriteString(getEncoding(entry.Value()))
 	sb.WriteString(" serializedlength:")
 	sb.WriteString(strconv.FormatInt(int64(len(key)), 10))
 	sb.WriteString(" lru:")
@@ -367,7 +367,7 @@ func cmdOBJECT(ctx *Context) error {
 
 	switch subCmd {
 	case "ENCODING":
-		return ctx.WriteBulkString(getEncoding(entry.Value))
+		return ctx.WriteBulkString(getEncoding(entry.Value()))
 	case "IDLETIME":
 		if ctx.Store.UsesLFU() {
 			return ctx.WriteError(errObjectIdleTimeLFU)
@@ -379,7 +379,7 @@ func cmdOBJECT(ctx *Context) error {
 		}
 		return ctx.WriteInteger(int64(entry.LFUCount()))
 	case "REFCOUNT":
-		if sv, ok := store.AsStringValue(entry.Value); ok && ctx.Store.SharesIntegers() {
+		if sv, ok := store.AsStringValue(entry.Value()); ok && ctx.Store.SharesIntegers() {
 			if n, ok := parseRedisInt(sv.Data); ok && n >= 0 && n < sharedIntegers {
 				return ctx.WriteInteger(math.MaxInt32)
 			}

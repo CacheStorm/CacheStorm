@@ -61,9 +61,9 @@ func TestRDBSaveLoadRoundTripExtendedTypes(t *testing.T) {
 	if !ok {
 		t.Fatal("geo:sicily missing after load")
 	}
-	geoOut, ok := geoEntry.Value.(*store.SortedSetValue)
+	geoOut, ok := geoEntry.Value().(*store.SortedSetValue)
 	if !ok {
-		t.Fatalf("geo:sicily type = %T, want *store.SortedSetValue", geoEntry.Value)
+		t.Fatalf("geo:sicily type = %T, want *store.SortedSetValue", geoEntry.Value())
 	}
 	if geoOut.Card() != 2 {
 		t.Fatalf("geo points = %d, want 2", geoOut.Card())
@@ -82,9 +82,9 @@ func TestRDBSaveLoadRoundTripExtendedTypes(t *testing.T) {
 	if !ok {
 		t.Fatal("json:doc missing after load")
 	}
-	jsonOut, ok := jsonEntry.Value.(*store.JSONValue)
+	jsonOut, ok := jsonEntry.Value().(*store.JSONValue)
 	if !ok {
-		t.Fatalf("json:doc type = %T, want *store.JSONValue", jsonEntry.Value)
+		t.Fatalf("json:doc type = %T, want *store.JSONValue", jsonEntry.Value())
 	}
 	if !bytes.Equal(jsonOut.Bytes(), jsonVal.Bytes()) {
 		t.Fatalf("json data mismatch: got %s, want %s", jsonOut.Bytes(), jsonVal.Bytes())
@@ -95,9 +95,9 @@ func TestRDBSaveLoadRoundTripExtendedTypes(t *testing.T) {
 	if !ok {
 		t.Fatal("stream:sensors missing after load")
 	}
-	streamOut, ok := streamEntry.Value.(*store.StreamValue)
+	streamOut, ok := streamEntry.Value().(*store.StreamValue)
 	if !ok {
-		t.Fatalf("stream:sensors type = %T, want *store.StreamValue", streamEntry.Value)
+		t.Fatalf("stream:sensors type = %T, want *store.StreamValue", streamEntry.Value())
 	}
 	outEntries := streamOut.EntriesLocked()
 	if len(outEntries) != 2 || outEntries[0].ID != "1-1" || outEntries[1].ID != "1-2" {
@@ -118,9 +118,9 @@ func TestRDBSaveLoadRoundTripExtendedTypes(t *testing.T) {
 	if !ok {
 		t.Fatal("ts:temp missing after load")
 	}
-	tsOut, ok := tsEntry.Value.(*store.TimeSeriesValue)
+	tsOut, ok := tsEntry.Value().(*store.TimeSeriesValue)
 	if !ok {
-		t.Fatalf("ts:temp type = %T, want *store.TimeSeriesValue", tsEntry.Value)
+		t.Fatalf("ts:temp type = %T, want *store.TimeSeriesValue", tsEntry.Value())
 	}
 	if tsOut.Retention != 24*time.Hour {
 		t.Fatalf("retention = %v, want 24h", tsOut.Retention)

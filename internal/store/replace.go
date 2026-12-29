@@ -157,9 +157,9 @@ func (d *Databases) ReplaceFrom(src *Databases) error {
 			for _, shard := range &dst.shards {
 				for key, entry := range shard.GetAll() {
 					key = strings.Clone(key)
-					dst.scheduleHashValue(key, entry.Value)
+					dst.scheduleHashValue(key, entry.Value())
 					if !entry.IsExpired() {
-						dst.published(key, entry.Value)
+						dst.published(key, entry.Value())
 					}
 				}
 			}

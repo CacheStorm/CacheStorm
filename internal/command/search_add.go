@@ -99,7 +99,7 @@ func cmdFTADD(ctx *Context) error {
 	}
 	entry, exists := ctx.Store.Peek(d.key)
 	switch {
-	case exists && entry.Value.Type() != store.DataTypeHash:
+	case exists && entry.Value().Type() != store.DataTypeHash:
 		return ctx.WriteError(search.CodedError("SEARCH_REDIS_KEY_TYPE_BAD ", "Invalid Redis key"))
 	case exists && !d.replace:
 		return ctx.WriteError(search.CodedError("SEARCH_DOCUMENT_EXISTS ", "Document already exists"))

@@ -66,7 +66,7 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 			continue
 		}
 		if live && !s.clock.loading.Load() && !s.passiveExpiry.Load() {
-			if h, ok := previous.Value.(*HashValue); ok && h.HasFieldTTLs() {
+			if h, ok := previous.Value().(*HashValue); ok && h.HasFieldTTLs() {
 				if now := s.clock.now(); h.fieldsDue(now) {
 					key := previous.Key()
 					fields, deleted, delta := s.reapHashFieldsLocked(shard, key, previous, h, now, 0)
@@ -88,7 +88,7 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 		var current Value
 		var tags []string
 		if live {
-			current = previous.Value
+			current = previous.Value()
 			tags = previous.TagList()
 		}
 		if options != nil {
@@ -170,14 +170,14 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 			num := strconv.AppendInt(text[:0], plan.num, 10)
 			if options == nil && snapshot == nil && len(key) <= inlineKeyMax {
 				entry = newEntryText(key, num, StringEncAuto)
-				value = entry.Value
+				value = entry.Value()
 			} else {
 				value = NewCompactString(num, StringEncAuto)
 			}
 		} else if plan.isText {
 			if snapshot == nil && len(key) <= inlineKeyMax && len(plan.text) <= inlineTextMax {
 				entry = newEntryText(key, plan.text, StringEncAuto)
-				value = entry.Value
+				value = entry.Value()
 			} else {
 				value = NewCompactString(plan.text, StringEncAuto)
 			}

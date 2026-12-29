@@ -76,7 +76,7 @@ func TestCmdAPPEND_Success(t *testing.T) {
 	if !exists {
 		t.Fatal("Key akey should exist")
 	}
-	sv := mustStringValue(t, entry.Value)
+	sv := mustStringValue(t, entry.Value())
 	if string(sv.Data) != "Hello World" {
 		t.Errorf("Expected 'Hello World', got %q", string(sv.Data))
 	}
@@ -119,8 +119,8 @@ func TestCmdSETRANGE_Success(t *testing.T) {
 		t.Fatalf("SETRANGE: %v", err)
 	}
 	entry, _ := s.Get("sr")
-	if string(mustStringValue(t, entry.Value).Data) != "Hello Redis" {
-		t.Errorf("Expected 'Hello Redis', got %q", mustStringValue(t, entry.Value).Data)
+	if string(mustStringValue(t, entry.Value()).Data) != "Hello Redis" {
+		t.Errorf("Expected 'Hello Redis', got %q", mustStringValue(t, entry.Value()).Data)
 	}
 }
 
@@ -138,7 +138,7 @@ func TestCmdSETRANGE_NewKey(t *testing.T) {
 	if !exists {
 		t.Fatal("newsr should exist")
 	}
-	data := mustStringValue(t, entry.Value).Data
+	data := mustStringValue(t, entry.Value()).Data
 	if len(data) != 7 {
 		t.Errorf("Expected length 7, got %d", len(data))
 	}
@@ -278,8 +278,8 @@ func TestCmdSETNX_Success(t *testing.T) {
 
 	// Value should still be original
 	entry, _ := s.Get("setnxk")
-	if string(mustStringValue(t, entry.Value).Data) != "val" {
-		t.Errorf("Expected 'val', got %q", mustStringValue(t, entry.Value).Data)
+	if string(mustStringValue(t, entry.Value()).Data) != "val" {
+		t.Errorf("Expected 'val', got %q", mustStringValue(t, entry.Value()).Data)
 	}
 }
 
@@ -307,7 +307,7 @@ func TestCmdSETEX_Success(t *testing.T) {
 	if !exists {
 		t.Fatal("key should exist")
 	}
-	if string(mustStringValue(t, entry.Value).Data) != "val" {
+	if string(mustStringValue(t, entry.Value()).Data) != "val" {
 		t.Error("wrong value")
 	}
 	if entry.ExpiresAt.Load() == 0 {
@@ -357,7 +357,7 @@ func TestCmdPSETEX_Success(t *testing.T) {
 	if !exists {
 		t.Fatal("key should exist")
 	}
-	if string(mustStringValue(t, entry.Value).Data) != "val" {
+	if string(mustStringValue(t, entry.Value()).Data) != "val" {
 		t.Error("wrong value")
 	}
 }
@@ -403,11 +403,11 @@ func TestCmdMSET_Success(t *testing.T) {
 	}
 
 	e1, _ := s.Get("mk1")
-	if string(mustStringValue(t, e1.Value).Data) != "mv1" {
+	if string(mustStringValue(t, e1.Value()).Data) != "mv1" {
 		t.Error("mk1 wrong value")
 	}
 	e2, _ := s.Get("mk2")
-	if string(mustStringValue(t, e2.Value).Data) != "mv2" {
+	if string(mustStringValue(t, e2.Value()).Data) != "mv2" {
 		t.Error("mk2 wrong value")
 	}
 }
@@ -752,7 +752,7 @@ func TestCmdGETSET_WithExisting(t *testing.T) {
 	}
 
 	entry, _ := s.Get("gs")
-	if string(mustStringValue(t, entry.Value).Data) != "new" {
+	if string(mustStringValue(t, entry.Value()).Data) != "new" {
 		t.Error("new value not set")
 	}
 }
@@ -1495,7 +1495,7 @@ func TestCmdHMSET_Success(t *testing.T) {
 	if !exists {
 		t.Fatal("hash should exist")
 	}
-	hv := entry.Value.(*store.HashValue)
+	hv := entry.Value().(*store.HashValue)
 	if string(hv.Field("f1")) != "v1" || string(hv.Field("f2")) != "v2" {
 		t.Error("wrong values in hash")
 	}
@@ -1819,7 +1819,7 @@ func TestCmdHSETNX_ExistingField(t *testing.T) {
 	}
 	// Verify value unchanged
 	entry, _ := s.Get("hsn2")
-	if string(entry.Value.(*store.HashValue).Field("f1")) != "old" {
+	if string(entry.Value().(*store.HashValue).Field("f1")) != "old" {
 		t.Error("value should not have changed")
 	}
 }
@@ -2358,7 +2358,7 @@ func TestCmdLSET_Success(t *testing.T) {
 	}
 
 	entry, _ := s.Get("ls")
-	elems := entry.Value.(*store.ListValue).Elements()
+	elems := entry.Value().(*store.ListValue).Elements()
 	if string(elems[1]) != "x" {
 		t.Errorf("Expected 'x' at index 1, got %q", string(elems[1]))
 	}
@@ -2377,7 +2377,7 @@ func TestCmdLSET_NegativeIndex(t *testing.T) {
 	}
 
 	entry, _ := s.Get("ls2")
-	elems := entry.Value.(*store.ListValue).Elements()
+	elems := entry.Value().(*store.ListValue).Elements()
 	if string(elems[2]) != "z" {
 		t.Errorf("Expected 'z' at last index, got %q", string(elems[2]))
 	}
@@ -2452,7 +2452,7 @@ func TestCmdLREM_PositiveCount(t *testing.T) {
 	}
 
 	entry, _ := s.Get("lrem2")
-	elems := entry.Value.(*store.ListValue).Elements()
+	elems := entry.Value().(*store.ListValue).Elements()
 	// Should have: b, c, a
 	if len(elems) != 3 {
 		t.Errorf("Expected 3 elements, got %d", len(elems))
@@ -2478,7 +2478,7 @@ func TestCmdLREM_NegativeCount(t *testing.T) {
 	}
 
 	entry, _ := s.Get("lrem3")
-	elems := entry.Value.(*store.ListValue).Elements()
+	elems := entry.Value().(*store.ListValue).Elements()
 	// Should have: a, b, c
 	if len(elems) != 3 {
 		t.Errorf("Expected 3 elements, got %d", len(elems))
@@ -2545,7 +2545,7 @@ func TestCmdLTRIM_Success(t *testing.T) {
 	}
 
 	entry, _ := s.Get("lt")
-	elems := entry.Value.(*store.ListValue).Elements()
+	elems := entry.Value().(*store.ListValue).Elements()
 	if len(elems) != 2 || string(elems[0]) != "b" || string(elems[1]) != "c" {
 		t.Errorf("Expected [b, c], got %v", elems)
 	}
@@ -2619,7 +2619,7 @@ func TestCmdLINSERT_Before(t *testing.T) {
 	}
 
 	entry, _ := s.Get("linb")
-	elems := entry.Value.(*store.ListValue).Elements()
+	elems := entry.Value().(*store.ListValue).Elements()
 	if string(elems[1]) != "x" {
 		t.Errorf("Expected 'x' at index 1, got %q", string(elems[1]))
 	}
@@ -2641,7 +2641,7 @@ func TestCmdLINSERT_After(t *testing.T) {
 	}
 
 	entry, _ := s.Get("lina")
-	elems := entry.Value.(*store.ListValue).Elements()
+	elems := entry.Value().(*store.ListValue).Elements()
 	if string(elems[2]) != "x" {
 		t.Errorf("Expected 'x' at index 2, got %q", string(elems[2]))
 	}
@@ -2716,7 +2716,7 @@ func TestCmdRPOPLPUSH_Success(t *testing.T) {
 	if !exists {
 		t.Fatal("destination should exist")
 	}
-	elems := entry.Value.(*store.ListValue).Elements()
+	elems := entry.Value().(*store.ListValue).Elements()
 	if string(elems[0]) != "c" {
 		t.Errorf("Expected 'c' at head of dest, got %q", string(elems[0]))
 	}

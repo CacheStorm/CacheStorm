@@ -29,8 +29,8 @@ func TestPlanIntegerMatchesStoredString(t *testing.T) {
 			if !ok {
 				t.Fatalf("key of %d bytes: not stored", len(key))
 			}
-			gb, ge, _ := StringOf(got.Value)
-			_, we, _ := StringOf(want.Value)
+			gb, ge, _ := StringOf(got.Value())
+			_, we, _ := StringOf(want.Value())
 			if string(gb) != text || ge != we {
 				t.Fatalf("key of %d bytes: %q enc %d, want %q enc %d", len(key), gb, ge, text, we)
 			}

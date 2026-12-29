@@ -161,7 +161,7 @@ func cmdINCREX(ctx *Context) error {
 	var cur []byte
 	if exists {
 		var ok bool
-		if cur, ok = stringValueOf(entry.Value); !ok {
+		if cur, ok = stringValueOf(entry.Value()); !ok {
 			return ctx.WriteError(store.ErrWrongType)
 		}
 	}

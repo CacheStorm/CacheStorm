@@ -294,7 +294,7 @@ func mustHash(t *testing.T, s *store.Store, key string) *store.HashValue {
 	if !ok {
 		t.Fatalf("%s missing", key)
 	}
-	return e.Value.(*store.HashValue)
+	return e.Value().(*store.HashValue)
 }
 
 // On a writable replica a read hides expired fields behind a copy of the
@@ -355,7 +355,7 @@ func TestReplicaAppliesTheMastersHDELOfAnExpiredField(t *testing.T) {
 	if !ok {
 		t.Fatal("hash missing")
 	}
-	h := entry.Value.(*store.HashValue)
+	h := entry.Value().(*store.HashValue)
 	h.RLock()
 	n := h.Len()
 	h.RUnlock()
@@ -373,7 +373,7 @@ func TestHPERSISTFromMasterIgnoresLocalExpiry(t *testing.T) {
 	r := newHFERun(t)
 	r.want(":2\r\n", "HSET", "h", "f", "v", "g", "w")
 	e, _ := r.s.Get("h")
-	h := e.Value.(*store.HashValue)
+	h := e.Value().(*store.HashValue)
 	h.UseFieldTTLs()
 	h.SetFieldExpireAt("f", time.Now().UnixMilli()-1000)
 	r.s.BeginLoading()

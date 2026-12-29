@@ -44,7 +44,7 @@ func cmdBATCHGET(ctx *Context) error {
 		if !ok || entry == nil {
 			results[i] = resp.NullValue()
 		} else {
-			results[i] = resp.BulkString(entry.Value.String())
+			results[i] = resp.BulkString(entry.Value().String())
 		}
 	}
 
@@ -167,7 +167,7 @@ func cmdBATCHEXEC(ctx *Context) error {
 		switch op.name {
 		case "GET":
 			if entry, ok := ctx.Store.Get(op.key); ok && entry != nil {
-				results = append(results, resp.BulkString(entry.Value.String()))
+				results = append(results, resp.BulkString(entry.Value().String()))
 			} else {
 				results = append(results, resp.NullValue())
 			}
@@ -235,7 +235,7 @@ func cmdKEYCOPY(ctx *Context) error {
 		return ctx.WriteInteger(0)
 	}
 
-	value := entry.Value.Clone()
+	value := entry.Value().Clone()
 	payload, err := persistence.EncodeDump(value)
 	if err != nil {
 		return ctx.WriteError(err)

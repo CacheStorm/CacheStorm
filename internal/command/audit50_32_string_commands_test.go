@@ -52,7 +52,7 @@ func TestAudit50R32X(t *testing.T) {
 	reply := run("GETSET", "hash", "replacement")
 	checkAudit50R32X(t, "wrong type response", true, strings.HasPrefix(reply, "-WRONGTYPE"))
 	got, _ := s.Get("hash")
-	checkAudit50R32X(t, "wrong type must preserve stored value", store.DataTypeHash, got.Value.Type())
+	checkAudit50R32X(t, "wrong type must preserve stored value", store.DataTypeHash, got.Value().Type())
 
 	checkAudit50R32X(t, "original hash fields retained", "keep", string(original.Field("f")))
 	checkAudit50R32X(t, "new key returns null", "$-1\r\n", run("GETSET", "missing", "created"))

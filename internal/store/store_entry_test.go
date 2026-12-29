@@ -10,7 +10,7 @@ func TestStoreEntryOperations(t *testing.T) {
 		if entry == nil {
 			t.Fatal("NewEntry returned nil")
 		}
-		if entry.Value == nil {
+		if entry.Value() == nil {
 			t.Error("Entry value should not be nil")
 		}
 	})

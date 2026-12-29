@@ -26,7 +26,7 @@ func TestLoadRedis74RDB(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s missing", key)
 		}
-		return string(mustStringValue(t, e.Value).Data)
+		return string(mustStringValue(t, e.Value()).Data)
 	}
 	if str("str") != "hello" || str("int") != "12345" || len(str("long")) != 100 || str("hll")[:4] != "HYLL" {
 		t.Fatal("string values differ")
@@ -44,7 +44,7 @@ func TestLoadRedis74RDB(t *testing.T) {
 			t.Fatalf("%s missing", key)
 		}
 		var n int
-		switch v := e.Value.(type) {
+		switch v := e.Value().(type) {
 		case *store.ListValue:
 			n = v.Len()
 		case *store.SetValue:
@@ -58,10 +58,10 @@ func TestLoadRedis74RDB(t *testing.T) {
 			t.Fatalf("%s has %d elements, want %d", key, n, want)
 		}
 	}
-	if e, _ := db.Get("hfe"); e.Value.(*store.HashValue).FieldExpireAt("a") != 4102444800000 {
+	if e, _ := db.Get("hfe"); e.Value().(*store.HashValue).FieldExpireAt("a") != 4102444800000 {
 		t.Fatal("hash field expiration lost")
 	}
-	if e, _ := db.Get("stream"); e == nil || len(e.Value.(*store.StreamValue).Groups) != 1 {
+	if e, _ := db.Get("stream"); e == nil || len(e.Value().(*store.StreamValue).Groups) != 1 {
 		t.Fatal("stream or its consumer group missing")
 	}
 	if _, ok := dbs.DB(3).Get("db3"); !ok {

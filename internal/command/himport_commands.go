@@ -116,7 +116,7 @@ func himportSet(ctx *Context, tx *Transaction) error {
 	ctx.writeEffectsHandled = true
 	key := ctx.ArgString(1)
 	if entry, ok := ctx.Store.Get(key); ok {
-		if _, isHash := entry.Value.(*store.HashValue); !isHash {
+		if _, isHash := entry.Value().(*store.HashValue); !isHash {
 			ctx.PropagateAs()
 			return ctx.WriteError(store.ErrWrongType)
 		}

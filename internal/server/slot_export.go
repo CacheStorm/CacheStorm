@@ -439,7 +439,7 @@ func (ex *slotExport) readSlots(out []byte, slots []int) ([]byte, int, []int, er
 			if !ok {
 				continue
 			}
-			payload, err := persistence.EncodeDump(e.Value)
+			payload, err := persistence.EncodeDump(e.Value())
 			if err != nil {
 				return nil, 0, nil, fmt.Errorf("key %.100q cannot be sent: %w", key, err)
 			}

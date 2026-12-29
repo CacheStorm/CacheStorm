@@ -875,10 +875,10 @@ func (rw *AOFRewriter) writePrelude(w *bufio.Writer) error {
 func (rw *AOFRewriter) writeEntry(w *bufio.Writer, key string, entry interface{}) error {
 	switch v := entry.(type) {
 	case *store.Entry:
-		if !hashLive(v.Value) {
+		if !hashLive(v.Value()) {
 			return nil
 		}
-		if err := rw.writeValueCommands(w, key, v.Value); err != nil {
+		if err := rw.writeValueCommands(w, key, v.Value()); err != nil {
 			return err
 		}
 		if len(v.TagList()) > 0 {

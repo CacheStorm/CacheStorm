@@ -49,7 +49,7 @@ func TestBitmapANDZeroPaddingX(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing key %s", key)
 		}
-		return []byte(entry.Value.String())
+		return []byte(entry.Value().String())
 	}
 	_ = set
 	_ = data

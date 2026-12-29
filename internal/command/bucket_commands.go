@@ -65,7 +65,7 @@ func (k recordKind) read(ctx *Context, key string, counter ...string) (*record, 
 	if !ok {
 		return nil, nil
 	}
-	h, ok := entry.Value.(*store.HashValue)
+	h, ok := entry.Value().(*store.HashValue)
 	if !ok {
 		return nil, store.ErrWrongType
 	}

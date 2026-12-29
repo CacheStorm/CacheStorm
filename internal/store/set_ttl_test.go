@@ -243,7 +243,7 @@ func setMemberTTL(t *testing.T, s *Store, key string, at int64, members ...strin
 	if !ok {
 		t.Fatalf("%s missing", key)
 	}
-	v := entry.Value.(*SetValue)
+	v := entry.Value().(*SetValue)
 	v.Lock()
 	v.ConvertToExpireEncoding()
 	for _, m := range members {
@@ -265,7 +265,7 @@ func TestSetMemberLazyExpiry(t *testing.T) {
 	setMemberTTL(t, s, "s", now+time.Hour.Milliseconds(), "c")
 	// A read does not remove them: SCARD still counts them, as in Redis.
 	entry, _ := s.Get("s")
-	v := entry.Value.(*SetValue)
+	v := entry.Value().(*SetValue)
 	if v.Card() != 3 {
 		t.Fatal("a read removed expired members")
 	}

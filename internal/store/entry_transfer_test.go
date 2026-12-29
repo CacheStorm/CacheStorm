@@ -48,7 +48,7 @@ func TestTransferCreditsRemovedSourceAndPreservesMetadata(t *testing.T) {
 		t.Fatalf("changed=%v error=%v", changed, err)
 	}
 	dest, ok := s.Get("b")
-	if !ok || s.Exists("a") || dest.Value != source.Value || dest.ExpiresAt.Load() != deadline || len(dest.TagList()) != 1 || dest.TagList()[0] != "tag" || s.MemUsage() != before || s.MemoryTracker().Usage() != before {
+	if !ok || s.Exists("a") || dest.Value() != source.Value() || dest.ExpiresAt.Load() != deadline || len(dest.TagList()) != 1 || dest.TagList()[0] != "tag" || s.MemUsage() != before || s.MemoryTracker().Usage() != before {
 		t.Fatal("net-zero move changed footprint or metadata")
 	}
 	if keys := s.GetTagIndex().GetKeys("tag"); len(keys) != 1 || keys[0] != "b" {
@@ -159,7 +159,7 @@ func TestTransferCopyIsolationAndExpiredDestinations(t *testing.T) {
 		t.Fatalf("copy=%v error=%v", changed, err)
 	}
 	dest, _ := s.Get("dst")
-	copyValue := dest.Value.(*HashValue)
+	copyValue := dest.Value().(*HashValue)
 	copyValue.Lock()
 	copyValue.SetField("field", []byte("d"))
 	copyValue.Unlock()
@@ -221,7 +221,7 @@ func TestTransferEvictionRetriesOutsideEntryLocks(t *testing.T) {
 		for _, tc := range []struct {
 			key  string
 			size int
-		}{{"src", 200}, {"victim", 300}} {
+		}{{"src", 200}, {"victim", 380}} {
 			if err := s.Set(tc.key, &StringValue{Data: make([]byte, tc.size)}, SetOptions{}); err != nil {
 				t.Fatal(err)
 			}

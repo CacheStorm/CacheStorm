@@ -271,7 +271,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNil
 		}
-		if sv, ok := store.AsStringValue(entry.Value); ok {
+		if sv, ok := store.AsStringValue(entry.Value()); ok {
 			return lua.LString(string(sv.Data))
 		}
 		return lua.LNil
@@ -312,7 +312,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 			e.store.Set(args[0], &store.StringValue{Data: []byte("1")}, store.SetOptions{})
 			return lua.LNumber(1)
 		}
-		if sv, ok := store.AsStringValue(entry.Value); ok {
+		if sv, ok := store.AsStringValue(entry.Value()); ok {
 			var val int
 			fmt.Sscanf(string(sv.Data), "%d", &val)
 			val++
@@ -330,7 +330,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 			e.store.Set(args[0], &store.StringValue{Data: []byte("-1")}, store.SetOptions{})
 			return lua.LNumber(-1)
 		}
-		if sv, ok := store.AsStringValue(entry.Value); ok {
+		if sv, ok := store.AsStringValue(entry.Value()); ok {
 			var val int
 			fmt.Sscanf(string(sv.Data), "%d", &val)
 			val--
@@ -347,7 +347,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNil
 		}
-		if hv, ok := entry.Value.(*store.HashValue); ok {
+		if hv, ok := entry.Value().(*store.HashValue); ok {
 			// cmdHSET/cmdHDEL mutate Fields under the hash write lock.
 			hv.RLock()
 			val, found := hv.Get(args[1])
@@ -369,7 +369,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 			e.store.Set(args[0], hv, store.SetOptions{})
 		} else {
 			var ok bool
-			hv, ok = entry.Value.(*store.HashValue)
+			hv, ok = entry.Value().(*store.HashValue)
 			if !ok {
 				return lua.LNil
 			}
@@ -388,7 +388,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNil
 		}
-		if hv, ok := entry.Value.(*store.HashValue); ok {
+		if hv, ok := entry.Value().(*store.HashValue); ok {
 			// Snapshot under the read lock, then build the table after
 			// releasing it. HSET/HDEL mutate Fields under the write lock,
 			// and a map iteration concurrent with a map write is a fatal
@@ -419,7 +419,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 			e.store.Set(args[0], lv, store.SetOptions{})
 		} else {
 			var ok bool
-			lv, ok = entry.Value.(*store.ListValue)
+			lv, ok = entry.Value().(*store.ListValue)
 			if !ok {
 				return lua.LNumber(0)
 			}
@@ -442,7 +442,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 			e.store.Set(args[0], lv, store.SetOptions{})
 		} else {
 			var ok bool
-			lv, ok = entry.Value.(*store.ListValue)
+			lv, ok = entry.Value().(*store.ListValue)
 			if !ok {
 				return lua.LNumber(0)
 			}
@@ -462,7 +462,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNil
 		}
-		if lv, ok := entry.Value.(*store.ListValue); ok {
+		if lv, ok := entry.Value().(*store.ListValue); ok {
 			lv.Lock()
 			if lv.Len() > 0 {
 				val := lv.PopFront(1)[0]
@@ -482,7 +482,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNil
 		}
-		if lv, ok := entry.Value.(*store.ListValue); ok {
+		if lv, ok := entry.Value().(*store.ListValue); ok {
 			lv.Lock()
 			if lv.Len() > 0 {
 				val := lv.PopBack(1)[0]
@@ -505,7 +505,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 			e.store.Set(args[0], sv, store.SetOptions{})
 		} else {
 			var ok bool
-			sv, ok = entry.Value.(*store.SetValue)
+			sv, ok = entry.Value().(*store.SetValue)
 			if !ok {
 				return lua.LNumber(0)
 			}
@@ -528,7 +528,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNumber(0)
 		}
-		if sv, ok := entry.Value.(*store.SetValue); ok {
+		if sv, ok := entry.Value().(*store.SetValue); ok {
 			// cmdSADD/cmdSREM/cmdSMOVE mutate Members under the set write lock.
 			sv.RLock()
 			found := sv.Has(args[1])
@@ -547,7 +547,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNumber(0)
 		}
-		if sv, ok := entry.Value.(*store.SetValue); ok {
+		if sv, ok := entry.Value().(*store.SetValue); ok {
 			sv.RLock()
 			n := sv.Card()
 			sv.RUnlock()
@@ -563,7 +563,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LString("none")
 		}
-		return lua.LString(entry.Value.Type().String())
+		return lua.LString(entry.Value().Type().String())
 
 	case "EXPIRE":
 		if len(args) < 2 {
@@ -597,7 +597,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 			entry, exists := e.store.Get(key)
 			if !exists {
 				tbl.Append(lua.LNil)
-			} else if sv, ok := store.AsStringValue(entry.Value); ok {
+			} else if sv, ok := store.AsStringValue(entry.Value()); ok {
 				tbl.Append(lua.LString(string(sv.Data)))
 			} else {
 				tbl.Append(lua.LNil)
@@ -622,7 +622,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNumber(0)
 		}
-		if hv, ok := entry.Value.(*store.HashValue); ok {
+		if hv, ok := entry.Value().(*store.HashValue); ok {
 			hv.RLock()
 			_, found := hv.Get(args[1])
 			hv.RUnlock()
@@ -640,7 +640,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNumber(0)
 		}
-		if hv, ok := entry.Value.(*store.HashValue); ok {
+		if hv, ok := entry.Value().(*store.HashValue); ok {
 			hv.Lock()
 			deleted := 0
 			for i := 1; i < len(args); i++ {
@@ -662,7 +662,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNumber(0)
 		}
-		if hv, ok := entry.Value.(*store.HashValue); ok {
+		if hv, ok := entry.Value().(*store.HashValue); ok {
 			hv.RLock()
 			n := hv.Len()
 			hv.RUnlock()
@@ -678,7 +678,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNumber(0)
 		}
-		if lv, ok := entry.Value.(*store.ListValue); ok {
+		if lv, ok := entry.Value().(*store.ListValue); ok {
 			// cmdRPUSH/cmdLPUSH/cmdLPOP mutate Elements under the list
 			// write lock, so even the length must be read under it.
 			lv.RLock()
@@ -701,7 +701,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if err1 != nil || err2 != nil {
 			return lua.LNil
 		}
-		if lv, ok := entry.Value.(*store.ListValue); ok {
+		if lv, ok := entry.Value().(*store.ListValue); ok {
 			// Copy the requested window out under the read lock, then build
 			// the Lua table after releasing it. Copying (rather than keeping
 			// a sub-slice) matters: cmdLPOP can shift the backing array in
@@ -750,7 +750,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 			zset = &store.SortedSetValue{}
 			e.store.Set(args[0], zset, store.SetOptions{})
 		} else {
-			zset = entry.Value.(*store.SortedSetValue)
+			zset = entry.Value().(*store.SortedSetValue)
 		}
 		// cmdZADD mutates Members under zset.Lock(); an unguarded write here
 		// races it, and concurrent map writes can abort the process.
@@ -772,7 +772,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNil
 		}
-		if zset, ok := entry.Value.(*store.SortedSetValue); ok {
+		if zset, ok := entry.Value().(*store.SortedSetValue); ok {
 			// cmdZADD/cmdZREM mutate Members under the zset write lock.
 			zset.RLock()
 			score, found := zset.GetScore(args[1])
@@ -791,7 +791,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNumber(0)
 		}
-		if zset, ok := entry.Value.(*store.SortedSetValue); ok {
+		if zset, ok := entry.Value().(*store.SortedSetValue); ok {
 			return lua.LNumber(zset.Card())
 		}
 		return lua.LNumber(0)
@@ -804,7 +804,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNumber(0)
 		}
-		if zset, ok := entry.Value.(*store.SortedSetValue); ok {
+		if zset, ok := entry.Value().(*store.SortedSetValue); ok {
 			// cmdZREM deletes from Members under zset.Lock(); deleting here
 			// without it races that write.
 			zset.Lock()
@@ -837,7 +837,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return L.NewTable()
 		}
-		if zset, ok := entry.Value.(*store.SortedSetValue); ok {
+		if zset, ok := entry.Value().(*store.SortedSetValue); ok {
 			start, err1 := strconv.Atoi(args[1])
 			stop, err2 := strconv.Atoi(args[2])
 			if err1 != nil || err2 != nil {
@@ -860,7 +860,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return L.NewTable()
 		}
-		if hv, ok := entry.Value.(*store.HashValue); ok {
+		if hv, ok := entry.Value().(*store.HashValue); ok {
 			hv.RLock()
 			keys := make([]string, 0, hv.Len())
 			for k := range hv.All() {
@@ -883,7 +883,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return L.NewTable()
 		}
-		if hv, ok := entry.Value.(*store.HashValue); ok {
+		if hv, ok := entry.Value().(*store.HashValue); ok {
 			hv.RLock()
 			vals := make([][]byte, 0, hv.Len())
 			for _, v := range hv.All() {
@@ -906,7 +906,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return L.NewTable()
 		}
-		if sv, ok := entry.Value.(*store.SetValue); ok {
+		if sv, ok := entry.Value().(*store.SetValue); ok {
 			sv.RLock()
 			members := make([]string, 0, sv.Card())
 			for member := range sv.All() {
@@ -929,7 +929,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNumber(0)
 		}
-		if sv, ok := entry.Value.(*store.SetValue); ok {
+		if sv, ok := entry.Value().(*store.SetValue); ok {
 			// cmdSADD/cmdSREM/cmdSMOVE mutate Members under set.Lock();
 			// deleting here without it races those writes.
 			sv.Lock()
@@ -953,7 +953,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNil
 		}
-		if lv, ok := entry.Value.(*store.ListValue); ok {
+		if lv, ok := entry.Value().(*store.ListValue); ok {
 			idx, err := strconv.Atoi(args[1])
 			if err != nil {
 				return lua.LNil
@@ -984,7 +984,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 			e.store.Set(args[0], &store.StringValue{Data: []byte(args[1])}, store.SetOptions{})
 			return lua.LNumber(len(args[1]))
 		}
-		if sv, ok := store.AsStringValue(entry.Value); ok {
+		if sv, ok := store.AsStringValue(entry.Value()); ok {
 			newData := make([]byte, 0, len(sv.Data)+len(args[1]))
 			newData = append(newData, sv.Data...)
 			newData = append(newData, []byte(args[1])...)
@@ -1001,7 +1001,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			return lua.LNumber(0)
 		}
-		if sv, ok := store.AsStringValue(entry.Value); ok {
+		if sv, ok := store.AsStringValue(entry.Value()); ok {
 			return lua.LNumber(len(sv.Data))
 		}
 		return lua.LNumber(0)
@@ -1019,7 +1019,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 			e.store.Set(args[0], &store.StringValue{Data: []byte(args[1])}, store.SetOptions{})
 			return lua.LNumber(incr)
 		}
-		if sv, ok := store.AsStringValue(entry.Value); ok {
+		if sv, ok := store.AsStringValue(entry.Value()); ok {
 			var val int64
 			fmt.Sscanf(string(sv.Data), "%d", &val)
 			val += incr
@@ -1041,7 +1041,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 			e.store.Set(args[0], &store.StringValue{Data: []byte(fmt.Sprintf("%d", -decr))}, store.SetOptions{})
 			return lua.LNumber(-decr)
 		}
-		if sv, ok := store.AsStringValue(entry.Value); ok {
+		if sv, ok := store.AsStringValue(entry.Value()); ok {
 			var val int64
 			fmt.Sscanf(string(sv.Data), "%d", &val)
 			val -= decr
@@ -1080,7 +1080,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		entry, exists := e.store.Get(args[0])
 		var oldVal []byte
 		if exists {
-			if sv, ok := store.AsStringValue(entry.Value); ok {
+			if sv, ok := store.AsStringValue(entry.Value()); ok {
 				oldVal = sv.Data
 			}
 		}
@@ -1112,7 +1112,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 			}
 			return tbl
 		}
-		if hv, ok := entry.Value.(*store.HashValue); ok {
+		if hv, ok := entry.Value().(*store.HashValue); ok {
 			// cmdHSET/cmdHDEL mutate Fields under the hash write lock. The
 			// lock spans the whole lookup loop: no Store call happens inside,
 			// so it cannot self-deadlock.
@@ -1137,7 +1137,7 @@ func (e *ScriptEngine) executeCommand(guard ScriptCallGuard, L *lua.LState, cmd 
 		if !exists {
 			hv = &store.HashValue{}
 		} else {
-			hv = entry.Value.(*store.HashValue)
+			hv = entry.Value().(*store.HashValue)
 		}
 		// cmdHSET mutates Fields under hash.Lock(); writing here without it
 		// races that. The lock is released before the store.Set below, which

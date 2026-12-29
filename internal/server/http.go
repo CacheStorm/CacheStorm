@@ -666,9 +666,9 @@ func (h *HTTPServer) handleKeys(w http.ResponseWriter, r *http.Request) {
 
 				keyData = append(keyData, map[string]interface{}{
 					"key":  k,
-					"type": entry.Value.Type().String(),
+					"type": entry.Value().Type().String(),
 					"ttl":  ttlStr,
-					"size": entry.Value.SizeOf(),
+					"size": entry.Value().SizeOf(),
 					"tags": entry.TagList(),
 				})
 			}
@@ -774,11 +774,11 @@ func (h *HTTPServer) handleKey(w http.ResponseWriter, r *http.Request) {
 
 		h.writeJSON(w, http.StatusOK, map[string]interface{}{
 			"key":   key,
-			"type":  entry.Value.Type().String(),
-			"value": entry.Value.String(),
+			"type":  entry.Value().Type().String(),
+			"value": entry.Value().String(),
 			"ttl":   ttlStr,
 			"tags":  entry.TagList(),
-			"size":  entry.Value.SizeOf(),
+			"size":  entry.Value().SizeOf(),
 		})
 
 	case "DELETE":

@@ -65,7 +65,7 @@ func getBitmap(ctx *Context, key string) *BitmapValue {
 		return nil
 	}
 
-	switch v := entry.Value.(type) {
+	switch v := entry.Value().(type) {
 	case *BitmapValue:
 		return v
 	case *store.StringValue:
@@ -127,7 +127,7 @@ func bitmapBytes(ctx *Context, key string) ([]byte, bool, error) {
 	if !ok {
 		return nil, false, nil
 	}
-	switch v := entry.Value.(type) {
+	switch v := entry.Value().(type) {
 	case *BitmapValue:
 		v.mu.RLock()
 		defer v.mu.RUnlock()
@@ -148,7 +148,7 @@ func readBitmap(ctx *Context, key string, fn func(data []byte) int64) (int64, bo
 	if !ok {
 		return 0, false, nil
 	}
-	switch v := entry.Value.(type) {
+	switch v := entry.Value().(type) {
 	case *BitmapValue:
 		v.mu.RLock()
 		defer v.mu.RUnlock()

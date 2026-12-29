@@ -40,7 +40,7 @@ func TestStringBatchFinalFootprintX(t *testing.T) {
 func TestStringBatchBudgetBoundaryAndFailureX(t *testing.T) {
 	s := NewStore()
 	s.ConfigureMemory(1024, EvictionNoEviction, 70, 90, 5)
-	fit := 972 - footprintOf("a", &StringValue{}) - footprintOf("b", &StringValue{})
+	fit := 972 - (footprintOf("a", &StringValue{Data: make([]byte, 500)}) - 500) - footprintOf("b", &StringValue{})
 	if ok, err := s.SetStringBatch([]StringPair{{"a", make([]byte, fit)}, {"b", nil}}, false); !ok || err != nil {
 		t.Fatalf("972-byte control: %v %v", ok, err)
 	}
@@ -66,8 +66,8 @@ func TestStringBatchDuplicatesValidationAndNX(t *testing.T) {
 		t.Fatalf("last duplicate controls final footprint: %v %v", ok, err)
 	}
 	e, _ := s.Get("a")
-	if e.Value.String() != "last" || s.MemUsage() != footprintOf("a", &StringValue{Data: []byte("last")}) {
-		t.Fatalf("duplicate result: %v usage=%d", e.Value, s.MemUsage())
+	if e.Value().String() != "last" || s.MemUsage() != footprintOf("a", &StringValue{Data: []byte("last")}) {
+		t.Fatalf("duplicate result: %v usage=%d", e.Value(), s.MemUsage())
 	}
 	version := s.WatchKey("a")
 	defer s.UnwatchKey("a")
@@ -165,7 +165,7 @@ func TestStringBatchEvictionRechecksNX(t *testing.T) {
 		t.Fatalf("retry: ok=%v err=%v evictions=%d", ok, err, evictions)
 	}
 	e, _ := s.Get("a")
-	if e.Value.String() != "from callback" {
+	if e.Value().String() != "from callback" {
 		t.Fatal("overwrote concurrent NX destination")
 	}
 	requireBatchAccountingX(t, s)

@@ -52,7 +52,7 @@ func TestZAddScoreValidationIsAtomic(t *testing.T) {
 		if !strings.HasPrefix(got, "-") {
 			t.Fatalf("NaN accepted: %q", got)
 		}
-		z := entry.Value.(*store.SortedSetValue)
+		z := entry.Value().(*store.SortedSetValue)
 		t.Logf("EXPECTED: a=1 and cardinality=2 ACTUAL: a=%v cardinality=%d", z.Score("a"), z.Card())
 		if z.Score("a") != 1 || z.Card() != 2 {
 			t.Fatal("existing set partially changed")

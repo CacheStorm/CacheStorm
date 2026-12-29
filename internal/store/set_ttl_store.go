@@ -142,7 +142,7 @@ func (s *Store) ReapSetMembers(key string, members []string, now int64) ([]strin
 		shard.mu.Unlock()
 		return nil, false
 	}
-	set, ok := entry.Value.(*SetValue)
+	set, ok := entry.Value().(*SetValue)
 	if !ok {
 		shard.mu.Unlock()
 		return nil, false

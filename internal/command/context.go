@@ -447,7 +447,7 @@ func (ctx *Context) waitForZSetKeys(keys []string, timeout time.Duration) (strin
 func (ctx *Context) holdsType(match func(store.Value) bool) func(string) bool {
 	return func(key string) bool {
 		entry, ok := ctx.Store.Get(key)
-		return ok && match(entry.Value)
+		return ok && match(entry.Value())
 	}
 }
 

@@ -61,7 +61,7 @@ func TestHLLAOFRewriteAndCacheReplay(t *testing.T) {
 				t.Fatalf("count=%q", got)
 			}
 			entry, _ := s.store.Get("h")
-			expected := entry.Value.String()
+			expected := entry.Value().String()
 			if rewrite {
 				if err := s.aof().Rewrite(replication.DBSource{DBs: s.dbs}); err != nil {
 					t.Fatal(err)
@@ -73,7 +73,7 @@ func TestHLLAOFRewriteAndCacheReplay(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, ok := restored.store.Get("h")
-			if !ok || got.Value.String() != expected || got.ExpiresAt.Load() != 4102444800000 || len(got.TagList()) != 1 {
+			if !ok || got.Value().String() != expected || got.ExpiresAt.Load() != 4102444800000 || len(got.TagList()) != 1 {
 				t.Fatal("rewrite lost HLL data/cache/metadata")
 			}
 		})
@@ -111,7 +111,7 @@ func TestHLLCountReadsRemainAvailableAfterAOFFailure(t *testing.T) {
 		t.Fatalf("read blocked/misaligned after AOF failure: %q", got)
 	}
 	entry, _ := s.store.Get("h")
-	if entry.Value.String() != string(data) {
+	if entry.Value().String() != string(data) {
 		t.Fatal("failed writer still mutated count cache")
 	}
 }

@@ -38,7 +38,7 @@ func TestEvictionRemovalIsOrderedBeforeReplacement(t *testing.T) {
 		t.Fatal("stale victim removed replacement")
 	}
 	got, ok := s.Get("k")
-	if !ok || got.Value.String() != "new" {
+	if !ok || got.Value().String() != "new" {
 		t.Fatal("replacement lost")
 	}
 }

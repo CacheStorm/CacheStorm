@@ -87,8 +87,8 @@ func (s *Shard) installAt(h uint64, slot **Entry, key string, entry *Entry, held
 		if entry.Key() != key {
 			entry = entry.rehome(key)
 		}
-		if sv, ok := entry.Value.(*StringValue); ok && sv.Enc != StringEncRaw {
-			entry.Value = compactValue(sv)
+		if sv, ok := entry.Value().(*StringValue); ok && sv.Enc != StringEncRaw {
+			entry.setValue(compactValue(sv))
 		}
 		entry.bind(s.plain)
 		if exists {
@@ -129,7 +129,7 @@ func (s *Shard) installAt(h uint64, slot **Entry, key string, entry *Entry, held
 		}
 		s.trackMemLocked(key, prev, word)
 	}
-	switch v := entry.Value.(type) {
+	switch v := entry.Value().(type) {
 	case *HashValue:
 		s.hfe.schedule(key, v.NextFieldExpiry())
 	case *SetValue:
