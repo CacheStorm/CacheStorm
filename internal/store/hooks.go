@@ -40,6 +40,12 @@ type StoreHooks struct {
 	// recorded before a write the master made first, so a replica and the
 	// AOF would keep the key the master evicted.
 	EvictGuard func(s *Store, victim, writing string, before bool) (release func(), ok bool)
+	// ColdGuard, when set, is asked before the collection at key is packed
+	// into its entry (cold.go), which only happens in the background when it
+	// is set. It returns what to call afterwards, or ok false when a command
+	// may be using the key or it is to stay as it is, and whole true when a
+	// command keeps every key busy.
+	ColdGuard func(s *Store, key string) (release func(), ok, whole bool)
 }
 
 func (s *Store) fireEvictLocked(key string) {

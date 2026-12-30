@@ -36,7 +36,7 @@ var subcommandSyntax = map[string][]string{
 	},
 	"config": {"GET pattern [pattern ...]", "RESETSTAT", "REWRITE", "SET name value [name value ...]"},
 	"debug": {
-		"DIGEST", "DIGEST-VALUE key [key ...]", "ERROR text", "LOG text", "OBJECT key", "POPULATE count [prefix] [size]",
+		"COLD-AFTER seconds|-1", "DIGEST", "DIGEST-VALUE key [key ...]", "ERROR text", "LOG text", "OBJECT key", "POPULATE count [prefix] [size]",
 		"PROTOCOL string|integer|double|bignum|null|array|set|map|attrib|push|verbatim|true|false", "SET-ACTIVE-EXPIRE 0|1",
 		"SLEEP seconds", "STRUCTSIZE",
 	},

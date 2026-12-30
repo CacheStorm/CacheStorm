@@ -811,6 +811,9 @@ func entryMetadataSize(tags []string) int64 {
 }
 
 func (e *Entry) MemoryUsage() int64 {
+	if place, cold := e.coldPlace(); cold {
+		return entryMetadataSize(e.TagList()) + e.coldSize(place)
+	}
 	return entryMetadataSize(e.TagList()) + e.Value().SizeOf()
 }
 

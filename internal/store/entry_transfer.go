@@ -50,7 +50,7 @@ func (s *Store) Transfer(srcKey string, dst *Store, dstKey string, options Trans
 	overshoot := false
 	for {
 		unlock := lockTransferShards(s, srcKey, dst, dstKey)
-		source := srcShard.data.get(srcKey)
+		source := s.getWarm(srcShard, srcKey)
 		if source == nil {
 			unlock()
 			return false, ErrKeyNotFound

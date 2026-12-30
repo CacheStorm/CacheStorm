@@ -48,7 +48,11 @@ func sizeTagOf(word int64) int64 { return word >> chargeBits }
 // tag it had; that writer reaccounts the key once it is done.
 // held says the caller holds the value's lock.
 func accountWord[K string | []byte](key K, entry *Entry, held bool) int64 {
-	tag, ok := sizeTag(entry.Value(), held)
+	var tag int64
+	ok := false
+	if !entry.Cold() {
+		tag, ok = sizeTag(entry.Value(), held)
+	}
 	if !ok {
 		tag = sizeTagOf(entry.charge())
 	}

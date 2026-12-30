@@ -603,6 +603,12 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 		var jobs []reading
 		st.ForEachLive(func(key string, entry *store.Entry) error { //nolint:errcheck // the callback never fails
 			if idx.Covers(key) {
+				if entry.Cold() {
+					var ok bool
+					if entry, ok = st.Peek(key); !ok {
+						return nil
+					}
+				}
 				jobs = append(jobs, reading{key: strings.Clone(key), entry: entry})
 			}
 			return nil

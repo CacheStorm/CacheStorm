@@ -56,6 +56,13 @@ func cmdDEBUG(ctx *Context) error {
 		ctx.databases().ForEach(func(_ int, s *store.Store) { s.SetActiveExpire(on) })
 		ctx.Store.SetActiveExpire(on)
 		return ctx.WriteOK()
+	case subCmd == "COLD-AFTER" && n == 2:
+		seconds, ok := parseRedisInt(ctx.Arg(1))
+		if !ok {
+			return ctx.WriteError(ErrNotInteger)
+		}
+		store.SetColdAfter(seconds)
+		return ctx.WriteOK()
 	case subCmd == "LOG" && n == 2:
 		logger.Warn().Msg("DEBUG LOG: " + ctx.ArgString(1))
 		return ctx.WriteOK()

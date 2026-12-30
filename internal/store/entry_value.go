@@ -10,7 +10,8 @@ import (
 // its encoding in the two high bits and its length in the others
 // (InlineString). heldByPointer in the high bits stands for any other value,
 // whose pointer follows the Entry (entryHolder) and whose type is the other
-// six bits: a place in valueTypes, 0 for no value.
+// six bits: a place in valueTypes, 0 for no value and 1 to coldTypes for a
+// collection that lies in the entry (cold.go).
 const (
 	heldByPointer = 3
 	valueTypeMask = 1<<6 - 1
@@ -37,7 +38,7 @@ func valueTypeIndex(typ unsafe.Pointer) uint64 {
 	}
 	for i := uintptr(typ) >> 4; ; i++ {
 		at := i & valueTypeMask
-		if at == 0 {
+		if at <= coldTypes {
 			continue
 		}
 		switch unsafe.Pointer(valueTypes[at].Load()) {
@@ -53,7 +54,7 @@ func addValueType(typ unsafe.Pointer, at uintptr) uint64 {
 	valueTypesMu.Lock()
 	defer valueTypesMu.Unlock()
 	for range valueTypeMask + 1 {
-		if at != 0 {
+		if at > coldTypes {
 			p := unsafe.Pointer(valueTypes[at].Load())
 			if p == nil {
 				valueTypes[at].Store((*byte)(typ))
@@ -75,6 +76,9 @@ func (e *Entry) Value() Value {
 	word := e.accounted.Load()
 	if word>>rawShift != heldByPointer {
 		return InlineString{e}
+	}
+	if place, cold := e.coldPlace(); cold {
+		return e.coldValue(place)
 	}
 	words := ifaceWords{
 		typ:  unsafe.Pointer(valueTypes[word>>textShift&valueTypeMask].Load()),

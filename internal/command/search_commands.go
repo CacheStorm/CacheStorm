@@ -1779,3 +1779,18 @@ func (r *Router) TouchSearchKey(st *store.Store, key string) {
 		idx.Touch(st, key)
 	}
 }
+
+// SearchCovers reports whether an index is about key: the index tells by the
+// key's entry whether its document changed.
+func (r *Router) SearchCovers(key string) bool {
+	m := r.SearchIndexes()
+	if m == nil {
+		m = search.GetIndexManager()
+	}
+	for _, idx := range m.All() {
+		if idx.Covers(key) {
+			return true
+		}
+	}
+	return false
+}

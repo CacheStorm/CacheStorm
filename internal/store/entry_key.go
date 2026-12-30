@@ -104,7 +104,7 @@ func allocHolder(n int) *entryHolder {
 }
 
 func (e *Entry) keyOffset() uintptr {
-	if e.holdsText() {
+	if e.holdsText() || e.Cold() {
 		return textKeyOffset
 	}
 	return holderKeyOffset

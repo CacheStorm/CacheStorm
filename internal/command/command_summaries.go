@@ -170,6 +170,7 @@ var commandSummaries = map[string]string{
 	"debug|object":                  "Tells how the value of a key is stored.",
 	"debug|populate":                "Fills the database with string keys for a test.",
 	"debug|protocol":                "Replies with an example of a protocol type.",
+	"debug|cold-after":              "Sets after how many idle seconds a small collection is packed into its key's entry, -1 for never.",
 	"debug|set-active-expire":       "Turns the removal of expired keys in the background on or off.",
 	"debug|sleep":                   "Keeps the server busy for some seconds.",
 	"debug|structsize":              "Tells the sizes of a few internal structures.",

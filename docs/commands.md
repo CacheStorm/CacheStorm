@@ -389,6 +389,7 @@ DEBUG OBJECT key
 DEBUG DIGEST
 DEBUG DIGEST-VALUE key [key ...]
 DEBUG SET-ACTIVE-EXPIRE 0|1
+DEBUG COLD-AFTER seconds|-1
 DEBUG SLEEP seconds
 DEBUG POPULATE count [prefix [size]]
 DEBUG PROTOCOL string|integer|double|bignum|null|array|set|map|attrib|push|verbatim|true|false

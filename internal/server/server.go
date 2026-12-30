@@ -854,6 +854,7 @@ func (s *Server) Start(_ context.Context) (retErr error) {
 
 	// Active expiration: remove expired keys without requiring reads.
 	s.dbs.StartExpiry()
+	s.wg.Go(func() { s.dbs.CoolLoop(s.stopCh) })
 
 	// The CPU samples slow commands are measured against, ten a second.
 	s.wg.Add(1)

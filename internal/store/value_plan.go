@@ -57,6 +57,11 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 			previous = *slot
 		}
 		live := previous != nil && !previous.IsExpired()
+		if live && previous.Cold() {
+			var delta int64
+			previous, delta = shard.warmLocked(slot)
+			s.trackMemory(delta)
+		}
 		if previous != nil && !live && !s.passiveExpiry.Load() && (options == nil || !options.Overwrite) {
 			shard.mu.Unlock()
 			// Hooks may keep the key; the entry's own does not change.

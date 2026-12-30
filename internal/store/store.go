@@ -530,7 +530,7 @@ func (s *Store) GetBytes(key []byte) (*Entry, bool) {
 		GlobalMetrics.RecordMiss(idx)
 		return nil, false
 	}
-	if entry.IsExpired() {
+	if entry.IsExpired() || entry.Cold() {
 		return s.get(string(key), false, true)
 	}
 	if h, isHash := entry.Value().(*HashValue); isHash && h.HasFieldTTLs() {
@@ -601,6 +601,12 @@ func (s *Store) get(key string, write, touch bool) (*Entry, bool) {
 		// counted the expiration).
 		GlobalMetrics.RecordMiss(idx)
 		return nil, false
+	}
+
+	if entry.Cold() {
+		if entry = s.warmed(shard, key); entry == nil || entry.IsExpired() {
+			return s.get(key, write, touch)
+		}
 	}
 
 	if h, ok := entry.Value().(*HashValue); ok && h.HasFieldTTLs() {

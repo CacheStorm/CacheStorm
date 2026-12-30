@@ -340,6 +340,26 @@ func (g *writeGate) evictGuard(victim, writing string, before bool) (func(), boo
 	}, true
 }
 
+// tryKey takes the gate for key alone if nothing is in the way, and otherwise
+// reports whether that is the whole gate.
+func (g *writeGate) tryKey(key string) (release func(), ok, whole bool) {
+	if !g.global.TryRLock() {
+		return nil, false, true
+	}
+	s := stripeOf(key)
+	if !g.stripes[s].TryLock() {
+		g.global.RUnlock()
+		return nil, false, false
+	}
+	return func() {
+		g.stripes[s].Unlock()
+		if g.queues[s].waiting.Load() != 0 {
+			g.passTurn(s)
+		}
+		g.global.RUnlock()
+	}, true, false
+}
+
 func (g *writeGate) acquireKey(key string) *gateHold {
 	h := &gateHold{g: g}
 	h.stripes = append(h.inline[:0], stripeOf(key))
@@ -598,6 +618,12 @@ func (s *Server) storeHooks() store.StoreHooks {
 		},
 		EvictGuard: func(_ *store.Store, victim, writing string, before bool) (func(), bool) {
 			return s.gate.evictGuard(victim, writing, before)
+		},
+		ColdGuard: func(st *store.Store, key string) (func(), bool, bool) {
+			if s.router.SearchCovers(key) {
+				return nil, false, false
+			}
+			return s.gate.tryKey(key)
 		},
 	}
 }
