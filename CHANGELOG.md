@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-30
+
+Highlights: commands cost the server a quarter to a third less CPU, many clients writing one key are faster, big hashes, sets and JSON documents take about the memory they take in Redis 8.12, and searches for common words are 1.5 to 3 times faster.
+
+### Upgrading from 0.5.3
+- AOF and RDB files of 0.5.3 load, and a replica of this version synchronizes with a master of 0.5.3. Upgrade the replicas before their master.
+- `used_memory` changes for the same data, mostly down. Check alerts set on it, and `maxmemory` if you keep many big hashes, which were counted too low.
+- Reading one field of a hash of 129 to 512 fields takes about 0.15 µs more inside the server, overwriting one about 0.5 µs; the time of a command over the network did not change measurably.
+
 ### Changed
 - **Every command costs the server a quarter to a third less CPU.** A command that has arrived whole is read in one pass over the buffer in place of two, with its key and argument list in one allocation; what a command's name decides is looked up once; the read deadline is set once for a pipeline; `INCR` and its kin find their key once in place of three times; and the server is compiled with a profile of common commands (`cmd/cachestorm/default.pgo`, which `scripts/pgo-profile.py` makes, and `go build ./cmd/cachestorm` uses by itself). One connection with pipelines of 64 commands on one key, in microseconds of server CPU a command: `GET` 1.10, 1.63 before (Redis 8.12 0.70), `SET` 1.70, 2.33 before (0.83), `INCR` 1.67, 2.23 before (0.70), `HSET` 1.90, 2.63 before (0.93), `ZADD` 1.60, 2.20 before (0.80); it runs 554,000 `INCR` a second, 378,000 before (898,000).
 - **Many clients writing one key are faster and cost less CPU.** A write that finds its key busy is run by the connection that holds the key; that connection now goes on with the rest of the waiting client's pipeline while it writes the same key, so a pipeline costs one hand-over in place of one for each command, and the waiting client works out beforehand how far that goes. With 50 clients, pipelines of 16 and a `redis-benchmark` of 4 threads the server runs about 830,000 `SET` or `INCR` a second on one key, about as many as Redis 8.12. It spends about a quarter less CPU a command than before (3.5 to 4 microseconds; Redis 1.2 to 1.5).
@@ -31,6 +40,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `INCR`, `DECR`, `INCRBY`, `DECRBY`, `LPUSH` and `RPUSH` no longer count in `keyspace_hits` and `keyspace_misses`, as in Redis, where a write's lookup does not.
+- Replies no longer wait for the rest of a command that has arrived in part: a client that sent whole commands and the beginning of another got the answers to the first ones only once it sent the rest.
+- A command announcing an argument of more than 2 GB is no longer taken for one that has arrived whole.
+- The RESP3 reader refuses doubles and big numbers that are not numbers, and reports a lost connection inside a verbatim string, push or set as such, not as a malformed message.
+- A replica passes on and counts the exact bytes its master sent when a header line ends in a bare LF, so its offset stays right, and refuses a malformed `+FULLRESYNC` reply.
+- Reading an AOF from a place past its end is an error in place of an empty result, growth of very large AOF files no longer overflows when deciding on a rewrite, and an AOF rewrite made through the persistence package writes to a file of its own in place of `<name>.tmp`, which could belong to someone else.
+- `VECTOR.*` stores with very large or very small components: normalizing, cosine similarity and `VECTOR.MERGE` no longer overflow or lose the vector.
+- `SUMMARIZE` with a length shorter than the text's first character no longer cuts a multi-byte character apart.
 
 ## [0.5.3] - 2026-12-28
 
@@ -1713,7 +1729,8 @@ Highlights: the commands and data types Redis 8.0 to 8.10 added (vector sets, th
 
 ---
 
-[Unreleased]: https://github.com/cachestorm/cachestorm/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/cachestorm/cachestorm/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/cachestorm/cachestorm/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/cachestorm/cachestorm/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/cachestorm/cachestorm/compare/v0.5.1...v0.5.2
 [0.3.0]: https://github.com/cachestorm/cachestorm/compare/v0.2.4...v0.3.0
