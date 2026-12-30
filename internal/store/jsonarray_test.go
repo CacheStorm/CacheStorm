@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unsafe"
+	"weak"
 )
 
 func randomNumbers(rng *rand.Rand, kind, size int) []*JNode {
@@ -146,16 +148,19 @@ func TestParseJSONArraysOfNumbers(t *testing.T) {
 // Values are what they were read as whatever becomes of the text, of which
 // they keep nothing, and what is long is not kept by its neighbours.
 func TestParseJSONKeepsNothingOfTheText(t *testing.T) {
-	n, err := ParseJSON(`{"empty":"","a":"short","big":"` + strings.Repeat("z", 8<<20) + `","esc":"a\nb","n":1}`)
+	text := strings.Clone(`{"empty":"","a":"short","big":"` + strings.Repeat("z", 1<<20) + `","esc":"a\nb","n":1}`)
+	n, err := ParseJSON(text)
 	if err != nil {
 		t.Fatal(err)
 	}
+	whole, long := weak.Make(unsafe.StringData(text)), weak.Make(unsafe.StringData(n.Get("big").Str()))
 	n.Remove("big")
-	var m runtime.MemStats
 	runtime.GC()
-	runtime.ReadMemStats(&m)
-	if m.HeapAlloc > 8<<20 {
-		t.Errorf("%d bytes in use after the long text went", m.HeapAlloc)
+	if whole.Value() != nil {
+		t.Error("the text is still in use")
+	}
+	if long.Value() != nil {
+		t.Error("the long value is still in use after it went")
 	}
 	if got := string(AppendJSON(nil, n)); got != `{"empty":"","a":"short","n":1,"esc":"a\nb"}` {
 		t.Errorf("left is %s", got)
