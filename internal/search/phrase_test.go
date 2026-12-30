@@ -48,7 +48,7 @@ func TestPhraseFindsWordsInARow(t *testing.T) {
 			got = append(got, d.Key)
 		}
 		for _, d := range idx.cache(st).all {
-			if idx.exactPhrase(n, d) {
+			if idx.cache(st).exactPhrase(idx, n, d) {
 				want = append(want, d.Key)
 			}
 		}

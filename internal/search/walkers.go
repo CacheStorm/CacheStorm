@@ -295,6 +295,74 @@ func (a *anyOf) gather(i int, id int64) {
 	}
 }
 
+// spreadUnion walks what a heaped union that is content with its first member
+// does, in the same order, once the documents of all members were noted by slot.
+type spreadUnion struct {
+	docs  postings
+	slots []uint32
+	at    int
+	// first has, by slot, the number from 1 of the first member that lists the
+	// document, and below it, in 32 bits, the place it has there.
+	first   []uint64
+	members []*listed
+	about   int
+	found   match
+}
+
+// spreadShare is the part of all documents, one in so many, that the members of
+// a union list together at least for it to be spread.
+const spreadShare = 8
+
+// spread makes a spreadUnion of a. It is nil when some member is not a list or
+// when they are short: looking through all documents would take longer.
+func (c *docCache) spread(a *anyOf) *spreadUnion {
+	u := &spreadUnion{docs: c.all, slots: c.table.order, about: a.size(), found: match{kind: matchOne, weight: a.found.weight, children: make([]*match, 1)}}
+	total := 0
+	for _, m := range a.members {
+		l, ok := m.(*listed)
+		if !ok {
+			return nil
+		}
+		total += len(l.docs)
+		u.members = append(u.members, l)
+	}
+	if total < len(c.all)/spreadShare {
+		return nil
+	}
+	u.first = make([]uint64, len(c.table.docs))
+	for i, l := range u.members {
+		number := uint64(i+1) << 32
+		for at, d := range l.docs {
+			if d.gone || l.fields != 0 && d.terms.list[l.spots[at].at].mask&l.fields == 0 {
+				continue
+			}
+			if f := &u.first[d.slot]; *f == 0 {
+				*f = number | uint64(at)
+			}
+		}
+	}
+	return u
+}
+
+func (u *spreadUnion) seek(id int64) *Document {
+	for u.at = u.docs.after(u.at, id); u.at < len(u.docs); u.at++ {
+		if u.first[u.slots[u.at]] != 0 {
+			return u.docs[u.at]
+		}
+	}
+	return nil
+}
+
+func (u *spreadUnion) match() *match {
+	f := u.first[u.slots[u.at]]
+	l := u.members[f>>32-1]
+	l.at = int(uint32(f))
+	u.found.children[0] = l.match()
+	return &u.found
+}
+
+func (u *spreadUnion) size() int { return u.about }
+
 func (a *anyOf) size() int {
 	n := 0
 	for _, m := range a.members {

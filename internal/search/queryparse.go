@@ -1039,17 +1039,17 @@ func (p *queryParser) nearestVectors(filter *qnode) *qnode {
 	case k.kind == tokNumber && k.whole:
 		p.next()
 		n.k = math.MinInt
-		if v, err := strconv.Atoi(k.text); err == nil {
-			n.k = v
+		if v, err := strconv.ParseInt(k.text, 10, 64); err == nil {
+			n.k = int(min(v, math.MaxInt))
 		}
 	case k.kind == tokParam:
 		p.next()
 		if s, ok := p.opts.Params[k.text]; !ok {
 			p.param(k.text)
-		} else if v, err := strconv.Atoi(s); err != nil || v < 0 {
+		} else if v, err := strconv.ParseInt(s, 10, 64); err != nil || v < 0 {
 			p.badParam(k.text, s)
 		} else {
-			n.k = v
+			n.k = int(min(v, math.MaxInt))
 		}
 	default:
 		p.unexpected()

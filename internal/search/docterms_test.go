@@ -3,6 +3,7 @@ package search
 import (
 	"fmt"
 	"math/rand"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -31,16 +32,19 @@ func wordyText(r *rand.Rand, most int) string {
 
 // The positions kept for a term are those of the words it was indexed for.
 func TestTermPositions(t *testing.T) {
-	idx, r := wordyIndex(t), rand.New(rand.NewSource(1))
+	idx, r, st := wordyIndex(t), rand.New(rand.NewSource(1)), store.NewStore()
 	for i := range 300 {
 		h := hashOf("title", wordyText(r, 6), "body", wordyText(r, 400), "plain", wordyText(r, 20))
-		d, ok := idx.Load("k", store.NewEntry(h), false)
-		if !ok {
-			t.Fatal("not loaded")
+		st.Set("k", h, store.SetOptions{})
+		idx.Touch(st, "k")
+		c, done := idx.reading(st)
+		d := c.docs["k"]
+		if d == nil {
+			t.Fatal("not indexed")
 		}
-		words := idx.wordStream(d)
+		words := c.wordStream(idx, d)
 		for at := range d.terms.list {
-			term := d.terms.text(at)
+			term := c.list.at(d.terms.list[at].in).text
 			var want []int
 			for _, w := range words {
 				if idx.termAt(term, w) {
@@ -50,10 +54,11 @@ func TestTermPositions(t *testing.T) {
 			if got := d.terms.positions(at, nil); !slices.Equal(got, want) {
 				t.Fatalf("document %d: %q is at %v, want %v", i, term, got, want)
 			}
-			if got := d.terms.find(term); got != at {
+			if got := c.find(&d.terms, term); got != at {
 				t.Fatalf("document %d: %q found at %d, want %d", i, term, got, at)
 			}
 		}
+		done()
 	}
 }
 
@@ -167,12 +172,18 @@ func TestPostingsAfterChanges(t *testing.T) {
 	idx.Open(st)
 	listed := func(c *docCache) map[string][]string {
 		out := make(map[string][]string)
+		if used := len(c.list.all) - len(c.list.free); used != len(c.terms) {
+			t.Fatalf("%d terms have %d numbers", len(c.terms), used)
+		}
 		for text, p := range c.terms {
+			if c.list.at(p.number) != p {
+				t.Fatalf("%q does not have its number", text)
+			}
 			for i, d := range p.docs {
 				if d.gone {
 					continue
 				}
-				if text != p.text || d.terms.text(int(p.spots[i].at)) != text || i > 0 && p.docs[i-1].id > d.id {
+				if text != p.text || d.terms.list[p.spots[i].at].in != p.number || i > 0 && p.docs[i-1].id > d.id {
 					t.Fatalf("%q lists %q in a wrong place", text, d.Key)
 				}
 				out[text] = append(out[text], fmt.Sprint(d.Key, " ", p.spots[i].freq))
@@ -242,5 +253,66 @@ func TestPostingsAfterChanges(t *testing.T) {
 				t.Fatalf("round %d: %s finds %v, want %v", round, q, got, want)
 			}
 		}
+	}
+}
+
+// A union spread over the documents finds what its heap does, by the same
+// members.
+func TestSpreadUnionWalksAsTheHeap(t *testing.T) {
+	idx, r, st := wordyIndex(t), rand.New(rand.NewSource(8)), store.NewStore()
+	idx.Open(st)
+	spread := 0
+	for round := range 150 {
+		for range 1 + r.Intn(60) {
+			k := fmt.Sprint("d", r.Intn(200))
+			if idx.Touch(st, k); r.Intn(4) == 0 {
+				st.Delete(k)
+				continue
+			}
+			words := make([]string, 1+r.Intn(6))
+			for i := range words {
+				words[i] = fmt.Sprint("ab", r.Intn(90))
+			}
+			st.Set(k, hashOf([]string{"title", "body", "plain"}[r.Intn(3)], strings.Join(words, " ")), store.SetOptions{})
+		}
+		n, err := ParseQuery(idx, []string{"ab*", "@title:ab*", "@body|plain:ab*", "ab1*"}[r.Intn(4)], QueryOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, done := idx.reading(st)
+		if err := c.fillTerms(idx, n); err != nil {
+			t.Fatal(err)
+		}
+		heap := newScoreEngine(idx, c, nil).build(n, allFields)
+		e := newScoreEngine(idx, c, nil)
+		w := e.whole(n)
+		if heap == nil || w == nil {
+			if heap != nil || w != nil {
+				t.Fatal("one of the walkers is missing")
+			}
+			done()
+			continue
+		}
+		if _, ok := w.(*spreadUnion); ok {
+			spread++
+		}
+		for id := int64(firstID); ; {
+			a, b := heap.seek(id), w.seek(id)
+			if a != b {
+				t.Fatalf("round %d: at %d the heap finds %v, the other %v", round, id, a, b)
+			}
+			if a == nil {
+				break
+			}
+			x, y := e.score(scorerTFIDF, heap.match(), a, true), e.score(scorerTFIDF, w.match(), a, true)
+			if !reflect.DeepEqual(x, y) {
+				t.Fatalf("round %d: %s matches %v in the heap, %v in the other", round, a.Key, x, y)
+			}
+			id = a.id + 1 + int64(r.Intn(2)*r.Intn(5))
+		}
+		done()
+	}
+	if spread < 50 {
+		t.Errorf("only %d unions were spread", spread)
 	}
 }

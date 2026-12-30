@@ -813,7 +813,7 @@ func tagChild(f *Field, c *qnode) (string, *qnode) {
 	return tagValue(f, c.str), nil
 }
 
-func (idx *Index) exactPhrase(n *qnode, doc *Document) bool {
+func (c *docCache) exactPhrase(idx *Index, n *qnode, doc *Document) bool {
 	var stream []streamWord
 	children := n.children
 	if len(children) > 0 && children[0].typ == qIDs {
@@ -821,15 +821,15 @@ func (idx *Index) exactPhrase(n *qnode, doc *Document) bool {
 		children = children[1:]
 	}
 	offsets := make([][]int, len(children))
-	for i, c := range children {
-		if c.typ != qToken {
+	for i, word := range children {
+		if word.typ != qToken {
 			return false
 		}
-		if c.str == "" {
+		if word.str == "" {
 			continue
 		}
-		if s := c.str[0]; s != '+' && s != '<' && s != '~' {
-			if at := doc.terms.find(c.str); at >= 0 {
+		if s := word.str[0]; s != '+' && s != '<' && s != '~' {
+			if at := c.find(&doc.terms, word.str); at >= 0 {
 				offsets[i] = doc.terms.positions(at, nil)
 			}
 			continue
@@ -837,10 +837,10 @@ func (idx *Index) exactPhrase(n *qnode, doc *Document) bool {
 		// A word that starts like a stem, a sound or a synonym group cannot be
 		// told from one among the terms.
 		if stream == nil {
-			stream = idx.wordStream(doc)
+			stream = c.wordStream(idx, doc)
 		}
 		for _, sw := range stream {
-			if sw.w == c.str {
+			if sw.w == word.str {
 				offsets[i] = append(offsets[i], sw.pos)
 			}
 		}
@@ -860,11 +860,11 @@ type streamWord struct {
 
 // wordStream is the document's indexed words in position order:
 // RediSearch's term offsets, with their fields and positions.
-func (idx *Index) wordStream(doc *Document) []streamWord {
+func (c *docCache) wordStream(idx *Index, doc *Document) []streamWord {
 	var out []streamWord
 	for i := range idx.Fields {
 		if f := &idx.Fields[i]; f.Type == FieldText {
-			for _, w := range doc.words(i) {
+			for _, w := range c.words(doc, i) {
 				out = append(out, streamWord{w, f, doc.lang, doc.position(len(out))})
 			}
 		}

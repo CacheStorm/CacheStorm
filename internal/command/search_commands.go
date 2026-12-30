@@ -1016,7 +1016,7 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 				// A summarized text replies as it is in every dialect.
 				if text, ok := search.JSONText(idx, doc, r[0]); ok {
 					if out, changed := summarized(req, hl, r[1], text); changed {
-						expanded[r[1]] = resp.BulkString(out)
+						expanded[r[1]] = resp.BulkText(out)
 						continue
 					}
 				}
@@ -1058,18 +1058,18 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		}
 		for _, name := range o.names {
 			if v, ok := expanded[name]; ok {
-				out = append(out, resp.BulkString(name), v)
+				out = append(out, resp.BulkText(name), v)
 			} else if v, ok := values[name]; ok {
-				out = append(out, resp.BulkString(name), resp.BulkString(value(name, v)))
+				out = append(out, resp.BulkText(name), resp.BulkText(value(name, v)))
 			}
 		}
 	case doc.JSON != nil:
 		for _, y := range yields {
-			v := resp.BulkString(y[1])
+			v := resp.BulkText(y[1])
 			if f, err := strconv.ParseFloat(y[1], 64); err == nil && req.expand {
 				v = expandNumber(f)
 			}
-			out = append(out, resp.BulkString(y[0]), v)
+			out = append(out, resp.BulkText(y[0]), v)
 		}
 		if req.pipe != nil {
 			// The steps' keys: a JSON document loads none of its fields
@@ -1081,13 +1081,13 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 					}
 					if v, ok := r.Value(name); ok {
 						if r.IsNull(name) {
-							out = append(out, resp.BulkString(name), resp.NullBulkString())
+							out = append(out, resp.BulkText(name), resp.NullBulkString())
 						} else if ms := req.pipe.loadedMatches(doc.Key, name); ms != nil && req.expand {
-							out = append(out, resp.BulkString(name), expandJSONMatches(ms))
+							out = append(out, resp.BulkText(name), expandJSONMatches(ms))
 						} else if f, ok := r.PlainNumber(name); ok && req.expand {
-							out = append(out, resp.BulkString(name), expandNumber(f))
+							out = append(out, resp.BulkText(name), expandNumber(f))
 						} else {
-							out = append(out, resp.BulkString(name), resp.BulkString(v))
+							out = append(out, resp.BulkText(name), resp.BulkText(v))
 						}
 					}
 				}
@@ -1097,18 +1097,18 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 			if _, ok := yieldValue(yields, req.sortBy); !ok {
 				if f := idx.NamedField(req.sortBy); f != nil {
 					if v := sortedReply(idx, doc, f, req); v != nil {
-						out = append(out, resp.BulkString(req.sortBy), v)
+						out = append(out, resp.BulkText(req.sortBy), v)
 					}
 				}
 			}
 		}
 		switch {
 		case req.expand:
-			out = append(out, resp.BulkString("$"), expandJSONMatches([]*store.JNode{doc.JSON}))
+			out = append(out, resp.BulkText("$"), expandJSONMatches([]*store.JNode{doc.JSON}))
 		case req.multi:
-			out = append(out, resp.BulkString("$"), resp.BulkBytes(append(store.AppendJSON([]byte{'['}, doc.JSON), ']')))
+			out = append(out, resp.BulkText("$"), resp.BulkBytes(append(store.AppendJSON([]byte{'['}, doc.JSON), ']')))
 		default:
-			out = append(out, resp.BulkString("$"), resp.BulkBytes(store.AppendJSON(nil, doc.JSON)))
+			out = append(out, resp.BulkText("$"), resp.BulkBytes(store.AppendJSON(nil, doc.JSON)))
 		}
 	default:
 		values := make(map[string]string, len(doc.Fields))
@@ -1154,10 +1154,10 @@ func documentReply(idx *search.Index, doc *search.Document, req *searchRequest, 
 		for _, name := range o.names {
 			if v, ok := values[name]; ok {
 				if nulls[name] {
-					out = append(out, resp.BulkString(name), resp.NullBulkString())
+					out = append(out, resp.BulkText(name), resp.NullBulkString())
 					continue
 				}
-				out = append(out, resp.BulkString(name), resp.BulkString(value(name, v)))
+				out = append(out, resp.BulkText(name), resp.BulkText(value(name, v)))
 			}
 		}
 	}

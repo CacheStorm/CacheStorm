@@ -3,6 +3,8 @@ package search
 import (
 	"cmp"
 	"encoding/binary"
+	"hash/maphash"
+	"math/bits"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -38,27 +40,123 @@ const (
 	wordBytes = 6
 )
 
-// matchedTerm is a term the query found in a document, with its inverse
-// document frequency, the one TFIDF takes.
+// matchedTerm is a term the query found in a document: its place in the
+// document's list and its inverse document frequency, the one TFIDF takes.
 type matchedTerm struct {
-	term string
-	idf  float64
+	at  int
+	idf float64
 }
 
 // DocHighlighter summarizes the fields of one document a search returned.
 type DocHighlighter struct {
-	idx   *Index
+	*highlighting
 	doc   *Document
 	found bool
 	terms []matchedTerm
+	// at are the words the terms were found at, over all TEXT fields, and
+	// placed is set once they were looked up.
+	at     []markedWord
+	placed bool
 }
+
+// highlighting is what the documents of a page share.
+type highlighting struct {
+	idx   *Index
+	cache *docCache
+	stop  stopFilter
+	// places and marked are room for one document after another.
+	places []int
+	marked []mark
+}
+
+// markedWord is a word a term was found at: its place among those of the
+// document's TEXT fields, and the first of the terms.
+type markedWord struct{ word, term int }
+
+// stopFilter tells most words that are no stopwords by their length and first
+// byte.
+type stopFilter struct {
+	words map[string]bool
+	// lengths has, by first byte, a bit for the length of each stopword that
+	// starts so. Those of 63 bytes and more share one.
+	lengths [256]uint64
+	// short are the stopwords of up to 8 bytes as numbers, in a table each is
+	// looked for from its shortSlot on. It is at most half full.
+	short []uint64
+}
+
+const shortWord = 8
+
+func (f *stopFilter) shortSlot(n uint64) int {
+	return int(n*0x9e3779b97f4a7c15>>32) & (len(f.short) - 1)
+}
+
+// asNumber is a token of up to 8 bytes of ASCII, none of them 0, in lower case.
+func asNumber(token string) uint64 {
+	n := uint64(0)
+	for i := range len(token) {
+		c := uint64(token[i])
+		if c-'A' <= 'Z'-'A' {
+			c |= 0x20
+		}
+		n = n<<8 | c
+	}
+	return n
+}
+
+func newStopFilter(words map[string]bool) stopFilter {
+	f := stopFilter{words: words, short: make([]uint64, 2<<bits.Len(uint(len(words))))}
+	for w := range words {
+		if w == "" {
+			continue
+		}
+		f.lengths[w[0]] |= 1 << min(len(w), 63)
+		if len(w) <= shortWord && strings.ToLower(w) == w {
+			n := asNumber(w)
+			at := f.shortSlot(n)
+			for f.short[at] != 0 {
+				at = (at + 1) & (len(f.short) - 1)
+			}
+			f.short[at] = n
+		}
+	}
+	return f
+}
+
+// has reports whether a token of plain ASCII is a stopword.
+func (f *stopFilter) has(token string) bool {
+	c := token[0]
+	if c >= 'A' && c <= 'Z' {
+		c += 'a' - 'A'
+	}
+	if f.lengths[c]&(1<<min(len(token), 63)) == 0 {
+		return false
+	}
+	if len(token) > shortWord {
+		return f.words[strings.ToLower(token)]
+	}
+	n := asNumber(token)
+	for at := f.shortSlot(n); f.short[at] != 0; at = (at + 1) & (len(f.short) - 1) {
+		if f.short[at] == n {
+			return true
+		}
+	}
+	return false
+}
+
+var textSeed = maphash.MakeSeed()
+
+// textSum tells one text from another, for as long as the process runs. It is
+// never 0.
+func textSum(text string) uint64 { return maphash.String(textSeed, text) | 1 }
 
 // Highlighters reads what query n matched in each of docs, which a search of n
 // returned. The fields of a document n no longer finds are left alone.
 func (idx *Index) Highlighters(st *store.Store, n Node, opts QueryOptions, docs []*Document) []*DocHighlighter {
 	out := make([]*DocHighlighter, len(docs))
+	page := &highlighting{idx: idx}
 	for i, doc := range docs {
-		out[i] = &DocHighlighter{idx: idx, doc: doc}
+		out[i] = &DocHighlighter{highlighting: page, doc: doc}
 	}
 	if n == nil || len(docs) == 0 {
 		return out
@@ -79,6 +177,7 @@ func (idx *Index) Highlighters(st *store.Store, n Node, opts QueryOptions, docs 
 	}
 	c, done := idx.reading(st)
 	defer done()
+	page.cache, page.stop = c, newStopFilter(idx.Stopwords)
 	if c.fillTerms(idx, n) != nil {
 		return out
 	}
@@ -103,6 +202,7 @@ func (idx *Index) Highlighters(st *store.Store, n Node, opts QueryOptions, docs 
 			break
 		}
 		if h.found = d.id == h.doc.id; h.found {
+			h.doc = d
 			h.collect(e, it.match())
 		}
 		id = d.id
@@ -114,7 +214,7 @@ func (idx *Index) Highlighters(st *store.Store, n Node, opts QueryOptions, docs 
 func (h *DocHighlighter) collect(e *scoreEngine, r *match) {
 	if r.kind == matchTerm {
 		if !r.isTag && r.term != "" {
-			h.terms = append(h.terms, matchedTerm{r.term, e.rarityOf(r)})
+			h.terms = append(h.terms, matchedTerm{int(r.at), e.rarityOf(r)})
 		}
 		return
 	}
@@ -131,19 +231,108 @@ type mark struct {
 	term       int
 }
 
-// marks finds the matched words of text, the value of the TEXT field name.
+// place looks up the words the terms were found at, in the order of the text.
+func (h *DocHighlighter) place() {
+	if h.placed {
+		return
+	}
+	h.placed = true
+	for i, t := range h.terms {
+		h.places = h.doc.terms.positions(t.at, h.places[:0])
+		h.at = slices.Grow(h.at, len(h.places))
+		for _, p := range h.places {
+			h.at = append(h.at, markedWord{h.doc.tokenAt(p), i})
+		}
+	}
+	if len(h.terms) > 1 {
+		slices.SortFunc(h.at, func(a, b markedWord) int {
+			return cmp.Or(cmp.Compare(a.word, b.word), cmp.Compare(a.term, b.term))
+		})
+		h.at = slices.CompactFunc(h.at, func(a, b markedWord) bool { return a.word == b.word })
+	}
+}
+
+// wordCount is how many words a piece of a document's order has.
+func wordCount(order string) int {
+	n := 0
+	for i := range len(order) {
+		if order[i] < 0x80 {
+			n++
+		}
+	}
+	return n
+}
+
+// marks finds the matched words of text, the value of the TEXT field name. They
+// are good until the next call for a document of the page.
 func (h *DocHighlighter) marks(name, text string) []mark {
 	f := h.idx.Field(name)
 	if f == nil || f.Type != FieldText || len(h.terms) == 0 {
 		return nil
 	}
+	h.place()
+	field := h.doc.field(f.pos)
+	first := wordCount(h.doc.terms.order[:field.words.from])
+	end := first + wordCount(h.doc.terms.order[field.words.from:field.words.to])
+	from, _ := slices.BinarySearchFunc(h.at, first, func(m markedWord, word int) int { return cmp.Compare(m.word, word) })
+	to, _ := slices.BinarySearchFunc(h.at, end, func(m markedWord, word int) int { return cmp.Compare(m.word, word) })
+	at := h.at[from:to]
+	if len(at) == 0 || field.sum != textSum(text) && !h.sameWords(f, text) {
+		return nil
+	}
+	h.marked = slices.Grow(h.marked[:0], len(at))
+	word := first
+	for start := 0; start < len(text); {
+		// A token is most often plain letters and digits up to the next
+		// separator.
+		i, plain := start, true
+		for i < len(text) && !tokenSeparators[text[i]] {
+			if c := text[i]; c == '\\' {
+				plain = false
+				if i++; i == len(text) {
+					break
+				}
+			} else if c <= ' ' || c >= 0x7f {
+				plain = false
+			}
+			i++
+		}
+		token := text[start:i]
+		switch {
+		case token == "":
+		case plain && h.stop.has(token):
+		case !plain && !h.isWord(token):
+		default:
+			if word == at[0].word {
+				h.marked = append(h.marked, mark{start, wordEnd(text, start), word - first, at[0].term})
+				if at = at[1:]; len(at) == 0 {
+					return h.marked
+				}
+			}
+			word++
+		}
+		start = i + 1
+	}
+	return h.marked
+}
+
+// isWord reports whether a token is one the index takes.
+func (h *DocHighlighter) isWord(token string) bool {
+	w := normalizeToken(token)
+	return w != "" && !h.idx.Stopwords[w]
+}
+
+// sameWords reports whether a text that is not the one the index read for a
+// field has the same words. Another is a value a step wrote, or another field
+// returned under this one's name.
+func (h *DocHighlighter) sameWords(f *Field, text string) bool {
+	h.cache.mu.RLock()
+	defer h.cache.mu.RUnlock()
+	if h.cache.docs[h.doc.Key] != h.doc {
+		return false
+	}
 	at := h.doc.field(f.pos).words
-	order := []byte(h.doc.terms.order[at.from:at.to])
-	// matched keeps the term each different word matched plus one, -1 for
-	// none: finding out may take stemming it.
-	matched := make([]int32, len(h.doc.terms.list))
-	var out []mark
-	word, same := 0, true
+	order, same := []byte(h.doc.terms.order[at.from:at.to]), true
 	eachToken(text, func(start, end int) {
 		if !same || start == end {
 			return
@@ -151,32 +340,14 @@ func (h *DocHighlighter) marks(name, text string) []mark {
 		token := text[start:end]
 		if len(order) > 0 {
 			i, n := binary.Uvarint(order)
-			if indexed := h.doc.terms.text(int(i)); tokenIs(token, indexed) {
-				if matched[i] == 0 {
-					sw := streamWord{w: indexed, f: f, lang: h.doc.lang}
-					matched[i] = -1
-					if t := slices.IndexFunc(h.terms, func(t matchedTerm) bool { return h.idx.termAt(t.term, sw) }); t >= 0 {
-						matched[i] = int32(t) + 1
-					}
-				}
-				if t := matched[i]; t > 0 {
-					out = append(out, mark{start, wordEnd(text, start), word, int(t) - 1})
-				}
+			if tokenIs(token, h.cache.list.at(h.doc.terms.list[i].in).text) {
 				order = order[n:]
-				word++
 				return
 			}
 		}
-		if t := normalizeToken(token); t != "" && !h.idx.Stopwords[t] {
-			// Not the text that was indexed: a value a step wrote, or
-			// another field returned under this one's name.
-			same = false
-		}
+		same = !h.isWord(token)
 	})
-	if !same || len(order) > 0 {
-		return nil
-	}
-	return out
+	return same && len(order) == 0
 }
 
 // tokenIs reports whether word is the normalized form of token, which most
@@ -221,6 +392,7 @@ func (h *DocHighlighter) Summarize(name, text string, spec SummarizeSpec) (strin
 			return "", false
 		}
 		var b strings.Builder
+		b.Grow(len(text) + len(marks)*(len(spec.Open)+len(spec.Close)))
 		b.WriteString(text[:marks[0].start])
 		writeMarked(&b, text, marks, spec)
 		b.WriteString(text[marks[len(marks)-1].end:])

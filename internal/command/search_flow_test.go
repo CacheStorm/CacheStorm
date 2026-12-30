@@ -2,6 +2,7 @@ package command
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"regexp"
 	"slices"
@@ -78,6 +79,51 @@ func TestFlowLoaderReadsAhead(t *testing.T) {
 		f.page(c.offset, c.limit)
 		if _, err := f.read(c.read); err != nil || f.total != c.total {
 			t.Errorf("LIMIT %d %d read %d: total %d, %v, want %d", c.offset, c.limit, c.read, f.total, err, c.total)
+		}
+	}
+}
+
+// A loader before a page fills only the rows that page takes. What is counted and
+// given is what a loader that fills them all, one that names no fields, has.
+func TestFlowLoadsWhatThePageTakes(t *testing.T) {
+	apply := func(f *flow) { f.apply(parsedExpr(t, "@n + 1"), "m") }
+	filter := func(f *flow) { f.filter(parsedExpr(t, "@n > 4")) }
+	for _, c := range []struct {
+		offset, limit, read int
+		steps               func(f *flow)
+		filled              int
+	}{
+		{0, 2, math.MaxInt, nil, 2},
+		{3, 2, math.MaxInt, nil, 5},
+		{0, 3, 1, nil, 3},
+		{2, 3, 2, nil, 5},
+		{0, 20, math.MaxInt, nil, 9},
+		{0, 2, math.MaxInt, apply, 2},
+		{0, 2, math.MaxInt, filter, 9},
+	} {
+		run := func(fields []string) (filled int, seen []string) {
+			f := numberFlow(10)
+			f.gone = func(r *search.Row) bool { n, _ := r.Number("n"); return n == 1 }
+			f.load(fields, true, func(*search.Row) { filled++ })
+			if c.steps != nil {
+				c.steps(f)
+			}
+			f.page(c.offset, c.limit)
+			for {
+				rows, err := f.read(c.read)
+				if err != nil {
+					t.Fatal(err)
+				}
+				seen = append(seen, fmt.Sprint(rowNumbers(rows), f.total, givenRows(f.stages), f.stages[1].loaded))
+				if len(rows) < c.read {
+					return filled, seen
+				}
+			}
+		}
+		filled, got := run([]string{"n"})
+		_, want := run(nil)
+		if filled != c.filled || !slices.Equal(got, want) {
+			t.Errorf("LIMIT %d %d read %d: %d filled, want %d; %v, want %v", c.offset, c.limit, c.read, filled, c.filled, got, want)
 		}
 	}
 }

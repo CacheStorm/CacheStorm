@@ -128,6 +128,17 @@ func (e *scoreEngine) build(n *qnode, fields uint64) walker {
 	return e.tested(n)
 }
 
+// whole makes the walker of a query all of whose documents are visited.
+func (e *scoreEngine) whole(root *qnode) walker {
+	w := e.build(root, allFields)
+	if a, ok := w.(*anyOf); ok && a.heaped && a.first {
+		if s := e.c.spread(a); s != nil {
+			return s
+		}
+	}
+	return w
+}
+
 // firstOnly tells whether a union is content with its first match: under a
 // NOT nothing shows the others, and with a weight of 0 they score nothing.
 func (e *scoreEngine) firstOnly(n *qnode) bool { return e.inNot || n.weight == 0 }
@@ -252,7 +263,7 @@ func (e *scoreEngine) intersection(n *qnode, fields uint64) walker {
 			}
 			break
 		}
-		a.accept = func(d *Document) bool { return e.idx.exactPhrase(words, d) }
+		a.accept = func(d *Document) bool { return e.c.exactPhrase(e.idx, words, d) }
 	case n.hasSlop:
 		var near nearness
 		a.accept = func(d *Document) bool { return near.within(e, a.match(), d, n.slop, n.inOrder) }

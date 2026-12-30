@@ -11,17 +11,48 @@ import (
 
 // docTerm is one of a document's index terms.
 type docTerm struct {
-	// in is the term's record in the cache the document is filed in, nil
-	// until it is.
-	in *termPostings
-	// freq is how often the document has it, weighted by the fields, and mask
-	// the fields that do.
-	freq uint32
+	// mask are the fields that have it.
+	mask uint64
+	// in is the term's number in the cache the document is filed in, 0 until
+	// it is. There are so many of these that a pointer in each would keep the
+	// garbage collector busy.
+	in uint32
 	// at is where the term's positions start in the document's places. They
 	// end where the next term's start.
-	at   uint32
-	mask uint64
+	at uint32
 }
+
+// readTerm is a term as the builder found it, and how often the document has
+// it, weighted by the fields.
+type readTerm struct {
+	*word
+	freq uint32
+}
+
+// termList numbers the terms of a cache, from 1.
+type termList struct {
+	all  []*termPostings
+	free []uint32
+}
+
+// add gives p a number.
+func (l *termList) add(p *termPostings) {
+	if last := len(l.free) - 1; last >= 0 {
+		p.number, l.free = l.free[last], l.free[:last]
+		l.all[p.number-1] = p
+		return
+	}
+	l.all = append(l.all, p)
+	p.number = uint32(len(l.all))
+}
+
+// drop frees the number of a term no document in the cache has.
+func (l *termList) drop(p *termPostings) {
+	l.all[p.number-1] = nil
+	l.free = append(l.free, p.number)
+}
+
+func (l *termList) at(number uint32) *termPostings { return l.all[number-1] }
 
 // docTerms are the index terms of a document, in the order it first gave
 // them, which is that of RediSearch 8.12's forward index.
@@ -29,7 +60,7 @@ type docTerms struct {
 	list []docTerm
 	// read are the terms as the builder found them, until the document is
 	// filed.
-	read []*word
+	read []readTerm
 	// places are the positions of each term in the document's text, from 1
 	// and increasing: the first one and then the steps between them, as
 	// uvarints.
@@ -39,22 +70,14 @@ type docTerms struct {
 	order string
 }
 
-// text is the term at i.
-func (t *docTerms) text(i int) string {
-	if in := t.list[i].in; in != nil {
-		return in.text
+// find returns the place of a term in the list of a document of the cache, -1
+// when it is not there.
+func (c *docCache) find(t *docTerms, term string) int {
+	p := c.terms[term]
+	if p == nil {
+		return -1
 	}
-	return t.read[i].text
-}
-
-// find returns the place of a term in the list, -1 when it is not there.
-func (t *docTerms) find(term string) int {
-	for i := range t.list {
-		if t.text(i) == term {
-			return i
-		}
-	}
-	return -1
+	return slices.IndexFunc(t.list, func(d docTerm) bool { return d.in == p.number })
 }
 
 // positions appends the positions of the term at i to out.
@@ -105,7 +128,7 @@ type termsBuilder struct {
 	// number is that of the document at work.
 	number uint64
 	list   []docTerm
-	read   []*word
+	read   []readTerm
 	// seen are the terms, by place in list, and their positions in the
 	// order of the text, and order the words of the TEXT fields.
 	seen    []termAtPos
@@ -212,12 +235,12 @@ func (b *termsBuilder) soundOf(w *word) *word {
 func (b *termsBuilder) add(w *word, freq uint32, field uint64, pos uint32) {
 	if w.by != b.number {
 		w.by, w.at = b.number, uint32(len(b.list))
-		b.list, b.read = append(b.list, docTerm{}), append(b.read, w)
+		b.list, b.read = append(b.list, docTerm{}), append(b.read, readTerm{word: w})
 	}
 	t := &b.list[w.at]
-	t.freq += freq
 	t.mask |= field
-	b.maxFreq = max(b.maxFreq, t.freq)
+	b.read[w.at].freq += freq
+	b.maxFreq = max(b.maxFreq, b.read[w.at].freq)
 	if pos != 0 {
 		b.seen = append(b.seen, termAtPos{w.at, pos})
 	}
@@ -265,8 +288,9 @@ func (b *termsBuilder) done() docTerms {
 // document's terms.
 type wordSpan struct{ from, to uint32 }
 
-// words are the words of a TEXT field, in the order of the text.
-func (d *Document) words(field int) []string {
+// words are the words of a TEXT field of a document of the cache, in the order of
+// the text.
+func (c *docCache) words(d *Document, field int) []string {
 	at := d.field(field).words
 	if at.from == at.to {
 		return nil
@@ -276,7 +300,7 @@ func (d *Document) words(field int) []string {
 	for len(order) > 0 {
 		i, n := binary.Uvarint(order)
 		order = order[n:]
-		out = append(out, d.terms.text(int(i)))
+		out = append(out, c.list.at(d.terms.list[i].in).text)
 	}
 	return out
 }
@@ -285,9 +309,11 @@ func (d *Document) words(field int) []string {
 // for each what a query reads of the term there. A document that left the
 // index stays, marked gone, until enough of them can be taken out at once.
 type termPostings struct {
-	text  string
-	docs  postings
-	spots []termSpot
+	text string
+	// number is the term's in the cache's list.
+	number uint32
+	docs   postings
+	spots  []termSpot
 	// live is how many of the documents are not gone.
 	live int
 	// seen are the fields the term was indexed in since its postings began:
@@ -302,15 +328,15 @@ type termPostings struct {
 // there.
 type termSpot struct{ at, freq uint32 }
 
-func (p *termPostings) add(d *Document, at int) {
+func (p *termPostings) add(d *Document, at int, freq uint32) {
 	t := &d.terms.list[at]
-	t.in = p
+	t.in = p.number
 	if p.live == 0 {
 		p.seen = 0
 	}
 	p.live++
 	p.seen |= t.mask
-	spot := termSpot{uint32(at), t.freq}
+	spot := termSpot{uint32(at), freq}
 	if n := len(p.docs); n == 0 || p.docs[n-1].id <= d.id {
 		p.docs, p.spots = append(p.docs, d), append(p.spots, spot)
 		return

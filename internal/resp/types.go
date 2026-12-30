@@ -1,6 +1,9 @@
 package resp
 
-import "strconv"
+import (
+	"strconv"
+	"unsafe"
+)
 
 type Type byte
 
@@ -69,6 +72,15 @@ func BulkString(s string) *Value {
 		return &Value{Type: TypeBulkString, Bulk: []byte{}}
 	}
 	return &Value{Type: TypeBulkString, Bulk: []byte(s)}
+}
+
+// BulkText is BulkString without a copy: the bytes are the string's own, for a
+// reply that is only written.
+func BulkText(s string) *Value {
+	if s == "" {
+		return BulkString(s)
+	}
+	return &Value{Type: TypeBulkString, Bulk: unsafe.Slice(unsafe.StringData(s), len(s))}
 }
 
 func NullValue() *Value {

@@ -1,8 +1,10 @@
 package search
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 
@@ -14,9 +16,14 @@ func highlighterFor(text string, terms ...string) *DocHighlighter {
 	if err != nil {
 		panic(err)
 	}
-	h := &DocHighlighter{idx: idx, found: true, doc: documentOf(idx, text)}
+	c, doc := &docCache{}, documentOf(idx, text)
+	c.reset()
+	c.index(idx, doc, true)
+	h := &DocHighlighter{highlighting: &highlighting{idx: idx, cache: c, stop: newStopFilter(idx.Stopwords)}, found: true, doc: doc}
 	for i, term := range terms {
-		h.terms = append(h.terms, matchedTerm{term, float64(i + 1)})
+		if at := c.find(&doc.terms, term); at >= 0 {
+			h.terms = append(h.terms, matchedTerm{at, float64(i + 1)})
+		}
 	}
 	return h
 }
@@ -88,21 +95,18 @@ func TestSummaryOpeningKeepsFirstRune(t *testing.T) {
 
 func TestHighlightAtTheLimits(t *testing.T) {
 	text := "one foo two"
-	h := highlighterFor(text, "foo")
 	most := SummarizeSpec{Mode: SynopsisMode, Frags: math.MaxUint16, Len: math.MaxInt32, Separator: "|"}
 	for _, c := range []struct{ query, text, want string }{
 		{"foo", text, "foo |"},
 		{"none", text, "one foo"},
 		{"none", "", ""},
 	} {
-		h.terms[0].term = c.query
-		h.doc = documentOf(h.idx, c.text)
+		h := highlighterFor(c.text, c.query)
 		if got, ok := h.Summarize("b", c.text, most); !ok || got != c.want {
 			t.Errorf("%s in %q: %q %v, want %q", c.query, c.text, got, ok, c.want)
 		}
 	}
-	h.terms[0].term = "foo"
-	h.doc = documentOf(h.idx, text)
+	h := highlighterFor(text, "foo")
 	for _, other := range []string{"foo", "one foo two three", "one bar foo", ""} {
 		if got, ok := h.Summarize("b", other, SummarizeSpec{Mode: HighlightMode, Open: "<", Close: ">"}); ok {
 			t.Errorf("%q, not the indexed text, highlighted as %q", other, got)
@@ -129,5 +133,111 @@ func TestTokenIsNormalizes(t *testing.T) {
 		if got, want := tokenIs(token, other), normalizeToken(token) == other; got != want {
 			t.Fatalf("tokenIs(%q, %q) = %v", token, other, got)
 		}
+	}
+}
+
+// The words marked are those a comparison of each with the query's terms finds,
+// in texts with stopwords, escapes, capitals and other alphabets, and as long as
+// the words are those that were indexed.
+func TestMarksAreTheWordsOfTheTerms(t *testing.T) {
+	idx, r, st := wordyIndex(t), rand.New(rand.NewSource(5)), store.NewStore()
+	extra := []string{"The", "of", "A", `foo\-bar`, `\`, "Straße", "ÇOK", "\x01", "x\x01y", "", "K", `the\`, "running,runs", "RUN"}
+	text := func(most int) string {
+		words := strings.Split(wordyText(r, most), " ")
+		for i := range words {
+			if r.Intn(3) == 0 {
+				words[i] = extra[r.Intn(len(extra))]
+			}
+		}
+		return strings.Join(words, []string{" ", ", ", "  ", "\t"}[r.Intn(4)])
+	}
+	marked, resent := 0, 0
+	for i := range 1500 {
+		key := fmt.Sprint("d", r.Intn(20))
+		fields := []string{"title", text(4), "body", text(60), "plain", text(8)}
+		st.Set(key, hashOf(fields...), store.SetOptions{})
+		idx.Touch(st, key)
+		n, err := ParseQuery(idx, strings.Join(slices.DeleteFunc(strings.Fields(wordyText(r, 4)+" run f*"), func(string) bool { return r.Intn(3) == 0 }), "|"), QueryOptions{})
+		if err != nil {
+			continue
+		}
+		docs, err := idx.Matches(st, n, QueryOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, h := range idx.Highlighters(st, n, QueryOptions{}, docs) {
+			if !h.found {
+				t.Fatalf("%s is not found again", h.doc.Key)
+			}
+			doc := idx.Content(st, h.doc.Key)
+			for _, kv := range doc.Fields {
+				if f := idx.Field(kv[0]); f == nil || f.Type != FieldText {
+					continue
+				}
+				sent := kv[1]
+				switch r.Intn(4) {
+				case 0:
+					sent = strings.ReplaceAll(sent, " ", " ,")
+				case 1:
+					sent += " another"
+				}
+				got, want := slices.Clone(h.marks(kv[0], sent)), comparedMarks(h, kv[0], sent)
+				if len(got) != len(want) || len(got) > 0 && !slices.Equal(got, want) {
+					t.Fatalf("%d: %q of %q marks %v, want %v", i, kv[0], sent, got, want)
+				}
+				marked += len(got)
+				if sent != kv[1] {
+					resent += len(got)
+				}
+			}
+		}
+	}
+	if marked < 1000 || resent < 100 {
+		t.Errorf("only %d words were marked, %d in other texts", marked, resent)
+	}
+}
+
+func comparedMarks(h *DocHighlighter, name, text string) []mark {
+	f, c := h.idx.Field(name), h.cache
+	words := c.words(h.doc, f.pos)
+	var out []mark
+	at := 0
+	for _, s := range tokenSpans(text) {
+		if h.idx.Stopwords[s.tok] {
+			continue
+		}
+		if at == len(words) || words[at] != s.tok {
+			return nil
+		}
+		sw := streamWord{w: s.tok, f: f, lang: h.doc.lang}
+		if i := slices.IndexFunc(h.terms, func(m matchedTerm) bool { return h.idx.termAt(c.list.at(h.doc.terms.list[m.at].in).text, sw) }); i >= 0 {
+			out = append(out, mark{s.start, wordEnd(text, s.start), at, i})
+		}
+		at++
+	}
+	if at != len(words) {
+		return nil
+	}
+	return out
+}
+
+func TestStopFilterKnowsTheStopwords(t *testing.T) {
+	words := stopwordSet(DefaultStopwords)
+	for _, w := range []string{"stopword", "stopwords", "averyveryverylongone", "42", "a_b"} {
+		words[w] = true
+	}
+	f := newStopFilter(words)
+	tried := []string{"stopwore", "tha", "thf", "x", "zz", "b", "AS", "THEIR", "StopWord", "STOPWORDS", "stopwordz", "A_B", "a?b", "4", "442"}
+	for w := range words {
+		tried = append(tried, w, strings.ToUpper(w), w+"s", w[1:]+w[:1])
+	}
+	for _, w := range tried {
+		if got, want := f.has(w), words[strings.ToLower(w)]; got != want {
+			t.Errorf("%q: %v, want %v", w, got, want)
+		}
+	}
+	none := newStopFilter(nil)
+	if none.has("the") {
+		t.Error("a filter without words has one")
 	}
 }

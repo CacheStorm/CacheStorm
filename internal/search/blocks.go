@@ -93,25 +93,25 @@ func (list blockList) remove(id int64) blockList {
 }
 
 // add files a document of the cache in the lists it is in.
-func (c blockCount) add(idx *Index, d *Document) {
+func (c *docCache) addBlocks(idx *Index, d *Document) {
 	for i := range d.terms.list {
-		p := d.terms.list[i].in
+		p := c.list.at(d.terms.list[i].in)
 		p.blocks = p.blocks.add(d.id, termsPerBlock)
 	}
-	eachTag(idx, d, func(key tagKey) { c.tags[key] = c.tags[key].add(d.id, tagsPerBlock) })
+	eachTag(idx, d, func(key tagKey) { c.blocks.tags[key] = c.blocks.tags[key].add(d.id, tagsPerBlock) })
 }
 
 // remove takes out a document that was filed.
-func (c blockCount) remove(idx *Index, d *Document) {
+func (c *docCache) removeBlocks(idx *Index, d *Document) {
 	for i := range d.terms.list {
-		p := d.terms.list[i].in
+		p := c.list.at(d.terms.list[i].in)
 		p.blocks = p.blocks.remove(d.id)
 	}
 	eachTag(idx, d, func(key tagKey) {
-		if list := c.tags[key].remove(d.id); len(list) > 0 {
-			c.tags[key] = list
+		if list := c.blocks.tags[key].remove(d.id); len(list) > 0 {
+			c.blocks.tags[key] = list
 		} else {
-			delete(c.tags, key)
+			delete(c.blocks.tags, key)
 		}
 	})
 }

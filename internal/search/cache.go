@@ -62,6 +62,7 @@ type docCache struct {
 	// field (by schema position). A document frequency is a posting's
 	// length.
 	terms map[string]*termPostings
+	list  termList
 	tags  map[int]map[string]postings
 	// all are the documents by id.
 	all postings
@@ -92,6 +93,7 @@ func (c *docCache) reset() {
 	c.bytes.Store(0)
 	c.docs = make(map[string]*Document)
 	c.terms = make(map[string]*termPostings)
+	c.list = termList{}
 	c.all = nil
 	c.table = table{}
 	c.emptied = nil
@@ -131,7 +133,7 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 		c.bytes.Add(-d.size())
 		d.gone = true
 		for i := range d.terms.list {
-			p := d.terms.list[i].in
+			p := c.list.at(d.terms.list[i].in)
 			if p.drop(); p.live == 0 {
 				c.emptied = append(c.emptied, p)
 			}
@@ -147,16 +149,19 @@ func (c *docCache) index(idx *Index, d *Document, add bool) {
 	}
 	if add {
 		for i, w := range d.terms.read {
-			p := d.terms.list[i].in
-			if p == nil {
+			var p *termPostings
+			if in := d.terms.list[i].in; in != 0 {
+				p = c.list.at(in)
+			} else {
 				p = c.terms[w.text]
 			}
 			if p == nil {
 				p = &termPostings{text: w.text, blocks: c.blocks.left[w.text]}
 				delete(c.blocks.left, w.text)
 				c.terms[w.text] = p
+				c.list.add(p)
 			}
-			p.add(d, i)
+			p.add(d, i, w.freq)
 		}
 		d.terms.read = nil
 		c.addSuffixTerms(idx, d)
@@ -202,6 +207,7 @@ func (c *docCache) forgetTerms() {
 	for _, p := range c.emptied {
 		if p.live == 0 && c.terms[p.text] == p {
 			delete(c.terms, p.text)
+			c.list.drop(p)
 			if len(p.blocks) > 0 {
 				c.blocks.left[p.text] = p.blocks
 			}
@@ -276,7 +282,7 @@ func (c *docCache) addSuffixTerms(idx *Index, d *Document) {
 		return
 	}
 	for i := range d.terms.list {
-		term := d.terms.text(i)
+		term := c.list.at(d.terms.list[i].in).text
 		if d.terms.list[i].mask&mask == 0 || term == "" || term[0] == '+' || term[0] == '<' || term[0] == '~' || c.suffix.has(term) {
 			continue
 		}
@@ -648,7 +654,7 @@ func (c *docCache) syncLocked(idx *Index, st *store.Store) {
 		slices.SortFunc(all, func(a, b *Document) int { return cmp.Compare(a.id, b.id) })
 		for _, d := range all {
 			c.index(idx, d, true)
-			c.blocks.add(idx, d)
+			c.addBlocks(idx, d)
 		}
 		c.minID = int64(-len(rest))
 		c.generation = gen
@@ -778,7 +784,7 @@ func (c *docCache) refreshLocked(idx *Index, key string, seq int64, doc *Documen
 	if !ok {
 		c.skipped++
 		if had {
-			c.blocks.remove(idx, old)
+			c.removeBlocks(idx, old)
 		}
 		return nil
 	}
@@ -786,9 +792,9 @@ func (c *docCache) refreshLocked(idx *Index, key string, seq int64, doc *Documen
 	c.index(idx, doc, true)
 	// The new values go in before the garbage collector, run after the
 	// write, takes the old ones out.
-	c.blocks.add(idx, doc)
+	c.addBlocks(idx, doc)
 	if had {
-		c.blocks.remove(idx, old)
+		c.removeBlocks(idx, old)
 	}
 	return doc
 }
@@ -972,7 +978,7 @@ func (e *scoreEngine) describe(h *Hit, found *match, opts QueryOptions) {
 
 // hits are the documents a query matches, scored.
 func (e *scoreEngine) hits(root *qnode, opts QueryOptions) []Hit {
-	w := e.build(root, allFields)
+	w := e.whole(root)
 	if w == nil {
 		return nil
 	}
@@ -988,7 +994,7 @@ func (e *scoreEngine) hits(root *qnode, opts QueryOptions) []Hit {
 
 // documents are those a query matches.
 func (e *scoreEngine) documents(root *qnode) []*Document {
-	w := e.build(root, allFields)
+	w := e.whole(root)
 	if w == nil {
 		return nil
 	}
@@ -1008,7 +1014,7 @@ func (e *scoreEngine) best(root *qnode, opts QueryOptions, keep int) (hits []Hit
 	if scorer == scorerBM25Norm {
 		return nil, 0, false
 	}
-	w := e.build(root, allFields)
+	w := e.whole(root)
 	if w == nil {
 		return nil, 0, true
 	}
@@ -1220,7 +1226,7 @@ func (idx *Index) TagValues(st *store.Store, f *Field) []string {
 }
 
 // termCost is what a term of a document takes there and in the term's postings.
-const termCost = 40
+const termCost = 32
 
 // size estimates the memory a cached document and its postings take.
 func (d *Document) size() int64 {

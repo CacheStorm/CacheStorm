@@ -3,7 +3,6 @@ package command
 import (
 	"errors"
 	"math"
-	"slices"
 
 	"github.com/cachestorm/cachestorm/internal/search"
 )
@@ -30,6 +29,10 @@ type flow struct {
 	release func(r *search.Row)
 	// state holds the error the expressions left.
 	state search.EvalState
+	// most, while the flow is laid out, is set after a loader whose rows come
+	// one for one to where the flow ends: how many of them can be of use, for
+	// a page to say.
+	most *int
 }
 
 // rowSource gives the next row, nil once there are none.
@@ -84,6 +87,7 @@ func (f *flow) add(name string, build func(in rowSource) rowSource) *stage {
 		return next()
 	}
 	f.stages = append(f.stages, s)
+	f.most = nil
 	return s
 }
 
@@ -94,6 +98,7 @@ func (f *flow) from(name string, src rowSource) {
 
 // each runs a function on every row that passes.
 func (f *flow) each(name string, run func(r *search.Row) error) *stage {
+	defer func(most *int) { f.most = most }(f.most)
 	return f.add(name, func(in rowSource) rowSource {
 		return func() (*search.Row, error) {
 			r, err := in()
@@ -164,16 +169,24 @@ func (f *flow) free(r *search.Row) {
 // load reads fields into the rows. With search-workers on a query's own
 // loader takes as many rows as the reader wants before it loads them, so
 // that the workers hold the data once for all of them: the stages before it
-// have then run on rows the reply may not come to.
+// have then run on rows the reply may not come to. Rows past those that a page
+// after it lets by are read and counted, but nothing is loaded into them, unless
+// the loader names no fields: what a LOAD * comes across, the reply lists.
 func (f *flow) load(fields []string, ahead bool, run func(r *search.Row)) {
 	var s *stage
+	most, given := math.MaxInt, 0
 	load := func(r *search.Row) bool {
 		if f.gone != nil && f.gone(r) {
 			f.drop()
 			return false
 		}
-		run(r)
 		s.loaded++
+		if given == most {
+			f.free(r)
+			return false
+		}
+		given++
+		run(r)
 		return true
 	}
 	s = f.add(loaderStage, func(in rowSource) rowSource {
@@ -184,6 +197,9 @@ func (f *flow) load(fields []string, ahead bool, run func(r *search.Row)) {
 		return f.batched(in, atOnce, load)
 	})
 	s.fields = fields
+	if len(fields) > 0 {
+		f.most = &most
+	}
 }
 
 // drop takes a row off the total. A cursor's later read counts from
@@ -200,9 +216,9 @@ func (f *flow) batched(in rowSource, size func() int, run func(r *search.Row) bo
 		defer func() { f.want = wanted }()
 		for len(held) == 0 && !ended {
 			f.want = wanted
-			for n := size(); len(held) < n; {
+			for n, taken := size(), 0; taken < n; taken++ {
 				if n > 1 {
-					f.want = n - len(held)
+					f.want = n - taken
 				}
 				r, err := in()
 				if err != nil {
@@ -212,9 +228,10 @@ func (f *flow) batched(in rowSource, size func() int, run func(r *search.Row) bo
 					ended = true
 					break
 				}
-				held = append(held, r)
+				if run(r) {
+					held = append(held, r)
+				}
 			}
-			held = slices.DeleteFunc(held, func(r *search.Row) bool { return !run(r) })
 		}
 		if len(held) == 0 {
 			return nil, nil
@@ -282,6 +299,9 @@ func (f *flow) all(in rowSource, take func(r *search.Row) error) error {
 func (f *flow) page(offset, limit int) {
 	if limit <= 0 {
 		limit = math.MaxInt
+	}
+	if f.most != nil && limit <= math.MaxInt-offset {
+		*f.most = offset + limit
 	}
 	f.add("Pager/Limiter", func(in rowSource) rowSource {
 		skip := func() (*search.Row, error) {

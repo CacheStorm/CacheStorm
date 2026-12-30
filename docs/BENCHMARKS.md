@@ -131,6 +131,18 @@ Documents of 1.9 MB, ms of server CPU for `JSON.SET` / `JSON.GET` of the whole, 
 | 250,000 integers | 38 / 8 | 8 / 3.5 | 8 / 4.3 | 7.8 | 1.0 | 3.3 |
 | 1,800 texts of 1 KB | 6.4 / 5.5 | 2.7 / 1.5 | 1.2 / 1.9 | 2.0 | 2.0 | 2.0 |
 
+Search after 0.5.4, 6,000 documents of 300 words, one client, ms of server CPU / of time a query, best of three interleaved runs on a busy machine; "before" is the commit before these changes:
+
+| | Before | Now | Redis 8.12 |
+|---|---|---|---|
+| `w1 w5`, 100 documents | 2.1 / 1.0 | 1.0 / 0.8 | 0.7 / 0.9 |
+| the same with `HIGHLIGHT` | 4.8 / 2.6 | 1.9 / 1.6 | 1.1 / 1.4 |
+| the same with `SUMMARIZE` | 3.9 / 2.6 | 2.3 / 1.9 | 1.4 / 1.8 |
+| `w1 w5` with `HIGHLIGHT`, 10 documents | 0.7 / 0.5 | 0.4 / 0.4 | 0.6 / 0.6 |
+| `w10*` (110 words) with `HIGHLIGHT`, 100 documents | 7.9 / 7.2 | 3.2 / 2.7 | 3.0 / 3.5 |
+| `FT.AGGREGATE i * LOAD 1 @n LIMIT 0 10` | 9.9 / 2.5 | 0.6 / 0.4 | 3.0 / 3.3 |
+| `w1 w5` by `TFIDF`, ten best | 0.5 / 0.5 | 0.5 / 0.5 | 0.6 / 0.6 |
+
 While Redis runs the script every other client waits, as it waits while CacheStorm's whole-gate invalidation runs; the waits follow the invalidation times above. Memory is where Redis is still ahead, on the key itself: a tag costs a key 25 bytes on CacheStorm and 33 on Redis, but an untagged string key 124 bytes against 87 (Go's map slot, the 48-byte entry and the separately allocated key and value), and the Go heap keeps more free memory around the live data than jemalloc does. Memory is measured after `MEMORY PURGE`, as the change in the allocator's figure (`used_memory_heap` on CacheStorm, `allocator_allocated` on Redis) and in RSS while 200,000 keys are added.
 
 `redis-benchmark` (from the same image, one million random keys, 50 clients, pipelines of 16) on the same run: SET 830k vs 436k/s, GET 878k vs 626k/s, INCR 876k vs 650k/s, LPUSH 552k vs 443k/s; `HSET`, which `redis-benchmark` sends to one hash, 450k vs 580k/s. On one hot key the 50 connections queue on one stripe of the write gate and most of the time goes to handing it from goroutine to goroutine, which single-threaded Redis never does.

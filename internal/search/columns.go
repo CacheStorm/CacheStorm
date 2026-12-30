@@ -283,7 +283,7 @@ func (t *table) living(slots []uint32) []uint32 {
 // slots are those of the documents a query matches, in the order of their ids.
 // They may be the table's own.
 func (e *scoreEngine) slots(root *qnode) []uint32 {
-	w := e.build(root, allFields)
+	w := e.whole(root)
 	if w == nil {
 		return nil
 	}

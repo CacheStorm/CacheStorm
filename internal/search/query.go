@@ -71,9 +71,11 @@ type docField struct {
 	strs []string // TAG tags
 	// words are a TEXT field's words (Document.words).
 	words wordSpan
-	nums  []float64
-	vec   []float64 // a VECTOR field's vector
-	raw   []string  // full documents and SORTABLE fields
+	// sum is that of the text the words are of (textSum), 0 for several texts.
+	sum  uint64
+	nums []float64
+	vec  []float64 // a VECTOR field's vector
+	raw  []string  // full documents and SORTABLE fields
 	// shape is a GEOSHAPE field's point or polygon.
 	shape *geoShape
 }
@@ -125,6 +127,18 @@ func (d *Document) position(ord int) int {
 	return ord + 1 + int(extra)
 }
 
+// tokenAt is the place among the TEXT tokens of the one at a position.
+func (d *Document) tokenAt(position int) int {
+	extra := 0
+	for _, g := range d.gaps {
+		if int(g.at)+1+int(g.extra) > position {
+			break
+		}
+		extra = int(g.extra)
+	}
+	return position - 1 - extra
+}
+
 // termWeight is what one occurrence adds to a term's frequency and the
 // document's length: the field weight, at least 1.
 func termWeight(w float64) uint32 {
@@ -157,6 +171,10 @@ type loadFailure struct {
 	kept bool
 }
 
+// fieldsAtHand is how many fields of a hash read as a whole are looked at for
+// one of the schema's before the hash is asked.
+const fieldsAtHand = 16
+
 // load is Load that also reports why a document fails. check only checks
 // the values, without tokenizing the text.
 func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Document, *loadFailure) {
@@ -177,13 +195,17 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 		}
 		v.RLock()
 		if full {
+			doc.Fields = make([][2]string, 0, v.Len())
 			v.Range(func(f string, val []byte) bool {
 				doc.Fields = append(doc.Fields, [2]string{f, string(val)})
 				return true
 			})
 		}
-		for i, f := range idx.Fields {
-			if val, ok := v.Get(f.Identifier); ok {
+		for i := range idx.Fields {
+			f := &idx.Fields[i]
+			if at := slices.IndexFunc(doc.Fields[:min(len(doc.Fields), fieldsAtHand)], func(kv [2]string) bool { return kv[0] == f.Identifier }); at >= 0 {
+				values[i] = []string{doc.Fields[at][1]}
+			} else if val, ok := v.Get(f.Identifier); ok {
 				values[i] = []string{string(val)}
 			}
 		}
@@ -379,6 +401,9 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 				gap = uint32(max(multiTextSlop()-1, 0))
 			}
 			df.words.from = uint32(len(terms.order))
+			if len(values[i]) == 1 {
+				df.sum = textSum(values[i][0])
+			}
 			for vi, raw := range values[i] {
 				if vi > 0 {
 					lastPos += gap

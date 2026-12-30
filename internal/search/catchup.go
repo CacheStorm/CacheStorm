@@ -40,7 +40,9 @@ func (c *docCache) readAll(idx *Index, jobs []reading) {
 				if j.doc != nil {
 					terms := &j.doc.terms
 					for i, w := range terms.read {
-						terms.list[i].in = c.terms[w.text]
+						if p := c.terms[w.text]; p != nil {
+							terms.list[i].in = p.number
+						}
 					}
 				}
 			}
