@@ -320,7 +320,7 @@ func (r *Reader) readMultiBulk(client bool) (string, [][]byte, error) {
 	if client {
 		limit, maxBulk = queryBufferLimit.Load(), protoMaxBulkLen.Load()
 	}
-	var name string
+	var known knownName
 	for i := int64(0); i < count; i++ {
 		b, err := r.rd.ReadByte()
 		if err != nil {
@@ -333,7 +333,7 @@ func (r *Reader) readMultiBulk(client bool) (string, [][]byte, error) {
 		if i == 0 && client {
 			into = &r.name
 		}
-		arg, err := r.readCommandBulk(limit-size, maxBulk, unauth, into)
+		arg, err := r.readCommandBulk(limit-size, maxBulk, unauth, into, client && known.lends)
 		if err != nil {
 			return "", nil, unexpectedEOF(err)
 		}
@@ -346,14 +346,12 @@ func (r *Reader) readMultiBulk(client bool) (string, [][]byte, error) {
 		if i == 0 {
 			// The name is not kept as an argument, so a known one is the
 			// shared string and the bytes it was read into are reused.
-			name = internedName(arg)
+			known = lookupName(arg)
 			args = append(args[:0], nil)
 		}
 	}
-	return name, args[1:], nil
+	return known.name, args[1:], nil
 }
-
-func internedName(b []byte) string { return lookupName(b).name }
 
 func lookupName(b []byte) knownName {
 	if m := commandNames.Load(); m != nil {
@@ -365,11 +363,12 @@ func lookupName(b []byte) knownName {
 }
 
 // readCommandBulk reads one bulk-string argument. A large argument is read
-// in chunks, so the memory held grows with the bytes actually received and a
+// in chunks, so the memory held is at most eight times the bytes received and a
 // header announcing 512 MB costs nothing until the data arrives.
 // With into set, an argument of at most maxInternedName bytes is read into
-// *into, reused from one command to the next.
-func (r *Reader) readCommandBulk(room, maxBulk int64, unauth bool, into *[]byte) ([]byte, error) {
+// *into, reused from one command to the next, and with lends a large one into
+// a buffer that holds until ReturnArgs.
+func (r *Reader) readCommandBulk(room, maxBulk int64, unauth bool, into *[]byte, lends bool) ([]byte, error) {
 	line, err := r.readBoundedLine(true)
 	if err == ErrLineTooLong {
 		return nil, ErrBulkCountTooBig
@@ -388,33 +387,53 @@ func (r *Reader) readCommandBulk(room, maxBulk int64, unauth bool, into *[]byte)
 		return nil, ErrQueryBufferLimit
 	}
 
-	const chunk = 1 << 20
 	var buf []byte
-	if into != nil && size <= maxInternedName {
+	switch {
+	case into != nil && size <= maxInternedName:
 		if int64(cap(*into)) < size {
 			*into = make([]byte, maxInternedName)
 		}
 		buf = (*into)[:size]
-		if _, err := io.ReadFull(r.rd, buf); err != nil {
-			return nil, err
-		}
-	} else if size <= chunk {
-		buf = make([]byte, size)
-		if _, err := io.ReadFull(r.rd, buf); err != nil {
-			return nil, err
-		}
-	} else {
-		var b bytes.Buffer
-		b.Grow(chunk)
-		if _, err := io.CopyN(&b, r.rd, size); err != nil {
-			return nil, err
-		}
-		buf = b.Bytes()
+		_, err = io.ReadFull(r.rd, buf)
+	case lends && size >= largeArg:
+		large := r.lendLarge()
+		*large, err = r.readLarge(*large, size)
+		buf = (*large)[:len(*large):len(*large)]
+	default:
+		buf, err = r.readLarge(nil, size)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if err := r.readCRLF(); err != nil {
 		return nil, err
 	}
 	return buf, nil
+}
+
+// readLarge reads size bytes, into buf when they fit.
+func (r *Reader) readLarge(buf []byte, size int64) ([]byte, error) {
+	const chunk = 1 << 20
+	if buf != nil && int64(cap(buf)) >= size {
+		buf = buf[:size]
+		_, err := io.ReadFull(r.rd, buf)
+		return buf, err
+	}
+	buf = nil
+	room := size
+	if size > chunk {
+		room = chunk / 4
+	}
+	for got := int64(0); ; room = min(size, 8*got) {
+		grown := make([]byte, room)
+		copy(grown, buf)
+		if _, err := io.ReadFull(r.rd, grown[got:]); err != nil {
+			return buf, err
+		}
+		if buf, got = grown, room; got == size {
+			return buf, nil
+		}
+	}
 }
 
 func (r *Reader) readInline() (string, [][]byte, error) {

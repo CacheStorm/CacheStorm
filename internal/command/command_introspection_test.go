@@ -72,7 +72,7 @@ func TestCommandIntrospectionReplies(t *testing.T) {
 func TestCommandMetaCoversRedisTable(t *testing.T) {
 	for name := range redisNativeCommandSpecs {
 		m := redisCommandMeta(name)
-		if m == nil || m.docs == nil {
+		if m == nil || m.docs() == nil {
 			t.Fatalf("%s has no generated COMMAND INFO/DOCS entry", name)
 		}
 		if m.arity != redisNativeCommandSpecs[name].Arity {
@@ -111,10 +111,10 @@ func TestCommandDocsAreOurOwnWords(t *testing.T) {
 		if commandSummary(name) == "" {
 			t.Errorf("%s has no summary", name)
 		}
-		check(name, redisCommandMeta(name).docs)
+		check(name, redisCommandMeta(name).docs())
 	}
 	for name, raw := range redisModuleCommands {
-		if docs := moduleCommand(name).docs; docs != nil {
+		if docs := moduleCommand(name).docs(); docs != nil {
 			check(name, docs)
 		}
 		if strings.Contains(raw.docs, "$7\r\nsummary\r\n") {
@@ -145,7 +145,7 @@ func TestHelpDescribesEverySubcommand(t *testing.T) {
 				t.Errorf("%s %s has no summary", container, sub)
 			}
 		}
-		if subs := pairsField(redisCommandMeta(container).docs, "subcommands"); subs != nil {
+		if subs := pairsField(redisCommandMeta(container).docs(), "subcommands"); subs != nil {
 			for i := 0; i < len(subs.Array); i += 2 {
 				_, sub, _ := strings.Cut(string(subs.Array[i].Bulk), "|")
 				if !listed[sub] && sub != "slaves" && sub != "syncslots" {

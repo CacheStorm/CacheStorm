@@ -230,7 +230,7 @@ func (idx *Index) load(key string, entry *store.Entry, full, check bool) (*Docum
 			vals, err := jsonFieldValues(f.Type, ms)
 			// A SORTABLE field's sorting vector keeps an array's first
 			// value, which an empty array lacks: RediSearch fails it.
-			if err == nil && f.Sortable && len(ms) == 1 && ms[0].Node.Kind == store.JArray && len(ms[0].Node.Arr()) == 0 {
+			if err == nil && f.Sortable && len(ms) == 1 && ms[0].Node.Kind == store.JArray && ms[0].Node.Len() == 0 {
 				err = CodedError("SEARCH_GENERIC ", "Failed to get value from iterator")
 			}
 			if err != nil {

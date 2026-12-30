@@ -451,7 +451,7 @@ func jsonCheckIncrements(root *store.JNode, targets []store.JSONWriteTarget, see
 			if t.Node != nil {
 				cur = t.Node
 				if m, ok := (store.JSONMatch{Path: t.Path}).Follow(root); ok {
-					inIntArray = m.Parent != nil && m.Parent.Kind == store.JArray && store.JSONIntArray(m.Parent.Arr())
+					inIntArray = m.Parent != nil && m.Parent.Kind == store.JArray && store.JSONIntArray(m.Parent)
 				}
 			}
 		}

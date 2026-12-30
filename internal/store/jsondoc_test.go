@@ -158,7 +158,7 @@ func TestJSONIntArray(t *testing.T) {
 		if err != nil {
 			t.Fatal(doc, err)
 		}
-		if got := JSONIntArray(n.Arr()); got != want {
+		if got := JSONIntArray(n); got != want {
 			t.Errorf("JSONIntArray(%s) = %v, want %v", doc, got, want)
 		}
 	}

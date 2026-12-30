@@ -114,6 +114,23 @@ Small collections after 0.5.4, 100,000 keys of 16 bytes with 10 elements each (`
 | Set of integers | 189 / 238 | 111 / 117 | 98 / 94 |
 | Sorted set | 261 / 295 | 181 / 190 | 215 / 209 |
 
+JSON after 0.5.4, 60,000 keys of 14 bytes, in bytes of `used_memory` a key. A document whose text and key are within 478 bytes and that nobody used for 10 seconds is cold; `vector32` is too long for that:
+
+| | 0.5.4 | In use | Cold | Redis 8.12 |
+|---|---|---|---|---|
+| Record of 8 members, 190 bytes of text | 822 | 619 | 236 | 382 |
+| `vector32`: an array of 32 floats | 1,217 | 432 | 432 | 422 |
+| `{"n":1}` | 189 | 172 | 72 | 94 |
+
+Documents of 1.9 MB, ms of server CPU for `JSON.SET` / `JSON.GET` of the whole, and MB of memory:
+
+| | 0.5.4 | Now | Redis 8.12 | 0.5.4 | Now | Redis 8.12 |
+|---|---|---|---|---|---|---|
+| 11,000 records | 19 / 8 | 15 / 4.5 | 10.5 / 4.1 | 6.0 | 6.0 | 5.4 |
+| 100,000 floats | 22 / 11 | 5.5 / 8 | 6 / 5.7 | 3.1 | 0.8 | 3.3 |
+| 250,000 integers | 38 / 8 | 8 / 3.5 | 8 / 4.3 | 7.8 | 1.0 | 3.3 |
+| 1,800 texts of 1 KB | 6.4 / 5.5 | 2.7 / 1.5 | 1.2 / 1.9 | 2.0 | 2.0 | 2.0 |
+
 While Redis runs the script every other client waits, as it waits while CacheStorm's whole-gate invalidation runs; the waits follow the invalidation times above. Memory is where Redis is still ahead, on the key itself: a tag costs a key 25 bytes on CacheStorm and 33 on Redis, but an untagged string key 124 bytes against 87 (Go's map slot, the 48-byte entry and the separately allocated key and value), and the Go heap keeps more free memory around the live data than jemalloc does. Memory is measured after `MEMORY PURGE`, as the change in the allocator's figure (`used_memory_heap` on CacheStorm, `allocator_allocated` on Redis) and in RSS while 200,000 keys are added.
 
 `redis-benchmark` (from the same image, one million random keys, 50 clients, pipelines of 16) on the same run: SET 830k vs 436k/s, GET 878k vs 626k/s, INCR 876k vs 650k/s, LPUSH 552k vs 443k/s; `HSET`, which `redis-benchmark` sends to one hash, 450k vs 580k/s. On one hot key the 50 connections queue on one stripe of the write gate and most of the time goes to handing it from goroutine to goroutine, which single-threaded Redis never does.

@@ -730,7 +730,7 @@ func (p *pathParser) list() (*JNode, bool) {
 		if !ok {
 			return nil, false
 		}
-		n.SetArr(append(n.Arr(), v))
+		n.Append(v)
 		if p.take("]") {
 			return n, true
 		}

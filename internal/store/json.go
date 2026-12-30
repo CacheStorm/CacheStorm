@@ -36,6 +36,13 @@ func (v *JSONValue) TrackSize() {
 // nothing in a write without TrackSize.
 func (v *JSONValue) Resized(delta int64) { v.size.add(delta) }
 
+// SetRoot replaces the whole document, whose size is known again then. The
+// caller holds the lock.
+func (v *JSONValue) SetRoot(n *JNode) {
+	v.Root, v.was = n, 0
+	v.size.set(n.HeapSize())
+}
+
 func (v *JSONValue) Unlock()  { v.mu.Unlock() }
 func (v *JSONValue) RLock()   { v.mu.RLock() }
 func (v *JSONValue) RUnlock() { v.mu.RUnlock() }

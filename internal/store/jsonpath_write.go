@@ -28,7 +28,7 @@ func JSONValueDepth(n *JNode) int {
 		return 0
 	}
 	deepest := 0
-	for _, v := range n.Arr() {
+	for _, v := range n.nodes() {
 		deepest = max(deepest, JSONValueDepth(v))
 	}
 	for _, v := range n.Vals() {
@@ -67,8 +67,8 @@ func (m JSONMatch) Follow(root *JNode) (JSONMatch, bool) {
 		out.Parent, out.Key, out.Index = n, s.Key, s.Index
 		if !s.IsIndex {
 			out.Node = n.Get(s.Key)
-		} else if out.Node = nil; s.Index < len(n.Arr()) {
-			out.Node = n.Arr()[s.Index]
+		} else if out.Node = nil; s.Index < n.Len() {
+			out.Node = n.At(s.Index)
 		}
 		if out.Node == nil {
 			return JSONMatch{}, false

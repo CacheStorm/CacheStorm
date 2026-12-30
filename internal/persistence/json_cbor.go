@@ -267,12 +267,14 @@ func (r *cborReader) value(depth int) (*store.JNode, error) {
 		if major == cborMap {
 			return r.object(arg, depth)
 		}
-		n := store.NewJArray(make([]*store.JNode, arg))
-		for i := range n.Arr() {
-			if n.Arr()[i], err = r.value(depth + 1); err != nil {
+		nodes := make([]*store.JNode, arg)
+		for i := range nodes {
+			if nodes[i], err = r.value(depth + 1); err != nil {
 				return nil, err
 			}
 		}
+		n := store.NewJArray(nodes)
+		n.Pack()
 		return n, nil
 	case cborTag:
 		return r.typedArray(arg)
@@ -318,10 +320,12 @@ func (r *cborReader) typedArray(tag uint64) (*store.JNode, error) {
 	if err != nil || major != cborBytes || len(b)%element.size != 0 {
 		return nil, errCBOR
 	}
-	n := store.NewJArray(make([]*store.JNode, 0, len(b)/element.size))
+	nodes := make([]*store.JNode, 0, len(b)/element.size)
 	for ; len(b) > 0; b = b[element.size:] {
-		n.SetArr(append(n.Arr(), element.read(b)))
+		nodes = append(nodes, element.read(b))
 	}
+	n := store.NewJArray(nodes)
+	n.Pack()
 	return n, nil
 }
 

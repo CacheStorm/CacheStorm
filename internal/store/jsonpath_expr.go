@@ -273,11 +273,12 @@ func sameValue(x, y *JNode) bool {
 
 // identical compares elements and members, where 1 and 1.0 differ.
 func identical(x, y *JNode) bool {
-	if x.Kind != y.Kind || len(x.Arr()) != len(y.Arr()) || len(x.Keys()) != len(y.Keys()) {
+	if x.Kind != y.Kind || x.Len() != y.Len() || len(x.Keys()) != len(y.Keys()) {
 		return false
 	}
-	for i, v := range x.Arr() {
-		if !identical(v, y.Arr()[i]) {
+	var a, b JNode
+	for i := range x.Len() {
+		if !identical(x.elem(i, &a), y.elem(i, &b)) {
 			return false
 		}
 	}
@@ -387,7 +388,7 @@ func sizeOf(n *JNode) (int, bool) {
 	case JString:
 		return utf8.RuneCountInString(n.Str()), true
 	case JArray:
-		return len(n.Arr()), true
+		return n.Len(), true
 	case JObject:
 		return len(n.Keys()), true
 	}

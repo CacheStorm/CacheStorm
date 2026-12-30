@@ -730,10 +730,10 @@ func firstJSONValue(ms []*store.JNode) (*store.JNode, bool) {
 	}
 	n := ms[0]
 	if n.Kind == store.JArray {
-		if len(n.Arr()) == 0 {
+		if n.Len() == 0 {
 			return nil, false
 		}
-		n = n.Arr()[0]
+		n = n.At(0)
 	}
 	return n, true
 }

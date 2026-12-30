@@ -4,6 +4,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"weak"
 
 	"github.com/cachestorm/cachestorm/internal/resp"
 )
@@ -14,8 +16,6 @@ type commandMeta struct {
 	name     string
 	arity    int
 	flags    []string
-	info     *resp.Value
-	docs     *resp.Value
 	keySpecs []keySpec
 	subs     map[string]*commandMeta
 }
@@ -91,26 +91,65 @@ func loadCommandMeta() {
 			commandMetaTable[sub.name] = sub
 		}
 	}
-	for name, raw := range redisCommandDocsRESP3 {
-		facts, _ := decodeRESP3(raw)
-		m := commandMetaTable[name]
-		if m == nil {
-			continue
+}
+
+// commandReplies are the replies of COMMAND INFO and COMMAND DOCS for the
+// commands and subcommands by their name in lower case.
+type commandReplies struct{ info, docs map[string]*resp.Value }
+
+// repliesKept has the replies until the next garbage collection. They are
+// megabytes in small pieces that only COMMAND reads, and clients ask for them
+// when they connect if at all.
+var repliesKept atomic.Pointer[weak.Pointer[commandReplies]]
+
+func describedCommands() *commandReplies {
+	if p := repliesKept.Load(); p != nil {
+		if r := p.Value(); r != nil {
+			return r
 		}
-		m.docs = describeCommand(name, facts)
-		if subDocs := pairsField(m.docs, "subcommands"); subDocs != nil {
-			for i := 0; i+1 < len(subDocs.Array); i += 2 {
-				if sub := commandMetaTable[string(subDocs.Array[i].Bulk)]; sub != nil {
-					sub.docs = subDocs.Array[i+1]
-				}
-			}
+	}
+	r := &commandReplies{info: map[string]*resp.Value{}, docs: map[string]*resp.Value{}}
+	for name, info := range redisCommandInfoRESP3 {
+		r.add(name, info, redisCommandDocsRESP3[name])
+	}
+	for name, d := range redisModuleCommands {
+		r.add(name, d.info, d.docs)
+	}
+	p := weak.Make(r)
+	repliesKept.Store(&p)
+	return r
+}
+
+func (r *commandReplies) add(name, rawInfo, rawDocs string) {
+	info, _ := decodeRESP3(rawInfo)
+	r.info[name] = info
+	if len(info.Array) > 9 {
+		for _, sub := range info.Array[9].Array {
+			r.info[strings.ToLower(string(sub.Array[0].Bulk))] = sub
+		}
+	}
+	if rawDocs == "" {
+		return
+	}
+	facts, _ := decodeRESP3(rawDocs)
+	docs := describeCommand(name, facts)
+	r.docs[name] = docs
+	if subs := pairsField(docs, "subcommands"); subs != nil {
+		for i := 0; i+1 < len(subs.Array); i += 2 {
+			r.docs[strings.ToLower(string(subs.Array[i].Bulk))] = subs.Array[i+1]
 		}
 	}
 }
 
+// info is the command's entry in COMMAND INFO.
+func (m *commandMeta) info() *resp.Value { return describedCommands().info[strings.ToLower(m.name)] }
+
+// docs is the command's entry in COMMAND DOCS, or nil.
+func (m *commandMeta) docs() *resp.Value { return describedCommands().docs[strings.ToLower(m.name)] }
+
 func newCommandMeta(info *resp.Value) *commandMeta {
 	a := info.Array
-	m := &commandMeta{name: string(a[0].Bulk), arity: int(a[1].Int), info: info}
+	m := &commandMeta{name: string(a[0].Bulk), arity: int(a[1].Int)}
 	for _, f := range a[2].Array {
 		m.flags = append(m.flags, f.Str)
 	}

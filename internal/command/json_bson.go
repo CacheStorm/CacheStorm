@@ -308,10 +308,12 @@ func (r *bsonReader) nested(array bool) (*store.JNode, error) {
 		return nil, err
 	}
 	if array {
-		n := store.NewJArray(make([]*store.JNode, len(fields)))
+		nodes := make([]*store.JNode, len(fields))
 		for i, f := range fields {
-			n.Arr()[i] = f.val
+			nodes[i] = f.val
 		}
+		n := store.NewJArray(nodes)
+		n.Pack()
 		return n, nil
 	}
 	if i := slices.IndexFunc(fields, bsonField.extended); i >= 0 {
@@ -401,9 +403,9 @@ func (r *bsonReader) date(ms int64) *store.JNode {
 
 func (r *bsonReader) binaryNode(data []byte, sub byte) *store.JNode {
 	if r.scope && sub == bsonBinaryGeneric {
-		n := store.NewJArray(make([]*store.JNode, len(data)))
-		for i, c := range data {
-			n.Arr()[i] = jsonInt(int64(c))
+		n := store.NewJArray(nil)
+		for _, c := range data {
+			n.Append(jsonInt(int64(c)))
 		}
 		return n
 	}

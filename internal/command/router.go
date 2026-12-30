@@ -143,8 +143,8 @@ func loadContainerMeta() map[string]*commandMeta {
 		// Module commands with subcommands (FT.CONFIG, FT.CURSOR) are
 		// containers too, checked as Redis checks them.
 		for key := range redisModuleCommands {
-			if mm := moduleCommand(key); mm != nil && len(mm.info.Array) > 9 && len(mm.info.Array[9].Array) > 0 {
-				containerMeta[strings.ToUpper(key)] = newCommandMeta(mm.info)
+			if mm := moduleCommand(key); mm != nil && len(mm.subs) > 0 {
+				containerMeta[strings.ToUpper(key)] = mm.commandMeta
 			}
 		}
 	})
@@ -231,8 +231,8 @@ func moduleArities() map[string]int {
 	moduleArityOnce.Do(func() {
 		moduleArityMap = make(map[string]int, len(redisModuleCommands))
 		for key := range redisModuleCommands {
-			if m := moduleCommand(key); m != nil && len(m.info.Array) > 1 {
-				moduleArityMap[strings.ToUpper(key)] = int(m.info.Array[1].Int)
+			if m := moduleCommand(key); m != nil {
+				moduleArityMap[strings.ToUpper(key)] = m.arity
 			}
 		}
 	})

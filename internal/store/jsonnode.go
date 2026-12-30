@@ -8,7 +8,8 @@ import (
 )
 
 // JNode is one JSON value. It is Kind and what that kind needs: a number in
-// bits, a string or an array by its address with the length in bits, or an
+// bits, a string or an array by its
+// address with the length and the room there is in bits, or an
 // object by the address of its jsonMembers. Of the methods that read a value
 // each returns the zero value for a node of another kind.
 type JNode struct {
@@ -17,6 +18,7 @@ type JNode struct {
 	// sharedKeys is set while an object's list of keys is another's too, which
 	// then answers for its size.
 	sharedKeys bool
+	form       jsonForm // of an array
 	bits       uint64
 	at         unsafe.Pointer
 }
@@ -36,7 +38,12 @@ func NewJUint(u uint64) *JNode   { return &JNode{Kind: JUint, bits: u} }
 func NewJFloat(f float64) *JNode { return &JNode{Kind: JFloat, bits: math.Float64bits(f)} }
 
 func NewJString(s string) *JNode {
-	return &JNode{Kind: JString, bits: uint64(len(s)), at: unsafe.Pointer(unsafe.StringData(s))}
+	n := jsonTextOf(s)
+	return &n
+}
+
+func jsonTextOf(s string) JNode {
+	return JNode{Kind: JString, bits: uint64(len(s)), at: unsafe.Pointer(unsafe.StringData(s))}
 }
 
 // jsonText is a string's node with the string behind it.
@@ -120,17 +127,6 @@ func (n *JNode) Str() string {
 	return unsafe.String((*byte)(n.at), int(n.bits))
 }
 
-const jsonArrBits = 32
-
-// Arr is the list of an array's elements itself: an element put into it is put
-// into the array.
-func (n *JNode) Arr() []*JNode {
-	if n.Kind != JArray || n.at == nil {
-		return nil
-	}
-	return unsafe.Slice((**JNode)(n.at), n.bits>>jsonArrBits)[:n.bits&(1<<jsonArrBits-1)]
-}
-
 func (n *JNode) members() *jsonMembers {
 	if n.Kind != JObject || n.at == nil {
 		return nil
@@ -154,18 +150,7 @@ func (n *JNode) Vals() []*JNode {
 	return nil
 }
 
-func (n *JNode) SetBool(b bool)     { n.yes = b }
 func (n *JNode) SetFloat(f float64) { n.bits = math.Float64bits(f) }
-func (n *JNode) SetStr(s string)    { *n = *NewJString(s) }
-
-// SetArr makes nodes the elements of an array.
-func (n *JNode) SetArr(nodes []*JNode) {
-	if uint64(cap(nodes)) >= 1<<jsonArrBits {
-		nodes = slices.Clip(nodes)
-	}
-	n.at = unsafe.Pointer(unsafe.SliceData(nodes))
-	n.bits = uint64(cap(nodes))<<jsonArrBits | uint64(len(nodes))
-}
 
 // ClearMembers takes all members out of an object.
 func (n *JNode) ClearMembers() { *n = JNode{Kind: JObject} }
@@ -262,7 +247,7 @@ func (n *JNode) Clone() *JNode {
 	case JString:
 		return newJText(n.Str())
 	case JArray:
-		return NewJArray(cloneJNodes(n.Arr()))
+		return n.cloneArr()
 	case JObject:
 		if m := n.members(); m != nil {
 			c := NewJObject(slices.Clip(m.keys), cloneJNodes(m.vals))
@@ -288,7 +273,7 @@ func cloneJNodes(nodes []*JNode) []*JNode {
 // HeapSize is about what n takes here, with all that is in it.
 func (n *JNode) HeapSize() int64 {
 	size := n.OwnSize()
-	for _, v := range n.Arr() {
+	for _, v := range n.nodes() {
 		size += v.HeapSize()
 	}
 	for _, v := range n.Vals() {
@@ -304,7 +289,7 @@ func (n *JNode) OwnSize() int64 {
 	case JString:
 		return node + int64(n.bits)
 	case JArray:
-		return node + pointer*int64(cap(n.Arr()))
+		return node + int64(jsonFormWidth[n.form])*int64(n.room())
 	case JObject:
 		m := n.members()
 		if m == nil {

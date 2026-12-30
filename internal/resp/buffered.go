@@ -129,7 +129,31 @@ func argsWithKey(n int, key []byte) [][]byte {
 
 // lentArgs is the memory of the argument lists given out until ReturnArgs.
 // Idle connections hold none.
-type lentArgs struct{ list [][]byte }
+type lentArgs struct {
+	list [][]byte
+	// large are the buffers of arguments from largeArgs.
+	large []*[]byte
+}
+
+const (
+	// largeArg is the size from which an argument of a command that lends is
+	// read into a buffer that others were read into before, and maxPooledArg
+	// that of the largest buffer kept for it.
+	largeArg     = 16 << 10
+	maxPooledArg = 8 << 20
+)
+
+var largeArgs = sync.Pool{New: func() any { return new([]byte) }}
+
+// lendLarge returns a buffer that is the reader's until ReturnArgs.
+func (r *Reader) lendLarge() *[]byte {
+	if r.lent == nil {
+		r.lent = lentPool.Get().(*lentArgs)
+	}
+	buf := largeArgs.Get().(*[]byte)
+	r.lent.large = append(r.lent.large, buf)
+	return buf
+}
 
 // maxPooledLent is the longest list kept for reuse.
 const maxPooledLent = 1024
@@ -151,8 +175,8 @@ func (r *Reader) lend(n int) [][]byte {
 // so that a test notices whatever still uses them.
 var SpoilReturnedArgs bool
 
-// ReturnArgs ends the use of the arguments ReadBufferedCommand gave out of
-// the read buffer. The caller has run their commands.
+// ReturnArgs ends the use of the arguments of commands that lend. The caller
+// has run them.
 func (r *Reader) ReturnArgs() {
 	l := r.lent
 	if l == nil {
@@ -166,6 +190,18 @@ func (r *Reader) ReturnArgs() {
 			}
 		}
 	}
+	for i, buf := range l.large {
+		if SpoilReturnedArgs {
+			for i := range *buf {
+				(*buf)[i] = '#'
+			}
+		}
+		if cap(*buf) <= maxPooledArg {
+			largeArgs.Put(buf)
+		}
+		l.large[i] = nil
+	}
+	l.large = l.large[:0]
 	if cap(l.list) > maxPooledLent {
 		return
 	}

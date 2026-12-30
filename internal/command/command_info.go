@@ -34,10 +34,10 @@ func commandCategories(cmd, sub string) []string {
 // get an entry built from their registration.
 func commandInfoValue(name string, def *CommandDef) *resp.Value {
 	if m := redisCommandMeta(name); m != nil {
-		return m.info
+		return m.info()
 	}
 	if m := moduleCommand(name); m != nil {
-		return m.info
+		return m.info()
 	}
 	if spec, ok := cachestormCommandSpecs[strings.ToUpper(name)]; ok {
 		return specInfoValue(name, spec)
@@ -240,9 +240,9 @@ type subcommandEntry struct {
 func commandSubcommands(name string) []subcommandEntry {
 	var info *resp.Value
 	if m := redisCommandMeta(name); m != nil {
-		info = m.info
+		info = m.info()
 	} else if m := moduleCommand(name); m != nil {
-		info = m.info
+		info = m.info()
 	}
 	if info == nil || len(info.Array) < 10 || len(info.Array[9].Array) == 0 {
 		return nil
@@ -279,7 +279,7 @@ func cmdCommandInfo(ctx *Context, names []string) error {
 		case !ok:
 			out = append(out, resp.NullBulkString())
 		case meta != nil:
-			out = append(out, meta.info)
+			out = append(out, meta.info())
 		default:
 			out = append(out, commandInfoValue(def.Name, def))
 		}
@@ -309,13 +309,15 @@ func cmdCommandDocs(ctx *Context) error {
 			continue
 		}
 		switch {
-		case meta != nil && meta.docs != nil:
-			pairs = append(pairs, resp.BulkString(meta.name), meta.docs)
 		case meta != nil:
-			pairs = append(pairs, resp.BulkString(meta.name), resp.PairsValue([]*resp.Value{}))
+			docs := meta.docs()
+			if docs == nil {
+				docs = resp.PairsValue([]*resp.Value{})
+			}
+			pairs = append(pairs, resp.BulkString(meta.name), docs)
 		default:
-			if m := moduleCommand(def.Name); m != nil && m.docs != nil {
-				pairs = append(pairs, resp.BulkString(m.name), m.docs)
+			if m := moduleCommand(def.Name); m != nil && m.docs() != nil {
+				pairs = append(pairs, resp.BulkString(m.name), m.docs())
 				continue
 			}
 			pairs = append(pairs, resp.BulkString(strings.ToLower(def.Name)), extensionDocsValue(def.Name))
@@ -544,20 +546,11 @@ func cmdACLCat(ctx *Context) error {
 // last and step keys, RW when it writes and RO when not, as Redis derives
 // them.
 func moduleKeyFlags(m *moduleCommandMeta) []string {
-	info := m.info.Array
-	if len(info) > 8 && len(info[8].Array) > 0 {
-		if f := pairsField(info[8].Array[0], "flags"); f != nil {
-			out := make([]string, 0, len(f.Array))
-			for _, v := range f.Array {
-				out = append(out, v.Str)
-			}
-			return out
-		}
+	if len(m.keySpecs) > 0 {
+		return m.keySpecs[0].flags
 	}
-	for _, f := range info[2].Array {
-		if f.Str == "write" {
-			return []string{"RW"}
-		}
+	if m.hasFlag("write") {
+		return []string{"RW"}
 	}
 	return []string{"RO"}
 }

@@ -3,8 +3,6 @@ package command
 import (
 	"strings"
 	"sync"
-
-	"github.com/cachestorm/cachestorm/internal/resp"
 )
 
 // The commands of the modules Redis 8 bundles are described as Redis 8.12
@@ -21,12 +19,9 @@ type moduleCommandData struct {
 }
 
 type moduleCommandMeta struct {
-	info       *resp.Value
-	docs       *resp.Value
-	name       string
+	*commandMeta
 	module     string
 	categories []string
-	keySpecs   []keySpec
 }
 
 var (
@@ -41,18 +36,12 @@ func moduleCommand(name string) *moduleCommandMeta {
 		moduleMetaTable = make(map[string]*moduleCommandMeta, len(redisModuleCommands))
 		for key, d := range redisModuleCommands {
 			info, _ := decodeRESP3(d.info)
-			docs, _ := decodeRESP3(d.docs)
-			if info == nil || len(info.Array) < 7 {
+			if info == nil || len(info.Array) < 10 {
 				continue
 			}
-			m := &moduleCommandMeta{info: info, docs: describeCommand(key, docs), name: string(info.Array[0].Bulk), module: d.module}
+			m := &moduleCommandMeta{commandMeta: newCommandMeta(info), module: d.module}
 			for _, c := range info.Array[6].Array {
 				m.categories = append(m.categories, strings.TrimPrefix(c.Str, "@"))
-			}
-			if len(info.Array) > 8 {
-				for _, s := range info.Array[8].Array {
-					m.keySpecs = append(m.keySpecs, parseKeySpec(s))
-				}
 			}
 			moduleMetaTable[key] = m
 		}
@@ -64,28 +53,10 @@ func moduleCommand(name string) *moduleCommandMeta {
 // ("FT.CONFIG|GET") as COMMAND INFO and COMMAND DOCS give it, or is nil.
 func moduleSubcommand(base, sub string) *commandMeta {
 	m := moduleCommand(base)
-	if m == nil || len(m.info.Array) < 10 {
+	if m == nil {
 		return nil
 	}
-	for _, s := range m.info.Array[9].Array {
-		if len(s.Array) == 0 {
-			continue
-		}
-		name := string(s.Array[0].Bulk)
-		if _, short, _ := strings.Cut(name, "|"); !strings.EqualFold(short, sub) {
-			continue
-		}
-		meta := &commandMeta{name: name, info: s}
-		if docs := pairsField(m.docs, "subcommands"); docs != nil {
-			for i := 0; i+1 < len(docs.Array); i += 2 {
-				if string(docs.Array[i].Bulk) == name {
-					meta.docs = docs.Array[i+1]
-				}
-			}
-		}
-		return meta
-	}
-	return nil
+	return m.subs[strings.ToLower(sub)]
 }
 
 // moduleCategoryOrder is the order ACL CAT lists Redis 8.12's module

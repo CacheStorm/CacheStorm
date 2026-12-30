@@ -12,7 +12,8 @@ import (
 // bytes in place of three of 240. What it holds, and the high bit of its
 // length, are in the top byte of the entry's accounted word, in places
 // valueTypes leaves free; two bytes in front of the bytes are the number of
-// elements and the rest of the length.
+// elements and the rest of the length. A small JSON document is cold as its
+// text, whose length those two bytes are.
 //
 // A cold entry does not change. Store.Get and its kin and the writes warm it
 // (warmLocked): an entry with a value takes its place, which shares the bytes
@@ -22,9 +23,11 @@ import (
 // Cooling a key needs its ColdGuard: a command halfway through a write may
 // hold the value without any lock, and what it wrote there would be lost.
 const (
-	coldTypes = 16
+	coldTypes = 17
 	coldHead  = 2
 	coldMax   = 512 - int(textKeyOffset) - coldHead
+	// coldJSONSize is the largest document whose text is worth a try.
+	coldJSONSize = 8 << 10
 )
 
 type coldKind uint8
@@ -38,6 +41,7 @@ const (
 	coldListpackSet
 	coldSortedSet
 	coldBigSortedSet
+	coldJSON
 )
 
 const (
@@ -77,6 +81,9 @@ func (e *Entry) Cold() bool {
 func (e *Entry) coldBytes(place int) (n int, data []byte) {
 	at := textKeyOffset + uintptr(e.access.Load()>>keyLenShift)
 	head := e.bytesAt(at, coldHead)
+	if coldKind(place>>1) == coldJSON {
+		return 1, e.bytesAt(at+coldHead, int(head[0])<<8|int(head[1]))
+	}
 	size := int(head[1]) | place&1<<8
 	return int(head[0]), e.bytesAt(at+coldHead, size)
 }
@@ -115,6 +122,12 @@ func (e *Entry) coldValue(place int) Value {
 		}
 		v.setLp(data)
 		v.size.shift(v.formShift())
+		return v
+	case coldJSON:
+		v, err := ParseJSONValue(data)
+		if err != nil {
+			panic("store: a cold document does not parse: " + err.Error())
+		}
 		return v
 	default:
 		v := &SortedSetValue{zn: uint16(n), big: kind == coldBigSortedSet}
@@ -166,6 +179,13 @@ func packedForm(value Value) (kind coldKind, n int, data []byte, ok bool) {
 		if v.big {
 			kind = coldBigSortedSet
 		}
+	case *JSONValue:
+		// A small text can have many nodes, but not this many.
+		if size, known := v.size.load(); known && size > coldJSONSize {
+			return
+		}
+		data = AppendJSON(make([]byte, 0, coldMax), v.Root)
+		return coldJSON, 1, data, len(data) <= coldMax
 	default:
 		return
 	}
@@ -199,6 +219,8 @@ func (v *HashValue) TryRLock() bool      { return v.mu.TryRLock() }
 func (v *SetValue) TryLock() bool        { return v.mu.TryLock() }
 func (v *SetValue) TryRLock() bool       { return v.mu.TryRLock() }
 func (v *SortedSetValue) TryLock() bool  { return v.mu.TryLock() }
+func (v *JSONValue) TryLock() bool       { return v.mu.TryLock() }
+func (v *JSONValue) TryRLock() bool      { return v.mu.TryRLock() }
 func (v *SortedSetValue) TryRLock() bool { return v.mu.TryRLock() }
 
 // coolable reports whether the entry is a collection that can be cold.
@@ -213,6 +235,9 @@ func (e *Entry) coolable() (can bool) {
 	return can
 }
 
+// Only a write that holds the key's ColdGuard changes a document, so one that
+// went cold needs no mark for writers that still hold it.
+
 func newColdEntry(from *Entry, kind coldKind, n int, data []byte) *Entry {
 	key := from.Key()
 	e := allocCold(len(key) + coldHead + len(data))
@@ -222,6 +247,10 @@ func newColdEntry(from *Entry, kind coldKind, n int, data []byte) *Entry {
 	buf[len(key)], buf[len(key)+1] = byte(n), byte(len(data))
 	copy(buf[len(key)+coldHead:], data)
 	place := uint64(kind)<<1 | uint64(len(data)>>8)
+	if kind == coldJSON {
+		buf[len(key)] = byte(len(data) >> 8)
+		place = uint64(kind) << 1
+	}
 	e.accounted.Store((heldByPointer<<6 | place + 1) << textShift)
 	return e
 }
@@ -339,7 +368,9 @@ func (s *Store) cool(shard *Shard, key string, idle int64) bool {
 			return
 		}
 		s.trackMemory(shard.exchangeLocked(slot, newColdEntry(*slot, kind, n, data)))
-		value.(collection).markDeadLocked()
+		if c, ok := value.(collection); ok {
+			c.markDeadLocked()
+		}
 		done = true
 	})
 	return done

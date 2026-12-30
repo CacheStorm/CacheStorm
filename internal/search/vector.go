@@ -83,15 +83,15 @@ func (v *VectorSpec) jsonVectorErr(n *store.JNode) ([]float64, error) {
 		}
 		return nil, errJSONString
 	}
-	if len(n.Arr()) == 0 {
+	if n.Len() == 0 {
 		return nil, CodedError("SEARCH_VALUE_BAD ", "Empty array for vector field on JSON document")
 	}
-	if n.Arr()[0].Kind == store.JArray {
+	if n.At(0).Kind == store.JArray {
 		// RediSearch's reply for an array of arrays.
 		return nil, CodedError("", "Success (not an error)")
 	}
-	if len(n.Arr()) != v.Dim {
-		return nil, CodedError("SEARCH_VECTOR_LEN_BAD ", "Invalid vector length. Expected "+strconv.Itoa(v.Dim)+", got "+strconv.Itoa(len(n.Arr())))
+	if n.Len() != v.Dim {
+		return nil, CodedError("SEARCH_VECTOR_LEN_BAD ", "Invalid vector length. Expected "+strconv.Itoa(v.Dim)+", got "+strconv.Itoa(n.Len()))
 	}
 	for i, e := range n.Arr() {
 		if e.Kind != store.JInt && e.Kind != store.JUint && e.Kind != store.JFloat {
@@ -107,7 +107,7 @@ func (v *VectorSpec) jsonVectorErr(n *store.JNode) ([]float64, error) {
 
 // jsonVector reads a JSON array of numbers as a vector.
 func (v *VectorSpec) jsonVector(n *store.JNode) ([]float64, bool) {
-	if n.Kind != store.JArray || len(n.Arr()) != v.Dim {
+	if n.Kind != store.JArray || n.Len() != v.Dim {
 		return nil, false
 	}
 	out := make([]float64, v.Dim)

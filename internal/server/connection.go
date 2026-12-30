@@ -792,7 +792,7 @@ const maxKeptReplyBuffer = 16 << 10
 
 // maxPooledReplyBuffer is the largest buffer returned to bigReplyBuffers; a
 // bigger one held a single huge reply and is left to the collector.
-const maxPooledReplyBuffer = 1 << 20
+const maxPooledReplyBuffer = 8 << 20
 
 // bigReplyBuffers lends the buffers that pipelines of large replies need,
 // so a connection neither keeps one while idle nor grows a new one from
