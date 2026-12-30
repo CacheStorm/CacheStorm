@@ -80,11 +80,14 @@ __pycache__/
 .mypy_cache/
 *.bak
 /config.yaml
-!/.wrongstack/
 /.wrongstack/*
-!/.wrongstack/project.json
 
 # Agent worktrees
 .claude/worktrees/
 
 .cachestorm.lock
+
+.dfmt/
+acp-sessions/
+!/.wrongstack/
+!/.wrongstack/project.json

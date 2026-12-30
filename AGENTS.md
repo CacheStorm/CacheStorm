@@ -152,3 +152,4 @@ Measured on 2026-10-27 with `go test ./internal/... -coverprofile=... -count=1`;
 1. Continue improving test coverage until 100%
 2. Fix any remaining test failures
 3. Maintain Redis compatibility
+
