@@ -2,9 +2,52 @@ package resp
 
 import (
 	"bytes"
+	"errors"
 	"io"
+	"strings"
 	"testing"
+	"testing/iotest"
 )
+
+func TestRESP3NumericPayloads(t *testing.T) {
+	for _, wire := range []string{
+		",0", ",-0", ",+12.5", ",1e-3", ",-1.25E+7", ",inf", ",-inf", ",nan", ",-nan",
+		"(0", "(-0", "(+123", "(1234567890123456789012345678901234567890",
+	} {
+		r := NewReader(iotest.OneByteReader(strings.NewReader(wire + "\r\n:7\r\n")))
+		v, err := r.ReadValue()
+		if err != nil || v.Type != Type(wire[0]) || v.Str != wire[1:] {
+			t.Fatalf("wire %q: value %v, error %v", wire, v, err)
+		}
+		next, err := r.ReadValue()
+		if err != nil || next.Int != 7 {
+			t.Fatalf("following frame for %q: value %v, error %v", wire, next, err)
+		}
+	}
+	for _, wire := range []string{
+		",", ",oops", ",.", ",.5", ",1.", ",1e", ",1e+", ",0x1p2", ",1_000", ", 1", ",1 ",
+		"(", "(+", "(-", "(12.5", "(12e3", "(nan", "(1_000", "( 1", "(1 ",
+	} {
+		r := NewReader(iotest.OneByteReader(strings.NewReader(wire + "\r\n:7\r\n")))
+		v, err := r.ReadValue()
+		if v != nil || !errors.Is(err, ErrInvalidFormat) {
+			t.Fatalf("wire %q: value %v, error %v", wire, v, err)
+		}
+		next, err := r.ReadValue()
+		if err != nil || next.Int != 7 {
+			t.Fatalf("following frame for %q: value %v, error %v", wire, next, err)
+		}
+	}
+}
+
+func TestRESP3WrappersPreserveReadErrors(t *testing.T) {
+	for _, prefix := range []string{"=7\r\ntxt:a", ">1\r\n", "~1\r\n"} {
+		v, err := NewReader(io.MultiReader(strings.NewReader(prefix), mapErrorReader{})).ReadValue()
+		if v != nil || !errors.Is(err, errMapIO) {
+			t.Errorf("prefix %q: value %v, error %v", prefix, v, err)
+		}
+	}
+}
 
 // newRESP3Writer returns a writer that uses the RESP3 null and map encodings,
 // for the tests that pin those encodings.

@@ -541,11 +541,6 @@ func (c *Connection) takePending() (string, [][]byte) {
 	return p.cmd, p.args
 }
 
-// commandBuffered reports whether a command is still to come from the read
-// buffer, complete or not, so replies may wait to go out with its. A buffer
-// of nothing but empty commands (a blank line, *0, *-1) does not count: the
-// reader skips them and then waits for the network, and replies held for
-// them would wait with it.
 func (c *Connection) commandBuffered() bool {
 	if c.bufReader == nil {
 		return false
@@ -555,7 +550,7 @@ func (c *Connection) commandBuffered() bool {
 		return false
 	}
 	buf, err := c.bufReader.Peek(n)
-	return err != nil || !resp.OnlyEmptyCommands(buf)
+	return err == nil && resp.HasCompleteNonEmptyCommand(buf)
 }
 
 // batchBreakers end a parsed batch: they change how the commands after them

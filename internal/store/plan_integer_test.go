@@ -8,6 +8,23 @@ import (
 	"time"
 )
 
+func TestPlanIntegerFrozenTTL(t *testing.T) {
+	s := NewStore()
+	dbs := NewDatabases(s, 1)
+	defer dbs.FreezeExpiry(1000)()
+	for _, at := range []int64{1001, 1500} {
+		if err := s.SetText("k", []byte("1"), SetOptions{ExpireAtMS: at}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ApplyValuePlan("k", func(Value) (ValuePlan, error) { return PlanInteger(2), nil }); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.TTLMillis("k"); got != at-1000 {
+			t.Errorf("expiry %d: TTL %d, want %d", at, got, at-1000)
+		}
+	}
+}
+
 // An integer installed by PlanInteger is the string SET would have stored:
 // same value, encoding and memory, with the key's expiry and tags kept.
 func TestPlanIntegerMatchesStoredString(t *testing.T) {

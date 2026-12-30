@@ -827,7 +827,12 @@ func (e *Entry) TTLMillis() int64 {
 	if expiresAt == 0 {
 		return -1
 	}
-	now := time.Now().UnixMilli()
+	var now int64
+	if m := e.meta.Load(); m != nil && m.clock != nil {
+		now = m.clock.now()
+	} else {
+		now = time.Now().UnixMilli()
+	}
 	if expiresAt <= now {
 		return -2
 	}

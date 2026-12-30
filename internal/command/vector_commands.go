@@ -93,14 +93,26 @@ func encodeVector(v []float64) string {
 	return string(buf)
 }
 
-func normalizeVector(v []float64) {
-	norm := 0.0
+func scaledVectorNorm(v []float64) (scale, norm float64) {
 	for _, x := range v {
-		norm += x * x
+		scale = math.Max(scale, math.Abs(x))
 	}
-	if norm = math.Sqrt(norm); norm > 0 {
+	if scale == 0 {
+		return
+	}
+	for _, x := range v {
+		y := x / scale
+		norm += y * y
+	}
+	norm = math.Sqrt(norm)
+	return
+}
+
+func normalizeVector(v []float64) {
+	scale, norm := scaledVectorNorm(v)
+	if scale > 0 {
 		for i := range v {
-			v[i] /= norm
+			v[i] = (v[i] / scale) / norm
 		}
 	}
 }
@@ -272,16 +284,16 @@ func cosineSimilarity(a, b []float64) float64 {
 	if len(a) != len(b) {
 		return 0
 	}
-	var dot, normA, normB float64
-	for i := range a {
-		dot += a[i] * b[i]
-		normA += a[i] * a[i]
-		normB += b[i] * b[i]
-	}
-	if normA == 0 || normB == 0 {
+	scaleA, normA := scaledVectorNorm(a)
+	scaleB, normB := scaledVectorNorm(b)
+	if scaleA == 0 || scaleB == 0 {
 		return 0
 	}
-	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
+	var dot float64
+	for i := range a {
+		dot += (a[i] / scaleA) * (b[i] / scaleB)
+	}
+	return dot / (normA * normB)
 }
 
 func cmdVECTORSIMILARITY(ctx *Context) error {
@@ -352,6 +364,9 @@ func cmdVECTORMERGE(ctx *Context) error {
 	merged := make([]float64, len(a))
 	for i := range a {
 		merged[i] = (a[i] + b[i]) / 2
+		if math.IsInf(merged[i], 0) {
+			merged[i] = a[i]/2 + b[i]/2
+		}
 	}
 	if s.normalize {
 		normalizeVector(merged)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -615,6 +616,15 @@ func (r *AOFReader) LoadValidFrom(path string, offset int64) ([]Command, int64, 
 		return nil, 0, fmt.Errorf("failed to open AOF file: %v", err)
 	}
 	defer f.Close()
+	if offset > 0 {
+		info, err := f.Stat()
+		if err != nil {
+			return nil, 0, err
+		}
+		if offset > info.Size() {
+			return nil, 0, fmt.Errorf("AOF offset %d exceeds file size %d", offset, info.Size())
+		}
+	}
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return nil, 0, err
 	}
@@ -721,12 +731,11 @@ func (rw *AOFRewriter) Rewrite(aofPath string) error {
 	}
 	defer rw.rewriting.Store(false)
 
-	tempPath := aofPath + ".tmp"
-
-	f, err := os.Create(tempPath)
+	f, err := newAOFTemp(filepath.Dir(aofPath))
 	if err != nil {
 		return fmt.Errorf("failed to create temp file: %v", err)
 	}
+	tempPath := f.Name()
 
 	writer := bufio.NewWriterSize(f, 8192)
 	if err := writeAOFHeader(writer); err != nil {
@@ -1284,8 +1293,15 @@ func (rw *AOFRewriter) ShouldRewrite(currentSize int64) bool {
 		return currentSize >= rw.config.RewriteSize
 	}
 
-	pct := int((currentSize - rw.lastSize) * 100 / rw.lastSize)
-	return pct >= rw.config.RewritePct
+	var growth, base, pct big.Int
+	growth.SetInt64(currentSize)
+	base.SetInt64(rw.lastSize)
+	growth.Sub(&growth, &base)
+	pct.SetInt64(100)
+	growth.Mul(&growth, &pct)
+	growth.Quo(&growth, &base)
+	pct.SetInt64(int64(rw.config.RewritePct))
+	return growth.Cmp(&pct) >= 0
 }
 
 type AOFManager struct {

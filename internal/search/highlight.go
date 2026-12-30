@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/cachestorm/cachestorm/internal/store"
 )
@@ -370,6 +371,12 @@ func opening(text string, limit int) string {
 	end := min(limit, len(text))
 	for end > 1 && !tokenSeparators[text[end-1]] && !isBlank(text[end-1]) {
 		end--
+	}
+	if end == 1 && text[0] >= utf8.RuneSelf {
+		_, end = utf8.DecodeRuneInString(text)
+		if end > limit {
+			return ""
+		}
 	}
 	return strings.TrimSuffix(joinBlanks(text[:end]), " ")
 }

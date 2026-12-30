@@ -3,6 +3,7 @@ package replication
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"strconv"
@@ -81,6 +82,36 @@ func TestReadCommandReturnsArgsAndRawBytes(t *testing.T) {
 	}
 }
 
+func TestReplicationLineLengthAcrossBuffers(t *testing.T) {
+	for _, size := range []int{17, 4096, maxLineLen + 1, 2 * maxLineLen} {
+		for _, ending := range []string{"\n", "\r\n"} {
+			for _, n := range []int{maxLineLen - 1, maxLineLen, maxLineLen + 1} {
+				body := strings.Repeat("x", n)
+				got, err := readLine(bufio.NewReaderSize(strings.NewReader(body+ending), size))
+				if n > maxLineLen {
+					if !errors.Is(err, errProtocol) {
+						t.Errorf("buffer %d, ending %q: expected protocol error, got %v", size, ending, err)
+					}
+				} else if err != nil || got != body {
+					t.Errorf("buffer %d, ending %q: got %d bytes, want %d, error %v", size, ending, len(got), n, err)
+				}
+			}
+		}
+	}
+}
+
+func TestReadCommandPreservesHeaderEndings(t *testing.T) {
+	for _, array := range []string{"*1\n", "*1\r\n"} {
+		for _, bulk := range []string{"$4\n", "$4\r\n"} {
+			in := array + bulk + "PING\r\n"
+			args, raw, err := readCommand(bufio.NewReader(strings.NewReader(in)))
+			if err != nil || len(args) != 1 || string(args[0]) != "PING" || string(raw) != in {
+				t.Fatalf("input %q: args %q, raw %q, error %v", in, args, raw, err)
+			}
+		}
+	}
+}
+
 func TestReadCommandRejectsMalformedInput(t *testing.T) {
 	for _, in := range []string{
 		"+OK\r\n",
@@ -115,6 +146,24 @@ func TestParseReplies(t *testing.T) {
 	}
 	if _, err := parseBulkHeader("+OK"); err == nil {
 		t.Fatal("bulk header accepted +OK")
+	}
+}
+
+func TestFullResyncRequiresCompleteToken(t *testing.T) {
+	for _, line := range []string{
+		"+FULLRESYNCabc 42", "abc 42", "+FULLRESYNC abc", "+FULLRESYNC abc 42 extra",
+		"+FULLRESYNC abc -1", "+FULLRESYNC abc invalid",
+	} {
+		if _, _, err := parseFullResync(line); !errors.Is(err, errProtocol) {
+			t.Errorf("reply %q: expected protocol error, got %v", line, err)
+		}
+	}
+	for _, off := range []int64{0, 42, 1<<63 - 1} {
+		line := "+FULLRESYNC abc " + strconv.FormatInt(off, 10)
+		id, got, err := parseFullResync(line)
+		if err != nil || id != "abc" || got != off {
+			t.Errorf("reply %q: id %q, offset %d, error %v", line, id, got, err)
+		}
 	}
 }
 

@@ -148,6 +148,67 @@ func TestFlushWithActiveWriter(t *testing.T) {
 // AOF: AOFRewriter.Rewrite & writeEntry
 // ---------------------------------------------------------------------------
 
+func rewriteKeepsSiblingX(t *testing.T, failRename bool) bool {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "data.aof")
+	if failRename {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ready := make(chan error)
+	release := make(chan struct{})
+	result := make(chan bool)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f, err := os.OpenFile(path+".tmp", os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		if err != nil {
+			ready <- err
+			result <- false
+			return
+		}
+		defer f.Close()
+		_, err = f.WriteString("owned")
+		ready <- err
+		<-release
+		_, err = f.WriteString("+alive")
+		b, readErr := os.ReadFile(path + ".tmp")
+		result <- err == nil && readErr == nil && string(b) == "owned+alive"
+	}()
+	if err := <-ready; err != nil {
+		close(release)
+		<-result
+		<-done
+		t.Fatal(err)
+	}
+	rw := NewAOFRewriter(AOFConfig{}, &mockStoreForRewrite{data: map[string]interface{}{}})
+	var unexpected error
+	for range 2 {
+		err := rw.Rewrite(path)
+		if failRename && err == nil {
+			unexpected = fmt.Errorf("rewrite unexpectedly replaced directory")
+		} else if !failRename && err != nil {
+			unexpected = err
+		}
+	}
+	close(release)
+	preserved := <-result
+	<-done
+	if unexpected != nil {
+		t.Fatal(unexpected)
+	}
+	return preserved
+}
+
+func TestAOFRewriterPreservesOwnedSibling(t *testing.T) {
+	for _, failRename := range []bool{false, true} {
+		if !rewriteKeepsSiblingX(t, failRename) {
+			t.Fatalf("owned sibling changed, failed rename %v", failRename)
+		}
+	}
+}
+
 func TestAOFRewriterRewriteStringValue(t *testing.T) {
 	// On Windows the Rewrite function has a file-handle bug (defer f.Close after Rename).
 	// We skip on Windows. The code paths are still tested on other platforms.
@@ -284,6 +345,19 @@ func TestAOFRewriterRewriteCreateTempError(t *testing.T) {
 // ---------------------------------------------------------------------------
 // AOF: ShouldRewrite with lastSize > 0 (percentage path)
 // ---------------------------------------------------------------------------
+
+func TestShouldRewriteLargeGrowth(t *testing.T) {
+	rw := NewAOFRewriter(AOFConfig{RewriteSize: 1, RewritePct: 100}, nil)
+	rw.lastSize = 1 << 60
+	for _, tc := range []struct {
+		size int64
+		want bool
+	}{{1<<61 - 1, false}, {1 << 61, true}, {1<<61 + 1, true}} {
+		if got := rw.ShouldRewrite(tc.size); got != tc.want {
+			t.Errorf("size %d: rewrite %v, want %v", tc.size, got, tc.want)
+		}
+	}
+}
 
 func TestShouldRewriteWithLastSize(t *testing.T) {
 	ms := &mockStoreForRewrite{data: map[string]interface{}{}}

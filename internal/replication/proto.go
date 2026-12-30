@@ -50,6 +50,15 @@ func encodeCommand(parts ...string) []byte {
 
 // readLine reads one CRLF- or LF-terminated line without its terminator.
 func readLine(br *bufio.Reader) (string, error) {
+	line, err := readRawLine(br)
+	return trimLine(line), err
+}
+
+func trimLine(line string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+}
+
+func readRawLine(br *bufio.Reader) (string, error) {
 	var sb strings.Builder
 	for {
 		chunk, err := br.ReadSlice('\n')
@@ -60,23 +69,24 @@ func readLine(br *bufio.Reader) (string, error) {
 		if !errors.Is(err, bufio.ErrBufferFull) {
 			return "", err
 		}
-		if sb.Len() > maxLineLen {
+		if sb.Len() > maxLineLen+1 {
 			return "", fmt.Errorf("%w: line too long", errProtocol)
 		}
 	}
-	line := sb.String()
-	line = strings.TrimSuffix(line, "\n")
-	line = strings.TrimSuffix(line, "\r")
-	return line, nil
+	if len(trimLine(sb.String())) > maxLineLen {
+		return "", fmt.Errorf("%w: line too long", errProtocol)
+	}
+	return sb.String(), nil
 }
 
 // readCommand reads one multi-bulk command and returns its arguments (the
 // name first) and the exact bytes it occupied in the stream.
 func readCommand(br *bufio.Reader) ([][]byte, []byte, error) {
-	header, err := readLine(br)
+	rawHeader, err := readRawLine(br)
 	if err != nil {
 		return nil, nil, err
 	}
+	header := trimLine(rawHeader)
 	if len(header) < 2 || header[0] != '*' {
 		return nil, nil, fmt.Errorf("%w: expected a multi-bulk command, got %q", errProtocol, truncate(header))
 	}
@@ -85,14 +95,14 @@ func readCommand(br *bufio.Reader) ([][]byte, []byte, error) {
 		return nil, nil, fmt.Errorf("%w: bad argument count %q", errProtocol, truncate(header))
 	}
 	raw := make([]byte, 0, len(header)+2+n*16)
-	raw = append(raw, header...)
-	raw = append(raw, '\r', '\n')
+	raw = append(raw, rawHeader...)
 	args := make([][]byte, n)
 	for i := 0; i < n; i++ {
-		line, err := readLine(br)
+		rawLine, err := readRawLine(br)
 		if err != nil {
 			return nil, nil, err
 		}
+		line := trimLine(rawLine)
 		if len(line) < 2 || line[0] != '$' {
 			return nil, nil, fmt.Errorf("%w: expected a bulk string, got %q", errProtocol, truncate(line))
 		}
@@ -108,8 +118,7 @@ func readCommand(br *bufio.Reader) ([][]byte, []byte, error) {
 			return nil, nil, fmt.Errorf("%w: bulk string not terminated by CRLF", errProtocol)
 		}
 		args[i] = data[:size:size]
-		raw = append(raw, line...)
-		raw = append(raw, '\r', '\n')
+		raw = append(raw, rawLine...)
 		raw = append(raw, data...)
 	}
 	return args, raw, nil
@@ -139,15 +148,15 @@ func (d *deadlineReader) Read(p []byte) (int, error) {
 
 // parseFullResync parses "+FULLRESYNC <replid> <offset>".
 func parseFullResync(line string) (string, int64, error) {
-	fields := strings.Fields(strings.TrimPrefix(line, "+FULLRESYNC"))
-	if len(fields) != 2 {
+	fields := strings.Fields(line)
+	if len(fields) != 3 || fields[0] != "+FULLRESYNC" {
 		return "", 0, fmt.Errorf("%w: malformed FULLRESYNC reply %q", errProtocol, truncate(line))
 	}
-	off, err := strconv.ParseInt(fields[1], 10, 64)
+	off, err := strconv.ParseInt(fields[2], 10, 64)
 	if err != nil || off < 0 {
 		return "", 0, fmt.Errorf("%w: malformed FULLRESYNC offset %q", errProtocol, truncate(line))
 	}
-	return fields[0], off, nil
+	return fields[1], off, nil
 }
 
 // parseContinue parses "+CONTINUE [<replid>]"; the id is empty when the

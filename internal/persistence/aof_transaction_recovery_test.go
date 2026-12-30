@@ -46,3 +46,19 @@ func TestAOFReaderRejectsInvalidTransactionFraming(t *testing.T) {
 		}
 	}
 }
+
+func TestAOFRecoveryOffsetAtAndBeyondEOF(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "appendonly.aof")
+	data := EncodeCommands([][]string{{"SET", "k", "v"}})
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	end := int64(len(data))
+	r := NewAOFReader()
+	if cmds, valid, err := r.LoadValidFrom(path, end); err != nil || len(cmds) != 0 || valid != end {
+		t.Fatalf("at EOF: commands %v, valid %d, error %v", cmds, valid, err)
+	}
+	if _, valid, err := r.LoadValidFrom(path, end+1); err == nil || valid > end {
+		t.Fatalf("past EOF: valid %d, error %v", valid, err)
+	}
+}

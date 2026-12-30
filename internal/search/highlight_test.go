@@ -76,6 +76,16 @@ func documentOf(idx *Index, text string) *Document {
 	return d
 }
 
+func TestSummaryOpeningKeepsFirstRune(t *testing.T) {
+	for _, text := range []string{"apple", "éclair", "東京", "😀abc"} {
+		h := highlighterFor(text, "missing")
+		got, ok := h.Summarize("b", text, SummarizeSpec{Mode: SynopsisMode, Frags: 1, Len: 1})
+		if !ok || got != string([]rune(text)[0]) {
+			t.Errorf("summary of %q: %q, ok %v", text, got, ok)
+		}
+	}
+}
+
 func TestHighlightAtTheLimits(t *testing.T) {
 	text := "one foo two"
 	h := highlighterFor(text, "foo")

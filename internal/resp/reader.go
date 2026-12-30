@@ -158,6 +158,9 @@ func (r *Reader) ReadValue() (*Value, error) {
 		if err != nil {
 			return nil, err
 		}
+		if !validRESPNumber(line, true) {
+			return nil, ErrInvalidFormat
+		}
 		return DoubleValue(string(line)), nil
 	case TypeBoolean:
 		line, err := r.readLine()
@@ -173,23 +176,35 @@ func (r *Reader) ReadValue() (*Value, error) {
 		if err != nil {
 			return nil, err
 		}
+		if !validRESPNumber(line, false) {
+			return nil, ErrInvalidFormat
+		}
 		return BigNumberValue(string(line)), nil
 	case TypeVerbatim:
 		v, err := r.readBulkString()
-		if err != nil || v.IsNull || len(v.Bulk) < 4 || v.Bulk[3] != ':' {
+		if err != nil {
+			return nil, err
+		}
+		if v.IsNull || len(v.Bulk) < 4 || v.Bulk[3] != ':' {
 			return nil, ErrInvalidFormat
 		}
 		return VerbatimValue(string(v.Bulk[:3]), string(v.Bulk[4:])), nil
 	case TypePush:
 		v, err := r.readArray()
-		if err != nil || v.IsNull {
+		if err != nil {
+			return nil, err
+		}
+		if v.IsNull {
 			return nil, ErrInvalidFormat
 		}
 		v.Type = TypePush
 		return v, nil
 	case TypeSet:
 		v, err := r.readArray()
-		if err != nil || v.IsNull {
+		if err != nil {
+			return nil, err
+		}
+		if v.IsNull {
 			return nil, ErrInvalidFormat
 		}
 		v.Type = TypeSet
@@ -622,6 +637,42 @@ func (r *Reader) readInteger() (*Value, error) {
 	return IntegerValue(n), nil
 }
 
+func validRESPNumber(b []byte, fractional bool) bool {
+	if len(b) > 0 && (b[0] == '+' || b[0] == '-') {
+		b = b[1:]
+	}
+	if fractional && (string(b) == "inf" || string(b) == "nan") {
+		return true
+	}
+	digits := func() bool {
+		n := 0
+		for n < len(b) && b[n] >= '0' && b[n] <= '9' {
+			n++
+		}
+		b = b[n:]
+		return n > 0
+	}
+	if !digits() {
+		return false
+	}
+	if fractional && len(b) > 0 && b[0] == '.' {
+		b = b[1:]
+		if !digits() {
+			return false
+		}
+	}
+	if fractional && len(b) > 0 && (b[0] == 'e' || b[0] == 'E') {
+		b = b[1:]
+		if len(b) > 0 && (b[0] == '+' || b[0] == '-') {
+			b = b[1:]
+		}
+		if !digits() {
+			return false
+		}
+	}
+	return len(b) == 0
+}
+
 func (r *Reader) readBulkString() (*Value, error) {
 	line, err := r.readLine()
 	if err != nil {
@@ -782,10 +833,11 @@ func HasCompleteCommand(buf []byte) bool {
 		if !ok || l < 0 {
 			return false
 		}
-		pos += j + 1 + int(l) + 2
-		if pos > len(buf) {
+		pos += j + 1
+		if l > int64(len(buf)-pos)-2 {
 			return false
 		}
+		pos += int(l) + 2
 	}
 	return true
 }
@@ -814,7 +866,7 @@ func HasCompleteNonEmptyCommand(buf []byte) bool {
 	}
 	i := bytes.IndexByte(buf, '\n')
 	if buf[0] != byte(TypeArray) {
-		return len(bytes.TrimSpace(buf[:i])) > 0
+		return len(bytes.Trim(buf[:i], " \t\r\n\v\f")) > 0
 	}
 	n, ok := parseDecimal(bytes.TrimSuffix(buf[1:i], []byte("\r")))
 	return ok && n > 0
@@ -832,14 +884,16 @@ func OnlyEmptyCommands(buf []byte) bool {
 		}
 		line := bytes.TrimSuffix(buf[:i], []byte("\r"))
 		if len(line) > 0 && line[0] == byte(TypeArray) {
-			n, ok := parseDecimal(line[1:])
-			if !ok && (len(line) < 2 || line[1] != '-') {
+			count := line[1:]
+			negative := len(count) > 0 && count[0] == '-'
+			if negative {
+				count = count[1:]
+			}
+			n, ok := parseDecimal(count)
+			if !ok || !negative && n > 0 {
 				return false
 			}
-			if ok && n > 0 {
-				return false
-			}
-		} else if len(bytes.TrimSpace(line)) > 0 {
+		} else if len(bytes.Trim(line, " \t\r\n\v\f")) > 0 {
 			return false
 		}
 		buf = buf[i+1:]

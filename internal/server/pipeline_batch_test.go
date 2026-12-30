@@ -46,6 +46,40 @@ func isTimeout(err error) bool {
 	return ok && ne.Timeout()
 }
 
+type pipelineFragmentConn struct {
+	net.Conn
+	input, output, beforeRead string
+}
+
+func (c *pipelineFragmentConn) Read(p []byte) (int, error) {
+	if c.input == "" {
+		c.beforeRead = c.output
+		return 0, io.EOF
+	}
+	n := copy(p, c.input)
+	c.input = c.input[n:]
+	return n, nil
+}
+
+func (c *pipelineFragmentConn) Write(p []byte) (int, error) {
+	c.output += string(p)
+	return len(p), nil
+}
+
+func TestRepliesBeforeReadingPipelineFragment(t *testing.T) {
+	for _, tail := range []string{"", "GE", "\r\n*2", "*2\r\n$3\r\nGET\r\n"} {
+		server, client := net.Pipe()
+		c := &pipelineFragmentConn{Conn: server, input: "GET k\r\n" + tail}
+		router := command.NewRouter()
+		command.RegisterStringCommands(router)
+		NewConnection(1, c, store.NewStore(), router, nil).Handle()
+		client.Close()
+		if c.beforeRead != "$-1\r\n" {
+			t.Errorf("tail %q: replies before next read %q", tail, c.beforeRead)
+		}
+	}
+}
+
 // Replies go out when the only thing left in the buffer is an empty command
 // (a blank line, *0 or *-1), which the reader skips and then waits past:
 // they used to wait with it until the client sent something else.
