@@ -10,17 +10,21 @@ import (
 	"github.com/cachestorm/cachestorm/internal/store"
 )
 
-// closedPort binds a loopback port, releases it, and returns it. Dialling the
-// result is refused immediately, so isReachable reports false without a timeout.
+// closedPort returns a loopback port that refuses connections until the test
+// ends: a client connection holds it, so no listener can be given it.
 func closedPort(t *testing.T) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("reserve port: %v", err)
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
-	return port
+	t.Cleanup(func() { ln.Close() })
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("hold port: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn.LocalAddr().(*net.TCPAddr).Port
 }
 
 // openPort keeps a listener alive so isReachable's dial succeeds and the master
