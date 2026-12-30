@@ -26,7 +26,7 @@ func (v *SortedSetValue) checkAgainst(t *testing.T, what string, want map[string
 		}
 	}
 	if v.ranked != nil {
-		v.ranked.order.root.check(t, true, nil, nil)
+		v.ranked.check(t)
 	}
 	if got, want := v.SizeOf(), v.RecountSize(); got != want {
 		t.Fatalf("%s: SizeOf %d, counted %d", what, got, want)
@@ -118,7 +118,7 @@ func TestMemberTableAgainstAMap(t *testing.T) {
 		if slot := table.slot(h, m); (slot != nil) != (model[m] != nil) || slot != nil && *slot != model[m] {
 			t.Fatalf("step %d: %s is not what was put there", step, m)
 		} else if slot == nil && (grow || rng.Intn(4) == 0) {
-			model[m] = &newMemberNode(m, 1).text
+			model[m] = newTextNode(m)
 			table.insert(h, model[m])
 		} else if slot != nil && !grow {
 			table.remove(h, m)
@@ -141,7 +141,8 @@ func TestMemberTableAgainstAMap(t *testing.T) {
 func TestMemberNodeKeepsMembersOfAnyLength(t *testing.T) {
 	for _, n := range []int{0, 1, 7, 8, 15, 16, 253, 254, 255, 256, 257, 70000} {
 		member := strings.Repeat("\xffm", n/2+1)[:n]
-		node := newMemberNode(member, 1.5)
+		var nodes memberStore
+		node := nodes.at(nodes.add(member, 1.5))
 		if node.member() != member || node.score != 1.5 {
 			t.Errorf("a member of %d bytes came back with %d, score %v", n, len(node.member()), node.score)
 		}
@@ -152,6 +153,78 @@ func TestMemberNodeKeepsMembersOfAnyLength(t *testing.T) {
 		z.Add(member, -1)
 		if got := z.At(0).Member; got != member {
 			t.Errorf("the set has a member of %d bytes in place of %d", len(got), n)
+		}
+	}
+}
+
+// check fails the test when the parts of r do not agree.
+func (r *rankedSet) check(t *testing.T) {
+	t.Helper()
+	r.order.root.check(t, &r.nodes, true, nil, nil)
+	words, live := 0, 0
+	for i, b := range r.nodes.blocks {
+		if b.used > b.size || b.live > b.used || r.nodes.sparse(uint32(i)) {
+			t.Fatalf("block %d has %d live words of %d used of %d", i, b.live, b.used, b.size)
+		}
+		left := uint32(0)
+		for word := uint32(0); word < b.used; {
+			node := b.at(word)
+			if !node.lost() {
+				left += uint32(node.words())
+				live++
+				if slot := r.slot(hashKey(node.member()), node.member()); slot == nil || *slot != memberRef(uint32(i)<<refWordBits|word) {
+					t.Fatalf("the table does not have the node of %q", node.member())
+				}
+			}
+			word += uint32(node.words())
+		}
+		if left != b.live {
+			t.Fatalf("block %d has %d live words, counted %d", i, left, b.live)
+		}
+		words += int(left)
+	}
+	if words != r.nodes.words || live != r.table.n || live != r.order.count {
+		t.Fatalf("%d nodes of %d words, counted %d; %d in the table, %d in the order", live, words, r.nodes.words, r.table.n, r.order.count)
+	}
+}
+
+// Members read before a set changed stay as they were, through adds, removals
+// and new scores that make its store give blocks up.
+func TestSortedSetStoreGivesBlocksUp(t *testing.T) {
+	for seed := range int64(4) {
+		rng := rand.New(rand.NewSource(seed))
+		v, want := NewSortedSet(0), map[string]float64{}
+		long := []int{8, 60, 700, 40000}[seed]
+		var read, copies []string
+		for step := range []int{60000, 60000, 20000, 1500}[seed] {
+			m := strconv.Itoa(rng.Intn(6000))
+			m += strings.Repeat("-", int(hashKey(m)%uint64(long)))
+			grow := step/7000%2 == 0
+			if _, ok := want[m]; ok && !grow {
+				v.Remove(m)
+				delete(want, m)
+			} else if grow || rng.Intn(5) == 0 {
+				want[m] = float64(rng.Intn(9)) / 2
+				v.Put(m, want[m])
+			}
+			if step%997 == 0 {
+				v.checkAgainst(t, fmt.Sprintf("seed %d step %d", seed, step), want)
+				for _, e := range v.RangeByRank(0, 20, false) {
+					read, copies = append(read, e.Member), append(copies, strings.Clone(e.Member))
+				}
+				if step%3 == 0 {
+					v = v.Clone().(*SortedSetValue)
+				}
+			}
+		}
+		if !slices.Equal(read, copies) {
+			t.Fatal("a member that had been read changed")
+		}
+		for m := range want {
+			v.Remove(m)
+		}
+		if v.Card() != 0 || v.ranked.nodes.words != 0 {
+			t.Fatalf("%d members and %d words left", v.Card(), v.ranked.nodes.words)
 		}
 	}
 }

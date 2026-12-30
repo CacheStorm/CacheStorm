@@ -106,15 +106,15 @@ func TestSortedSetIndexReadByConcurrentReaders(t *testing.T) {
 
 // check fails the test when a rule of the tree is broken below n, whose entries
 // must sort at or after from, and returns how many there are.
-func (n *orderNode) check(t *testing.T, root bool, from, to *SortedEntry) int {
+func (n *orderNode) check(t *testing.T, s *memberStore, root bool, from, to *SortedEntry) int {
 	t.Helper()
 	if n.below == nil {
 		if len(n.entries) > orderLeafMax || len(n.entries) == 0 && !root {
 			t.Fatalf("a leaf of %d entries", len(n.entries))
 		}
-		for i, it := range n.entries {
-			e := it.node.entry()
-			if i > 0 && compareItems(n.entries[i-1], it) >= 0 ||
+		for i, ref := range n.entries {
+			e := s.at(ref).entry()
+			if i > 0 && s.at(n.entries[i-1]).compare(&e) >= 0 ||
 				from != nil && compareEntries(e, *from) < 0 || to != nil && compareEntries(e, *to) >= 0 {
 				t.Fatalf("entry %v out of place", e)
 			}
@@ -128,14 +128,12 @@ func (n *orderNode) check(t *testing.T, root bool, from, to *SortedEntry) int {
 	for i, c := range n.below {
 		lo, hi := from, to
 		if i > 0 {
-			e := n.below[i].from.node.entry()
-			lo = &e
+			lo = &n.below[i].from
 		}
 		if i+1 < len(n.below) {
-			e := n.below[i+1].from.node.entry()
-			hi = &e
+			hi = &n.below[i+1].from
 		}
-		if got := c.node.check(t, false, lo, hi); got != c.count {
+		if got := c.node.check(t, s, false, lo, hi); got != c.count {
 			t.Fatalf("a child of %d entries counted as %d", got, c.count)
 		}
 		total += c.count
@@ -153,7 +151,8 @@ func TestOrderTreeAgainstASortedSlice(t *testing.T) {
 		for i := range int(seed) * 900 {
 			model = append(model, entry(i*7))
 		}
-		tree := newOrderTree(itemsOf(model))
+		nodes := &memberStore{}
+		tree := newOrderTree(nodes, itemsOf(nodes, model))
 		slices.SortFunc(model, compareEntries)
 		grow := true
 		for step := range 30000 {
@@ -167,14 +166,14 @@ func TestOrderTreeAgainstASortedSlice(t *testing.T) {
 			at, found := slices.BinarySearchFunc(model, e, compareEntries)
 			switch {
 			case !found && (grow || rng.Intn(8) == 0):
-				tree.insert(itemsOf([]SortedEntry{e})[0])
+				tree.insert(nodes, nodes.add(e.Member, e.Score))
 				model = slices.Insert(model, at, e)
 			case !found && len(model) > 0 && !grow:
 				at = rng.Intn(len(model))
-				tree.remove(model[at])
+				tree.remove(nodes, model[at])
 				model = slices.Delete(model, at, at+1)
 			default:
-				tree.remove(e)
+				tree.remove(nodes, e)
 				if found {
 					model = slices.Delete(model, at, at+1)
 				}
@@ -182,39 +181,39 @@ func TestOrderTreeAgainstASortedSlice(t *testing.T) {
 			if tree.count != len(model) {
 				t.Fatalf("seed %d step %d: %d entries, want %d", seed, step, tree.count, len(model))
 			}
-			if got := tree.rank(e); got != min(at, len(model)) && !found {
+			if got := tree.rank(nodes, e); got != min(at, len(model)) && !found {
 				if want, _ := slices.BinarySearchFunc(model, e, compareEntries); got != want {
 					t.Fatalf("seed %d step %d: rank %d, want %d", seed, step, got, want)
 				}
 			}
 			if step%499 == 0 || len(model) < 3 {
-				if got := tree.root.check(t, true, nil, nil); got != len(model) {
+				if got := tree.root.check(t, nodes, true, nil, nil); got != len(model) {
 					t.Fatalf("seed %d step %d: %d entries found, want %d", seed, step, got, len(model))
 				}
-				checkOrder(t, tree, model, rng)
-				checkOrder(t, tree.clone(), model, rng)
+				checkOrder(t, nodes, tree, model, rng)
+				checkOrder(t, nodes, tree.clone(), model, rng)
 			}
 		}
 	}
 }
 
-func checkOrder(t *testing.T, tree *orderTree, model []SortedEntry, rng *rand.Rand) {
+func checkOrder(t *testing.T, nodes *memberStore, tree *orderTree, model []SortedEntry, rng *rand.Rand) {
 	t.Helper()
 	if len(model) == 0 {
-		tree.walk(0, true, func(SortedEntry) bool { t.Fatal("an entry in an empty tree"); return false })
+		tree.walk(nodes, 0, true, func(SortedEntry) bool { t.Fatal("an entry in an empty tree"); return false })
 		return
 	}
 	from, reverse := rng.Intn(len(model)), rng.Intn(2) == 0
-	if got := tree.at(from); got != model[from] {
+	if got := tree.at(nodes, from); got != model[from] {
 		t.Fatalf("at(%d) = %v, want %v", from, got, model[from])
 	}
-	if got := tree.countBefore(func(score float64, member string) bool {
+	if got := tree.countBefore(nodes, func(score float64, member string) bool {
 		return compareEntries(SortedEntry{Member: member, Score: score}, model[from]) < 0
 	}); got != from {
 		t.Fatalf("countBefore = %d, want %d", got, from)
 	}
 	next, limit := from, rng.Intn(2*len(model))+1
-	tree.walk(from, reverse, func(e SortedEntry) bool {
+	tree.walk(nodes, from, reverse, func(e SortedEntry) bool {
 		if e != model[next] {
 			t.Fatalf("walk from %d (reverse %v) at %d: %v, want %v", from, reverse, next, e, model[next])
 		}
@@ -231,10 +230,10 @@ func checkOrder(t *testing.T, tree *orderTree, model []SortedEntry, rng *rand.Ra
 	}
 }
 
-func itemsOf(entries []SortedEntry) []orderItem {
+func itemsOf(nodes *memberStore, entries []SortedEntry) []orderItem {
 	items := make([]orderItem, len(entries))
 	for i, e := range entries {
-		items[i] = itemOf(newMemberNode(e.Member, e.Score))
+		items[i] = orderItem{e.Score, nodes.add(e.Member, e.Score)}
 	}
 	return items
 }

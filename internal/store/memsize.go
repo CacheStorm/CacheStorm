@@ -17,8 +17,8 @@ const (
 	hashFieldOverhead = 20
 	setBaseSize       = 200
 	setMemberOverhead = 18
-	zsetBaseSize      = 1168
-	zsetMemberOverhd  = 44
+	zsetBaseSize      = 480
+	zsetMemberOverhd  = 26
 	streamBaseSize    = 48
 	// The compact forms: a packed hash or listpack set costs its struct
 	// and a few bytes per element besides the bytes themselves, an intset

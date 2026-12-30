@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Sorted sets of more than 128 members take a third less memory**: 38 to 44 bytes a member with members of 15 bytes, 57 to 60 before (Redis 8.12 50 for 200 members, 31 for 1,000, 27 for 5,000). The members lie one behind the other in blocks of the set's own, and the table and the order hold 4 bytes for each in place of a pointer. A set whose members come and go takes about 50, 65 before, as the blocks fill up with members that are gone until half of one is. `used_memory` and `maxmemory` count about 41, 59 before.
+- **New scores are cheaper in big sorted sets.** A score that leaves the member between its neighbors, as most of a `ZINCRBY` or `ZADD` on a leaderboard do, takes about 0.1 to 0.2 µs less and no allocation; combining sets of 200,000 members about a quarter less time. Removing a member and adding it again takes about 0.1 µs more in sets of a few thousand members.
+- A sorted set holds at most 16 to 32 GB of members, depending on their lengths.
+
 ## [0.5.4] - 2026-12-30
 
 Highlights: commands cost the server a quarter to a third less CPU, many clients writing one key are faster, big hashes, sets and JSON documents take about the memory they take in Redis 8.12, and searches for common words are 1.5 to 3 times faster.

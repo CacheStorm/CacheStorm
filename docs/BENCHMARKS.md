@@ -102,6 +102,8 @@ Big hashes and sets since 0.5.4, in bytes of live heap an element (0.5.3 and Red
 | 1,000 | 36 (120, 38) | 29 (73, 30) | 23 (66, 22) |
 | 5,000 | 37 (100, 49) | 29 (60, 41) | 28 (59, 33) |
 
+Sorted sets after 0.5.4, members of 15 bytes with random integer scores, in bytes of live heap a member (0.5.4 and Redis 8.12 in brackets): 200 members 41 (59, 50), 500 40 (57, 37), 1,000 40 (58, 31), 5,000 40 (59, 27).
+
 While Redis runs the script every other client waits, as it waits while CacheStorm's whole-gate invalidation runs; the waits follow the invalidation times above. Memory is where Redis is still ahead, on the key itself: a tag costs a key 25 bytes on CacheStorm and 33 on Redis, but an untagged string key 124 bytes against 87 (Go's map slot, the 48-byte entry and the separately allocated key and value), and the Go heap keeps more free memory around the live data than jemalloc does. Memory is measured after `MEMORY PURGE`, as the change in the allocator's figure (`used_memory_heap` on CacheStorm, `allocator_allocated` on Redis) and in RSS while 200,000 keys are added.
 
 `redis-benchmark` (from the same image, one million random keys, 50 clients, pipelines of 16) on the same run: SET 830k vs 436k/s, GET 878k vs 626k/s, INCR 876k vs 650k/s, LPUSH 552k vs 443k/s; `HSET`, which `redis-benchmark` sends to one hash, 450k vs 580k/s. On one hot key the 50 connections queue on one stripe of the write gate and most of the time goes to handing it from goroutine to goroutine, which single-threaded Redis never does.
