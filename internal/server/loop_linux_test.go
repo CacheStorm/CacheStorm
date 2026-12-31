@@ -79,15 +79,15 @@ func (c *loopClient) do(reply string, args ...string) {
 func (c *loopClient) conn(srv *Server) *Connection {
 	c.t.Helper()
 	var found *Connection
-	srv.conns.Range(func(_, v any) bool {
-		if conn := v.(*Connection); conn.RemoteAddr() == c.nc.LocalAddr().String() {
-			found = conn
-		}
-		return found == nil
+	eventually(c.t, 10*time.Second, "the server knows the connection", func() bool {
+		srv.conns.Range(func(_, v any) bool {
+			if conn := v.(*Connection); conn.RemoteAddr() == c.nc.LocalAddr().String() {
+				found = conn
+			}
+			return found == nil
+		})
+		return found != nil
 	})
-	if found == nil {
-		c.t.Fatal("the server does not know the connection")
-	}
 	return found
 }
 

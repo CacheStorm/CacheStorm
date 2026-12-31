@@ -19,8 +19,7 @@ jobs:
   quality-gate:
     name: Quality gate
     runs-on: ubuntu-latest
-    # The race suite and the three order-sensitivity passes take 16-20
-    # minutes on a hosted runner; 20 cut a passing run off.
+    # The race suite takes about 10 minutes on a hosted runner.
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -66,6 +65,25 @@ jobs:
       - name: Test (race)
         run: go test -race ./internal/... -count=1 -timeout 20m
 
+      - name: Govulncheck
+        uses: golang/govulncheck-action@v1
+        with:
+          go-version-input: ${{ env.GO_VERSION }}
+
+  order-sensitivity:
+    name: Order sensitivity
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
       # Order sensitivity: run the fast internal packages three times over.
       # A single pass cannot see a test whose outcome depends on what an
       # earlier test left behind. The package-level registries -- the
@@ -75,16 +93,10 @@ jobs:
       #
       # internal/command stays at -count=1 on purpose: one pass of that
       # package under -race already takes about 5 minutes and three passes
-      # about 20 (1193 s measured), which does not fit this job's 20-minute
-      # budget. Its order dependence is checked with the same command
+      # about 20 (1193 s measured). Its order dependence is checked with the same command
       # locally: go test -race ./internal/command/ -count=3 -timeout=45m
       - name: Order sensitivity (count=3)
-        run: go test -race $(go list ./internal/... | grep -v '/internal/command$') -count=3
-
-      - name: Govulncheck
-        uses: golang/govulncheck-action@v1
-        with:
-          go-version-input: ${{ env.GO_VERSION }}
+        run: go test -race $(go list ./internal/... | grep -v '/internal/command$') -count=3 -timeout 20m
 
   # The Python, TypeScript and example modules are outside ./internal/..., so
   # the quality gate never built or tested them and every SDK defect found in

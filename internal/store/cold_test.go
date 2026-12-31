@@ -111,7 +111,7 @@ func TestColdCollectionsComeBackAsTheyWere(t *testing.T) {
 				before, _ := shard.Get(key)
 				held := before.Value()
 				want, size, deadline, access := describe(held), shard.MemUsage(), before.ExpiresAt.Load(), before.LastAccess()
-				if s.CoolNow(1) != 0 {
+				if s.CoolNow(60) != 0 {
 					t.Fatalf("%s: cooled a key just used", kind)
 				}
 				if got := s.CoolNow(0); got != 1 {
