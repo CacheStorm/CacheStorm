@@ -161,12 +161,18 @@ func TestReplicationTransactionsScriptsAndExpiry(t *testing.T) {
 	sha := mc.str("SCRIPT", "LOAD", "return redis.call('SPOP', KEYS[1])")
 	mc.do("EVALSHA", sha, "1", "luaset")
 
-	mc.do("SET", "short", "gone", "PX", "50")
+	mc.do("SET", "short", "gone", "PX", "60000")
 	mc.do("SELECT", "1")
-	mc.do("SET", "short1", "gone", "PX", "50")
+	mc.do("SET", "short1", "gone", "PX", "60000")
 	mc.do("SELECT", "0")
 	waitSynced(t, replica, master)
 	sameData(t, mc, rc)
+
+	// Not before sameData: the keys could expire between its two reads.
+	mc.do("PEXPIRE", "short", "50")
+	mc.do("SELECT", "1")
+	mc.do("PEXPIRE", "short1", "50")
+	mc.do("SELECT", "0")
 
 	// Expired keys are reaped on the master and streamed as DEL; the
 	// replica never expires keys on its own.
