@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"unsafe"
 )
@@ -84,14 +85,14 @@ func (v *SetValue) Encoding() string { return setEncodingNames[v.enc] }
 func NewSetFrom(members map[string]struct{}) *SetValue {
 	v := newTableSet(len(members))
 	for m := range members {
-		v.table.addText(m)
+		v.table.add(m)
 	}
 	return v
 }
 
 // newTableSet returns an empty set in the table form, with room for n members.
 func newTableSet(n int) *SetValue {
-	v := &SetValue{table: &textTable{}}
+	v := &SetValue{table: &setTable{}}
 	v.table.presize(n)
 	v.size.shift(setBaseSize - setCompactBase)
 	return v
@@ -106,6 +107,19 @@ func NewListpackSet() *SetValue { return &SetValue{enc: setEncListpack} }
 func newHashtableSet(size int) *SetValue {
 	v := newTableSet(size)
 	v.enc = setEncHashtable
+	return v
+}
+
+// NewLargeSet returns the set of members, which are all different, or nil when
+// they are so few that a compact encoding might hold them.
+func NewLargeSet(members []string) *SetValue {
+	if n := int64(len(members)); n <= setMaxIntsetEntries.Load() || n <= setMaxListpackEntries.Load() {
+		return nil
+	}
+	v := newHashtableSet(len(members))
+	for _, m := range members {
+		v.table.add(m)
+	}
 	return v
 }
 
@@ -212,7 +226,7 @@ func (v *SetValue) Card() int {
 func (v *SetValue) Has(member string) bool {
 	switch {
 	case v.table != nil:
-		return v.table.get(member) != nil
+		return v.table.has(member)
 	case len(v.lp()) == 0:
 		return false
 	case v.enc == setEncIntset:
@@ -290,7 +304,7 @@ func (v *SetValue) RangeTransient(fn func(member string) bool) {
 			}
 		}
 	case v.table != nil:
-		v.table.each(func(slot **nodeText) bool { return fn((*slot).string()) })
+		v.table.each(fn)
 	case v.enc == setEncIntset:
 		ints := intset(v.lp())
 		var buf []byte
@@ -326,7 +340,7 @@ func (v *SetValue) Draw() (string, bool) {
 	case n == 0:
 		return "", false
 	case v.table != nil:
-		return v.table.draw().string(), true
+		return v.table.draw(), true
 	case v.enc == setEncIntset:
 		return strconv.FormatInt(intset(v.lp()).at(rand.IntN(n)), 10), true
 	}
@@ -376,13 +390,13 @@ func (v *SetValue) addNewLocked(member string) {
 
 	switch {
 	case v.table != nil:
-		member = v.table.addText(member)
+		v.table.add(member)
 		switch v.enc {
 		case setEncIntset:
 			i, _ := v.findOrdered(member)
-			v.setOrder(slices.Insert(v.order(), i, member))
+			v.setOrder(slices.Insert(v.order(), i, strings.Clone(member)))
 		case setEncListpack, setEncListpackEx:
-			v.setOrder(append(v.order(), member))
+			v.setOrder(append(v.order(), strings.Clone(member)))
 		}
 		return
 	case v.enc == setEncIntset:
@@ -405,8 +419,7 @@ func (v *SetValue) addNewLocked(member string) {
 func (v *SetValue) removeLocked(member string) bool {
 	switch {
 	case v.table != nil:
-		h := hashKey(member)
-		if v.table.slot(h, member) == nil {
+		if !v.table.remove(member) {
 			return false
 		}
 		if len(v.order()) > 0 {
@@ -414,7 +427,6 @@ func (v *SetValue) removeLocked(member string) bool {
 				v.setOrder(slices.Delete(v.order(), i, i+1))
 			}
 		}
-		v.table.remove(h, member)
 		return true
 	case len(v.lp()) == 0:
 		return false
@@ -496,10 +508,11 @@ func (v *SetValue) toTable() {
 		return
 	}
 	order := make([]string, 0, v.Card()+1)
-	table := &textTable{}
+	table := &setTable{}
 	table.presize(v.Card() + 1)
 	v.RangeTransient(func(m string) bool {
-		order = append(order, table.addText(m))
+		table.add(m)
+		order = append(order, strings.Clone(m))
 		return true
 	})
 	v.size.shift(setBaseSize - setCompactBase - v.formShift())
@@ -580,10 +593,11 @@ func (v *SetValue) SetListpackOrder(members []string) {
 	next := NewListpackSet()
 	if len(members) > setLpMax || size > setLpBytes {
 		order := make([]string, len(members))
-		next.table = &textTable{}
+		next.table = &setTable{}
 		next.table.presize(len(members))
 		for i, m := range members {
-			order[i] = next.table.addText(m)
+			next.table.add(m)
+			order[i] = strings.Clone(m)
 		}
 		next.setOrder(order)
 	} else {

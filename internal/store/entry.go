@@ -488,7 +488,7 @@ type SetValue struct {
 	// table holds a set in the hashtable form; a set Redis would hold as an
 	// intset or listpack, and small enough, is in lp instead: the packed
 	// intset bytes (see set_intset.go) or the listpack (see set_forms.go).
-	table *textTable
+	table *setTable
 	// The order in collectionExtras is, for an intset, listpack or
 	// listpackex kept in table, its member order.
 	collectionExtras
@@ -537,10 +537,20 @@ func (v *SetValue) AddMember(member string) bool {
 	if v.Has(member) {
 		return false
 	}
+	v.addFresh(member)
+	return true
+}
+
+// addFresh adds a member that is not in the set.
+func (v *SetValue) addFresh(member string) {
 	v.addNewLocked(member)
+	v.grew(member)
+}
+
+// grew notes that member was added.
+func (v *SetValue) grew(member string) {
 	v.size.add(setMemberSize(member))
 	v.invalidateScan()
-	return true
 }
 func (v *SetValue) RemoveMember(member string) bool {
 	if !v.removeLocked(member) {
@@ -580,8 +590,7 @@ func (v *SetValue) Clone() Value {
 	cloned.size.copy(&v.size)
 	cloned.setLp(slices.Clone(v.lp()))
 	if v.table != nil {
-		table := v.table.clone()
-		cloned.table = &table
+		cloned.table = v.table.clone()
 	}
 	if v.order() != nil {
 		cloned.setOrder(append([]string(nil), v.order()...))

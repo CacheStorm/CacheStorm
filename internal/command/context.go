@@ -553,13 +553,10 @@ func (ctx *Context) ArgString(n int) string {
 // of the argument, good while the command runs (see LendsArgs). It is for
 // commands that only look the key up and store under it: an entry holds a
 // copy of its key.
-func (ctx *Context) keyView() string {
-	k := ctx.Arg(0)
-	if len(k) == 0 {
-		return ""
-	}
-	return unsafe.String(&k[0], len(k))
-}
+func (ctx *Context) keyView() string { return viewString(ctx.Arg(0)) }
+
+// viewString is b as a string without a copy, good while b does not change.
+func viewString(b []byte) string { return unsafe.String(unsafe.SliceData(b), len(b)) }
 
 func (ctx *Context) ArgCount() int {
 	return len(ctx.Args)

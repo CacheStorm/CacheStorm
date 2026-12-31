@@ -3,6 +3,7 @@ package store
 import (
 	"math"
 	"slices"
+	"sync"
 )
 
 func (s *Store) AddSetMembers(key string, members []string) (int, error) {
@@ -11,9 +12,18 @@ func (s *Store) AddSetMembers(key string, members []string) (int, error) {
 }
 
 // AddLastingSetMembers is AddSetMembers for a set none of whose members
-// expires. It leaves any other set as it is and reports that instead.
-func (s *Store) AddLastingSetMembers(key string, members []string) (added int, expiring bool, err error) {
-	return s.addSetMembers(key, members, false)
+// expires. It leaves any other set as it is and reports that instead. The
+// members may change once it returns.
+func (s *Store) AddLastingSetMembers(key string, members [][]byte) (added int, expiring bool, err error) {
+	var few [4]string
+	views := few[:0]
+	if len(members) > len(few) {
+		views = make([]string, 0, len(members))
+	}
+	for _, m := range members {
+		views = append(views, viewOf(m))
+	}
+	return s.addSetMembers(key, views, false)
 }
 
 func (s *Store) addSetMembers(key string, members []string, anySet bool) (added int, expiring bool, err error) {
@@ -36,27 +46,24 @@ func (s *Store) addSetMembers(key string, members []string, anySet bool) (added 
 		if len(members) > 0 {
 			set.PrepareAdd(members[0], len(members))
 		}
-		fresh := freshMembers(set, members)
-		added = len(fresh)
+		op := setAddOps.Get().(*setAddOp)
+		op.set = set
+		op.findFresh(members)
+		added = len(op.fresh)
 		if added == 0 {
-			set.Unlock()
+			op.release()
 			return ValuePlan{}, nil
 		}
 		size := set.SizeOf()
-		for _, member := range fresh {
+		for _, member := range op.fresh {
 			n := set.memberCost(member)
 			if n > math.MaxInt64-size {
-				set.Unlock()
+				op.release()
 				return ValuePlan{}, ErrValueTooLarge
 			}
 			size += n
 		}
-		return ValuePlan{Size: size, Apply: func() Value {
-			for _, member := range fresh {
-				set.AddMember(member)
-			}
-			return set
-		}, unlock: set.Unlock}, nil
+		return ValuePlan{Size: size, op: op}, nil
 	})
 	if err != nil {
 		return 0, false, err
@@ -64,21 +71,67 @@ func (s *Store) addSetMembers(key string, members []string, anySet bool) (added 
 	return added, expiring, nil
 }
 
-// freshMembers returns the members the set does not hold yet, each once.
-// The common single-member call allocates nothing, and short lists are
+// setAddOp is addSetMembers' plan, pooled so that SADD allocates nothing but
+// what the set grows by.
+type setAddOp struct {
+	set *SetValue
+	// fresh are the members the set does not hold yet, each once.
+	fresh []string
+	// With hashed set, hash is the hash of the only one, which is not in the
+	// set's table.
+	hash   uint64
+	hashed bool
+}
+
+// maxPooledMembers is how many members an op may have room for and still go
+// back to the pool.
+const maxPooledMembers = 64
+
+var setAddOps = sync.Pool{New: func() any { return new(setAddOp) }}
+
+func (op *setAddOp) apply() Value {
+	if set := op.set; op.hashed {
+		set.table.addHashed(op.hash, op.fresh[0])
+		set.grew(op.fresh[0])
+		return set
+	}
+	for _, member := range op.fresh {
+		op.set.addFresh(member)
+	}
+	return op.set
+}
+
+func (op *setAddOp) release() {
+	op.set.Unlock()
+	clear(op.fresh)
+	if cap(op.fresh) > maxPooledMembers {
+		op.fresh = nil
+	}
+	*op = setAddOp{fresh: op.fresh[:0]}
+	setAddOps.Put(op)
+}
+
+// findFresh finds the members the set does not hold yet. Short lists are
 // deduplicated without a map. The caller holds the set's lock.
-func freshMembers(set *SetValue, members []string) []string {
+func (op *setAddOp) findFresh(members []string) {
+	set := op.set
 	if len(members) == 1 {
-		if set.Has(members[0]) {
-			return nil
+		member := members[0]
+		if set.enc == setEncHashtable && set.table != nil {
+			op.hash, op.hashed = hashKey(member), true
+			if set.table.hasHashed(op.hash, member) {
+				return
+			}
+		} else if set.Has(member) {
+			return
 		}
-		return members
+		op.fresh = append(op.fresh, member)
+		return
 	}
 	var seen map[string]struct{}
 	if len(members) > 16 {
 		seen = make(map[string]struct{}, len(members))
 	}
-	fresh := make([]string, 0, len(members))
 	for _, member := range members {
 		if set.Has(member) {
 			continue
@@ -88,12 +141,11 @@ func freshMembers(set *SetValue, members []string) []string {
 				continue
 			}
 			seen[member] = struct{}{}
-		} else if slices.Contains(fresh, member) {
+		} else if slices.Contains(op.fresh, member) {
 			continue
 		}
-		fresh = append(fresh, member)
+		op.fresh = append(op.fresh, member)
 	}
-	return fresh
 }
 
 func (s *Store) moveSetMember(srcKey, dstKey, member string) (bool, error) {

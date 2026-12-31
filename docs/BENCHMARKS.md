@@ -34,6 +34,19 @@ The commands were never the larger part of it. A `PING` cost as much as a `GET`,
 
 With four client threads and no pipelining the server now answers 200,000 `GET`s a second, 150,000 before (Redis 86,000).
 
+### Sets
+
+After the members of big sets were laid out in shared buffers, on the same day and by the same method. `SADD` adds random members to 10,000 sets with one event loop and pipelines of 16; the others work on two sets of 5,000 members of 13 bytes.
+
+| Command | Before | Now | Redis 8.12 |
+|---|---|---|---|
+| `SADD` | 3.5 to 3.7 µs | 2.9 to 3.2 | 1.9 to 2.1 |
+| `SINTER` | 4,900 µs | 490 | 450 |
+| `SUNION` | 5,400 µs | 540 | 1,370 |
+| `SDIFF` with a missing key | 5,300 µs | 360 | 1,070 |
+| `SINTERSTORE` | 2,100 µs | 520 | 1,010 |
+| `SUNIONSTORE` | 1,900 µs | 510 | 1,110 |
+
 ## Results, 2026-10-27 (requests per second, pipelined)
 
 `redis-benchmark` without `-r` sends every SET, GET and INCR to the single key

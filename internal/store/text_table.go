@@ -55,14 +55,6 @@ func (t *nodeText) long() string {
 	return unsafe.String(t.at(textLongHead), int(n))
 }
 
-// newTextNode is a node that is a text alone. An empty text has a byte behind
-// its length for the pointer to it.
-func newTextNode(text string) *nodeText {
-	buf := make([]byte, max(2, textSize(len(text))))
-	putText(buf, text)
-	return (*nodeText)(unsafe.Pointer(unsafe.SliceData(buf)))
-}
-
 // slotTable is a hash table of nodes that begin with a text, by which they are
 // found. A slot tells where a node is: a pointer to it in a textTable, its
 // place among the set's members in a memberTable. What a slot's text is only
@@ -89,7 +81,7 @@ type slotGroup[S comparable] struct {
 	slots [groupSlots]S
 }
 
-// textTable finds the nodes of a big hash or set.
+// textTable finds the nodes of a big hash.
 type textTable struct{ slotTable[*nodeText] }
 
 func (g *slotGroup[S]) set(i int, ctrl uint64, slot S) {
@@ -145,14 +137,6 @@ func findText(s *slotSegment[*nodeText], h uint64, text string) (*slotGroup[*nod
 }
 
 func (t *textTable) insert(h uint64, node *nodeText) { t.add(h, node, textHash) }
-
-// addText adds text, which is not in the table, as a node of its own, and
-// returns the copy there.
-func (t *textTable) addText(text string) string {
-	node := newTextNode(text)
-	t.insert(hashKey(text), node)
-	return node.string()
-}
 
 // remove takes text, whose hash is h, out of the table.
 func (t *textTable) remove(h uint64, text string) {

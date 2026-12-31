@@ -58,18 +58,19 @@ func cmdSADD(ctx *Context) error {
 	}
 
 	ctx.writeEffectsHandled = true
-	key := ctx.ArgString(0)
-	members := make([]string, ctx.ArgCount()-1)
-	for i := 1; i < ctx.ArgCount(); i++ {
-		members[i-1] = ctx.ArgString(i)
-	}
+	key := ctx.keyView()
 	// The logically expired members are removed first, each with its SREM:
 	// a member added again must not silently take the place of one that a
 	// replica or the AOF would keep with its old expiry.
-	added, expiring, err := ctx.Store.AddLastingSetMembers(key, members)
+	added, expiring, err := ctx.Store.AddLastingSetMembers(key, ctx.Args[1:])
 	if expiring {
+		key = strings.Clone(key)
 		if set, err := peekSet(ctx, key); err == nil {
 			sweepSet(ctx, key, set)
+		}
+		members := make([]string, ctx.ArgCount()-1)
+		for i := range members {
+			members[i] = ctx.ArgString(i + 1)
 		}
 		added, err = ctx.Store.AddSetMembers(key, members)
 	}

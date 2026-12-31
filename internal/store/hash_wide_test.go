@@ -149,7 +149,7 @@ func TestFieldChunkFitsThirtyTwoBytes(t *testing.T) {
 func TestTextTableDraw(t *testing.T) {
 	var table textTable
 	for i := range 5000 {
-		table.addText(fmt.Sprint(i))
+		table.insert(hashKey(fmt.Sprint(i)), &newFieldNode(fmt.Sprint(i), nil).nodeText)
 	}
 	for i := 10; i < 5000; i++ {
 		text := fmt.Sprint(i)
@@ -170,8 +170,9 @@ func TestTextNodeKeepsAnyLength(t *testing.T) {
 	var table textTable
 	for _, n := range []int{0, 1, 7, 254, 255, 256, 70000} {
 		text := strings.Repeat("t", n)
-		if got := table.addText(text); got != text || table.get(text).string() != text {
-			t.Errorf("a text of %d bytes came back with %d", n, len(got))
+		table.insert(hashKey(text), &newFieldNode(text, nil).nodeText)
+		if got := table.get(text); got == nil || got.string() != text {
+			t.Errorf("a text of %d bytes did not come back", n)
 		}
 	}
 }

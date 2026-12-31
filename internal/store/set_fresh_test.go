@@ -2,7 +2,6 @@ package store
 
 import (
 	"fmt"
-	"slices"
 	"testing"
 )
 
@@ -33,8 +32,5 @@ func TestAddSetMembersCountsDuplicatesOnce(t *testing.T) {
 	defer set.RUnlock()
 	if set.Card() != 23 {
 		t.Fatalf("card = %d, want 23", set.Card())
-	}
-	if got := freshMembers(set, []string{"zz"}); !slices.Equal(got, []string{"zz"}) {
-		t.Fatalf("fresh single = %v", got)
 	}
 }

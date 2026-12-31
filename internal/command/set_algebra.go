@@ -65,9 +65,86 @@ func (src *setSources) each(set *store.SetValue, fn func(member string) bool) {
 	}
 }
 
-// setAlgebra is one of the three operations. It fills a new set, giving the
-// members the expiries they keep in a stored result when timed.
-type setAlgebra func(src *setSources, timed bool) *store.SetValue
+// setAlgebra is one of the three operations.
+type setAlgebra struct {
+	// collect fills a new set, giving the members the expiries they keep in
+	// a stored result when timed.
+	collect func(src *setSources, timed bool) *store.SetValue
+	// list names the members of the result, each once, without making a set
+	// of them. It reports false when that would take longer, or when the
+	// set would give them an order they do not come in.
+	list func(src *setSources) ([]string, bool)
+	// empty is the set that collect starts with.
+	empty func(src *setSources) *store.SetValue
+}
+
+// listedFrom is the size from which on a result has no order of its own: no
+// limit of a compact encoding is higher by default.
+const listedFrom = 512
+
+// listUnion looks the members of each set up in the ones before it.
+func listUnion(src *setSources) ([]string, bool) {
+	largest := 0
+	for _, set := range src.sets {
+		if set != nil {
+			largest = max(largest, set.LiveCard(src.now))
+		}
+	}
+	if largest <= listedFrom || len(src.sets) > 4 {
+		return nil, false
+	}
+	out := make([]string, 0, largest+largest/4)
+	for i, set := range src.sets {
+		before := src.sets[:i]
+		src.each(set, func(m string) bool {
+			for _, other := range before {
+				if src.has(other, m) {
+					return true
+				}
+			}
+			out = append(out, m)
+			return true
+		})
+	}
+	return out, true
+}
+
+// listDifference leaves results that may be small to subtract, which has them in
+// order.
+func listDifference(src *setSources) ([]string, bool) {
+	first, others := src.sets[0], src.sets[1:]
+	if first == nil || first.Card() <= listedFrom || slices.Contains(others, first) || !probing(src) {
+		return nil, false
+	}
+	var out []string
+	src.each(first, func(m string) bool {
+		for _, other := range others {
+			if src.has(other, m) {
+				return true
+			}
+		}
+		out = append(out, m)
+		return true
+	})
+	if len(out) <= listedFrom {
+		small := store.NewIntsetSet()
+		for _, m := range out {
+			small.AddMember(m)
+		}
+		out = out[:0]
+		small.Range(func(m string) bool { out = append(out, m); return true })
+	}
+	return out, true
+}
+
+func listCommon(src *setSources) ([]string, bool) {
+	if slices.Contains(src.sets, nil) {
+		return nil, true
+	}
+	var out []string
+	src.eachCommon(src.smallest(), func(m string) bool { out = append(out, m); return true })
+	return out, true
+}
 
 // unite collects the members of all the sets. One that is in several keeps
 // the farthest expiry.
@@ -103,13 +180,7 @@ func subtract(src *setSources, timed bool) *store.SetValue {
 			out.AddMember(m)
 		}
 	}
-	taken := first.Card()
-	for _, set := range others {
-		if set != nil {
-			taken += set.Card()
-		}
-	}
-	if first.Card()*len(src.sets)/2 <= taken {
+	if probing(src) {
 		src.each(first, func(m string) bool {
 			if !slices.ContainsFunc(others, func(set *store.SetValue) bool { return src.has(set, m) }) {
 				add(m)
@@ -128,18 +199,26 @@ func subtract(src *setSources, timed bool) *store.SetValue {
 	return out
 }
 
+// probing reports whether looking the first set's members up in the others
+// touches fewer members than taking the others' out of a copy of it.
+func probing(src *setSources) bool {
+	taken := 0
+	for _, set := range src.sets {
+		if set != nil {
+			taken += set.Card()
+		}
+	}
+	return src.sets[0].Card()*len(src.sets)/2 <= taken
+}
+
 // intersect collects the members that all the sets have, in the order of the
 // smallest one, with the nearest of their expiries.
 func intersect(src *setSources, timed bool) *store.SetValue {
 	if slices.Contains(src.sets, nil) {
 		return store.NewIntsetSet()
 	}
-	smallest := src.smallest()
-	out := store.NewListpackSet()
-	if smallest.Encoding() == "intset" {
-		out = store.NewIntsetSet()
-	}
-	src.eachCommon(smallest, func(m string) bool {
+	out := emptyCommon(src)
+	src.eachCommon(src.smallest(), func(m string) bool {
 		at := int64(0)
 		if timed {
 			for _, set := range src.sets {
@@ -153,6 +232,15 @@ func intersect(src *setSources, timed bool) *store.SetValue {
 	})
 	return out
 }
+
+func emptyCommon(src *setSources) *store.SetValue {
+	if slices.Contains(src.sets, nil) || src.smallest().Encoding() == "intset" {
+		return store.NewIntsetSet()
+	}
+	return store.NewListpackSet()
+}
+
+func emptyIntset(*setSources) *store.SetValue { return store.NewIntsetSet() }
 
 func (src *setSources) smallest() *store.SetValue {
 	return slices.MinFunc(src.sets, func(a, b *store.SetValue) int { return a.Card() - b.Card() })
@@ -182,12 +270,16 @@ func setMembersReply(set *store.SetValue) []*resp.Value {
 }
 
 var (
-	cmdSUNION      = readSets(unite)
-	cmdSDIFF       = readSets(subtract)
-	cmdSINTER      = readSets(intersect)
-	cmdSUNIONSTORE = storeSets(unite, "sunionstore")
-	cmdSDIFFSTORE  = storeSets(subtract, "sdiffstore")
-	cmdSINTERSTORE = storeSets(intersect, "sinterstore")
+	union        = setAlgebra{unite, listUnion, emptyIntset}
+	difference   = setAlgebra{subtract, listDifference, emptyIntset}
+	intersection = setAlgebra{intersect, listCommon, emptyCommon}
+
+	cmdSUNION      = readSets(union)
+	cmdSDIFF       = readSets(difference)
+	cmdSINTER      = readSets(intersection)
+	cmdSUNIONSTORE = storeSets(union, "sunionstore")
+	cmdSDIFFSTORE  = storeSets(difference, "sdiffstore")
+	cmdSINTERSTORE = storeSets(intersection, "sinterstore")
 )
 
 // readSets is the command that replies with the result of op.
@@ -200,10 +292,34 @@ func readSets(op setAlgebra) func(*Context) error {
 		if err != nil {
 			return ctx.WriteError(err)
 		}
-		out := op(src, false)
+		members, ok := op.list(src)
+		if !ok {
+			op.collect(src, false).Range(func(m string) bool { members = append(members, m); return true })
+		}
 		src.close()
-		return ctx.WriteSet(setMembersReply(out))
+		ctx.Writer.WriteSetHeader(len(members))
+		for _, m := range members {
+			ctx.Writer.WriteBulkStringItem(m)
+		}
+		return ctx.Writer.Flush()
 	}
+}
+
+// toStore is the result as the set to store.
+func (op setAlgebra) toStore(src *setSources) *store.SetValue {
+	if !slices.ContainsFunc(src.locked, (*store.SetValue).HasExpireSupport) {
+		if members, ok := op.list(src); ok {
+			out := store.NewLargeSet(members)
+			if out == nil {
+				out = op.empty(src)
+				for _, m := range members {
+					out.AddMember(m)
+				}
+			}
+			return out
+		}
+	}
+	return op.collect(src, true)
 }
 
 // storeSets is the command that stores the result of op at its first key, or
@@ -228,7 +344,7 @@ func storeSets(op setAlgebra, event string) func(*Context) error {
 		if err != nil {
 			return ctx.WriteError(err)
 		}
-		out := op(src, true)
+		out := op.toStore(src)
 		src.close()
 
 		if out.Card() == 0 {

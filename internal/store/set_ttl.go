@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"slices"
 	"sort"
+	"strings"
 	"sync/atomic"
 )
 
@@ -75,6 +76,7 @@ func (t *setMemberTTLs) get(member string) int64 { return t.at[member].at }
 // put gives member the expiry at (> 0), after the members that already
 // have that expiry.
 func (t *setMemberTTLs) put(member string, at int64) {
+	member = strings.Clone(member)
 	t.seq++
 	t.at[member] = memberTTL{at: at, seq: t.seq}
 	heap.Push(&t.heap, memberTTLItem{at: at, seq: t.seq, member: member})
@@ -308,7 +310,7 @@ func (v *SetValue) SetMemberExpire(member string, at int64) bool {
 		v.lpexRemoveOrder(member)
 		v.putTTL(t, member, at)
 		i := v.placeFor(t, at)
-		v.setOrder(slices.Insert(v.order(), i, member))
+		v.setOrder(slices.Insert(v.order(), i, strings.Clone(member)))
 		v.invalidateScan()
 		return true
 	}
@@ -335,16 +337,16 @@ func (v *SetValue) AddMemberEx(member string, at int64) bool {
 	t := v.ttls()
 	if v.enc == setEncListpackEx {
 		if int64(len(v.order())) < setMaxListpackEntries.Load() && int64(len(member)) <= setMaxListpackValue.Load() {
-			member = v.table.addText(member)
+			v.table.add(member)
 			v.size.add(setMemberSize(member))
 			v.putTTL(t, member, at)
-			v.setOrder(slices.Insert(v.order(), v.placeFor(t, at), member))
+			v.setOrder(slices.Insert(v.order(), v.placeFor(t, at), strings.Clone(member)))
 			v.invalidateScan()
 			return true
 		}
 		v.convertLocked()
 	}
-	v.table.addText(member)
+	v.table.add(member)
 	v.size.add(setMemberSize(member))
 	v.putTTL(t, member, at)
 	v.invalidateScan()
@@ -447,7 +449,7 @@ func (v *SetValue) keepOnlyEx(keep []string) {
 	}
 	v.ClearMembers()
 	v.enc = setEncListpackEx
-	v.table = &textTable{}
+	v.table = &setTable{}
 	v.size.shift(setBaseSize - setCompactBase)
 	v.setTTLs(newSetMemberTTLs())
 	for i, m := range keep {
@@ -465,14 +467,14 @@ func NewLoadedSetWithTTLs(members []string, ats []int64, listpackEx bool) *SetVa
 	v := &SetValue{}
 	if listpackEx && int64(len(members)) <= setMaxListpackEntries.Load() {
 		v.enc = setEncListpackEx
-		v.table = &textTable{}
+		v.table = &setTable{}
 		v.table.presize(len(members))
 		v.size.shift(setBaseSize - setCompactBase)
 		t := newSetMemberTTLs()
 		v.setTTLs(t)
 		for i, m := range members {
-			m = v.table.addText(m)
-			v.setOrder(append(v.order(), m))
+			v.table.add(m)
+			v.setOrder(append(v.order(), strings.Clone(m)))
 			if ats[i] != 0 {
 				t.put(m, ats[i])
 			}
@@ -481,13 +483,13 @@ func NewLoadedSetWithTTLs(members []string, ats []int64, listpackEx bool) *SetVa
 		return v
 	}
 	v.enc = setEncHashtable
-	v.table = &textTable{}
+	v.table = &setTable{}
 	v.table.presize(len(members))
 	v.size.shift(setBaseSize - setCompactBase)
 	t := newSetMemberTTLs()
 	v.setTTLs(t)
 	for i, m := range members {
-		m = v.table.addText(m)
+		v.table.add(m)
 		if ats[i] != 0 {
 			t.put(m, ats[i])
 		}

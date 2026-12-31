@@ -118,7 +118,7 @@ func TestMemberTableAgainstAMap(t *testing.T) {
 		if slot := table.slot(h, m); (slot != nil) != (model[m] != nil) || slot != nil && *slot != model[m] {
 			t.Fatalf("step %d: %s is not what was put there", step, m)
 		} else if slot == nil && (grow || rng.Intn(4) == 0) {
-			model[m] = newTextNode(m)
+			model[m] = &newFieldNode(m, nil).nodeText
 			table.insert(h, model[m])
 		} else if slot != nil && !grow {
 			table.remove(h, m)
