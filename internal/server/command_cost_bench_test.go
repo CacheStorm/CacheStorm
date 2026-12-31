@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -106,6 +107,19 @@ func BenchmarkCommandCost(b *testing.B) {
 		}},
 		{"RPUSHKEYS", func(i int) []string { return []string{"RPUSH", fmt.Sprintf("list:%012d", i*61), "xxx"} }},
 		{"SADDKEYS", func(i int) []string { return []string{"SADD", fmt.Sprintf("set:%012d", i*61), "xxx"} }},
+		{"HSETKEYS", func(i int) []string {
+			return []string{"HSET", fmt.Sprintf("hash:%012d", i*61), "f", strconv.Itoa(i % 900)}
+		}},
+		{"ZADDKEYS", func(i int) []string {
+			return []string{"ZADD", fmt.Sprintf("zset:%012d", i*61), strconv.Itoa(i % 900), "xxx"}
+		}},
+		{"HSETCHANGE", func(i int) []string {
+			return []string{"HSET", fmt.Sprintf("hash:%012d", i/2*61), "f", strconv.Itoa(i % 2)}
+		}},
+		{"ZADDCHANGE", func(i int) []string {
+			return []string{"ZADD", fmt.Sprintf("zset:%012d", i/2*61), strconv.Itoa(i % 2), "xxx"}
+		}},
+		{"ZINCRBY", func(i int) []string { return []string{"ZINCRBY", "zset", "1", fmt.Sprintf("m:%012d", i*61)} }},
 		{"PING", func(int) []string { return []string{"PING"} }},
 	} {
 		b.Run(bc.name, func(b *testing.B) {

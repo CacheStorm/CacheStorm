@@ -75,13 +75,6 @@ func lockOrCreateList(ctx *Context, key string) (*store.ListValue, error) {
 	return l, err
 }
 
-// lockOrCreateSortedSet returns the sorted set at key write-locked, creating
-// it empty.
-func lockOrCreateSortedSet(ctx *Context, key string) (*store.SortedSetValue, error) {
-	z, _, err := lockOrCreate(ctx, key, newSortedSet)
-	return z, err
-}
-
 // deleteIfEmpty removes key when it still holds the emptied value v. It is
 // called after v's lock is released.
 func deleteIfEmpty(ctx *Context, key string, v store.Value) {

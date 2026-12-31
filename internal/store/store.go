@@ -680,7 +680,7 @@ func (*installString) release()       {}
 // empty collection (see emptyCollection).
 func (s *Store) published(key string, value Value) {
 	s.IncrementVersion(key)
-	if !emptyCollection(value) {
+	if s.keyNotifier.HasWaiters() && !emptyCollection(value) {
 		s.keyNotifier.NotifyKey(key)
 	}
 }

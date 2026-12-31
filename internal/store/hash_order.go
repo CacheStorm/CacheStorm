@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/binary"
 	"iter"
 	"math/rand/v2"
@@ -326,6 +327,9 @@ func (v *HashValue) putPacked(e lpEntry, ok bool, field string, val []byte) ([]b
 	}
 	if ok {
 		old := lp.val(e)
+		if bytes.Equal(old, val) {
+			return old, true
+		}
 		// A new buffer, not an overwrite: readers may still hold slices
 		// of the old one after they release the lock.
 		buf := make([]byte, 0, len(lp)-(e.end-e.start)+size)

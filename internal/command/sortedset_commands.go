@@ -134,6 +134,15 @@ func cFloat(s string) string {
 // parseZScore parses a score or increment: NaN and
 // out-of-range values are refused, infinities are accepted.
 func parseZScore(s string) (float64, bool) {
+	if n := len(s); n > 0 && n <= 15 && s[0] >= '0' && s[0] <= '9' {
+		whole, i := int64(0), 0
+		for ; i < n && s[i] >= '0' && s[i] <= '9'; i++ {
+			whole = whole*10 + int64(s[i]-'0')
+		}
+		if i == n {
+			return float64(whole), true
+		}
+	}
 	f, err := strconv.ParseFloat(cFloat(s), 64)
 	if err != nil || math.IsNaN(f) {
 		return 0, false
@@ -305,11 +314,14 @@ func cmdZADD(ctx *Context) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 
-	key := ctx.ArgString(0)
+	key := ctx.keyView()
 	var nx, xx, ch, incr, gt, lt bool
 	i := 1
 flags:
 	for ; i < n; i++ {
+		if a := ctx.Arg(i); len(a) == 0 || a[0] <= '9' {
+			break
+		}
 		switch strings.ToUpper(ctx.ArgString(i)) {
 		case "NX":
 			nx = true
@@ -343,103 +355,50 @@ flags:
 		return ctx.WriteError(errZAddIncrPair)
 	}
 
-	scores := make([]float64, pairs)
-	for j := 0; j < pairs; j++ {
-		score, ok := parseZScore(ctx.ArgString(i + 2*j))
+	add := store.NewScoreAdd()
+	defer add.Free()
+	add.Rule = store.ScoreRule{NX: nx, XX: xx, GT: gt, LT: lt, Incr: incr}
+	for j := i; j < n; j += 2 {
+		score, ok := parseZScore(viewString(ctx.Arg(j)))
 		if !ok {
 			return ctx.WriteError(ErrNotFloat)
 		}
-		scores[j] = score
+		add.Scores = append(add.Scores, score)
 	}
-
-	var zset *store.SortedSetValue
-	var err error
-	if xx {
-		zset, err = lockSortedSet(ctx, key)
-	} else {
-		zset, err = lockOrCreateSortedSet(ctx, key)
-	}
-	if err != nil {
+	if err := addScores(ctx, key, add, ctx.Args[i:]); err != nil {
 		return ctx.WriteError(err)
-	}
-	if zset == nil {
-		if incr {
-			return ctx.WriteNullBulkString()
-		}
-		return ctx.WriteInteger(0)
-	}
-
-	maxLen := 0
-	if zset.Card() == 0 {
-		for j := 0; j < pairs; j++ {
-			maxLen = max(maxLen, len(ctx.Arg(i+2*j+1)))
-		}
-	}
-	zset.NoteAdd(pairs, maxLen)
-
-	added, updated, processed := 0, 0, 0
-	var lastScore float64
-	for j := 0; j < pairs; j++ {
-		score := scores[j]
-		member := ctx.ArgString(i + 2*j + 1)
-		cur, exists := zset.GetScore(member)
-		if exists {
-			if nx {
-				continue
-			}
-			if incr {
-				score += cur
-				if math.IsNaN(score) {
-					zset.Unlock()
-					deleteIfEmpty(ctx, key, zset)
-					return ctx.WriteError(errZNaNScore)
-				}
-			}
-			if (lt && score >= cur) || (gt && score <= cur) {
-				continue
-			}
-			processed++
-			lastScore = score
-			if score != cur {
-				zset.Add(member, score)
-				updated++
-			}
-		} else if !xx {
-			zset.Add(member, score)
-			added++
-			processed++
-			lastScore = score
-		}
-	}
-	empty := zset.Card() == 0
-	zset.Unlock()
-	if added+updated > 0 {
-		if incr {
-			ctx.notify(store.NotifyZSet, "zincr", key)
-		} else {
-			ctx.notify(store.NotifyZSet, "zadd", key)
-		}
-	} else if !empty {
-		ctx.PropagateAs()
-	}
-	if empty {
-		deleteIfEmpty(ctx, key, zset)
-	}
-
-	if added+updated > 0 {
-		ctx.Store.KeyNotifier().NotifyKey(key)
 	}
 
 	if incr {
-		if processed == 0 {
+		if add.Processed == 0 {
 			return ctx.WriteNullBulkString()
 		}
-		return ctx.Writer.WriteValue(zScoreValue(lastScore))
+		return ctx.Writer.WriteDouble(formatZScore(add.Last))
 	}
 	if ch {
-		return ctx.WriteInteger(int64(added + updated))
+		return ctx.WriteInteger(int64(add.Added + add.Updated))
 	}
-	return ctx.WriteInteger(int64(added))
+	return ctx.WriteInteger(int64(add.Added))
+}
+
+// addScores runs add on the sorted set at key and announces what it changed.
+func addScores(ctx *Context, key string, add *store.ScoreAdd, pairs [][]byte) error {
+	ctx.writeEffectsHandled = true
+	if err := ctx.Store.AddScores(key, add, pairs); err != nil {
+		if errors.Is(err, store.ErrScoreNaN) {
+			return errZNaNScore
+		}
+		return err
+	}
+	switch {
+	case add.Added+add.Updated == 0:
+		ctx.PropagateAs()
+	case add.Rule.Incr:
+		ctx.notify(store.NotifyZSet, "zincr", key)
+	default:
+		ctx.notify(store.NotifyZSet, "zadd", key)
+	}
+	return nil
 }
 
 func cmdZCARD(ctx *Context) error {
@@ -493,40 +452,18 @@ func cmdZINCRBY(ctx *Context) error {
 		return ctx.WriteError(arityError(ctx.Command))
 	}
 
-	key := ctx.ArgString(0)
-	incr, ok := parseZScore(ctx.ArgString(1))
+	incr, ok := parseZScore(viewString(ctx.Arg(1)))
 	if !ok {
 		return ctx.WriteError(ErrNotFloat)
 	}
-	member := ctx.ArgString(2)
-
-	zset, err := lockOrCreateSortedSet(ctx, key)
-	if err != nil {
+	add := store.NewScoreAdd()
+	defer add.Free()
+	add.Rule.Incr = true
+	add.Scores = append(add.Scores, incr)
+	if err := addScores(ctx, ctx.keyView(), add, ctx.Args[1:]); err != nil {
 		return ctx.WriteError(err)
 	}
-
-	newScore := incr
-	changed := true
-	if cur, exists := zset.GetScore(member); exists {
-		newScore = cur + incr
-		changed = newScore != cur
-	}
-	if math.IsNaN(newScore) {
-		empty := zset.Card() == 0
-		zset.Unlock()
-		if empty {
-			deleteIfEmpty(ctx, key, zset)
-		}
-		return ctx.WriteError(errZNaNScore)
-	}
-	zset.Add(member, newScore)
-	zset.Unlock()
-
-	if changed {
-		ctx.notify(store.NotifyZSet, "zincr", key)
-	}
-	ctx.Store.KeyNotifier().NotifyKey(key)
-	return ctx.Writer.WriteValue(zScoreValue(newScore))
+	return ctx.Writer.WriteDouble(formatZScore(add.Last))
 }
 
 func cmdZREM(ctx *Context) error {
@@ -615,7 +552,7 @@ func cmdZSCORE(ctx *Context) error {
 	if !exists {
 		return ctx.WriteNull()
 	}
-	return ctx.Writer.WriteValue(zScoreValue(score))
+	return ctx.Writer.WriteDouble(formatZScore(score))
 }
 
 func cmdZMSCORE(ctx *Context) error {

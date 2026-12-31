@@ -94,6 +94,12 @@ func (w *Writer) WriteDoubleItem(s string) {
 	_, _ = w.wr.WriteString("\r\n")
 }
 
+// WriteDouble writes a double given as its text as WriteDoubleItem does.
+func (w *Writer) WriteDouble(s string) error {
+	w.WriteDoubleItem(s)
+	return w.wr.Flush()
+}
+
 func (w *Writer) writeBulk(b []byte) error {
 	if len(b)+maxHeader+2 <= w.wr.Available() {
 		out := append(appendHeader(w.wr.AvailableBuffer(), TypeBulkString, int64(len(b))), b...)

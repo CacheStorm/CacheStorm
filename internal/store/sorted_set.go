@@ -500,23 +500,63 @@ func (v *SortedSetValue) Score(member string) float64 {
 // Add sets member's score and reports whether the member is new. The caller
 // holds the value's write lock.
 func (v *SortedSetValue) Add(member string, score float64) bool {
-	added := v.Put(member, score)
-	if added {
-		v.NoteAdd(v.Card(), len(member))
+	return v.addAt(v.locate(member), member, score)
+}
+
+// addAt is Add of a member located at at. The encoding changes first: a
+// listpack does not keep the sign of -0.
+func (v *SortedSetValue) addAt(at memberSpot, member string, score float64) bool {
+	if !at.found {
+		v.NoteAdd(v.Card()+1, len(member))
 	}
-	return added
+	return v.putAt(at, member, score)
 }
 
 // Put is Add for a set being built, which leaves the encoding to the caller.
 func (v *SortedSetValue) Put(member string, score float64) bool {
+	return v.putAt(v.locate(member), member, score)
+}
+
+// memberSpot is where locate found a member, or did not. It is good until the
+// set next changes.
+type memberSpot struct {
+	ranked, found bool
+	score         float64
+	// entry is the place in a packed set.
+	entry zlEntry
+	// ref is the member of a ranked set and hash the member's hash.
+	ref  memberRef
+	hash uint64
+}
+
+func (v *SortedSetValue) locate(member string) memberSpot {
+	if v.ranked == nil {
+		e, ok := v.smallFind(member)
+		if !ok {
+			return memberSpot{}
+		}
+		return memberSpot{found: true, entry: e, score: v.zlScore(e)}
+	}
+	at := memberSpot{ranked: true, hash: hashKey(member)}
+	if slot := v.ranked.slot(at.hash, member); slot != nil {
+		at.found, at.ref = true, *slot
+		at.score = v.ranked.nodes.at(at.ref).score
+	}
+	return at
+}
+
+// putAt is Put of a member located at at.
+func (v *SortedSetValue) putAt(at memberSpot, member string, score float64) bool {
+	if at.found && at.score == score {
+		return false
+	}
+	if at.ranked != (v.ranked != nil) {
+		return v.Put(member, score)
+	}
 	if v.ranked == nil {
 		before := len(v.zl())
-		e, exists := v.smallFind(member)
-		if exists {
-			if v.zlScore(e) == score {
-				return false
-			}
-		} else if v.zn >= zsetSmallMax || before+len(member) > zsetSmallBytes {
+		e, exists := at.entry, at.found
+		if !exists && (v.zn >= zsetSmallMax || before+len(member) > zsetSmallBytes) {
 			v.toRanked()
 			return v.Put(member, score)
 		}
@@ -544,16 +584,13 @@ func (v *SortedSetValue) Put(member string, score float64) bool {
 			return false
 		}
 	} else {
-		h, r := hashKey(member), v.ranked
-		if slot := r.slot(h, member); slot != nil {
-			ref := *slot
-			if node := r.nodes.at(ref); node.score != score {
-				r.order.rescore(&r.nodes, ref, score)
-			}
+		r := v.ranked
+		if at.found {
+			r.order.rescore(&r.nodes, at.ref, score)
 			return false
 		}
 		tail := r.nodes.tail
-		r.order.insert(&r.nodes, r.enter(h, member, score))
+		r.order.insert(&r.nodes, r.enter(at.hash, member, score))
 		if tail != 0 && tail != r.nodes.tail {
 			r.vacate(tail)
 		}
