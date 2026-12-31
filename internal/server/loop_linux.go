@@ -123,6 +123,16 @@ type loopTask struct {
 // newEventLoops starts the loops, at most limit of them: one per processor
 // for 0, none for a negative one.
 func newEventLoops(limit int) *eventLoops {
+	s := openEventLoops(limit)
+	if s != nil {
+		s.done.Go(s.watch)
+		s.addLoop()
+	}
+	return s
+}
+
+// openEventLoops is newEventLoops without a loop or the watcher.
+func openEventLoops(limit int) *eventLoops {
 	if limit < 0 {
 		return nil
 	}
@@ -150,8 +160,6 @@ func newEventLoops(limit int) *eventLoops {
 	s := &eventLoops{ep: ep, stopR: p[0], stopW: p[1], max: limit, wake: make(chan struct{}, 1)}
 	table := make([]atomic.Pointer[loopConn], 1024)
 	s.table.Store(&table)
-	s.done.Go(s.watch)
-	s.addLoop()
 	return s
 }
 

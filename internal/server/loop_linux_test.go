@@ -261,8 +261,9 @@ func TestLoopClosesIdleConnections(t *testing.T) {
 }
 
 func TestLoopsFollowTheLoad(t *testing.T) {
-	s := newEventLoops(2)
+	s := openEventLoops(2)
 	defer s.stop()
+	s.addLoop()
 	now := time.Now()
 	window := 20 * time.Millisecond
 	l := s.loops[0]
