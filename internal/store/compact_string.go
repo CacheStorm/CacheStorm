@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/binary"
+	"strings"
 	"unsafe"
 )
 
@@ -28,11 +29,23 @@ type FrozenString interface {
 // must for one that is not raw.
 type CompactString struct{ p *byte }
 
+// unclearedText is the length from which clearing the memory first costs more
+// than the detour that avoids it.
+const unclearedText = 2 << 10
+
 // NewCompactString copies data into a CompactString with encoding enc.
 func NewCompactString(data []byte, enc StringEncoding) CompactString {
 	var hdr [1 + binary.MaxVarintLen64]byte
 	hdr[0] = byte(enc)
 	n := 1 + binary.PutUvarint(hdr[1:], uint64(len(data)))
+	if len(data) >= unclearedText {
+		// A Builder's buffer is not cleared before it is written.
+		var text strings.Builder
+		text.Grow(n + len(data))
+		text.Write(hdr[:n])
+		text.Write(data)
+		return CompactString{p: unsafe.StringData(text.String())}
+	}
 	buf := make([]byte, n+len(data))
 	copy(buf, hdr[:n])
 	copy(buf[n:], data)

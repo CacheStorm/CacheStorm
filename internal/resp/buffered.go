@@ -210,48 +210,59 @@ func (r *Reader) ReturnArgs() {
 	lentPool.Put(l)
 }
 
-// BufferedPrefix reports whether the read buffer holds the beginning of a
-// command ReadBufferedCommand would read once the rest of it has arrived, in
-// a buffer of this size: the caller may wait for more before it reads.
-func (r *Reader) BufferedPrefix() bool {
+// PrefixNeeds returns how large a read buffer has to be to hold the command
+// whose beginning is in it: one that ReadBufferedCommand would read once the
+// rest has arrived, so the caller may wait for more before it reads. As long as
+// the command's length is not known that is a byte more than there are. It
+// returns 0 when there is no such beginning or the command needs more than room.
+func (r *Reader) PrefixNeeds(room int) int {
 	if r.unauthenticated {
-		return false
+		return 0
 	}
 	buf, err := r.rd.Peek(r.rd.Buffered())
-	if err != nil || len(buf) == 0 || len(buf) == r.rd.Size() || buf[0] != byte(TypeArray) {
-		return false
+	if err != nil || len(buf) == 0 || buf[0] != byte(TypeArray) {
+		return 0
+	}
+	more := func(is bool) int {
+		if !is || len(buf) >= room {
+			return 0
+		}
+		return len(buf) + 1
 	}
 	count, pos, ok := headerAt(buf, 1)
 	if !ok {
-		return headerPrefix(buf[1:])
+		return more(headerPrefix(buf[1:]))
 	}
 	if count < 1 || count > maxBufferedArgs {
-		return false
+		return 0
 	}
 	for range count {
 		if pos >= len(buf) {
-			return true
+			return more(true)
 		}
 		if buf[pos] != byte(TypeBulkString) {
-			return false
+			return 0
 		}
 		size, from, ok := headerAt(buf, pos+1)
 		if !ok {
-			return headerPrefix(buf[pos+1:])
+			return more(headerPrefix(buf[pos+1:]))
 		}
 		to := from + size
-		if int64(size) > protoMaxBulkLen.Load() || int64(to) > queryBufferLimit.Load() || to+2 > r.rd.Size() {
-			return false
+		if int64(size) > protoMaxBulkLen.Load() || int64(to) > queryBufferLimit.Load() || to+2 > room {
+			return 0
 		}
 		if to+2 > len(buf) {
-			return to >= len(buf) || buf[to] == '\r'
+			if to < len(buf) && buf[to] != '\r' {
+				return 0
+			}
+			return to + 2
 		}
 		if buf[to] != '\r' || buf[to+1] != '\n' {
-			return false
+			return 0
 		}
 		pos = to + 2
 	}
-	return false
+	return 0
 }
 
 // headerPrefix reports whether buf is the beginning of a length headerAt

@@ -55,6 +55,7 @@ func splitArgs(args []string) (flags []string, file string, redis []string) {
 }
 
 func main() {
+	server.ApplyMemProfileRate()
 	flagArgs, file, redisArgs := splitArgs(os.Args[1:])
 	if err := flag.CommandLine.Parse(flagArgs); err != nil {
 		os.Exit(2)

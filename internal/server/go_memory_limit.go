@@ -3,6 +3,7 @@ package server
 import (
 	"math"
 	"os"
+	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
 	"sync/atomic"
@@ -19,6 +20,15 @@ var ManageGoMemoryLimit atomic.Bool
 // dataset is long-lived, so collecting at one and a half times costs little
 // CPU and keeps RSS closer to used_memory.
 const DefaultGCPercent = 50
+
+// memProfileRate is how many bytes are allocated between two samples of the
+// heap profile. At Go's 512 KB every 25th value of 20 KB is one, and sampling
+// takes a twentieth of the time of storing them.
+const memProfileRate = 4 << 20
+
+// ApplyMemProfileRate makes the heap profile sample less often than Go does. It
+// is to be called before anything else.
+func ApplyMemProfileRate() { runtime.MemProfileRate = memProfileRate }
 
 // ApplyDefaultGCPercent sets DefaultGCPercent when GOGC is not in the
 // environment.

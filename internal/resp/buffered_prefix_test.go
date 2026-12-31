@@ -7,11 +7,12 @@ import (
 )
 
 func TestBufferedPrefixIsTheStartOfABufferedCommand(t *testing.T) {
-	prefix := func(s string) bool {
+	needs := func(s string, room int) int {
 		br := bufio.NewReaderSize(strings.NewReader(s), 64)
-		_, _ = br.Peek(len(s))
-		return NewReader(br).BufferedPrefix()
+		_, _ = br.Peek(min(len(s), 64))
+		return NewReader(br).PrefixNeeds(room)
 	}
+	prefix := func(s string) bool { return needs(s, 64) != 0 }
 	for _, cmd := range []string{
 		"*1\r\n$4\r\nPING\r\n", "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n",
 		"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$12\r\n0123456789\r\n\r\n", "*2\r\n$3\r\nGET\r\n$0\r\n\r\n",
@@ -31,6 +32,16 @@ func TestBufferedPrefixIsTheStartOfABufferedCommand(t *testing.T) {
 	} {
 		if prefix(s) {
 			t.Errorf("%q is no start of a command the buffer can hold", s)
+		}
+	}
+	large := "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$100\r\n" + strings.Repeat("v", 100)
+	head := len(large) - 100
+	for _, c := range []struct{ held, room, want int }{
+		{head, 1000, head + 102}, {64, 1000, head + 102}, {head, head + 102, head + 102}, {head, head + 101, 0},
+		{head - 3, 1000, head - 2}, {head - 3, head - 3, 0},
+	} {
+		if got := needs(large[:c.held], c.room); got != c.want {
+			t.Errorf("%d bytes with room for %d need %d, want %d", c.held, c.room, got, c.want)
 		}
 	}
 }

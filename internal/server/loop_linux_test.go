@@ -156,6 +156,46 @@ func TestLoopReadsCommandsThatArriveInPieces(t *testing.T) {
 	}
 }
 
+func TestLoopKeepsAConnectionWithLargeCommands(t *testing.T) {
+	srv := loopServer(t, 1, "")
+	c := loopDial(t, srv)
+	c.do("+PONG\r\n", "PING")
+	conn := c.conn(srv)
+	left := func() bool {
+		conn.writeMu.Lock()
+		defer conn.writeMu.Unlock()
+		return !conn.onLoop()
+	}
+	for i, size := range []int{3000, 5000, 20000, 60000, 20000, 4060} {
+		value := strings.Repeat(string(rune('a'+i)), size)
+		set, get := encodeArgs("SET", "k", value), encodeArgs("GET", "k")
+		reply := fmt.Sprintf("$%d\r\n%s\r\n", size, value)
+		for at := 0; at < len(set); at += 7001 {
+			c.send(set[at:min(at+7001, len(set))])
+			time.Sleep(5 * time.Millisecond)
+		}
+		c.want("+OK\r\n")
+		c.send(bytes.Repeat(append(append([]byte{}, set...), get...), 5))
+		for range 5 {
+			c.want("+OK\r\n" + reply)
+		}
+		if left() {
+			t.Fatalf("a command of %d bytes took the connection off its loop", size)
+		}
+	}
+	for range wideReads + 1 {
+		c.do("+PONG\r\n", "PING")
+	}
+	c.do("+OK\r\n", "SET", "k", strings.Repeat("z", 300000))
+	c.do(":300000\r\n", "STRLEN", "k")
+	if err := srv.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if conn.wideLeft != 0 || conn.bufReader != nil && conn.bufReader.Size() >= wideReadBuffer {
+		t.Fatalf("small commands left the connection %d wide reads", conn.wideLeft)
+	}
+}
+
 func TestLoopDoesNotWaitForAClientThatDoesNotRead(t *testing.T) {
 	srv := loopServer(t, 1, "")
 	stuck, other := loopDial(t, srv), loopDial(t, srv)

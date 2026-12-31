@@ -923,8 +923,7 @@ func (lc *loopConn) await() error {
 		c.reader.Reset(br)
 		return nil
 	}
-	br.Reset(nil)
-	readerPool(c.readBufSize).Put(br)
+	putReader(br)
 	if err == syscall.EAGAIN {
 		if lc.expired.Swap(false) {
 			return os.ErrDeadlineExceeded

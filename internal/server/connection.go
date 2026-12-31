@@ -71,6 +71,8 @@ type Connection struct {
 	draining  atomic.Bool
 	conn      net.Conn
 	bufReader *bufio.Reader
+	// wideLeft is how many more read buffers are to be wide ones.
+	wideLeft  int
 	reader    *resp.Reader
 	writer    *resp.Writer
 	store     *store.Store
@@ -327,20 +329,56 @@ func (c *Connection) sendRepliesNow() {
 	}
 }
 
+const (
+	// wideReadBuffer is the size of the read buffer that a connection of an
+	// event loop changes to when a command does not fit its own, and
+	// wideReads how often it then takes one of that size without another
+	// such command.
+	wideReadBuffer = 64 << 10
+	wideReads      = 32
+)
+
+// widenReader moves what the read buffer holds, no part of which is lent, to
+// a wide one.
+func (c *Connection) widenReader() error {
+	old := c.bufReader
+	held, err := old.Peek(old.Buffered())
+	if err != nil {
+		return err
+	}
+	c.wideLeft = wideReads
+	c.src.pending = held
+	c.bufReader = getReader(c)
+	_, err = c.bufReader.Peek(len(held))
+	c.src.pending = nil
+	c.reader.Reset(c.bufReader)
+	putReader(old)
+	return err
+}
+
 // releaseReader gives the read buffer, which holds nothing, back.
 func (c *Connection) releaseReader() {
 	if c.bufReader != nil {
-		c.bufReader.Reset(nil)
-		readerPool(c.readBufSize).Put(c.bufReader)
+		putReader(c.bufReader)
 		c.bufReader = nil
 	}
 }
 
 // getReader takes a read buffer from its pool and has it read c's source.
 func getReader(c *Connection) *bufio.Reader {
-	br := readerPool(c.readBufSize).Get().(*bufio.Reader)
+	size := c.readBufSize
+	if c.wideLeft > 0 {
+		c.wideLeft--
+		size = max(size, wideReadBuffer)
+	}
+	br := readerPool(size).Get().(*bufio.Reader)
 	br.Reset(&c.src)
 	return br
+}
+
+func putReader(br *bufio.Reader) {
+	br.Reset(nil)
+	readerPool(br.Size()).Put(br)
 }
 
 // readWhenReadable reads the socket straight into a pooled buffer, and
@@ -672,7 +710,16 @@ func (c *Connection) nextCommand() (string, [][]byte, error) {
 	unauth := !c.authenticated && c.router.RequirePass() != ""
 	c.reader.SetUnauthenticated(unauth)
 	cmd, args, whole := c.reader.ReadBufferedCommand()
-	for !whole && c.onLoop() && c.reader.BufferedPrefix() {
+	for !whole && c.onLoop() {
+		need := c.reader.PrefixNeeds(max(wideReadBuffer, c.bufReader.Size()))
+		if need == 0 {
+			break
+		}
+		if need > c.bufReader.Size() {
+			if err := c.widenReader(); err != nil {
+				return "", nil, err
+			}
+		}
 		if err := c.loop.awaitRest(); err != nil {
 			return "", nil, err
 		}
