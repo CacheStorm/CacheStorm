@@ -24,7 +24,7 @@ server:
   write_buffer_size: 512
 
   # On Linux, plain connections are served by event loops: at most this many,
-  # started as the load needs them. 0 = one per processor, -1 = a goroutine
+  # another one while more gets done with it. 0 = one per processor, -1 = a goroutine
   # per connection.
   event_loops: 0
 

@@ -30,7 +30,9 @@ docker run --rm --network host redis:7.4-alpine \
 | `RPUSH` | | | | 3.12 | 2.24 | 1.28 |
 | `SADD` | | | | 4.92 | 4.28 | 1.76 |
 
-The commands were never the larger part of it. A `PING` cost as much as a `GET`, and the same build limited to one processor used half the CPU: a request woke a goroutine, mostly on another core, which cost more than running the command. With four client threads and no pipelining the server now answers 200,000 `GET`s a second, 150,000 before (Redis 86,000).
+The commands were never the larger part of it. A `PING` cost as much as a `GET`, and the same build limited to one processor used half the CPU: a request woke a goroutine, mostly on another core, which cost more than running the command. One loop serves about a million pipelined `GET`s a second at 1.0 to 1.4 µs each. A second loop used to be added as soon as the first had no idle time, though a single `redis-benchmark` thread could not send much more; now a loop stays only if at least 10% more gets done with it. In runs of 3 to 4 million `GET`s that took 1.4 µs in place of 1.9 for one client thread, and 1.6 in place of 2.0 for four, which got 1.8 to 2.3 million a second (2.3 to 2.7 before; the last tenth of the rate cost most). `server.event_loops: 1` spends the least CPU per command.
+
+With four client threads and no pipelining the server now answers 200,000 `GET`s a second, 150,000 before (Redis 86,000).
 
 ## Results, 2026-10-27 (requests per second, pipelined)
 

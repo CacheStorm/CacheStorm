@@ -268,7 +268,8 @@ func TestLoopsFollowTheLoad(t *testing.T) {
 	l := s.loops[0]
 	eventually(t, 10*time.Second, "the loop waits", func() bool { return l.waiting.Load() != 0 })
 	at := l.waiting.Swap(0)
-	for range 3 {
+	for range loadFullWindows {
+		l.read.Add(1000)
 		s.measure(now, window)
 	}
 	if n := s.count.Load(); n != 2 {
@@ -277,11 +278,39 @@ func TestLoopsFollowTheLoad(t *testing.T) {
 	l.waiting.Store(at)
 	eventually(t, 10*time.Second, "both loops wait", s.quiet)
 	s.measure(time.Now(), 0)
-	s.measure(time.Now().Add(window), window)
+	for range loadSettleWindows + loadTrialWindows {
+		s.measure(time.Now().Add(window), window)
+	}
 	if s.surplus.Load() != 1 {
 		t.Fatal("two idle loops, and none is surplus")
 	}
 	if !s.removeLoop(s.loops[1]) || s.removeLoop(l) {
 		t.Fatal("one loop, and only the last one, must stay")
 	}
+}
+
+func TestRepliesDoNotWaitForABlockingCommandBehindThem(t *testing.T) {
+	for _, loops := range []int{1, -1} {
+		srv := loopServer(t, loops, "")
+		c, other := loopDial(t, srv), loopDial(t, srv)
+		c.send(append(append(encodeArgs("SET", "k", "v"), encodeArgs("GET", "k")...), encodeArgs("BLPOP", "l", "0")...))
+		c.want("+OK\r\n$1\r\nv\r\n")
+		other.do(":1\r\n", "RPUSH", "l", "x")
+		c.want("*2\r\n$1\r\nl\r\n$1\r\nx\r\n")
+	}
+}
+
+func TestLoopSendsRepliesOfAPartialPipeline(t *testing.T) {
+	srv := loopServer(t, 1, "")
+	c := loopDial(t, srv)
+	big := strings.Repeat("v", 100_000)
+	msg := encodeArgs("SET", "k", big)
+	c.send(append(encodeArgs("PING"), msg[:50_000]...))
+	c.want("+PONG\r\n")
+	c.send(msg[50_000:])
+	c.want("+OK\r\n")
+	c.send(append(encodeArgs("PING"), encodeArgs("PING")[:5]...))
+	c.want("+PONG\r\n")
+	c.send(encodeArgs("PING")[5:])
+	c.want("+PONG\r\n")
 }

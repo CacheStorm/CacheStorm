@@ -303,6 +303,30 @@ func (c *Connection) detachLoop() {
 	}
 }
 
+// repliesWait reports whether the event loop sends the replies of this turn
+// once the other connections that are ready had theirs.
+func (c *Connection) repliesWait() bool {
+	return c.onLoop() && c.loop.task != nil && c.subscriber == nil && !c.killed.Load() && c.sink.pending() < maxHeldReplies
+}
+
+// sendReplies sends the replies kept so far, before a command waits.
+func (c *Connection) sendReplies() error {
+	if err := c.writer.Flush(); err != nil {
+		return err
+	}
+	return c.sink.release()
+}
+
+// sendRepliesNow is sendReplies between two commands. A connection it fails
+// on meets the error again when it reads or writes next.
+func (c *Connection) sendRepliesNow() {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if err := c.sendReplies(); err != nil {
+		logger.Debug().Err(err).Int64("conn_id", c.ID).Msg("pending replies not delivered")
+	}
+}
+
 // releaseReader gives the read buffer, which holds nothing, back.
 func (c *Connection) releaseReader() {
 	if c.bufReader != nil {
@@ -786,7 +810,9 @@ type deadlineWriterConn struct {
 }
 
 func (d *deadlineWriterConn) Write(b []byte) (int, error) {
-	_ = d.SetWriteDeadline(time.Now().Add(*d.timeout))
+	if lc, ok := d.Conn.(*loopConn); !ok || !lc.active() {
+		_ = d.SetWriteDeadline(time.Now().Add(*d.timeout))
+	}
 	return d.Conn.Write(b)
 }
 
@@ -1058,6 +1084,7 @@ func (c *Connection) serve() (parked bool) {
 		// moves the deadline to now, so either this check sees the flag or
 		// the read below is interrupted by Drain's deadline.
 		if c.draining.Load() && !c.hasPending() && (c.bufReader == nil || c.bufReader.Buffered() == 0) {
+			c.sendRepliesNow()
 			return false
 		}
 		// A hold is kept only across the commands of one parsed batch, so
@@ -1115,6 +1142,7 @@ func (c *Connection) serve() (parked bool) {
 		if c.srv != nil && c.srv.pauseActive() && !internalAuth(cmd, args) {
 			c.releaseGate()
 			c.detachLoop()
+			c.sendRepliesNow()
 			c.srv.waitWhilePaused(cmd)
 			c.lastEnd = time.Time{}
 		}
@@ -1202,6 +1230,12 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 
 		if blocking {
 			c.leaveLoop()
+			if c.sink.pending() > 0 {
+				c.releaseGate()
+				if err := c.sendReplies(); err != nil {
+					return true
+				}
+			}
 			var gone <-chan struct{}
 			gone, run.stopWatch = c.watchDisconnect()
 			ctx.Done, run.stopMerge = mergeDone(gone, c.beginBlocking())
@@ -1590,6 +1624,9 @@ func (c *Connection) finishCommand() (quit bool) {
 		// client, waiting.
 		c.releaseGate()
 		c.flushTally()
+		if c.repliesWait() {
+			return false
+		}
 		if err := c.sink.release(); err != nil {
 			return true
 		}

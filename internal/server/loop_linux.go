@@ -46,12 +46,17 @@ const (
 // cost more than the command. Here idle connections wait in one epoll set and
 // a loop runs what they send itself, one connection after another, so a loop
 // that stays busy wakes nobody. There is one loop until it has no idle time
-// left, then more, up to one per processor.
+// left, then as many as get more done, up to one per processor (see loopLoad).
 //
 // A loop never waits for a connection. Whatever may take long either leaves
 // the loops for good (see Connection.leaveLoop) or gives its loop to a fresh
 // goroutine and goes on beside it (loopTask.detach); a command that merely
 // turns out to be slow has its loop taken from it by the watcher.
+//
+// The replies of a turn stay with the connection until the loop has run the
+// turns of all connections that were ready, and then go out one after the
+// other: a client that gets them on many connections is woken once, where a
+// write after each turn finds it asleep again.
 type eventLoops struct {
 	ep int
 	// stopR and stopW are a pipe whose closing wakes every loop.
@@ -67,6 +72,9 @@ type eventLoops struct {
 	surplus atomic.Int32
 	count   atomic.Int32
 
+	// load is the watcher's.
+	load loopLoad
+
 	asleep atomic.Bool
 	wake   chan struct{}
 	done   sync.WaitGroup
@@ -81,16 +89,28 @@ type eventLoop struct {
 	task  *loopTask
 	ready []*loopConn
 	next  int
+	// owing are the connections whose turn left replies to send or more to
+	// run; sending is set while they are the ready ones.
+	owing   []*loopConn
+	sending bool
+	// passes counts the ends of ready, and hurry has the replies that wait
+	// sent before the next turn.
+	passes uint64
+	hurry  bool
 
 	// turn counts the starts and ends of turns: odd while one runs.
 	turn atomic.Uint64
 	// waited is the time spent waiting for work, waiting when the wait that
 	// goes on began (0 when none does).
 	waited, waiting atomic.Int64
+	// read is how many bytes its connections sent.
+	read atomic.Int64
 
 	// seen and seenWaited are the watcher's.
 	seen       uint64
+	seenPasses uint64
 	seenWaited int64
+	seenRead   int64
 }
 
 // loopTask is a goroutine serving a loop. It is detached once another one
@@ -241,16 +261,19 @@ func (s *eventLoops) lookForSlowTurns() bool {
 			l.takeOver(turn)
 		}
 		l.seen = turn
+		l.mu.Lock()
+		l.hurry = l.passes == l.seenPasses && len(l.owing) > 0
+		l.seenPasses = l.passes
+		l.mu.Unlock()
 	}
 	return worked
 }
 
-// measure adds a loop when none of them had time to spare in the last
-// window, and ends one when the rest could do the work with ease. A zero
-// window only starts the next one.
+// measure fits the number of loops to what they did in the last window. A
+// zero window only starts the next one.
 func (s *eventLoops) measure(now time.Time, window time.Duration) {
 	s.mu.Lock()
-	busy, least := 0.0, 1.0
+	busy, least, work := 0.0, 1.0, int64(0)
 	for _, l := range s.loops {
 		waited := l.waited.Load()
 		if since := l.waiting.Load(); since != 0 {
@@ -261,21 +284,23 @@ func (s *eventLoops) measure(now time.Time, window time.Duration) {
 			busy += b
 			least = min(least, b)
 		}
-		l.seenWaited = waited
+		read := l.read.Load()
+		work += read - l.seenRead
+		l.seenWaited, l.seenRead = waited, read
 	}
 	n := len(s.loops)
 	s.mu.Unlock()
 	if window <= 0 {
 		return
 	}
-	switch {
-	case least > 0.95 && n < s.max:
-		s.surplus.Store(0)
+	if s.surplus.Load() > 0 {
+		return
+	}
+	switch s.load.next(n, s.max, work, least, busy) {
+	case 1:
 		s.addLoop()
-	case n > 1 && busy < 0.6*float64(n-1):
-		s.surplus.CompareAndSwap(0, 1)
-	default:
-		s.surplus.Store(0)
+	case -1:
+		s.surplus.Store(1)
 	}
 }
 
@@ -321,15 +346,33 @@ func (t *loopTask) take() (lc *loopConn, ok bool) {
 	if t.detached {
 		return nil, false
 	}
+	if l.hurry {
+		l.hurry = false
+		first := append(l.owing, l.ready[l.next:]...) //nolint:gocritic // owing becomes ready
+		l.ready, l.owing, l.next = first, nil, 0
+	}
 	if l.next == len(l.ready) {
-		l.ready, l.next = l.ready[:0], 0
-		return nil, true
+		if l.sending || len(l.owing) == 0 {
+			l.sending = false
+			l.turnOver()
+			return nil, true
+		}
+		l.sending = true
+		l.turnOver()
 	}
 	lc = l.ready[l.next]
 	l.ready[l.next] = nil
 	l.next++
 	l.turn.Add(1)
 	return lc, true
+}
+
+// turnOver makes the connections that owe the ready ones; the caller holds
+// l.mu, and none is ready.
+func (l *eventLoop) turnOver() {
+	clear(l.ready)
+	l.ready, l.owing, l.next = l.owing, l.ready[:0], 0
+	l.passes++
 }
 
 // finish ends a turn and puts a connection with more to do behind the
@@ -343,7 +386,7 @@ func (t *loopTask) finish(again *loopConn) bool {
 	}
 	l.turn.Add(1)
 	if again != nil {
-		l.ready = append(l.ready, again)
+		l.owing = append(l.owing, again)
 	}
 	return true
 }
@@ -376,7 +419,7 @@ func (t *loopTask) run() {
 			room = events[:loopSharedEvents]
 		}
 		n := epollPoll(s.ep, room)
-		if n == 0 {
+		if n == 0 && !l.holds() {
 			if s.surplus.Load() > 0 && s.surplus.CompareAndSwap(1, 0) && s.removeLoop(l) {
 				return
 			}
@@ -397,6 +440,13 @@ func (t *loopTask) run() {
 		}
 		t.accept(room[:max(n, 0)])
 	}
+}
+
+// holds reports whether connections are ready. Only the loop's task adds any.
+func (l *eventLoop) holds() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.ready) > 0
 }
 
 // accept queues the connections epoll reported that nobody serves yet.
@@ -457,7 +507,6 @@ type loopConn struct {
 	// short read must not hide; expired when the read deadline passed.
 	ended, expired atomic.Bool
 	readBy         atomic.Int64
-	writeBy        atomic.Int64
 	timer          *time.Timer
 
 	// task is what serves the connection, nil once it is detached from its
@@ -467,6 +516,8 @@ type loopConn struct {
 	// drained is set by a read that took all there was: what comes later
 	// is a new event.
 	drained bool
+	// owes is set while the replies of the last turn are still to be sent.
+	owes bool
 	// calm counts the waits for a next command since the connection last
 	// needed a goroutine of its own.
 	calm int
@@ -499,18 +550,32 @@ func (lc *loopConn) claim() bool {
 // kick has the connection look at its state without an event.
 func (lc *loopConn) kick() {
 	if lc.claim() {
-		go func() {
-			for lc.serve(nil) {
-			}
-		}()
+		lc.start()
 	}
 }
 
 // serve runs one turn of a claimed connection. It reports whether the
 // connection has more to do and stays claimed.
 func (lc *loopConn) serve(t *loopTask) (more bool) {
+	c := lc.c
+	lc.task = t
+	if lc.owes {
+		lc.owes = false
+		c.writeMu.Lock()
+		err := c.sink.release()
+		c.writeMu.Unlock()
+		if err != nil {
+			lc.ended.Store(true)
+			_ = lc.Close()
+		}
+		lc.task = nil
+		if err != nil || !lc.drained || lc.up.Load() != nil {
+			return true
+		}
+		return !lc.state.CompareAndSwap(loopServed, loopParked)
+	}
 	lc.state.Store(loopServed)
-	lc.task, lc.reads, lc.drained = t, 0, false
+	lc.reads, lc.drained = 0, false
 	if !lc.c.turn() {
 		lc.finish()
 		return false
@@ -521,6 +586,10 @@ func (lc *loopConn) serve(t *loopTask) (more bool) {
 		if !lc.enlist(*up) {
 			lc.calm = math.MinInt
 		}
+		return true
+	}
+	if c.sink.pending() > 0 {
+		lc.owes = true
 		return true
 	}
 	if lc.reads > maxTurnReads {
@@ -683,9 +752,7 @@ func (lc *loopConn) leave() error {
 	if at := lc.readBy.Load(); at != 0 {
 		_ = conn.SetReadDeadline(time.Unix(0, at))
 	}
-	if at := lc.writeBy.Load(); at != 0 {
-		_ = conn.SetWriteDeadline(time.Unix(0, at))
-	}
+	_ = conn.SetWriteDeadline(time.Now().Add(c.writeTimeout))
 	lc.up.Store(&conn)
 	return nil
 }
@@ -693,6 +760,9 @@ func (lc *loopConn) leave() error {
 func (lc *loopConn) readNow(p []byte) (int, error) {
 	n, err := socketRead(lc.fd, p)
 	lc.reads++
+	if n > 0 && lc.task != nil {
+		lc.task.loop.read.Add(int64(n))
+	}
 	lc.drained = n < len(p) && !lc.ended.Load()
 	return n, err
 }
@@ -708,7 +778,14 @@ func (lc *loopConn) Read(p []byte) (int, error) {
 	}
 	n, err := lc.readNow(p)
 	if err == syscall.EAGAIN {
-		if err := lc.leave(); err != nil {
+		// The client may wait for the replies before it goes on.
+		lc.c.writeMu.Lock()
+		err := lc.c.sink.release()
+		lc.c.writeMu.Unlock()
+		if err == nil {
+			err = lc.leave()
+		}
+		if err != nil {
 			return 0, err
 		}
 		return (*lc.up.Load()).Read(p)
@@ -808,15 +885,12 @@ func (lc *loopConn) expire() {
 	}
 }
 
+// SetWriteDeadline does nothing on the loops, where no write waits: leaving
+// them sets the deadline.
 func (lc *loopConn) SetWriteDeadline(t time.Time) error {
 	if up := lc.up.Load(); up != nil {
 		return (*up).SetWriteDeadline(t)
 	}
-	at := int64(0)
-	if !t.IsZero() {
-		at = t.UnixNano()
-	}
-	lc.writeBy.Store(at)
 	return nil
 }
 

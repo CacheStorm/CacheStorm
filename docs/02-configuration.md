@@ -45,7 +45,7 @@ server:
   write_timeout: "0"            # Reply write timeout (0 = 5m default)
   read_buffer_size: 4096        # Read buffer, held only while a client sends
   write_buffer_size: 512        # Per-connection buffer a reply is staged in
-  event_loops: 0                # Linux: at most this many loops serve the connections (0 = one per processor, started as the load needs them; -1 = a goroutine per connection)
+  event_loops: 0                # Linux: at most this many loops serve the connections (0 = one per processor, another one is started while it gets more done; -1 = a goroutine per connection)
   requirepass: ""               # Password for AUTH (empty = no auth)
   protected_mode: true          # Without a password, serve only loopback clients
   tls_cert_file: ""             # TLS certificate (empty = plaintext)
