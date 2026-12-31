@@ -70,7 +70,7 @@ func (a *ScoreAdd) Free() {
 func (s *Store) AddScores(key string, a *ScoreAdd, pairs [][]byte) error {
 	a.pairs = pairs
 	converted := false
-	err := s.ApplyValuePlan(key, func(value Value) (ValuePlan, error) {
+	err := s.applyCollectionOp(key, func(value Value) (ValuePlan, error) {
 		a.Added, a.Updated, a.Processed = 0, 0, 0
 		set, ok := value.(*SortedSetValue)
 		if value == nil {

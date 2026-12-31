@@ -111,6 +111,92 @@ func (s *Store) ApplyValuePlan(key string, prepare func(Value) (ValuePlan, error
 	return s.applyValuePlan(key, nil, nil, prepare)
 }
 
+// applyCollectionOp is ApplyValuePlan for a prepare whose plans change a
+// collection where it is, by an op. The commonest write of that kind, to a key
+// that is there and has no expiry of any sort, needs none of the cases that
+// applyValuePlan tells apart; it does all the others.
+func (s *Store) applyCollectionOp(key string, prepare func(Value) (ValuePlan, error)) error {
+	hash := hashKey(key)
+	shard := s.shards[shardOf(hash)]
+	shard.mu.Lock()
+	slot := shard.data.slot(hash, key)
+	if slot != nil {
+		if entry := *slot; entry.ExpiresAt.Load() == 0 && !entry.Cold() {
+			if value := entry.Value(); !partsExpire(value) {
+				done, err := s.applyInPlace(shard, key, entry, value, prepare)
+				if done {
+					return err
+				}
+				return s.applyValuePlan(key, nil, nil, prepare)
+			}
+		}
+	}
+	shard.mu.Unlock()
+	return s.applyValuePlan(key, nil, nil, prepare)
+}
+
+// partsExpire reports whether v has fields or members with an expiry.
+func partsExpire(v Value) bool {
+	switch v := v.(type) {
+	case *HashValue:
+		return v.HasFieldTTLs()
+	case *SetValue:
+		return v.NextMemberExpiry() != 0
+	}
+	return false
+}
+
+// applyInPlace runs prepare's plan on value, which entry holds under key, and
+// unlocks shard. When memory is short it reports false and has done nothing.
+func (s *Store) applyInPlace(shard *Shard, key string, entry *Entry, value Value, prepare func(Value) (ValuePlan, error)) (done bool, err error) {
+	plan, err := prepare(value)
+	if err != nil || plan.op == nil {
+		if plan.op != nil {
+			plan.op.release()
+		}
+		if err == nil {
+			// A write that changes nothing still looked the key up.
+			entry.Touch()
+		}
+		shard.mu.Unlock()
+		return true, err
+	}
+	reserved := int64(0)
+	if s.memTracker != nil && !plan.admitted && !s.clock.loading.Load() {
+		reserved = entryMetadataSize(entry.TagList()) + int64(len(key)) + 16 + plan.Size - entry.charged()
+		if !s.memTracker.TryReserve(reserved) {
+			plan.op.release()
+			shard.mu.Unlock()
+			return false, nil
+		}
+	}
+	plan.op.apply()
+	entry.Touch()
+	word := accountWord(key, entry, true)
+	old := entry.setCharge(word)
+	shard.moveKeysize(sizeTagOf(old), sizeTagOf(word))
+	delta := word&chargeMask - old&chargeMask
+	shard.memUsage += delta
+	if shard.memOn {
+		shard.trackMemLocked(key, old, word)
+	}
+	switch v := value.(type) {
+	case *HashValue:
+		if v.HasFieldTTLs() {
+			shard.hfe.schedule(key, v.NextFieldExpiry())
+		}
+	case *SetValue:
+		if v.NextMemberExpiry() != 0 {
+			scheduleSetMembers(shard.hfe, key, v)
+		}
+	}
+	s.trackMemory(delta - reserved)
+	plan.op.release()
+	shard.mu.Unlock()
+	s.published(key, value)
+	return true, nil
+}
+
 func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry, prepare func(Value) (ValuePlan, error)) error {
 	hash := hashKey(key)
 	shard := s.shards[shardOf(hash)]

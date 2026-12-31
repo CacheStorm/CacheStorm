@@ -27,7 +27,7 @@ func (s *Store) AddLastingSetMembers(key string, members [][]byte) (added int, e
 }
 
 func (s *Store) addSetMembers(key string, members []string, anySet bool) (added int, expiring bool, err error) {
-	err = s.ApplyValuePlan(key, func(value Value) (ValuePlan, error) {
+	err = s.applyCollectionOp(key, func(value Value) (ValuePlan, error) {
 		var set *SetValue
 		if value == nil {
 			set = &SetValue{}

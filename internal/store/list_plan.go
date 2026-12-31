@@ -11,7 +11,7 @@ import (
 // them as they go in.
 func (s *Store) PushList(key string, els [][]byte, left bool) (int, error) {
 	length := 0
-	err := s.ApplyValuePlan(key, func(value Value) (ValuePlan, error) {
+	err := s.applyCollectionOp(key, func(value Value) (ValuePlan, error) {
 		var list *ListValue
 		if value == nil {
 			list = &ListValue{}

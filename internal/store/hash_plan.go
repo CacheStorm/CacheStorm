@@ -11,7 +11,7 @@ import (
 // value. next may append its result to buf, and what it returns is copied. An
 // error of next leaves the hash as it was.
 func (s *Store) ApplyHashField(key, field string, next func(old []byte, ok bool, buf []byte) ([]byte, error)) error {
-	return s.ApplyValuePlan(key, func(value Value) (ValuePlan, error) {
+	return s.applyCollectionOp(key, func(value Value) (ValuePlan, error) {
 		hash, ok := value.(*HashValue)
 		if value == nil {
 			hash = &HashValue{}
@@ -95,7 +95,7 @@ func (op *hashFieldOp) release() {
 // twice takes its last value, as in Redis.
 func (s *Store) ApplyHashPairs(key string, nx bool, args [][]byte) (int, error) {
 	added := 0
-	err := s.ApplyValuePlan(key, func(value Value) (ValuePlan, error) {
+	err := s.applyCollectionOp(key, func(value Value) (ValuePlan, error) {
 		var hash *HashValue
 		if value == nil {
 			hash = &HashValue{}
