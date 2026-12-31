@@ -6,55 +6,75 @@ import (
 	"sync"
 )
 
-func (s *Store) ApplyHashFields(key string, prepare func(*HashValue) (map[string][]byte, error)) error {
+// ApplyHashField sets one field of the hash at key to what next makes of its
+// live value, keeping the field's expiry; ok tells next whether there is a
+// value. next may append its result to buf, and what it returns is copied. An
+// error of next leaves the hash as it was.
+func (s *Store) ApplyHashField(key, field string, next func(old []byte, ok bool, buf []byte) ([]byte, error)) error {
 	return s.ApplyValuePlan(key, func(value Value) (ValuePlan, error) {
-		var hash *HashValue
+		hash, ok := value.(*HashValue)
 		if value == nil {
 			hash = &HashValue{}
-		} else {
-			var ok bool
-			hash, ok = value.(*HashValue)
-			if !ok {
-				return ValuePlan{}, ErrWrongType
-			}
+		} else if !ok {
+			return ValuePlan{}, ErrWrongType
 		}
 		hash.SizeOf()
 		hash.Lock()
-		now := s.HashFieldClock()
-		fields, err := prepare(hash)
-		if err != nil || len(fields) == 0 {
-			hash.Unlock()
+		op := hashFieldOpPool.Get().(*hashFieldOp)
+		op.hash, op.field, op.at, op.now = hash, field, hash.locate(field), 0
+		if hash.HasFieldTTLs() {
+			op.now = s.HashFieldClock()
+		}
+		var old []byte
+		if op.at.found {
+			old = hash.valueAt(op.at)
+		}
+		val, err := next(old, op.at.found && !hash.expiredAt(field, op.now), op.buf[:0])
+		if err != nil {
+			op.release()
 			return ValuePlan{}, err
 		}
-		size := hash.SizeOf()
-		for field := range fields {
-			if old, exists := hash.Get(field); exists {
-				size -= hash.fieldCost(field, old)
-			}
+		op.val = val
+		size, grows := hash.SizeOf(), int64(len(val)-len(old))
+		if !op.at.found {
+			grows = hash.fieldCost(field, val)
 		}
-		for field, data := range fields {
-			n := hash.fieldCost(field, data)
-			if size > 0 && n > math.MaxInt64-size {
-				hash.Unlock()
-				return ValuePlan{}, ErrValueTooLarge
-			}
-			size += n
+		if grows > 0 && grows > math.MaxInt64-size {
+			op.release()
+			return ValuePlan{}, ErrValueTooLarge
 		}
-		return ValuePlan{Size: size, Apply: func() Value {
-			for field, data := range fields {
-				hash.dropExpiredTTL(field, now)
-				hash.SetFieldKeepTTL(field, data)
-			}
-			return hash
-		}, unlock: hash.Unlock}, nil
+		return ValuePlan{Size: size + grows, op: op}, nil
 	})
+}
+
+// hashFieldOp is ApplyHashField's plan.
+type hashFieldOp struct {
+	hash  *HashValue
+	field string
+	val   []byte
+	at    fieldSpot
+	now   int64
+	buf   [24]byte
+}
+
+var hashFieldOpPool = sync.Pool{New: func() any { return &hashFieldOp{} }}
+
+func (op *hashFieldOp) apply() Value {
+	op.hash.dropExpiredTTL(op.field, op.now)
+	op.hash.setFieldAt(op.at, op.field, op.val)
+	return op.hash
+}
+
+func (op *hashFieldOp) release() {
+	op.hash.Unlock()
+	op.hash, op.field, op.val, op.at = nil, "", nil, fieldSpot{}
+	hashFieldOpPool.Put(op)
 }
 
 // ApplyHashPairs sets the field/value pairs in args (field, value, field,
 // value, ...) on the hash at key and reports how many fields are new. With
 // nx only the first field is set, and only when it is absent. A field named
-// twice takes its last value, as in Redis. It is ApplyHashFields without the
-// intermediate map: each field is looked up once to plan and stored once.
+// twice takes its last value, as in Redis.
 func (s *Store) ApplyHashPairs(key string, nx bool, args [][]byte) (int, error) {
 	added := 0
 	err := s.ApplyValuePlan(key, func(value Value) (ValuePlan, error) {
@@ -115,7 +135,7 @@ func (s *Store) ApplyHashPairs(key string, nx bool, args [][]byte) (int, error) 
 			op.keep = append(op.keep, i)
 		}
 		size := hash.SizeOf()
-		single := len(op.keep) == 1 && hash.wide == nil && !hash.HasFieldTTLs()
+		single := len(op.keep) == 1 && !hash.HasFieldTTLs()
 		for _, i := range op.keep {
 			field, val := viewOf(pairs[2*i]), pairs[2*i+1]
 			// d is the change to the size counter, at the table form's rates;
@@ -124,10 +144,9 @@ func (s *Store) ApplyHashPairs(key string, nx bool, args [][]byte) (int, error) 
 			var old []byte
 			var exists bool
 			if single {
-				op.at, exists = hash.find(field)
-				op.found, op.looked = exists, true
-				if exists {
-					old = hash.lp().val(op.at)
+				op.at, op.looked = hash.locate(field), true
+				if exists = op.at.found; exists {
+					old = hash.valueAt(op.at)
 				}
 			} else {
 				old, exists = hash.Get(field)
@@ -164,10 +183,9 @@ type hashSetOp struct {
 	deltas   []int64
 	keepBuf  [8]int
 	deltaBuf [8]int64
-	// With looked set, at and found are what find returned for the only
-	// field.
-	at            lpEntry
-	found, looked bool
+	// With looked set, at is where the only field is.
+	at     fieldSpot
+	looked bool
 }
 
 var hashSetOpPool = sync.Pool{New: func() any {
@@ -225,7 +243,7 @@ func (op *hashSetOp) apply() Value {
 		field, value := viewOf(op.pairs[2*i]), op.pairs[2*i+1]
 		hash.clearFieldTTL(field)
 		if op.looked && len(op.keep) == len(op.pairs)/2 {
-			hash.putAt(op.at, op.found, field, value)
+			hash.putAt(op.at, field, value)
 		} else {
 			hash.put(field, value)
 		}
@@ -237,7 +255,7 @@ func (op *hashSetOp) apply() Value {
 // release unlocks the hash and returns op to the pool.
 func (op *hashSetOp) release() {
 	op.hash.Unlock()
-	op.hash, op.pairs, op.looked = nil, nil, false
+	op.hash, op.pairs, op.at, op.looked = nil, nil, fieldSpot{}, false
 	if cap(op.keep) > len(op.keepBuf) {
 		op.keep, op.deltas = op.keepBuf[:0], op.deltaBuf[:0]
 	} else {

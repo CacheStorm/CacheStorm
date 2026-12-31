@@ -320,40 +320,26 @@ func (v *HashValue) toTable() {
 	v.size.shift(v.formShift() - was)
 }
 
-func (v *HashValue) putWide(field string, val []byte) ([]byte, bool) {
-	w := v.wide
-	if w.chunks != nil {
-		size := lpEntrySize(field, val)
-		at, _, e := w.find(field)
-		if size > hashChunkedLen || at < 0 && v.lpN >= hashChunkedMax {
-			v.toTable()
-			return v.putWide(field, val)
-		}
-		entry := lpAppend(make([]byte, 0, size), field, val)
-		if at >= 0 {
-			c := &w.chunks[at]
-			lp := c.fields()
-			c.set(lp.splice(e.start, e.end, entry))
-			return lp.val(e), true
-		}
-		if len(w.chunks) == 0 {
-			w.chunks = append(w.chunks, fieldChunk{})
-		}
-		at = len(w.chunks) - 1
-		w.add(at, int(w.chunks[at].n), fieldTag(field), entry)
-		v.lpN++
-		v.size.shift(hashChunkedOverhead - hashFieldOverhead)
-		v.noteCountLocked()
-		return nil, false
+func (v *HashValue) putChunked(at fieldSpot, field string, val []byte) ([]byte, bool) {
+	w, size := v.wide, lpEntrySize(field, val)
+	if size > hashChunkedLen || !at.found && v.lpN >= hashChunkedMax {
+		v.toTable()
+		return v.put(field, val)
 	}
-	h := hashKey(field)
-	node := &newFieldNode(field, val).nodeText
-	if slot := w.table.slot(h, field); slot != nil {
-		old := *slot
-		*slot = node
-		return old.value(), true
+	entry := lpAppend(make([]byte, 0, size), field, val)
+	if at.found {
+		c := &w.chunks[at.chunk]
+		lp := c.fields()
+		c.set(lp.splice(at.entry.start, at.entry.end, entry))
+		return lp.val(at.entry), true
 	}
-	w.table.insert(h, node)
+	if len(w.chunks) == 0 {
+		w.chunks = append(w.chunks, fieldChunk{})
+	}
+	last := len(w.chunks) - 1
+	w.add(last, int(w.chunks[last].n), fieldTag(field), entry)
+	v.lpN++
+	v.size.shift(hashChunkedOverhead - hashFieldOverhead)
 	v.noteCountLocked()
 	return nil, false
 }

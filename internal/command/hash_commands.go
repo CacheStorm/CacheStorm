@@ -324,31 +324,28 @@ func cmdHINCRBY(ctx *Context) error {
 	}
 
 	ctx.writeEffectsHandled = true
-	field := ctx.ArgString(1)
-	incr, err := redisAtoi64(ctx.ArgString(2))
-	if err != nil {
+	incr, ok := parseRedisInt(ctx.Arg(2))
+	if !ok {
 		return ctx.WriteError(ErrNotInteger)
 	}
-	var newVal int64
-	err = ctx.Store.ApplyHashFields(ctx.ArgString(0), func(hash *store.HashValue) (map[string][]byte, error) {
-		newVal = incr
-		if current, exists := hash.LiveField(field, ctx.Store.HashFieldClock()); exists {
+	var sum int64
+	err := ctx.Store.ApplyHashField(ctx.keyView(), viewString(ctx.Arg(1)), func(old []byte, ok bool, buf []byte) ([]byte, error) {
+		sum = incr
+		if ok {
 			var err error
-			newVal, err = computeIntIncr(current, incr)
-			if err == ErrNotInteger {
-				err = errHashNotInteger
-			}
-			if err != nil {
+			if sum, err = computeIntIncr(old, incr); err == ErrNotInteger {
+				return nil, errHashNotInteger
+			} else if err != nil {
 				return nil, err
 			}
 		}
-		return map[string][]byte{field: []byte(strconv.FormatInt(newVal, 10))}, nil
+		return strconv.AppendInt(buf, sum, 10), nil
 	})
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	ctx.notifyFields("hincrby", ctx.ArgString(0), []string{field})
-	return ctx.WriteInteger(newVal)
+	ctx.notifyArgField("hincrby")
+	return ctx.WriteInteger(sum)
 }
 
 // longDoublePrec is the mantissa width of the x87 long double Redis uses
@@ -412,7 +409,6 @@ func cmdHINCRBYFLOAT(ctx *Context) error {
 	}
 
 	ctx.writeEffectsHandled = true
-	field := ctx.ArgString(1)
 	incr, ok := parseLongDouble(ctx.ArgString(2))
 	if !ok {
 		return ctx.WriteError(ErrNotFloat)
@@ -421,9 +417,9 @@ func cmdHINCRBYFLOAT(ctx *Context) error {
 		return ctx.WriteError(errHashIncrNaNOrInf)
 	}
 	var result string
-	err := ctx.Store.ApplyHashFields(ctx.ArgString(0), func(hash *store.HashValue) (map[string][]byte, error) {
+	err := ctx.Store.ApplyHashField(ctx.keyView(), viewString(ctx.Arg(1)), func(current []byte, ok bool, buf []byte) ([]byte, error) {
 		sum := new(big.Float).SetPrec(longDoublePrec).SetMode(big.ToNearestEven)
-		if current, exists := hash.LiveField(field, ctx.Store.HashFieldClock()); exists {
+		if ok {
 			cur, ok := parseLongDouble(string(current))
 			if !ok {
 				return nil, errHashNotFloat
@@ -439,12 +435,12 @@ func cmdHINCRBYFLOAT(ctx *Context) error {
 			return nil, ErrFloatOverflow
 		}
 		result = formatLongDoubleHuman(sum)
-		return map[string][]byte{field: []byte(result)}, nil
+		return append(buf, result...), nil
 	})
 	if err != nil {
 		return ctx.WriteError(err)
 	}
-	ctx.notifyFields("hincrbyfloat", ctx.ArgString(0), []string{field})
+	ctx.notifyArgField("hincrbyfloat")
 	return ctx.WriteBulkString(result)
 }
 

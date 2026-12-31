@@ -233,20 +233,96 @@ func (v *HashValue) Fields() map[string][]byte {
 // put stores a copy of val under field, a new field going last, and returns
 // the old value. The caller holds the value's write lock.
 func (v *HashValue) put(field string, val []byte) ([]byte, bool) {
-	if v.wide != nil {
-		return v.putWide(field, val)
-	}
-	e, ok := v.find(field)
-	return v.putAt(e, ok, field, val)
+	return v.putAt(v.locate(field), field, val)
 }
 
-// putAt is put for a packed hash in which find returned e and ok for field.
-func (v *HashValue) putAt(e lpEntry, ok bool, field string, val []byte) ([]byte, bool) {
+// fieldSpot is where a field is in a hash, or that it is not there. It holds
+// until the hash next changes; putAt notices a change of form by itself.
+type fieldSpot struct {
+	form  hashForm
+	found bool
+	// chunk and entry are the place in a chunk, entry alone that in a packed
+	// hash.
+	chunk int
+	entry lpEntry
+	// slot is the place in a table and hash the field's hash.
+	slot **nodeText
+	hash uint64
+}
+
+type hashForm uint8
+
+const (
+	hashPacked hashForm = iota
+	hashChunked
+	hashTable
+)
+
+func (v *HashValue) form() hashForm {
+	switch {
+	case v.wide == nil:
+		return hashPacked
+	case v.wide.chunks != nil:
+		return hashChunked
+	}
+	return hashTable
+}
+
+func (v *HashValue) locate(field string) fieldSpot {
+	at := fieldSpot{form: v.form()}
+	switch at.form {
+	case hashPacked:
+		at.entry, at.found = v.find(field)
+	case hashChunked:
+		at.chunk, _, at.entry = v.wide.find(field)
+		at.found = at.chunk >= 0
+	default:
+		at.hash = hashKey(field)
+		at.slot = v.wide.table.slot(at.hash, field)
+		at.found = at.slot != nil
+	}
+	return at
+}
+
+// valueAt is the value of the field found at at.
+func (v *HashValue) valueAt(at fieldSpot) []byte {
+	switch at.form {
+	case hashPacked:
+		return v.lp().val(at.entry)
+	case hashChunked:
+		return v.wide.chunks[at.chunk].fields().val(at.entry)
+	}
+	return (*at.slot).value()
+}
+
+// putAt is put for a field that locate returned at for.
+func (v *HashValue) putAt(at fieldSpot, field string, val []byte) ([]byte, bool) {
+	switch form := v.form(); {
+	case form != at.form:
+		return v.put(field, val)
+	case form == hashPacked:
+		return v.putPacked(at.entry, at.found, field, val)
+	case form == hashChunked:
+		return v.putChunked(at, field, val)
+	}
+	node := &newFieldNode(field, val).nodeText
+	if at.found {
+		old := *at.slot
+		*at.slot = node
+		return old.value(), true
+	}
+	v.wide.table.insert(at.hash, node)
+	v.noteCountLocked()
+	return nil, false
+}
+
+// putPacked is putAt for a packed hash in which find returned e and ok.
+func (v *HashValue) putPacked(e lpEntry, ok bool, field string, val []byte) ([]byte, bool) {
 	size := lpEntrySize(field, val)
 	lp := v.lp()
 	if len(lp)-(e.end-e.start)+size > hashSmallBytes || !ok && v.lpN >= hashSmallMax {
 		v.widen(size)
-		return v.putWide(field, val)
+		return v.put(field, val)
 	}
 	if ok {
 		old := lp.val(e)

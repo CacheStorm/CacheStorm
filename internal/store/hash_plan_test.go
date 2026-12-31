@@ -1,11 +1,18 @@
 package store
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"strconv"
 	"sync/atomic"
 	"testing"
 )
+
+func setsField(val []byte) func([]byte, bool, []byte) ([]byte, error) {
+	return func([]byte, bool, []byte) ([]byte, error) { return val, nil }
+}
 
 func TestHashPlanPreservesIdentityAndMetadata(t *testing.T) {
 	s := NewStore()
@@ -16,9 +23,10 @@ func TestHashPlanPreservesIdentityAndMetadata(t *testing.T) {
 	}
 	before, _ := s.Get("h")
 	usage := s.MemUsage()
-	err := s.ApplyHashFields("h", func(h *HashValue) (map[string][]byte, error) {
-		return map[string][]byte{"a": make([]byte, 1200), "b": nil}, nil
-	})
+	err := s.ApplyHashField("h", "b", setsField(nil))
+	if err == nil {
+		err = s.ApplyHashField("h", "a", setsField(make([]byte, 1200)))
+	}
 	after, _ := s.Get("h")
 	if err != nil || after != before || after.Value() != hash || s.MemUsage() != usage || after.ExpiresAt.Load() != 4102444800000 || len(after.TagList()) != 1 {
 		t.Fatalf("replacement changed identity/metadata/budget: %v", err)
@@ -27,7 +35,7 @@ func TestHashPlanPreservesIdentityAndMetadata(t *testing.T) {
 }
 
 func TestHashPlanUnlocksOnEveryExit(t *testing.T) {
-	for _, mode := range []string{"noop", "error", "oom", "wrongtype", "longkey"} {
+	for _, mode := range []string{"error", "oom", "wrongtype", "longkey"} {
 		t.Run(mode, func(t *testing.T) {
 			s := NewStore()
 			s.ConfigureMemory(1024, EvictionNoEviction, 70, 90, 5)
@@ -43,10 +51,7 @@ func TestHashPlanUnlocksOnEveryExit(t *testing.T) {
 			if mode == "longkey" {
 				key = string(make([]byte, MaxKeySize+1))
 			}
-			err := s.ApplyHashFields(key, func(h *HashValue) (map[string][]byte, error) {
-				if mode == "noop" {
-					return nil, nil
-				}
+			err := s.ApplyHashField(key, "g", func([]byte, bool, []byte) ([]byte, error) {
 				if mode == "error" {
 					return nil, ErrKeyNotFound
 				}
@@ -54,9 +59,9 @@ func TestHashPlanUnlocksOnEveryExit(t *testing.T) {
 				if mode == "oom" {
 					n = 2048
 				}
-				return map[string][]byte{"g": make([]byte, n)}, nil
+				return make([]byte, n), nil
 			})
-			if mode == "noop" && err != nil || mode != "noop" && err == nil {
+			if err == nil {
 				t.Fatalf("mode %s: %v", mode, err)
 			}
 			if !hash.mu.TryLock() {
@@ -81,10 +86,10 @@ func TestHashPlanHoldsValueLockThroughAdmission(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- s.ApplyHashFields("h", func(h *HashValue) (map[string][]byte, error) {
+		done <- s.ApplyHashField("h", "f", func(old []byte, _ bool, buf []byte) ([]byte, error) {
 			close(entered)
 			<-release
-			return map[string][]byte{"f": append(append([]byte(nil), h.Field("f")...), []byte(" new")...)}, nil
+			return append(append(buf, old...), " new"...), nil
 		})
 	}()
 	<-entered
@@ -123,9 +128,9 @@ func TestHashPlanReservesSharedBudgetAcrossDatabases(t *testing.T) {
 	for i := 0; i < 16; i++ {
 		go func(i int) {
 			<-start
-			results <- dbs.DB(i%2).ApplyHashFields(fmt.Sprintf("h%d", i), func(*HashValue) (map[string][]byte, error) {
+			results <- dbs.DB(i%2).ApplyHashField(fmt.Sprintf("h%d", i), "f", func([]byte, bool, []byte) ([]byte, error) {
 				applied.Add(1)
-				return map[string][]byte{"f": make([]byte, 600)}, nil
+				return make([]byte, 600), nil
 			})
 		}(i)
 	}
@@ -166,18 +171,18 @@ func TestHashPlanEvictionReentersAndReselects(t *testing.T) {
 		if key != "victim" {
 			t.Errorf("victim=%s", key)
 		}
-		if err := s.ApplyHashFields("h", func(*HashValue) (map[string][]byte, error) { return map[string][]byte{"f": []byte("callback")}, nil }); err != nil {
+		if err := s.ApplyHashField("h", "f", setsField([]byte("callback"))); err != nil {
 			t.Error(err)
 		}
 	}})
 	preparations := 0
-	err := s.ApplyHashFields("h", func(h *HashValue) (map[string][]byte, error) {
+	err := s.ApplyHashField("h", "g", func([]byte, bool, []byte) ([]byte, error) {
 		preparations++
-		if preparations > 1 && string(h.Field("f")) != "callback" {
-			t.Error("stale hash after callback")
-		}
-		return map[string][]byte{"g": make([]byte, 400)}, nil
+		return make([]byte, 400), nil
 	})
+	if entry, ok := s.Get("h"); !ok || string(entry.Value().(*HashValue).Field("f")) != "callback" {
+		t.Error("stale hash after callback")
+	}
 	if err != nil || callbacks != 1 || preparations < 2 || s.Exists("victim") {
 		t.Fatalf("err=%v callbacks=%d prepare=%d", err, callbacks, preparations)
 	}
@@ -213,5 +218,89 @@ func TestApplyHashPairsLastValueWinsAndCountsNewFields(t *testing.T) {
 	h.RUnlock()
 	if _, ok := h.size.load(); !ok || h.SizeOf() != want {
 		t.Fatalf("tracked size %d, recomputed %d", h.SizeOf(), want)
+	}
+}
+
+func TestHashFieldWritesInEveryForm(t *testing.T) {
+	for _, fields := range []int{20, 100, 300, 2000} {
+		t.Run(strconv.Itoa(fields), func(t *testing.T) {
+			s, model := NewStore(), map[string]string{}
+			rng := rand.New(rand.NewPCG(7, uint64(fields)))
+			seen := map[hashForm]bool{}
+			for step := range 6000 {
+				field := fmt.Sprintf("f%d", rng.IntN(fields))
+				val := bytes.Repeat([]byte{byte('a' + step%26)}, rng.IntN(30))
+				if step > 5000 && rng.IntN(100) == 0 {
+					val = bytes.Repeat(val, 60)
+				}
+				if rng.IntN(2) == 0 {
+					was, set := model[field]
+					err := s.ApplyHashField("h", field, func(old []byte, ok bool, buf []byte) ([]byte, error) {
+						if ok != set || string(old) != was {
+							t.Fatalf("step %d: %s was %q %v, want %q %v", step, field, old, ok, was, set)
+						}
+						return append(buf, val...), nil
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else if _, err := s.ApplyHashPairs("h", false, [][]byte{[]byte(field), val}); err != nil {
+					t.Fatal(err)
+				}
+				model[field] = string(val)
+				e, _ := s.Get("h")
+				h := e.Value().(*HashValue)
+				seen[h.form()] = true
+				if got, ok := h.Get(field); !ok || string(got) != model[field] {
+					t.Fatalf("step %d: %s = %q, want %q", step, field, got, model[field])
+				}
+				if step%500 != 499 {
+					continue
+				}
+				if h.Len() != len(model) || h.SizeOf() != h.RecountSize() {
+					t.Fatalf("step %d: %d fields of %d, size %d of %d", step, h.Len(), len(model), h.SizeOf(), h.RecountSize())
+				}
+				for f, want := range model {
+					if string(h.Field(f)) != want {
+						t.Fatalf("step %d: %s = %q, want %q", step, f, h.Field(f), want)
+					}
+				}
+			}
+			if fields == 300 && len(seen) != 3 {
+				t.Fatalf("went through the forms %v, want all three", seen)
+			}
+			requireBatchAccountingX(t, s)
+		})
+	}
+}
+
+func TestHashFieldKeepsAnExpiryAndDropsAPassedOne(t *testing.T) {
+	s := NewStore()
+	if err := s.ApplyHashField("h", "f", setsField([]byte("1"))); err != nil {
+		t.Fatal(err)
+	}
+	e, _ := s.Get("h")
+	h := e.Value().(*HashValue)
+	h.Lock()
+	h.SetFieldExpireAt("f", 4102444800000)
+	h.Unlock()
+	if err := s.ApplyHashField("h", "f", setsField([]byte("22"))); err != nil {
+		t.Fatal(err)
+	}
+	if at := h.FieldExpireAt("f"); at != 4102444800000 || h.SizeOf() != h.RecountSize() {
+		t.Fatalf("expiry %d, size %d of %d", at, h.SizeOf(), h.RecountSize())
+	}
+	s.passiveExpiry.Store(true)
+	h.Lock()
+	h.SetFieldExpireAt("f", 1)
+	h.Unlock()
+	err := s.ApplyHashField("h", "f", func(_ []byte, ok bool, _ []byte) ([]byte, error) {
+		if ok {
+			t.Error("an expired value was handed on")
+		}
+		return []byte("3"), nil
+	})
+	if err != nil || h.FieldExpireAt("f") != 0 || string(h.Field("f")) != "3" || h.SizeOf() != h.RecountSize() {
+		t.Fatalf("%v: expiry %d, value %q, size %d of %d", err, h.FieldExpireAt("f"), h.Field("f"), h.SizeOf(), h.RecountSize())
 	}
 }

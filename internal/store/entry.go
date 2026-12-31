@@ -180,7 +180,12 @@ func (v *HashValue) SetField(field string, val []byte) bool {
 // HINCRBY does, and reports whether the field is new. The caller holds the
 // value's write lock.
 func (v *HashValue) SetFieldKeepTTL(field string, val []byte) bool {
-	old, exists := v.put(field, val)
+	return v.setFieldAt(v.locate(field), field, val)
+}
+
+// setFieldAt is SetFieldKeepTTL for a field that locate returned at for.
+func (v *HashValue) setFieldAt(at fieldSpot, field string, val []byte) bool {
+	old, exists := v.putAt(at, field, val)
 	v.FitEncoding(field, val)
 	if exists {
 		v.size.add(int64(len(val)) - int64(len(old)))

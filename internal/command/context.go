@@ -680,6 +680,14 @@ func (ctx *Context) notifyFields(event, key string, fields []string) {
 	}
 }
 
+// notifyArgField is notifyFields for a command whose first two arguments are
+// the key and its field.
+func (ctx *Context) notifyArgField(event string) {
+	if ctx.Store.Notifying(store.NotifyHash) || ctx.wantsSubkeys() {
+		ctx.notifyFields(event, ctx.ArgString(0), []string{ctx.ArgString(1)})
+	}
+}
+
 // notifyExpire publishes hexpire for the fields given an expiry; gained
 // are those that had none, which RediSearch 8.12 reindexes a document for.
 func (ctx *Context) notifyExpire(key string, updated, gained []string) {
