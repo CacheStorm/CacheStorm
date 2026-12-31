@@ -161,7 +161,7 @@ func (c *Connection) listLine(now time.Time, redirect int64) string {
 	b.WriteString("id=" + strconv.FormatInt(c.ID, 10))
 	b.WriteString(" addr=" + c.conn.RemoteAddr().String())
 	b.WriteString(" laddr=" + c.conn.LocalAddr().String())
-	b.WriteString(" fd=" + strconv.Itoa(c.fd) + " name=" + info.name)
+	b.WriteString(" fd=" + strconv.FormatInt(c.fd.Load(), 10) + " name=" + info.name)
 	b.WriteString(" age=" + strconv.FormatInt(int64(now.Sub(c.createdAt)/time.Second), 10))
 	b.WriteString(" idle=" + strconv.FormatInt(int64(now.Sub(info.lastUsed)/time.Second), 10))
 	b.WriteString(" flags=" + flags)

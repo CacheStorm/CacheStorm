@@ -209,3 +209,61 @@ func (r *Reader) ReturnArgs() {
 	l.list = l.list[:0]
 	lentPool.Put(l)
 }
+
+// BufferedPrefix reports whether the read buffer holds the beginning of a
+// command ReadBufferedCommand would read once the rest of it has arrived, in
+// a buffer of this size: the caller may wait for more before it reads.
+func (r *Reader) BufferedPrefix() bool {
+	if r.unauthenticated {
+		return false
+	}
+	buf, err := r.rd.Peek(r.rd.Buffered())
+	if err != nil || len(buf) == 0 || len(buf) == r.rd.Size() || buf[0] != byte(TypeArray) {
+		return false
+	}
+	count, pos, ok := headerAt(buf, 1)
+	if !ok {
+		return headerPrefix(buf[1:])
+	}
+	if count < 1 || count > maxBufferedArgs {
+		return false
+	}
+	for range count {
+		if pos >= len(buf) {
+			return true
+		}
+		if buf[pos] != byte(TypeBulkString) {
+			return false
+		}
+		size, from, ok := headerAt(buf, pos+1)
+		if !ok {
+			return headerPrefix(buf[pos+1:])
+		}
+		to := from + size
+		if int64(size) > protoMaxBulkLen.Load() || int64(to) > queryBufferLimit.Load() || to+2 > r.rd.Size() {
+			return false
+		}
+		if to+2 > len(buf) {
+			return to >= len(buf) || buf[to] == '\r'
+		}
+		if buf[to] != '\r' || buf[to+1] != '\n' {
+			return false
+		}
+		pos = to + 2
+	}
+	return false
+}
+
+// headerPrefix reports whether buf is the beginning of a length headerAt
+// takes, with something still missing.
+func headerPrefix(buf []byte) bool {
+	digits := 0
+	for digits < len(buf) && buf[digits]-'0' <= 9 {
+		digits++
+	}
+	if digits > 9 {
+		return false
+	}
+	rest := buf[digits:]
+	return len(rest) == 0 || digits > 0 && len(rest) == 1 && rest[0] == '\r'
+}

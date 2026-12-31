@@ -23,6 +23,11 @@ server:
   read_buffer_size: 4096
   write_buffer_size: 512
 
+  # On Linux, plain connections are served by event loops: at most this many,
+  # started as the load needs them. 0 = one per processor, -1 = a goroutine
+  # per connection.
+  event_loops: 0
+
   # Idle client timeout ("0" = never close idle clients, like Redis timeout 0)
   read_timeout: "0"
   # Timeout for writing a reply to a slow client ("0" = 5m default)

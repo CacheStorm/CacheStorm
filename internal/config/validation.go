@@ -50,6 +50,9 @@ func Validate(cfg *Config) error {
 	if cfg.Server.WriteBufferSize < 0 || cfg.Server.WriteBufferSize > 64<<20 {
 		return fmt.Errorf("invalid write_buffer_size: %d", cfg.Server.WriteBufferSize)
 	}
+	if cfg.Server.EventLoops < -1 || cfg.Server.EventLoops > 1024 {
+		return fmt.Errorf("invalid event_loops: %d", cfg.Server.EventLoops)
+	}
 	maxMemory, err := ParseMemorySize(cfg.Memory.MaxMemory)
 	if err != nil || maxMemory < 0 {
 		return fmt.Errorf("invalid max_memory: %s", cfg.Memory.MaxMemory)

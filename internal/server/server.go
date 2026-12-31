@@ -261,7 +261,9 @@ func scriptPersisted(cmd string, args [][]byte) bool {
 }
 
 type Server struct {
-	acceptWG      sync.WaitGroup
+	acceptWG sync.WaitGroup
+	// loops run the commands of plain connections; nil without them.
+	loops         *eventLoops
 	listenTCP     func(string, string) (net.Listener, error)
 	lifecycleMu   sync.Mutex
 	started       bool
@@ -882,6 +884,7 @@ func (s *Server) Start(_ context.Context) (retErr error) {
 		}
 	}
 
+	s.loops = newEventLoops(s.cfg.Server.EventLoops)
 	s.acceptWG.Add(1)
 	go func() {
 		defer s.acceptWG.Done()
@@ -1041,7 +1044,12 @@ func (s *Server) acceptLoop() {
 		})
 		c.dbs = s.dbs
 		c.srv = s
-		c.sink.beforeWrite = s.writeOutAOF
+		c.sink.beforeWrite = func() error {
+			if aof := s.aof(); aof != nil && aof.Unsynced(aof.Appended()) {
+				c.detachLoop()
+			}
+			return s.writeOutAOF()
+		}
 		c.sink.unsynced = func(mark int64) bool {
 			aof := s.aof()
 			return aof != nil && aof.Unsynced(mark)
@@ -1052,14 +1060,21 @@ func (s *Server) acceptLoop() {
 			c.writeTimeout = wt
 		}
 
+		onEnd := func() {
+			store.GlobalMetrics.RecordDisconnection()
+			s.connCount.Add(-1)
+			s.conns.Delete(connID)
+			s.wg.Done()
+		}
+		onLoop := s.loops.adopt(c, onEnd)
 		s.conns.Store(connID, c)
 		s.wg.Add(1)
-
+		if onLoop {
+			c.loop.start()
+			continue
+		}
 		go func() {
-			defer s.wg.Done()
-			defer s.conns.Delete(connID)
-			defer s.connCount.Add(-1)
-			defer store.GlobalMetrics.RecordDisconnection()
+			defer onEnd()
 			c.Handle()
 		}()
 	}
@@ -1196,6 +1211,9 @@ func (s *Server) Stop(ctx context.Context) error {
 	}
 
 	s.stopSnapshots()
+	if drained {
+		s.loops.stop()
+	}
 	drained = drained && httpShutdownErr == nil
 	if !drained {
 		if aof := s.aof(); aof != nil {

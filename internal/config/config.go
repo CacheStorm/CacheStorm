@@ -79,7 +79,11 @@ type ServerConfig struct {
 	WriteTimeout    string `yaml:"write_timeout" default:"0"`
 	ReadBufferSize  int    `yaml:"read_buffer_size" default:"4096"`
 	WriteBufferSize int    `yaml:"write_buffer_size" default:"512"`
-	RequirePass     string `yaml:"requirepass"`
+	// EventLoops is how many goroutines at most serve the plain (not TLS)
+	// connections on Linux: 0 for one per processor, as many of them as the
+	// load needs, and -1 for a goroutine per connection instead.
+	EventLoops  int    `yaml:"event_loops" default:"0"`
+	RequirePass string `yaml:"requirepass"`
 	// ProtectedMode refuses clients that do not connect over loopback while
 	// no password is set, as Redis' protected-mode does, so a server started
 	// with the defaults is not an open database on every interface.

@@ -17,6 +17,21 @@ docker run --rm --network host redis:7.4-alpine \
   redis-benchmark -p <port> -q -n 50000 -c 50 -P 16 -t lpush,lpop
 ```
 
+## Server CPU per command, 2026-12-31
+
+µs of CPU the server used per command, 50 clients, 10,000 random keys, values of 16 bytes, median of 4 or 5 interleaved runs on a machine with other work on it (differences below 15% say nothing). "Before" is a goroutine per connection, "now" event loops.
+
+| Command | No pipelining: before | now | Redis 8.12 | Pipelines of 16: before | now | Redis 8.12 |
+|---|---|---|---|---|---|---|
+| `GET` | 25.9 | 14.0 | 13.9 | 2.64 | 2.00 | 1.32 |
+| `SET` | 27.6 | 14.9 | 14.6 | 3.04 | 2.40 | 1.24 |
+| `HSET` | 25.6 | 19.9 | 15.4 | 3.28 | 2.28 | 1.24 |
+| `INCR` | 25.9 | 17.9 | 15.0 | | | |
+| `RPUSH` | | | | 3.12 | 2.24 | 1.28 |
+| `SADD` | | | | 4.92 | 4.28 | 1.76 |
+
+The commands were never the larger part of it. A `PING` cost as much as a `GET`, and the same build limited to one processor used half the CPU: a request woke a goroutine, mostly on another core, which cost more than running the command. With four client threads and no pipelining the server now answers 200,000 `GET`s a second, 150,000 before (Redis 86,000).
+
 ## Results, 2026-10-27 (requests per second, pipelined)
 
 `redis-benchmark` without `-r` sends every SET, GET and INCR to the single key

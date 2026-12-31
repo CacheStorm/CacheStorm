@@ -51,7 +51,7 @@ type Connection struct {
 	steady bool
 	// fd is the socket's file descriptor, -1 when it has none (CLIENT LIST);
 	// readBufSize and writeBufSize are the sizes of its buffers.
-	fd           int
+	fd           atomic.Int64
 	readBufSize  int
 	writeBufSize int
 	ID           int64
@@ -179,7 +179,11 @@ type Connection struct {
 	src  readSource
 	wake [128]byte
 	// raw is the plain socket under conn, which awaitInput waits on.
-	raw syscall.RawConn
+	raw       syscall.RawConn
+	keepAlive time.Duration
+	// loop is the socket of a connection the event loops serve or served,
+	// nil for one with a goroutine of its own.
+	loop *loopConn
 }
 
 // readSource is what a connection's read buffer reads from: what the idle
@@ -191,6 +195,7 @@ type readSource struct {
 	// while the poller says it is readable; directErr is what it met.
 	direct    bool
 	fd        int
+	loop      *loopConn
 	directErr error
 }
 
@@ -201,7 +206,13 @@ func (s *readSource) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	if s.direct {
-		n, err := readNonblocking(s.fd, p)
+		var n int
+		var err error
+		if s.loop != nil {
+			n, err = s.loop.readNow(p)
+		} else {
+			n, err = readNonblocking(s.fd, p)
+		}
 		if n > 0 {
 			store.GlobalMetrics.RecordBytesIn(int64(n))
 			return n, nil
@@ -230,15 +241,18 @@ func readerPool(size int) *sync.Pool {
 // holding no read buffer meanwhile: an idle client then costs its
 // goroutine and little else, as Redis 7.4's shared query buffer does.
 func (c *Connection) awaitInput() error {
+	if c.onLoop() {
+		return c.loop.await()
+	}
 	if c.src.conn == nil || c.bufReader != nil && c.bufReader.Buffered() > 0 || len(c.src.pending) > 0 {
 		// A connection built without newConnection reads its own reader.
 		return nil
 	}
-	if c.bufReader != nil {
-		c.bufReader.Reset(nil)
-		readerPool(c.readBufSize).Put(c.bufReader)
-		c.bufReader = nil
+	c.releaseReader()
+	if c.loop != nil && c.loop.returns() {
+		return errParked
 	}
+	c.src.loop = nil
 	br := c.readWhenReadable()
 	for br == nil {
 		n, err := c.conn.Read(c.wake[:])
@@ -256,6 +270,53 @@ func (c *Connection) awaitInput() error {
 	c.bufReader = br
 	c.reader.Reset(br)
 	return nil
+}
+
+// errParked ends the turn of a connection the event loops serve: nothing is
+// left to run until more arrives.
+var errParked = errors.New("connection waits for input")
+
+// onLoop reports whether an event loop runs the connection's commands.
+func (c *Connection) onLoop() bool { return c.loop != nil && c.loop.active() }
+
+// leaveLoop gives the connection the running goroutine for good, before a
+// command that waits for as long as the client likes, or writes to the
+// socket from other goroutines. The event loop goes on in a new one.
+func (c *Connection) leaveLoop() {
+	if c.loop == nil {
+		return
+	}
+	c.loop.calm = 0
+	if c.onLoop() {
+		if err := c.loop.leave(); err != nil {
+			logger.Debug().Err(err).Int64("conn_id", c.ID).Msg("connection did not leave its loop")
+		}
+	}
+}
+
+// detachLoop lets the event loop go on in another goroutine while the
+// running command waits.
+func (c *Connection) detachLoop() {
+	if c.onLoop() {
+		c.loop.task.detach()
+		c.loop.task = nil
+	}
+}
+
+// releaseReader gives the read buffer, which holds nothing, back.
+func (c *Connection) releaseReader() {
+	if c.bufReader != nil {
+		c.bufReader.Reset(nil)
+		readerPool(c.readBufSize).Put(c.bufReader)
+		c.bufReader = nil
+	}
+}
+
+// getReader takes a read buffer from its pool and has it read c's source.
+func getReader(c *Connection) *bufio.Reader {
+	br := readerPool(c.readBufSize).Get().(*bufio.Reader)
+	br.Reset(&c.src)
+	return br
 }
 
 // readWhenReadable reads the socket straight into a pooled buffer, and
@@ -341,6 +402,9 @@ func (c *Connection) execGated() {
 	if aof != nil {
 		appended = aof.Appended()
 		ctx.DeferSync = c.hasPending()
+		if aof.SyncsAlways() {
+			c.detachLoop()
+		}
 		c.run.replyStart = c.sink.pending() + c.writer.Buffered()
 	}
 	c.srv.beginTrackedRead(ctx)
@@ -584,6 +648,12 @@ func (c *Connection) nextCommand() (string, [][]byte, error) {
 	unauth := !c.authenticated && c.router.RequirePass() != ""
 	c.reader.SetUnauthenticated(unauth)
 	cmd, args, whole := c.reader.ReadBufferedCommand()
+	for !whole && c.onLoop() && c.reader.BufferedPrefix() {
+		if err := c.loop.awaitRest(); err != nil {
+			return "", nil, err
+		}
+		cmd, args, whole = c.reader.ReadBufferedCommand()
+	}
 	var err error
 	if !whole {
 		cmd, args, err = c.reader.ReadClientCommand()
@@ -874,14 +944,7 @@ func newConnection(id int64, conn net.Conn, s *store.Store, r *command.Router, p
 	// Keep-alive needs the raw TCP connection: Handle()'s type assertion
 	// would miss the counting wrapper installed below. A zero period turns
 	// keep-alive off, as Redis' tcp-keepalive 0 does.
-	if tcpConn, ok := conn.(*net.TCPConn); ok {
-		if opts.keepAlive > 0 {
-			tcpConn.SetKeepAlive(true)
-			tcpConn.SetKeepAlivePeriod(opts.keepAlive)
-		} else {
-			tcpConn.SetKeepAlive(false)
-		}
-	}
+	setKeepAlive(conn, opts.keepAlive)
 	if opts.readBufferSize <= 0 {
 		opts.readBufferSize = defaultReadBufferSize
 	}
@@ -903,10 +966,11 @@ func newConnection(id int64, conn net.Conn, s *store.Store, r *command.Router, p
 		createdAt:    time.Now(),
 		writeTimeout: defaultWriteTimeout,
 		transaction:  command.NewTransaction(),
-		fd:           socketFD(conn),
+		keepAlive:    opts.keepAlive,
 		readBufSize:  opts.readBufferSize,
 		writeBufSize: opts.writeBufferSize,
 	}
+	c.fd.Store(int64(socketFD(conn)))
 	c.info.multi = -1
 	c.src.conn = cc
 	c.raw = rawSocket(conn)
@@ -924,6 +988,20 @@ func newConnection(id int64, conn net.Conn, s *store.Store, r *command.Router, p
 	c.connInfo = command.TrackConnection(id, conn.RemoteAddr().String())
 
 	return c
+}
+
+// setKeepAlive sets TCP keep-alive probes every period, or none for 0.
+func setKeepAlive(conn net.Conn, period time.Duration) {
+	tcpConn, ok := conn.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	if period > 0 {
+		tcpConn.SetKeepAlive(true)
+		tcpConn.SetKeepAlivePeriod(period)
+	} else {
+		tcpConn.SetKeepAlive(false)
+	}
 }
 
 // armIdleDeadline sets how long the next read may wait. Redis never times
@@ -950,7 +1028,27 @@ func (c *Connection) Handle() {
 		Int64("conn_id", c.ID).
 		Str("remote", c.conn.RemoteAddr().String()).
 		Msg("client connected")
+	c.serve()
+}
 
+// turn is Handle for a connection the event loops serve: it runs what the
+// client sent. It reports whether the connection now waits for more, false
+// when it is closed.
+func (c *Connection) turn() (parked bool) {
+	defer func() {
+		if !parked {
+			c.flushTally()
+			c.Close()
+		}
+	}()
+	defer c.releaseGate()
+	defer c.recoverPanic()
+	return c.serve()
+}
+
+// serve runs the client's commands until the connection has to close or,
+// served by an event loop, has nothing left to run, which it reports.
+func (c *Connection) serve() (parked bool) {
 	for {
 		if !c.hasPending() {
 			// Within a parsed batch nothing is read before the next command.
@@ -959,8 +1057,8 @@ func (c *Connection) Handle() {
 		// Checked after the deadline is armed: Drain sets the flag and then
 		// moves the deadline to now, so either this check sees the flag or
 		// the read below is interrupted by Drain's deadline.
-		if c.draining.Load() && !c.hasPending() && c.bufReader.Buffered() == 0 {
-			return
+		if c.draining.Load() && !c.hasPending() && (c.bufReader == nil || c.bufReader.Buffered() == 0) {
+			return false
 		}
 		// A hold is kept only across the commands of one parsed batch, so
 		// the next batch is parsed with the gate free for other clients.
@@ -968,6 +1066,9 @@ func (c *Connection) Handle() {
 			c.releaseGate()
 		}
 		cmd, args, err := c.nextCommand()
+		if err == errParked {
+			return true
+		}
 		if err != nil {
 			// Replies kept for a pipeline go out before the connection
 			// reports the error or closes.
@@ -980,14 +1081,14 @@ func (c *Connection) Handle() {
 			}
 			c.writeMu.Unlock()
 			if err == io.EOF || isClosedError(err) {
-				return
+				return false
 			}
 			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-				return
+				return false
 			}
 			if err == resp.ErrQueryBufferLimit {
 				logger.Warn().Int64("conn_id", c.ID).Str("addr", c.RemoteAddr()).Msg("closing client that reached max query buffer length (client-query-buffer-limit)")
-				return
+				return false
 			}
 			if isProtocolError(err) {
 				// Redis tells the client why before it drops the connection.
@@ -996,10 +1097,10 @@ func (c *Connection) Handle() {
 				c.writer.WriteError("ERR Protocol error: " + err.Error())
 				c.writeMu.Unlock()
 				logger.Debug().Err(err).Int64("conn_id", c.ID).Msg("protocol error")
-				return
+				return false
 			}
 			logger.Error().Err(err).Int64("conn_id", c.ID).Msg("read error")
-			return
+			return false
 		}
 
 		c.rawCmd = cmd
@@ -1013,6 +1114,7 @@ func (c *Connection) Handle() {
 
 		if c.srv != nil && c.srv.pauseActive() && !internalAuth(cmd, args) {
 			c.releaseGate()
+			c.detachLoop()
 			c.srv.waitWhilePaused(cmd)
 			c.lastEnd = time.Time{}
 		}
@@ -1027,7 +1129,7 @@ func (c *Connection) Handle() {
 				}
 			}
 			c.writeMu.Unlock()
-			return
+			return false
 		}
 	}
 }
@@ -1099,6 +1201,7 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 		}
 
 		if blocking {
+			c.leaveLoop()
 			var gone <-chan struct{}
 			gone, run.stopWatch = c.watchDisconnect()
 			ctx.Done, run.stopMerge = mergeDone(gone, c.beginBlocking())
@@ -1150,6 +1253,7 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 					// command waits for the writes holding the gate, so a
 					// write that took the gate after it must wait too.
 					c.releaseGate()
+					c.detachLoop()
 					c.srv.waitWhilePaused(cmd)
 					want.lock()
 					c.heldGate = want
@@ -1191,6 +1295,7 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 				ctx.AfterGate = nil
 				run.ranAfterGate = true
 				c.releaseGate()
+				c.detachLoop()
 				if aerr := after(); aerr != nil {
 					logger.Debug().Err(aerr).Int64("conn_id", c.ID).Msg("reply after the gate not written")
 				}
@@ -1329,6 +1434,7 @@ func (c *Connection) keepState() (quit bool) {
 	}
 	// Capture subscriber if created during this command (e.g. SUBSCRIBE)
 	if ctx.Subscriber != nil && c.subscriber == nil {
+		c.leaveLoop()
 		c.subscriber = ctx.Subscriber
 		c.startDelivery(c.subscriber)
 		if c.srv != nil && c.srv.tracker != nil {
@@ -1376,6 +1482,7 @@ func (c *Connection) keepState() (quit bool) {
 
 	if ctx.Handoff != nil {
 		c.releaseGate()
+		c.leaveLoop()
 		_ = c.writer.Flush()
 		if err := c.sink.release(); err != nil {
 			return true
