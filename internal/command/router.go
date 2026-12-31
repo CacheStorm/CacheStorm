@@ -829,7 +829,9 @@ func (r *Router) admit(ctx *Context) (*CommandDef, bool, error) {
 func (r *Router) Execute(ctx *Context) error {
 	ctx.router = r
 	ctx.followSwap()
-	ctx.Command = CanonicalName(ctx.Command)
+	if ctx.admitted == nil {
+		ctx.Command = CanonicalName(ctx.Command)
+	}
 	if r.cluster != nil {
 		// A command refused before routing counts towards no slot.
 		if ctx.ClusterConn != nil {
@@ -892,7 +894,9 @@ func (r *Router) Execute(ctx *Context) error {
 		return ctx.Writer.WriteSimpleString("QUEUED")
 	}
 
-	ctx.StartTime = clockAfter(ctx.StartTime)
+	if !ctx.AtOnce {
+		ctx.StartTime = clockAfter(ctx.StartTime)
+	}
 	return r.executeHandler(ctx, cmd, capture)
 }
 

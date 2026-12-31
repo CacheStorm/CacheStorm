@@ -41,7 +41,7 @@ func TestSharedMetaForgottenX(t *testing.T) {
 		t.Fatal("no metadata")
 	}
 	enc := encodedTagsForTest(tag)
-	shard := &metas[fnv32a(enc)%uint32(len(metas))]
+	shard := &metas[uint32(hashKey(viewOf(enc)))%uint32(len(metas))]
 	key := metaKey{tags: string(enc)}
 	deadline := time.Now().Add(5 * time.Second)
 	for {

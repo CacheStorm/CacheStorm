@@ -35,6 +35,75 @@ func PlanInteger(n int64) ValuePlan {
 	return ValuePlan{Size: CompactStringSize(len(strconv.AppendInt(text[:0], n, 10))), num: n, isNum: true}
 }
 
+// replaceText is SetText for the commonest case, a short text put in the place
+// of another whose key has no tags, when memory allows it. It reports whether
+// it did; if not, nothing has changed.
+func (s *Store) replaceText(key string, text []byte, opts *SetOptions) bool {
+	if len(key) > inlineKeyMax || len(text) > inlineTextMax || opts.NX || opts.KeepTTL || opts.KeepTags ||
+		len(opts.Tags) > 0 || opts.TTL > 0 || opts.Replaced != nil {
+		return false
+	}
+	return s.swapText(key, opts.ExpireAtMS, func([]byte, []byte) ([]byte, bool) { return text, true })
+}
+
+// RewriteText puts what next makes of the short text at key in its place,
+// keeping the key's expiry. It reports whether it did. It leaves the key as it
+// is when next returns false or a longer text, and also when the key is absent,
+// has tags or holds anything else, or memory is short: ApplyValuePlan is for
+// those. next may append to buf.
+func (s *Store) RewriteText(key string, next func(old, buf []byte) ([]byte, bool)) bool {
+	return len(key) <= inlineKeyMax && s.swapText(key, keepsExpiry, next)
+}
+
+// keepsExpiry tells swapText to leave the key's expiry.
+const keepsExpiry = -1
+
+func (s *Store) swapText(key string, expireAt int64, next func(old, buf []byte) ([]byte, bool)) bool {
+	hash := hashKey(key)
+	shard := s.shards[shardOf(hash)]
+	shard.mu.Lock()
+	entry := s.swapTextLocked(shard, hash, key, expireAt, next)
+	shard.mu.Unlock()
+	if entry == nil {
+		return false
+	}
+	s.published(key, InlineString{entry})
+	return true
+}
+
+func (s *Store) swapTextLocked(shard *Shard, hash uint64, key string, expireAt int64, next func(old, buf []byte) ([]byte, bool)) *Entry {
+	slot := shard.data.slot(hash, key)
+	if slot == nil {
+		return nil
+	}
+	previous := *slot
+	if !previous.holdsText() || len(previous.TagList()) > 0 || previous.IsExpired() {
+		return nil
+	}
+	text, ok := next(InlineString{previous}.Bytes(), shard.scratch[:0])
+	if !ok || len(text) > inlineTextMax {
+		return nil
+	}
+	delta := entryMetadataSize(nil) + int64(len(key)) + 16 + CompactStringSize(len(text)) - previous.charged()
+	reserved := s.memTracker != nil && !s.clock.loading.Load()
+	if reserved && !s.memTracker.TryReserve(delta) {
+		return nil
+	}
+	entry := newEntryText(key, text, StringEncAuto)
+	entry.inheritAccess(previous)
+	if expireAt == keepsExpiry {
+		entry.ExpiresAt.Store(previous.ExpiresAt.Load())
+	} else if expireAt > 0 {
+		entry.SetExpiresAt(expireAt)
+	}
+	actual, _ := shard.installAt(hash, slot, key, entry, true)
+	if reserved {
+		actual -= delta
+	}
+	s.trackMemory(actual)
+	return entry
+}
+
 // ApplyValuePlan runs a write against key's current value. Like Redis'
 // lookupKeyWrite it reaps an expired key and refreshes the key's access time
 // without counting a keyspace hit or miss.
@@ -43,14 +112,14 @@ func (s *Store) ApplyValuePlan(key string, prepare func(Value) (ValuePlan, error
 }
 
 func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry, prepare func(Value) (ValuePlan, error)) error {
-	shard := s.shards[s.shardIndex(key)]
+	hash := hashKey(key)
+	shard := s.shards[shardOf(hash)]
 	remaining := -1
 	// overshoot: eviction met only blessed keys, so the write may take
 	// memory up to 1.25 times the limit.
 	overshoot := false
 	for {
 		shard.mu.Lock()
-		hash := hashKey(key)
 		slot := shard.data.slot(hash, key)
 		var previous *Entry
 		if slot != nil {

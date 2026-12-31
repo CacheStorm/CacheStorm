@@ -83,6 +83,9 @@ type Reader struct {
 	// lent holds the arguments given out of the read buffer, see
 	// ReturnArgs.
 	lent *lentArgs
+	// lastName is what lookupName last found, in lastNames.
+	lastNames *map[string]knownName
+	lastName  knownName
 }
 
 // commandNames maps a command name, as clients send it in upper or lower
@@ -91,6 +94,8 @@ var commandNames atomic.Pointer[map[string]knownName]
 
 type knownName struct {
 	name string
+	// spelled is the name as the client sends it.
+	spelled string
 	// lends is set for a command that takes its arguments from the read
 	// buffer.
 	lends bool
@@ -104,9 +109,9 @@ func InternCommandNames(names []string, lends func(name string) bool) {
 	m := make(map[string]knownName, 2*len(names))
 	for _, n := range names {
 		known := knownName{name: n, lends: lends(n)}
-		m[n] = known
-		m[strings.ToLower(n)] = known
-		m[strings.ToUpper(n)] = known
+		for _, known.spelled = range []string{n, strings.ToLower(n), strings.ToUpper(n)} {
+			m[known.spelled] = known
+		}
 	}
 	commandNames.Store(&m)
 }
@@ -346,16 +351,22 @@ func (r *Reader) readMultiBulk(client bool) (string, [][]byte, error) {
 		if i == 0 {
 			// The name is not kept as an argument, so a known one is the
 			// shared string and the bytes it was read into are reused.
-			known = lookupName(arg)
+			known = r.lookupName(arg)
 			args = append(args[:0], nil)
 		}
 	}
 	return known.name, args[1:], nil
 }
 
-func lookupName(b []byte) knownName {
+// lookupName is the known name b spells. A pipeline mostly repeats one command,
+// so the last one is tried first.
+func (r *Reader) lookupName(b []byte) knownName {
 	if m := commandNames.Load(); m != nil {
+		if r.lastNames == m && string(b) == r.lastName.spelled {
+			return r.lastName
+		}
 		if n, ok := (*m)[string(b)]; ok {
+			r.lastNames, r.lastName = m, n
 			return n
 		}
 	}

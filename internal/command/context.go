@@ -129,6 +129,9 @@ type Context struct {
 // perCall is the part of a Context that belongs to one call of a command;
 // the rest a connection may keep for its next one, see Follow.
 type perCall struct {
+	// AtOnce is set when the command runs without having waited for others
+	// since StartTime was read.
+	AtOnce bool
 	// timeSnapshot is the unix millisecond the commands of a transaction or
 	// script all see, set when the first of
 	// them runs.

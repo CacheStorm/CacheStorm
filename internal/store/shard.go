@@ -37,6 +37,8 @@ type Shard struct {
 	// memhist and its slot index's sums.
 	memOn   bool
 	memhist *KeysizeHist
+	// scratch is where swapText has a new text made, under mu.
+	scratch [24]byte
 }
 
 func NewShard() *Shard {
@@ -165,8 +167,7 @@ func (s *Shard) deleteLocked(key string, entry *Entry) int64 {
 // write. The common no-change case only takes the read lock.
 // reaccountIn charges the change in key's footprint since it was last
 // accounted; a []byte key is looked up without being copied.
-func reaccountIn[K string | []byte](s *Shard, key K) int64 {
-	h := hashKey(viewOf(key))
+func reaccountIn[K string | []byte](s *Shard, h uint64, key K) int64 {
 	s.mu.RLock()
 	entry, ok := s.data.lookupAt(h, viewOf(key))
 	same := ok && accountWord(key, entry, false) == entry.charge()

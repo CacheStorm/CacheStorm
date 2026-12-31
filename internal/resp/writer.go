@@ -19,17 +19,20 @@ type Writer struct {
 	// errors counts the error replies written, so a caller can tell whether
 	// a command answered with an error.
 	errors int64
-	// num formats lengths and counts without allocating, which
-	// strconv.Itoa does from 100 up.
-	num [20]byte
 }
+
+// maxHeader is the most bytes appendHeader appends: a type, 20 digits or a sign
+// and 19, and CRLF.
+const maxHeader = 23
 
 // writeHeader writes a type byte, n and CRLF.
 func (w *Writer) writeHeader(t Type, n int) error {
-	w.wr.WriteByte(byte(t))
-	w.wr.Write(strconv.AppendInt(w.num[:0], int64(n), 10))
-	_, err := w.wr.WriteString("\r\n")
+	_, err := w.wr.Write(appendHeader(w.wr.AvailableBuffer(), t, int64(n)))
 	return err
+}
+
+func appendHeader(b []byte, t Type, n int64) []byte {
+	return append(strconv.AppendInt(append(b, byte(t)), n, 10), '\r', '\n')
 }
 
 // A reply of many elements can be written as it is produced instead of as
@@ -92,6 +95,11 @@ func (w *Writer) WriteDoubleItem(s string) {
 }
 
 func (w *Writer) writeBulk(b []byte) error {
+	if len(b)+maxHeader+2 <= w.wr.Available() {
+		out := append(appendHeader(w.wr.AvailableBuffer(), TypeBulkString, int64(len(b))), b...)
+		_, err := w.wr.Write(append(out, '\r', '\n'))
+		return err
+	}
 	w.writeHeader(TypeBulkString, len(b))
 	w.wr.Write(b)
 	_, err := w.wr.WriteString("\r\n")
@@ -217,11 +225,7 @@ func (w *Writer) writeError(s string) error {
 }
 
 func (w *Writer) WriteInteger(n int64) error {
-	if err := w.wr.WriteByte(byte(TypeInteger)); err != nil {
-		return err
-	}
-	w.wr.Write(strconv.AppendInt(w.num[:0], n, 10))
-	if _, err := w.wr.WriteString("\r\n"); err != nil {
+	if _, err := w.wr.Write(appendHeader(w.wr.AvailableBuffer(), TypeInteger, n)); err != nil {
 		return err
 	}
 	return w.wr.Flush()
@@ -420,7 +424,10 @@ func (w *Writer) WriteVerbatim(format, text string) error {
 }
 
 func (w *Writer) WriteOK() error {
-	return w.WriteSimpleString("OK")
+	if _, err := w.wr.WriteString("+OK\r\n"); err != nil {
+		return err
+	}
+	return w.wr.Flush()
 }
 
 func (w *Writer) WritePONG() error {

@@ -187,14 +187,16 @@ func (s *Store) trackMemory(delta int64) {
 // size up to date as they change.
 func (s *Store) Reaccount(keys ...string) {
 	for _, key := range keys {
-		s.trackMemory(reaccountIn(s.shards[s.shardIndex(key)], key))
+		h := hashKey(key)
+		s.trackMemory(reaccountIn(s.shards[shardOf(h)], h, key))
 	}
 }
 
 // ReaccountKey is Reaccount of one key given as bytes, which it does not
 // copy into a string.
 func (s *Store) ReaccountKey(key []byte) {
-	s.trackMemory(reaccountIn(s.shards[fnv32a(key)&ShardMask], key))
+	h := hashKey(viewOf(key))
+	s.trackMemory(reaccountIn(s.shards[shardOf(h)], h, key))
 }
 
 // CheckWriteMemory enforces maxmemory before a command that may grow memory,
@@ -496,22 +498,7 @@ func (s *Store) DeleteVersion(key string) {
 	s.TouchKey(key)
 }
 
-func (s *Store) shardIndex(key string) uint32 {
-	return fnv32a(key) & ShardMask
-}
-
-func fnv32a[K string | []byte](s K) uint32 {
-	const (
-		offset32 = uint32(2166136261)
-		prime32  = uint32(16777619)
-	)
-	h := offset32
-	for i := 0; i < len(s); i++ {
-		h ^= uint32(s[i])
-		h *= prime32
-	}
-	return h
-}
+func (s *Store) shardIndex(key string) uint32 { return shardOf(hashKey(key)) }
 
 func (s *Store) Get(key string) (*Entry, bool) {
 	return s.get(key, false, true)
@@ -521,10 +508,11 @@ func (s *Store) Get(key string) (*Entry, bool) {
 // key is found without copying it to a string. Expired keys and hashes with
 // field TTLs take Get's path.
 func (s *Store) GetBytes(key []byte) (*Entry, bool) {
-	idx := fnv32a(key) & ShardMask
+	h := hashKey(viewOf(key))
+	idx := shardOf(h)
 	shard := s.shards[idx]
 	shard.mu.RLock()
-	entry, ok := shard.data.lookup(viewOf(key))
+	entry, ok := shard.data.lookupAt(h, viewOf(key))
 	shard.mu.RUnlock()
 	if !ok {
 		GlobalMetrics.RecordMiss(idx)
@@ -669,6 +657,9 @@ func (s *Store) SetText(key string, text []byte, opts SetOptions) error {
 	size := CompactStringSize(len(text))
 	if size > MaxValueSize {
 		return ErrValueTooLarge
+	}
+	if s.replaceText(key, text, &opts) {
+		return nil
 	}
 	opts.Tags = append([]string(nil), opts.Tags...)
 	return s.applyValuePlan(key, &opts, nil, func(Value) (ValuePlan, error) {

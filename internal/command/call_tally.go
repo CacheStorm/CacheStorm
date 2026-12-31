@@ -64,13 +64,16 @@ func (c *CallTally) Flush() {
 	*c = CallTally{st: c.st}
 }
 
+// plainCommands only answer: they look at no key and nothing else.
+var plainCommands = []string{"PING", "ECHO"}
+
 // PipelineCounted lists the commands whose calls may be counted once per
 // pipeline: they work on the keys their arguments name, so they neither read
 // the statistics nor run other commands that could. They change nothing
 // about the connection either, which leaves out WATCH and the commands of
 // shard channels.
 func PipelineCounted() []string {
-	var names []string
+	names := slices.Clone(plainCommands)
 	for name, spec := range redisCommandSpecs {
 		if spec.FirstKey > 0 && !hasSubcommands(name) && !slices.Contains(spec.Categories, "pubsub") && !slices.Contains(spec.Categories, "transaction") {
 			names = append(names, name)

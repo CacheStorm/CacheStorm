@@ -127,16 +127,11 @@ var ungatedCommands = map[string]bool{
 	// (the watch lists have their own locks); like Redis, they run while a
 	// busy script holds the gate.
 	"MULTI": true, "DISCARD": true, "UNWATCH": true,
+	// These look at nothing.
+	"PING": true, "ECHO": true,
 }
 
-func stripeOf[K string | []byte](key K) int {
-	h := uint32(2166136261)
-	for i := 0; i < len(key); i++ {
-		h ^= uint32(key[i])
-		h *= 16777619
-	}
-	return int(h % gateStripes)
-}
+func stripeOf[K string | []byte](key K) int { return store.KeyStripe(key, gateStripes) }
 
 // planWrite works out the hold a write of cmd needs, without locking.
 func (g *writeGate) planWrite(h *gateHold, ctx *command.Context, t nameTraits) *gateHold {
@@ -365,6 +360,19 @@ func (g *writeGate) acquireKey(key string) *gateHold {
 	h.stripes = append(h.inline[:0], stripeOf(key))
 	h.lock()
 	return h
+}
+
+// tryLock takes a hold of one stripe if nothing has to be waited for.
+func (h *gateHold) tryLock() bool {
+	if h.exclusive || len(h.stripes) != 1 || !h.g.global.TryRLock() {
+		return false
+	}
+	stripe := &h.g.stripes[h.stripes[0]]
+	if h.read && stripe.TryRLock() || !h.read && stripe.TryLock() {
+		return true
+	}
+	h.g.global.RUnlock()
+	return false
 }
 
 func (h *gateHold) lock() {

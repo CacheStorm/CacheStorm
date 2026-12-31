@@ -436,9 +436,12 @@ type commandRun struct {
 	// executed reports that the router saw the command, and outStart is
 	// where its reply begins, for CLUSTER SLOT-STATS.
 	executed, ranAfterGate bool
-	outStart               int
-	stopWatch, stopMerge   func()
-	err                    error
+	// othersRan reports that queued writes of other connections ran after
+	// the command, before the next one.
+	othersRan            bool
+	outStart             int
+	stopWatch, stopMerge func()
+	err                  error
 	// deferredMark is set for a write whose fsync was left to the end of
 	// the pipeline: its reply starts at replyStart, and is replaced by
 	// MISCONF if that fsync fails.
@@ -1315,14 +1318,20 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 			}
 			want := c.srv.planGate(ctx, c.traits(cmd), buf)
 			ran := false
+			ctx.AtOnce = !blocking
 			if want != nil {
 				if !c.heldGate.covers(want) {
 					c.releaseGate()
-					if c.combinable(want, ctx, blocking) {
-						want = c.takeOrQueue(want, &ran)
-					} else {
-						want.lock()
+					if want.tryLock() {
 						c.heldGate = want
+					} else {
+						ctx.AtOnce = false
+						if c.combinable(want, ctx, blocking) {
+							want = c.takeOrQueue(want, &ran)
+						} else {
+							want.lock()
+							c.heldGate = want
+						}
 					}
 				}
 			}
@@ -1338,6 +1347,7 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 					c.srv.waitWhilePaused(cmd)
 					want.lock()
 					c.heldGate = want
+					ctx.AtOnce = false
 				}
 				c.waitHold = c.heldGate
 				if c.beforeWait == nil {
@@ -1369,6 +1379,7 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 			if h := c.heldGate; h != nil && !h.read && !h.exclusive && len(h.stripes) == 1 && h.g.queues[h.stripes[0]].waiting.Load() != 0 {
 				// Run the writes that queued on the stripe meanwhile.
 				h.g.drain(h.stripes[0], maxCombine)
+				run.othersRan = true
 			}
 			if after := ctx.AfterGate; after != nil && run.err == nil {
 				// The command's effects are recorded; the rest (asking the
@@ -1616,7 +1627,7 @@ func (c *Connection) finishCommand() (quit bool) {
 	// Redis times commands: its slow log entry and latency sample
 	// count only the time it ran.
 	c.lastEnd = time.Time{}
-	if c.hasPending() && !run.ranAfterGate {
+	if c.hasPending() && !run.ranAfterGate && !run.othersRan {
 		c.lastEnd = end
 	}
 	waited := ctx.Waited()
@@ -1677,6 +1688,7 @@ func (c *Connection) finishCommand() (quit bool) {
 		if err := c.sink.release(); err != nil {
 			return true
 		}
+		c.lastEnd = time.Time{}
 	}
 	if c.killed.Load() {
 		return true

@@ -413,6 +413,17 @@ func incrBy(ctx *Context, incr int64) error {
 
 	key := ctx.keyView()
 	newVal := incr
+	if ctx.Store.RewriteText(key, func(old, buf []byte) ([]byte, bool) {
+		cur, ok := parseRedisInt(old)
+		if !ok || (incr > 0 && cur > math.MaxInt64-incr) || (incr < 0 && cur < math.MinInt64-incr) {
+			return nil, false
+		}
+		newVal = cur + incr
+		return strconv.AppendInt(buf, newVal, 10), true
+	}) {
+		ctx.notify(store.NotifyString, "incrby", key)
+		return ctx.WriteInteger(newVal)
+	}
 	err := ctx.Store.ApplyValuePlan(key, func(current store.Value) (store.ValuePlan, error) {
 		if current != nil {
 			data, ok := stringValueOf(current)

@@ -111,7 +111,7 @@ func NewTagIndex() *TagIndex {
 }
 
 func (ti *TagIndex) shardIndex(tag string) uint32 {
-	return fnv32a(tag) & TagShardMask
+	return uint32(hashKey(viewOf(tag))) & TagShardMask
 }
 
 func (ti *TagIndex) AddTags(key string, tags []string) {

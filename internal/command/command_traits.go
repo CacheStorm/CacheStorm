@@ -1,6 +1,9 @@
 package command
 
-import "sync/atomic"
+import (
+	"slices"
+	"sync/atomic"
+)
 
 // commandTraits is what dispatch needs to know about a command name from the
 // static command tables, looked up once when the command is registered
@@ -38,7 +41,7 @@ func traitsOf(name string) *commandTraits {
 		hasSubs:      hasSubcommands(name),
 		denyOOM:      denyOOMCommands[name],
 		mayGrow:      extensionMayGrow(name),
-		readonly:     readonlyCommands[name],
+		readonly:     readonlyCommands[name] || slices.Contains(plainCommands, name),
 		wholeValue:   wholeValueWriters[name],
 		writeFlagged: writeFlagged[name],
 		shape:        keyShapeOf(name),

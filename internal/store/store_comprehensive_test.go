@@ -1,6 +1,7 @@
 package store
 
 import (
+	"strconv"
 	"testing"
 	"time"
 )
@@ -167,16 +168,31 @@ func TestStoreDeleteWithTags(t *testing.T) {
 	}
 }
 
-func TestFNV32a(t *testing.T) {
-	hash1 := fnv32a("test")
-	hash2 := fnv32a("test")
-	if hash1 != hash2 {
-		t.Error("same string should produce same hash")
+func TestShardsAndStripesSpreadKeys(t *testing.T) {
+	const keys = 256 * 200
+	var shards, stripes [NumShards]int
+	groups := map[uint32]map[int]bool{}
+	for i := range keys {
+		key := "key:" + strconv.Itoa(i)
+		h := hashKey(key)
+		at := shardOf(h)
+		shards[at]++
+		stripes[KeyStripe(key, NumShards)]++
+		if groups[at] == nil {
+			groups[at] = map[int]bool{}
+		}
+		groups[at][home(h, 0, 64)] = true
+		if KeyStripe(key, 16) != KeyStripe([]byte(key), 16) || KeyStripe(key, 16) >= 16 {
+			t.Fatal("a key has one stripe, however it is given")
+		}
 	}
-
-	hash3 := fnv32a("other")
-	if hash1 == hash3 {
-		t.Error("different strings should produce different hashes")
+	for i := range shards {
+		if shards[i] < 100 || shards[i] > 320 || stripes[i] < 100 || stripes[i] > 320 {
+			t.Fatalf("shard %d has %d keys and stripe %d has %d, of 200 on average", i, shards[i], i, stripes[i])
+		}
+		if n := len(groups[uint32(i)]); n < 45 {
+			t.Fatalf("the keys of shard %d use %d of 64 places in its table", i, n)
+		}
 	}
 }
 

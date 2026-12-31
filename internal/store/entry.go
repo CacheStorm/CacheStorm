@@ -708,7 +708,7 @@ func sharedMeta(clock *expiryClock, tags []string) *entryMeta {
 		enc = append(enc, ':')
 		enc = append(enc, tag...)
 	}
-	shard := &metas[fnv32a(enc)%uint32(len(metas))]
+	shard := &metas[uint32(hashKey(viewOf(enc)))%uint32(len(metas))]
 	shard.mu.RLock()
 	wp, ok := shard.m[metaKey{clock: clock, tags: unsafe.String(unsafe.SliceData(enc), len(enc))}]
 	shard.mu.RUnlock()

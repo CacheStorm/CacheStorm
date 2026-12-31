@@ -78,6 +78,17 @@ var keySeed = maphash.MakeSeed()
 
 func hashKey(key string) uint64 { return maphash.String(keySeed, key) }
 
+// shardOf is the shard of a key with hash h. Its bits are none that tell where
+// the key is in the shard's table: ctrlOf has the 7 below them, and home the 32
+// from the top once a segment's depth is taken off.
+func shardOf(h uint64) uint32 { return uint32(h>>8) & ShardMask }
+
+// KeyStripe spreads keys over n stripes, a power of two up to 256, the same way
+// in all stores of the process.
+func KeyStripe[K string | []byte](key K, n int) int {
+	return int(uint32(hashKey(viewOf(key))>>8)) & (n - 1)
+}
+
 // viewOf is key as a string without copying it, for the time of a call.
 func viewOf[K string | []byte](key K) string {
 	return *(*string)(unsafe.Pointer(&key))

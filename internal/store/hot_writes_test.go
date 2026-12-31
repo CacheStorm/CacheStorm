@@ -122,7 +122,7 @@ func TestPushListAgainstSliceX(t *testing.T) {
 		if size, again := list.SizeOf(), list.Clone().SizeOf(); size != again {
 			t.Fatalf("size %d, counted anew %d", size, again)
 		}
-		if d := reaccountIn(s.shards[s.shardIndex("l")], "l"); d != 0 {
+		if d := reaccountIn(s.shards[s.shardIndex("l")], hashKey("l"), "l"); d != 0 {
 			t.Fatalf("the list was charged %d too little", d)
 		}
 	}

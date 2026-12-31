@@ -50,7 +50,7 @@ func (r *Reader) ReadBufferedCommand() (name string, args [][]byte, whole bool) 
 	if int64(pos) > queryBufferLimit.Load() {
 		return "", nil, false
 	}
-	known := lookupName(buf[spans[0].from:spans[0].to])
+	known := r.lookupName(buf[spans[0].from:spans[0].to])
 	name = known.name
 	if known.lends {
 		args = r.lend(count - 1)
