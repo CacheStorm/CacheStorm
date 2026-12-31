@@ -87,6 +87,15 @@ func (e *Entry) Value() Value {
 	return *(*Value)(unsafe.Pointer(&words))
 }
 
+// heldPointer is where the value is that e only points at, or nil. It never
+// changes in an entry others see.
+func (e *Entry) heldPointer() unsafe.Pointer {
+	if e.holdsText() || e.Cold() {
+		return nil
+	}
+	return (*entryHolder)(unsafe.Pointer(e)).data
+}
+
 // setValue puts v, not an InlineString, into an entry made with room for it
 // that nobody else sees yet.
 func (e *Entry) setValue(v Value) {

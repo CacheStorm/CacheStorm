@@ -20,8 +20,10 @@ import (
 type feedConn struct {
 	net.Conn
 	batch []byte
-	rest  []byte
-	left  int
+	// batches, when there are any, are sent in turn in place of batch.
+	batches [][]byte
+	rest    []byte
+	left    int
 	// failed is the first error reply.
 	failed string
 }
@@ -33,6 +35,9 @@ func (c *feedConn) Read(p []byte) (int, error) {
 		}
 		c.left--
 		c.rest = c.batch
+		if n := len(c.batches); n > 0 {
+			c.rest = c.batches[c.left%n]
+		}
 	}
 	n := copy(p, c.rest)
 	c.rest = c.rest[n:]

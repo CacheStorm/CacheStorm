@@ -66,6 +66,15 @@ func (g *tableGroup) set(i int, ctrl uint64, e *Entry) {
 	g.slots[i] = e
 }
 
+// first returns the first entry whose control byte is that of want, or nil.
+func (g *tableGroup) first(want uint64) *Entry {
+	diff := g.ctrl ^ want
+	if m := (diff - everyByte) &^ diff & highBits; m != 0 {
+		return g.slots[bits.TrailingZeros64(m)>>3]
+	}
+	return nil
+}
+
 func (g *tableGroup) empties() uint64 { return emptySlots(g.ctrl) }
 func (g *tableGroup) frees() uint64   { return freeSlots(g.ctrl) }
 

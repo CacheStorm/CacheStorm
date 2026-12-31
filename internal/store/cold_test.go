@@ -140,8 +140,12 @@ func TestColdCollectionsComeBackAsTheyWere(t *testing.T) {
 				if got := describe(warm.Value()); got != want {
 					t.Fatalf("%s warm:\n got %s\nwant %s", kind, got, want)
 				}
-				if warm.ExpiresAt.Load() != deadline || warm.LastAccess() != access || !slices.Equal(warm.TagList(), []string{"t"}) {
-					t.Errorf("%s: expiry, access or tags changed", kind)
+				// The Get above counts as an access, maybe in the next second.
+				if since := warm.LastAccess() - access; since < 0 || since > 5 {
+					t.Errorf("%s: last access moved by %d seconds", kind, since)
+				}
+				if warm.ExpiresAt.Load() != deadline || !slices.Equal(warm.TagList(), []string{"t"}) {
+					t.Errorf("%s: expiry or tags changed", kind)
 				}
 				if got := shard.MemUsage(); got != size && kind != "json" { // it may share its keys now
 					t.Errorf("%s of %d: charged %d warm again, %d before", kind, n, got, size)

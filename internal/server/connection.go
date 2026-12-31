@@ -761,7 +761,35 @@ func (c *Connection) nextCommand() (string, [][]byte, error) {
 			break
 		}
 	}
+	if len(c.pend) > 0 || len(args) > 2 && c.traits(cmd).has(ntAllKeys) {
+		c.prefetch(cmd, args)
+	}
 	return cmd, args, nil
+}
+
+// prefetch prepares the lookups of cmd and the commands parsed ahead of it.
+func (c *Connection) prefetch(cmd string, args [][]byte) {
+	var keys [store.PrefetchMax][]byte
+	n := 0
+	add := func(cmd string, args [][]byte) {
+		switch t := c.traits(cmd); {
+		case t.has(ntSoleKey):
+			n += copy(keys[n:], args[:min(len(args), 1)])
+		case t.has(ntAllKeys):
+			n += copy(keys[n:], args)
+		}
+	}
+	add(cmd, args)
+	for i := range c.pend {
+		add(c.pend[i].cmd, c.pend[i].args)
+	}
+	st := c.store
+	if c.dbs != nil {
+		if db := c.dbs.DB(c.db); db != nil {
+			st = db
+		}
+	}
+	st.Prefetch(keys[:n])
 }
 
 // batchable reports whether commands after cmd may be parsed before it runs.

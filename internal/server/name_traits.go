@@ -20,6 +20,10 @@ const (
 	// ntTallied marks a command a pipeline counts for itself, see
 	// batchTally.
 	ntTallied
+	// ntSoleKey marks a command whose first argument is its only key.
+	ntSoleKey
+	// ntAllKeys marks a command whose arguments are all keys.
+	ntAllKeys
 )
 
 var nameTraitTable = func() map[string]nameTraits {
@@ -37,6 +41,11 @@ var nameTraitTable = func() map[string]nameTraits {
 	for _, name := range command.PipelineCounted() {
 		if !m[name].has(ntBlocking) {
 			m[name] |= ntTallied
+			if _, ok := command.SoleFirstKey(name, [][]byte{nil}); ok {
+				m[name] |= ntSoleKey
+			} else if command.AllArgsAreKeys(name, nil) {
+				m[name] |= ntAllKeys
+			}
 		}
 	}
 	return m
