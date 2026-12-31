@@ -59,11 +59,43 @@ func (s *Store) Prefetch(keys [][]byte) {
 	}
 	prefetchAll(&at[0], found)
 	held := 0
+	var ents [PrefetchMax]*Entry
 	for _, p := range at[:found] {
 		if data := (*Entry)(p).heldPointer(); data != nil {
 			at[held] = data
+			ents[held] = (*Entry)(p)
 			held++
 		}
 	}
 	prefetchAll(&at[0], held)
+	packed := 0
+	for _, e := range ents[:held] {
+		if p := packedOf(e.Value()); p != nil {
+			at[packed] = p
+			packed++
+		}
+	}
+	prefetchAll(&at[0], packed)
+}
+
+// packedOf returns where the elements of a small hash, set or sorted set are.
+func packedOf(v Value) unsafe.Pointer {
+	switch v := v.(type) {
+	case *HashValue:
+		if v.mu.TryRLock() {
+			defer v.mu.RUnlock()
+			return unsafe.Pointer(v.lpData)
+		}
+	case *SetValue:
+		if v.mu.TryRLock() {
+			defer v.mu.RUnlock()
+			return unsafe.Pointer(v.lpData)
+		}
+	case *SortedSetValue:
+		if v.mu.TryRLock() {
+			defer v.mu.RUnlock()
+			return unsafe.Pointer(v.zlData)
+		}
+	}
+	return nil
 }

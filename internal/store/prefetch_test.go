@@ -23,13 +23,24 @@ func TestPrefetchBesideWrites(t *testing.T) {
 			defer wg.Done()
 			for i := range 15000 {
 				key := fmt.Sprint("k", (i*31+w)%20000)
-				switch i % 5 {
+				switch i % 7 {
 				case 0:
 					s.Delete(key)
 				case 1:
 					if _, _, err := s.addSetMembers(key, []string{"m"}, true); err != nil && err != ErrWrongType {
 						t.Error(err)
 					}
+				case 2:
+					if _, err := s.ApplyHashPairs(key, false, [][]byte{[]byte(fmt.Sprint("f", i%3)), []byte("v")}); err != nil && err != ErrWrongType {
+						t.Error(err)
+					}
+				case 3:
+					a := NewScoreAdd()
+					a.Scores = append(a.Scores, float64(i%9))
+					if err := s.AddScores(key, a, [][]byte{nil, []byte("m")}); err != nil && err != ErrWrongType {
+						t.Error(err)
+					}
+					a.Free()
 				default:
 					if err := s.Set(key, NewCompactString([]byte("text"), StringEncAuto), SetOptions{}); err != nil {
 						t.Error(err)
