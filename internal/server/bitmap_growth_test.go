@@ -148,10 +148,15 @@ func TestHistoricalBitfieldFramesRemainRecoverable(t *testing.T) {
 func TestRejectedBitmapGrowthEvictionInvalidatesReplicaCheckpoint(t *testing.T) {
 	master := startReplServer(t, nil)
 	mc := dialRepl(t, master)
+	// Both keys of one shard would be sampled one at a time.
+	spare := "spare"
+	for stripeOf(spare) == stripeOf("target") {
+		spare += "x"
+	}
 	// spare, written first, is the least recently used: the growing write
 	// evicts it, which does not free enough, and is then refused. It does
 	// not evict target, the key it writes, halfway through.
-	mc.do("SET", "spare", strings.Repeat("z", 100))
+	mc.do("SET", spare, strings.Repeat("z", 100))
 	mc.do("SET", "target", strings.Repeat("x", 200))
 	mc.do("SELECT", "3")
 	mc.do("SET", "other", strings.Repeat("y", 300))
@@ -184,7 +189,7 @@ func TestRejectedBitmapGrowthEvictionInvalidatesReplicaCheckpoint(t *testing.T) 
 	if result.Type != resp.TypeError {
 		t.Fatalf("growth unexpectedly succeeded: %#v", result)
 	}
-	if replica.store.Exists("spare") || !master.store.Exists("spare") {
+	if replica.store.Exists(spare) || !master.store.Exists(spare) {
 		t.Fatal("test did not cause a local eviction")
 	}
 	if entry, ok := replica.store.Get("target"); !ok || len(entry.Value().String()) != 200 {

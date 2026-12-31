@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,6 +22,14 @@ func flatReply(v *resp.Value) string {
 		parts[i] = flatReply(e)
 	}
 	return strings.Join(parts, " ")
+}
+
+// sortedWords is flatReply without the order, which a walk of the keyspace does
+// not have.
+func sortedWords(v *resp.Value) string {
+	words := strings.Fields(flatReply(v))
+	slices.Sort(words)
+	return strings.Join(words, " ")
 }
 
 // Extension commands that walk the keyspace show an ACL user the keys they may
@@ -77,7 +86,7 @@ func TestACLOfKeyspaceWalks(t *testing.T) {
 	}
 	all := login("%R~*")
 	for _, line := range lists {
-		if got, want := flatReply(all.do(line)), flatReply(admin.do(line)); got != want {
+		if got, want := sortedWords(all.do(line)), sortedWords(admin.do(line)); got != want {
 			t.Errorf("%s for %%R~* = %q, want %q", line, got, want)
 		}
 	}

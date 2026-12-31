@@ -154,21 +154,22 @@ func TestHashPlanReservesSharedBudgetAcrossDatabases(t *testing.T) {
 
 func TestHashPlanEvictionReentersAndReselects(t *testing.T) {
 	s := NewStore()
+	victimKey := keyApart(s, "h")
 	// The hash and the victim fit; a 400-byte field does not without
 	// evicting the victim.
 	s.ConfigureMemory(1060, EvictionAllKeysLRU, 70, 90, 128)
 	if err := s.Set("h", NewHashFrom(map[string][]byte{"f": []byte("old")}), SetOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Set("victim", &StringValue{Data: make([]byte, 400)}, SetOptions{}); err != nil {
+	if err := s.Set(victimKey, &StringValue{Data: make([]byte, 400)}, SetOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	victim, _ := s.Get("victim")
+	victim, _ := s.Get(victimKey)
 	victim.SetIdleSeconds(1 << 30)
 	callbacks := 0
 	s.SetHooks(StoreHooks{OnEvict: func(key string, _ interface{}) {
 		callbacks++
-		if key != "victim" {
+		if key != victimKey {
 			t.Errorf("victim=%s", key)
 		}
 		if err := s.ApplyHashField("h", "f", setsField([]byte("callback"))); err != nil {
@@ -183,7 +184,7 @@ func TestHashPlanEvictionReentersAndReselects(t *testing.T) {
 	if entry, ok := s.Get("h"); !ok || string(entry.Value().(*HashValue).Field("f")) != "callback" {
 		t.Error("stale hash after callback")
 	}
-	if err != nil || callbacks != 1 || preparations < 2 || s.Exists("victim") {
+	if err != nil || callbacks != 1 || preparations < 2 || s.Exists(victimKey) {
 		t.Fatalf("err=%v callbacks=%d prepare=%d", err, callbacks, preparations)
 	}
 	requireBatchAccountingX(t, s)

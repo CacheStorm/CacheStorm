@@ -81,9 +81,7 @@ func TestSetAndCreateReserveBeforePublication(t *testing.T) {
 		t.Run(fmt.Sprint(create), func(t *testing.T) {
 			s := NewStore()
 			s.ConfigureMemory(4096, EvictionNoEviction, 70, 90, 5)
-			if s.shardIndex("a") == s.shardIndex("b") {
-				t.Fatal("control: keys must use different shards")
-			}
+			other := keyApart(s, "a")
 			arrived, release, stop, done := make(chan struct{}, 2), make(chan struct{}), make(chan struct{}), make(chan struct{})
 			go func() {
 				defer close(done)
@@ -99,7 +97,7 @@ func TestSetAndCreateReserveBeforePublication(t *testing.T) {
 			defer func() { close(stop); <-done }()
 			var accepted atomic.Int64
 			var writers sync.WaitGroup
-			for _, key := range []string{"a", "b"} {
+			for _, key := range []string{"a", other} {
 				writers.Add(1)
 				go func(key string) {
 					defer writers.Done()
@@ -272,5 +270,15 @@ func TestGetOrCreateRacedPublicationTouchesExistingEntry(t *testing.T) {
 	gotBytes, _, _ := StringOf(got.value)
 	if got.err != nil || got.created || string(gotBytes) != string(actual.Data) || entry.LFUCount() != lfuInitVal+1 {
 		t.Fatalf("raced result=%+v counter=%d want=%d", got, entry.LFUCount(), lfuInitVal+1)
+	}
+}
+
+// keyApart returns a key in another shard than key. Which one keys are in
+// changes from run to run.
+func keyApart(s *Store, key string) string {
+	for i := 0; ; i++ {
+		if other := fmt.Sprint("other", i); s.shardIndex(other) != s.shardIndex(key) {
+			return other
+		}
 	}
 }

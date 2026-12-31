@@ -217,21 +217,22 @@ func TestTransferImpossibleCopyDoesNotEvictSource(t *testing.T) {
 func TestTransferEvictionRetriesOutsideEntryLocks(t *testing.T) {
 	for _, dropSource := range []bool{false, true} {
 		s := NewStore()
+		victimKey := keyApart(s, "src")
 		s.ConfigureMemory(1024, EvictionAllKeysLRU, 70, 90, 128)
 		for _, tc := range []struct {
 			key  string
 			size int
-		}{{"src", 200}, {"victim", 380}} {
+		}{{"src", 200}, {victimKey, 380}} {
 			if err := s.Set(tc.key, &StringValue{Data: make([]byte, tc.size)}, SetOptions{}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		victim, _ := s.Get("victim")
+		victim, _ := s.Get(victimKey)
 		victim.SetIdleSeconds(1 << 30)
 		var evictions int
 		s.SetHooks(StoreHooks{OnEvict: func(key string, _ interface{}) {
 			evictions++
-			if key != "victim" {
+			if key != victimKey {
 				t.Errorf("unexpected eviction: %s", key)
 			}
 			if _, ok := s.Get("src"); !ok {
