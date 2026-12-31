@@ -19,6 +19,7 @@ import (
 	"github.com/cachestorm/cachestorm/internal/acl"
 	"github.com/cachestorm/cachestorm/internal/cluster"
 	"github.com/cachestorm/cachestorm/internal/logger"
+	"github.com/cachestorm/cachestorm/internal/names"
 	"github.com/cachestorm/cachestorm/internal/resp"
 	"github.com/cachestorm/cachestorm/internal/search"
 	"github.com/cachestorm/cachestorm/internal/store"
@@ -249,7 +250,10 @@ type ExecutedCommand struct {
 
 // routerHot is the router state every command reads; see Router.hot.
 type routerHot struct {
-	commands    map[string]*CommandDef
+	commands map[string]*CommandDef
+	// byName finds the commands by the shared strings of their names.
+	byName      *names.Table[*CommandDef]
+	indexes     *search.IndexManager
 	requirePass string
 	postExecute func(ctx *Context, db int, cmd string, args [][]byte) error
 	postExec    func(ctx *Context, cmds []ExecutedCommand) error
@@ -276,6 +280,8 @@ func (r *Router) hotState() *routerHot {
 		postExec:    r.postExec,
 		writeCheck:  r.writeCheck,
 		persisted:   r.persisted,
+		indexes:     r.searchIndexes,
+		byName:      names.New(r.commands),
 	}
 	r.hot.Store(h)
 	return h
@@ -370,15 +376,14 @@ func (r *Router) fanout() TagFanout {
 }
 
 func (r *Router) SearchIndexes() *search.IndexManager {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.searchIndexes
+	return r.hotState().indexes
 }
 
 func (r *Router) SetSearchIndexes(m *search.IndexManager) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.searchIndexes = m
+	r.hot.Store(nil)
 }
 
 func (r *Router) SetSnapshotHooks(save func(bool) error, lastSave func() int64, info func() string) {
@@ -507,14 +512,11 @@ func (r *Router) Unregister(name string) {
 
 // lookup is Get for the command of ctx, whose name is canonical.
 func (r *Router) lookup(ctx *Context) (*CommandDef, bool) {
-	hot, d := r.hotState(), ctx.Dispatch
-	if d != nil && d.hot == hot && d.name == ctx.Command {
-		return d.def, true
+	hot := r.hotState()
+	if cmd, ok := hot.byName.Get(ctx.Command); ok {
+		return cmd, true
 	}
 	cmd, ok := hot.commands[CanonicalName(ctx.Command)]
-	if ok && d != nil {
-		d.hot, d.name, d.def = hot, ctx.Command, cmd
-	}
 	return cmd, ok
 }
 

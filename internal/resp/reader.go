@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+
+	"github.com/cachestorm/cachestorm/internal/names"
 )
 
 var (
@@ -84,13 +86,13 @@ type Reader struct {
 	// ReturnArgs.
 	lent *lentArgs
 	// lastName is what lookupName last found, in lastNames.
-	lastNames *map[string]knownName
+	lastNames *names.Spelled[knownName]
 	lastName  knownName
 }
 
 // commandNames maps a command name, as clients send it in upper or lower
 // case, to one shared string.
-var commandNames atomic.Pointer[map[string]knownName]
+var commandNames atomic.Pointer[names.Spelled[knownName]]
 
 type knownName struct {
 	name string
@@ -105,15 +107,15 @@ type knownName struct {
 // matched against, so reading a known name allocates nothing. lends tells
 // which commands keep nothing of their arguments but copies of their own:
 // ReadBufferedCommand gives those the bytes in the read buffer.
-func InternCommandNames(names []string, lends func(name string) bool) {
-	m := make(map[string]knownName, 2*len(names))
-	for _, n := range names {
+func InternCommandNames(all []string, lends func(name string) bool) {
+	m := make(map[string]knownName, 2*len(all))
+	for _, n := range all {
 		known := knownName{name: n, lends: lends(n)}
 		for _, known.spelled = range []string{n, strings.ToLower(n), strings.ToUpper(n)} {
 			m[known.spelled] = known
 		}
 	}
-	commandNames.Store(&m)
+	commandNames.Store(names.NewSpelled(m))
 }
 
 // maxInternedName bounds the command names read into Reader.name.
@@ -365,9 +367,9 @@ func (r *Reader) lookupName(b []byte) knownName {
 		if r.lastNames == m && string(b) == r.lastName.spelled {
 			return r.lastName
 		}
-		if n, ok := (*m)[string(b)]; ok {
-			r.lastNames, r.lastName = m, n
-			return n
+		if n := m.Get(b); n != nil {
+			r.lastNames, r.lastName = m, *n
+			return *n
 		}
 	}
 	return knownName{name: string(b)}

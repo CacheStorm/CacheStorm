@@ -218,6 +218,7 @@ func (m *IndexManager) Replace(idx *Index) {
 	defer m.mu.Unlock()
 	if _, ok := m.indexes[idx.Name]; ok {
 		m.indexes[idx.Name] = idx
+		m.publish()
 	}
 }
 
@@ -255,7 +256,8 @@ type IndexManager struct {
 	// byIndex lists each index's aliases in RediSearch's order: added at
 	// the end, removed by moving the last one into the gap.
 	byIndex map[string][]string
-	count   atomic.Int32
+	// all lists the indexes for All, a new list for each change.
+	all atomic.Pointer[[]*Index]
 
 	cursorOnce sync.Once
 	cursors    *cursorList
@@ -264,20 +266,24 @@ type IndexManager struct {
 }
 
 // Any reports whether there is an index.
-func (m *IndexManager) Any() bool { return m.count.Load() > 0 }
+func (m *IndexManager) Any() bool { return len(m.All()) > 0 }
 
-// All returns the indexes; it is cheap when there are none.
+// All returns the indexes in the order of their names. The caller must not
+// change the list.
 func (m *IndexManager) All() []*Index {
-	if m.count.Load() == 0 {
-		return nil
+	if all := m.all.Load(); all != nil {
+		return *all
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]*Index, 0, len(m.indexes))
-	for _, idx := range m.indexes {
-		out = append(out, idx)
+	return nil
+}
+
+// publish makes All return what indexes holds. The caller holds mu.
+func (m *IndexManager) publish() {
+	all := make([]*Index, 0, len(m.indexes))
+	for _, name := range sortedKeys(m.indexes) {
+		all = append(all, m.indexes[name])
 	}
-	return out
+	m.all.Store(&all)
 }
 
 func NewIndexManager() *IndexManager {
@@ -298,7 +304,7 @@ func (m *IndexManager) Create(idx *Index) error {
 		return ErrIndexExists
 	}
 	m.indexes[idx.Name] = idx
-	m.count.Store(int32(len(m.indexes)))
+	m.publish()
 	return nil
 }
 
@@ -311,7 +317,7 @@ func (m *IndexManager) Drop(name string) (*Index, bool) {
 		return nil, false
 	}
 	delete(m.indexes, idx.Name)
-	m.count.Store(int32(len(m.indexes)))
+	m.publish()
 	for _, a := range m.byIndex[idx.Name] {
 		delete(m.aliases, a)
 	}
@@ -499,6 +505,6 @@ func (m *IndexManager) Reset() {
 	m.aliases = make(map[string]string)
 	m.byIndex = make(map[string][]string)
 	m.dicts = nil
-	m.count.Store(0)
+	m.publish()
 	m.mu.Unlock()
 }

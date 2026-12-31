@@ -532,6 +532,7 @@ func New(cfg *config.Config) (result *Server, retErr error) {
 		names = append(names, name)
 	}
 	resp.InternCommandNames(names, command.LendsArgs)
+	shareNameTraits(names)
 
 	// Database 0 is s.store; the others are created on first use and share
 	// its Pub/Sub hub, memory tracker and hooks, configured above.
@@ -706,7 +707,7 @@ func (s *Server) installCommitHooks() {
 	}
 	s.router.SetCommitHooks(checkPersistence, func(ctx *command.Context, db int, cmd string, args [][]byte) error {
 		upperCmd := command.CanonicalName(cmd)
-		if !traitsIn(ctx.Dispatch, upperCmd).has(ntWrite) && !scriptPersisted(upperCmd, args) {
+		if !traitsOfName(upperCmd).has(ntWrite) && !scriptPersisted(upperCmd, args) {
 			return nil
 		}
 		s.invalidateTracked(ctx.ClientID, upperCmd, args)

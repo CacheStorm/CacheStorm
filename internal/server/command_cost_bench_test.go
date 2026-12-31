@@ -120,13 +120,35 @@ func BenchmarkCommandCost(b *testing.B) {
 			return []string{"ZADD", fmt.Sprintf("zset:%012d", i/2*61), strconv.Itoa(i % 2), "xxx"}
 		}},
 		{"ZINCRBY", func(i int) []string { return []string{"ZINCRBY", "zset", "1", fmt.Sprintf("m:%012d", i*61)} }},
+		{"MIXED", mixedPipeline},
+		{"MIXEDINDEX", mixedPipeline},
 		{"PING", func(int) []string { return []string{"PING"} }},
 	} {
 		b.Run(bc.name, func(b *testing.B) {
+			if bc.name == "MIXEDINDEX" {
+				run(b, depth, func(i int) []string {
+					return []string{"FT.CREATE", fmt.Sprint("ix", i), "PREFIX", "1", fmt.Sprintf("doc%d:", i), "SCHEMA", "t", "TEXT"}
+				})
+				defer srv.router.SearchIndexes().Reset()
+			}
 			run(b, 160, bc.cmd)
 			b.ReportAllocs()
 			b.ResetTimer()
 			run(b, b.N, bc.cmd)
 		})
 	}
+}
+
+// mixedPipeline is a pipeline of 16 different commands.
+func mixedPipeline(i int) []string {
+	return [][]string{
+		{"SET", "key:000000000000", "xxxxxxxxxxxxxxxx"}, {"GET", "key:000000000000"},
+		{"HSET", "hash", "f:000000000000", "xxx"}, {"HGET", "hash", "f:000000000000"},
+		{"INCR", "num:000000000000"}, {"EXPIRE", "num:000000000000", "100"},
+		{"SADD", "set", "m:000000000000"}, {"SISMEMBER", "set", "m:000000000000"},
+		{"ZADD", "zset", "1", "m:000000000000"}, {"ZSCORE", "zset", "m:000000000000"},
+		{"RPUSH", "list", "xxx"}, {"LPOP", "list"},
+		{"HINCRBY", "hash", "n", "1"}, {"EXISTS", "key:000000000000"},
+		{"TTL", "num:000000000000"}, {"SREM", "set", "m:nothing"},
+	}[i%16]
 }

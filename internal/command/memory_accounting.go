@@ -72,45 +72,98 @@ func (t *commandTraits) reaccountWrittenKeys(ctx *Context, failed bool) {
 		return
 	}
 	indexes := searchIndexesFor(ctx).All()
-	if len(indexes) == 0 && t.wholeValue {
+	if failed || t.reindex == reindexNever {
+		indexes = nil
+	}
+	if key, ok := t.soleFirstKey(ctx.Args); ok {
+		if !t.wholeValue {
+			ctx.Store.ReaccountKey(key)
+		}
+		if len(indexes) > 0 {
+			t.touchIndexes(ctx, indexes, events, nil)
+		}
 		return
 	}
-	if len(indexes) == 0 {
-		if key, ok := t.soleFirstKey(ctx.Args); ok {
-			ctx.Store.ReaccountKey(key)
-			return
-		}
+	if t.wholeValue && len(indexes) == 0 {
+		return
 	}
 	keys := ctx.CommandKeys()
-	ctx.Store.Reaccount(keys...)
-	if failed {
-		return
+	if !t.wholeValue {
+		ctx.Store.Reaccount(keys...)
 	}
-	upper := strings.ToUpper(ctx.Command)
-	if selfIndexingCommands[upper] {
-		return
+	if len(indexes) > 0 {
+		t.touchIndexes(ctx, indexes, events, keys)
 	}
-	reindexes := !noReindexCommands[upper]
+}
+
+// touchIndexes marks the keys a command wrote for indexes: keys, or the
+// command's first argument when that is nil.
+func (t *commandTraits) touchIndexes(ctx *Context, indexes []*search.Index, events []searchHashEvent, keys []string) {
 	for _, idx := range indexes {
-		if hashEventCommands[upper] {
+		if t.reindex == reindexEvents {
 			touchHashEvents(ctx, idx, events)
 			continue
 		}
-		if (upper == "RENAME" || upper == "RENAMENX") && len(keys) == 2 {
+		if keys == nil {
+			// The index keeps the key, which the argument is only a view of.
+			if view := ctx.keyView(); idx.Covers(view) {
+				t.touchIndex(ctx, idx, strings.Clone(view), t.reindex != reindexKept)
+			}
+			continue
+		}
+		if t.reindex == reindexRenamed && len(keys) == 2 {
 			idx.TouchRenamed(ctx.Store, keys[0], keys[1])
 			continue
 		}
 		for i, k := range keys {
 			// COPY reindexes its destination only; a command RediSearch
 			// does not reindex for leaves the document its id.
-			if reindexes && (upper != "COPY" || i == 1) {
-				idx.Touch(ctx.Store, k)
-				idx.Indexed(ctx.Store, k)
-			} else {
-				idx.TouchKept(ctx.Store, k)
-			}
+			t.touchIndex(ctx, idx, k, t.reindex == reindexKeys || t.reindex == reindexSecond && i == 1)
 		}
 	}
+}
+
+func (t *commandTraits) touchIndex(ctx *Context, idx *search.Index, key string, reindexes bool) {
+	if reindexes {
+		idx.Touch(ctx.Store, key)
+		idx.Indexed(ctx.Store, key)
+	} else {
+		idx.TouchKept(ctx.Store, key)
+	}
+}
+
+// reindexKind is what a command's writes mean to the search indexes.
+type reindexKind uint8
+
+const (
+	// reindexKeys: every key it names is read again.
+	reindexKeys reindexKind = iota
+	// reindexNever: it marks its keys itself.
+	reindexNever
+	// reindexEvents: the hash events it published tell.
+	reindexEvents
+	// reindexRenamed: the first of its two keys became the second.
+	reindexRenamed
+	// reindexSecond: only its second key.
+	reindexSecond
+	// reindexKept: its keys keep their documents.
+	reindexKept
+)
+
+func reindexKindOf(name string) reindexKind {
+	switch {
+	case selfIndexingCommands[name]:
+		return reindexNever
+	case hashEventCommands[name]:
+		return reindexEvents
+	case name == "RENAME" || name == "RENAMENX":
+		return reindexRenamed
+	case name == "COPY":
+		return reindexSecond
+	case noReindexCommands[name]:
+		return reindexKept
+	}
+	return reindexKeys
 }
 
 // hashEventCommands are the hash commands whose events name the fields

@@ -91,9 +91,6 @@ type Context struct {
 	// Router.Execute so EXEC runs its queue through the same handlers.
 	router *Router
 
-	// Dispatch, when set, is the connection's memory of its last command.
-	Dispatch *Dispatch
-
 	// CanDefer is set by a connection that runs AfterGate: once the
 	// command's effects are recorded and its write ordering locks released,
 	// it calls AfterGate, which writes the reply. A cluster-wide tag
@@ -308,18 +305,6 @@ func NewConnectionContext(cmd string, args [][]byte, s *store.Store, w *resp.Wri
 // ResetConnectionContext makes ctx the context of a new command on a
 // connection, as NewConnectionContext does, so a connection can reuse one
 // Context for all its commands. Nothing may keep ctx once its command ran.
-// Dispatch remembers what the last command of a connection looked up by
-// its name, as a pipeline mostly repeats one command.
-type Dispatch struct {
-	hot  *routerHot
-	name string
-	def  *CommandDef
-	// TraitName and Traits are the server's traits of the last name it
-	// asked about.
-	TraitName string
-	Traits    uint8
-}
-
 // SoleFirstKey is the function SoleFirstKey for the command of ctx.
 func (ctx *Context) SoleFirstKey() (key []byte, ok bool) {
 	return ctx.SoleFirstKeyOf(ctx.Command, ctx.Args)
@@ -660,7 +645,7 @@ func mapUint(m map[string]interface{}, key string) uint {
 func (ctx *Context) notify(class int, event, key string) {
 	if ctx.Store != nil {
 		ctx.Store.Notify(class, event, key)
-		if class == store.NotifyHash && searchIndexesFor(ctx).Any() {
+		if class == store.NotifyHash && ctx.indexed(key) {
 			ctx.hashEvents = append(ctx.hashEvents, searchHashEvent{key, search.HashEvent{Event: event}})
 		}
 	}
@@ -677,7 +662,7 @@ type searchHashEvent struct {
 func (ctx *Context) notifyFields(event, key string, fields []string) {
 	if ctx.Store != nil {
 		ctx.Store.NotifySubkeys(store.NotifyHash, event, key, fields)
-		if searchIndexesFor(ctx).Any() {
+		if ctx.indexed(key) {
 			ctx.hashEvents = append(ctx.hashEvents, searchHashEvent{key, search.HashEvent{Event: event, Fields: fields, Known: true}})
 		}
 	}
@@ -696,16 +681,26 @@ func (ctx *Context) notifyArgField(event string) {
 func (ctx *Context) notifyExpire(key string, updated, gained []string) {
 	if ctx.Store != nil {
 		ctx.Store.NotifySubkeys(store.NotifyHash, "hexpire", key, updated)
-		if searchIndexesFor(ctx).Any() {
+		if ctx.indexed(key) {
 			ctx.hashEvents = append(ctx.hashEvents, searchHashEvent{key, search.HashEvent{Event: "hexpire", Fields: updated, Gained: gained, Known: true}})
 		}
 	}
 }
 
-// wantsSubkeys reports whether the fields of a hash event are wanted: by a
-// subkey channel or by the search indexes.
+// indexed reports whether a search index is about key.
+func (ctx *Context) indexed(key string) bool {
+	for _, idx := range searchIndexesFor(ctx).All() {
+		if idx.Covers(key) {
+			return true
+		}
+	}
+	return false
+}
+
+// wantsSubkeys reports whether the fields of a hash event on the command's
+// first argument are wanted: by a subkey channel or by a search index.
 func (ctx *Context) wantsSubkeys() bool {
-	return ctx.Store != nil && (ctx.Store.NotifyingSubkeys(store.NotifyHash) || searchIndexesFor(ctx).Any())
+	return ctx.Store != nil && (ctx.Store.NotifyingSubkeys(store.NotifyHash) || ctx.indexed(ctx.keyView()))
 }
 
 // pairFields returns the fields of field/value pairs when a subkey channel

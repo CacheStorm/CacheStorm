@@ -41,9 +41,11 @@ type connectionOptions struct {
 
 type Connection struct {
 	// dispatch is what the last command looked up by its name.
-	dispatch   command.Dispatch
 	metricSlot store.CommandSlot
-	tally      batchTally
+	tally      *batchTally
+	// lastName is the last command name traits was asked about.
+	lastName   string
+	lastTraits nameTraits
 	// steady is set while ctx is that of a command marked ntTallied, which
 	// changes nothing about the connection, and the connection is in no
 	// state that makes a command special: the next such command only has to
@@ -429,6 +431,8 @@ type commandRun struct {
 	// tally counts the command for its pipeline, nil for one that is
 	// counted directly.
 	tally *tallyEntry
+	// traits are those of cmd.
+	traits nameTraits
 	// followed marks a command begun by followCommand.
 	followed bool
 	suppress bool
@@ -1316,7 +1320,7 @@ func (c *Connection) runCommand(cmd string, args [][]byte) (quit bool) {
 			if c.heldGate == buf {
 				buf = &c.holds[1]
 			}
-			want := c.srv.planGate(ctx, c.traits(cmd), buf)
+			want := c.srv.planGate(ctx, run.traits, buf)
 			ran := false
 			ctx.AtOnce = !blocking
 			if want != nil {
@@ -1411,7 +1415,7 @@ func (c *Connection) beginCommand(cmd string, args [][]byte) {
 		return
 	}
 	c.steady = false
-	c.run = commandRun{cmd: cmd, args: args}
+	c.run = commandRun{cmd: cmd, args: args, traits: traits}
 	run := &c.run
 	st := c.store
 	if c.dbs != nil {
@@ -1463,7 +1467,6 @@ func (c *Connection) fillContext(ctx *command.Context, st *store.Store, now time
 	command.ResetConnectionContext(ctx, c.run.cmd, c.run.args, st, c.run.out, c.ID, c.remoteAddr, c.transaction, now)
 	ctx.DB = c.db
 	ctx.DBs = c.dbs
-	ctx.Dispatch = &c.dispatch
 	// Share the subscriber across commands so PubSub state persists
 	if c.subscriber != nil {
 		ctx.Subscriber = c.subscriber
@@ -1480,7 +1483,7 @@ func (c *Connection) fillContext(ctx *command.Context, st *store.Store, now time
 // followCommand is beginCommand for a command that finds the connection
 // steady: everything ctx says of the connection still holds.
 func (c *Connection) followCommand(cmd string, args [][]byte, traits nameTraits) {
-	c.run = commandRun{cmd: cmd, args: args, out: c.writer, followed: true}
+	c.run = commandRun{cmd: cmd, args: args, out: c.writer, followed: true, traits: traits}
 	st := c.store
 	if c.dbs != nil {
 		if db := c.dbs.DB(c.db); db != nil {

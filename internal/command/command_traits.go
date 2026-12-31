@@ -21,6 +21,7 @@ type commandTraits struct {
 	// wholeValue: see wholeValueWriters.
 	wholeValue   bool
 	writeFlagged bool
+	reindex      reindexKind
 	// shape is where the command's keys sit in its arguments.
 	shape     keyShape
 	statCache atomic.Pointer[statCache]
@@ -44,6 +45,7 @@ func traitsOf(name string) *commandTraits {
 		readonly:     readonlyCommands[name] || slices.Contains(plainCommands, name),
 		wholeValue:   wholeValueWriters[name],
 		writeFlagged: writeFlagged[name],
+		reindex:      reindexKindOf(name),
 		shape:        keyShapeOf(name),
 	}
 }

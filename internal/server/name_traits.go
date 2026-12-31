@@ -1,6 +1,11 @@
 package server
 
-import "github.com/cachestorm/cachestorm/internal/command"
+import (
+	"sync/atomic"
+
+	"github.com/cachestorm/cachestorm/internal/command"
+	"github.com/cachestorm/cachestorm/internal/names"
+)
 
 // nameTraits are the per-name command properties the connection path asks
 // about on every command, gathered so one map lookup answers them all.
@@ -37,23 +42,33 @@ var nameTraitTable = func() map[string]nameTraits {
 	return m
 }()
 
-func traitsOfName(name string) nameTraits { return nameTraitTable[name] }
+// sharedTraits is nameTraitTable for the shared strings the reader gives the
+// command names as.
+var sharedTraits atomic.Pointer[names.Table[nameTraits]]
 
-// traits returns the traits of the canonical command name, remembering the
-// last name asked about: a pipeline mostly repeats one command.
-func (c *Connection) traits(name string) nameTraits {
-	return traitsIn(&c.dispatch, name)
+func shareNameTraits(all []string) {
+	m := make(map[string]nameTraits, len(all))
+	for _, name := range all {
+		m[name] = nameTraitTable[name]
+	}
+	sharedTraits.Store(names.New(m))
 }
 
-// traitsIn is traitsOfName through what d remembers, when there is a d.
-func traitsIn(d *command.Dispatch, name string) nameTraits {
-	if d == nil {
-		return traitsOfName(name)
+// traitsOfName returns the traits of the canonical command name.
+func traitsOfName(name string) nameTraits {
+	if t, ok := sharedTraits.Load().Get(name); ok {
+		return t
 	}
-	if name != d.TraitName {
-		d.TraitName, d.Traits = name, uint8(traitsOfName(name))
+	return nameTraitTable[name]
+}
+
+// traits is traitsOfName, faster for the name it was last asked about: a
+// pipeline mostly repeats one command.
+func (c *Connection) traits(name string) nameTraits {
+	if name != c.lastName {
+		c.lastName, c.lastTraits = name, traitsOfName(name)
 	}
-	return nameTraits(d.Traits)
+	return c.lastTraits
 }
 
 func (t nameTraits) has(bit nameTraits) bool { return t&bit != 0 }

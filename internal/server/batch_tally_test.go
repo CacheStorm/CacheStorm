@@ -136,3 +136,41 @@ func TestTallyCountedBeforeReplyX(t *testing.T) {
 		t.Errorf("reads grew by %d, want at least %d", got, want)
 	}
 }
+
+// Connections that send pipelines of more different commands than a tally has
+// entries, at the same time, have every one of them counted once.
+func TestTallyOfManyCommandsX(t *testing.T) {
+	s := startReplServer(t, nil)
+	admin := dialRepl(t, s)
+	admin.do("CONFIG", "RESETSTAT")
+	const clients, rounds = 6, 40
+	cmds := [][]string{
+		{"SET", "k", "1"}, {"GET", "k"}, {"INCR", "n"}, {"DECR", "n"}, {"EXISTS", "k"}, {"TTL", "k"}, {"TYPE", "k"},
+		{"HSET", "h", "f", "v"}, {"HGET", "h", "f"}, {"HLEN", "h"}, {"SADD", "s", "m"}, {"SCARD", "s"}, {"SISMEMBER", "s", "m"},
+		{"ZADD", "z", "1", "m"}, {"ZSCORE", "z", "m"}, {"ZCARD", "z"}, {"RPUSH", "l", "x"}, {"LLEN", "l"}, {"LPOP", "l"},
+		{"STRLEN", "k"}, {"APPEND", "a", "x"}, {"hexists", "h", "f"},
+	}
+	var wg sync.WaitGroup
+	for range clients {
+		c := dialRepl(t, s)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for r := range rounds {
+				batch := append(append([][]string{}, cmds[r%len(cmds):]...), cmds[:r%len(cmds)]...)
+				for i, v := range pipelineX(t, c, batch...) {
+					if v.Type == resp.TypeError {
+						t.Errorf("%v: %s", batch[i], v.Err)
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	info := valueTextX(admin.do("INFO", "commandstats"))
+	for _, cmd := range cmds {
+		if calls, failed := callsX(info, strings.ToLower(cmd[0])); calls != clients*rounds || failed != 0 {
+			t.Errorf("%s: %d calls, %d failed, want %d", cmd[0], calls, failed, clients*rounds)
+		}
+	}
+}
