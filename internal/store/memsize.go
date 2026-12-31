@@ -16,7 +16,7 @@ const (
 	hashBaseSize      = 240
 	hashFieldOverhead = 20
 	setBaseSize       = 200
-	setMemberOverhead = 18
+	setMemberOverhead = 10
 	zsetBaseSize      = 480
 	zsetMemberOverhd  = 26
 	streamBaseSize    = 48

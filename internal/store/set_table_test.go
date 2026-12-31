@@ -38,11 +38,11 @@ func (t *setTable) check(tb testing.TB, want map[string]bool) {
 			}
 			return true
 		})
-		if live != s.live || short+s.dead != len(s.texts) || long+s.deadLong != len(s.long) {
+		if live != s.live || short+s.dead != s.size || long+s.deadLong != len(s.long) {
 			tb.Fatalf("segment %d: %d members, %d and %d dead of %d and %d, counted %d, %d and %d", i,
-				s.live, s.dead, s.deadLong, len(s.texts), len(s.long), live, short, long)
+				s.live, s.dead, s.deadLong, s.size, len(s.long), live, short, long)
 		}
-		if 2*s.dead > len(s.texts) || 2*s.deadLong > len(s.long) {
+		if s.wasteful() {
 			tb.Fatalf("segment %d is mostly dead", i)
 		}
 	}

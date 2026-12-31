@@ -36,7 +36,7 @@ With four client threads and no pipelining the server now answers 200,000 `GET`s
 
 ### Sets
 
-After the members of big sets were laid out in shared buffers, on the same day and by the same method. `SADD` adds random members to 10,000 sets with one event loop and pipelines of 16; the others work on two sets of 5,000 members of 13 bytes.
+After the members of big sets were laid out in shared blocks, on the same day and by the same method. `SADD` adds random members to 10,000 sets with one event loop and pipelines of 16; the others work on two sets of 5,000 members of 13 bytes.
 
 | Command | Before | Now | Redis 8.12 |
 |---|---|---|---|

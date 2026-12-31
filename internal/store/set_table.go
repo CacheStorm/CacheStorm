@@ -9,13 +9,13 @@ import (
 
 // setTable holds the members of a big set. It is laid out as a slotTable is,
 // but a segment keeps the texts of its members together, one after the other
-// in a buffer, and a slot is the place of a text in it. A member then costs
+// in blocks, and a slot is the place of a text in them. A member then costs
 // no allocation and no pointer, which the garbage collector would follow.
 //
-// A buffer is only added to: a text read from it stays valid and unchanged
-// when members come and go, though it keeps the whole buffer from being
-// freed, so what is kept for long is cloned. The texts of removed members
-// are left behind when the segment is next rebuilt or compacted.
+// A block is only added to: a text read from it stays valid and unchanged
+// when members come and go, though it keeps the whole block from being
+// freed. The texts of removed members are left behind when the segment is
+// next split or compacted.
 //
 // Its zero value is empty; it must not change while it is walked.
 type setTable struct {
@@ -26,20 +26,26 @@ type setTable struct {
 
 type setSegment struct {
 	groups []slotGroup[uint32]
-	// texts has the short members, each after a byte for its length. Growing
-	// it copies them, so long ones are on their own.
-	texts []byte
-	long  []string
-	// dead counts the bytes in texts, and deadLong the entries of long, of
-	// members that were removed.
-	dead, deadLong int
-	depth          uint8
-	live, used     int
+	// blocks have the short members, each after a byte for its length. The
+	// first grows up to blockSize, the others are a quarter of what there
+	// is already, up to that.
+	blocks [][]byte
+	long   []string
+	// size is how many bytes the texts in blocks take. dead counts those,
+	// and deadLong the entries of long, of members that were removed.
+	size, dead, deadLong int
+	depth                uint8
+	live, used           int
 }
 
 const (
-	// maxPackedMember is the longest member kept in texts.
+	// maxPackedMember is the longest member kept in blocks.
 	maxPackedMember = 128
+	// A slot is the number of a block and, in its low blockBits bits, a
+	// place there.
+	blockBits = 11
+	blockSize = 1 << blockBits
+	minBlock  = 256
 	// longMember marks a slot that is a place in long.
 	longMember = 1 << 31
 )
@@ -51,11 +57,12 @@ func (s *setSegment) text(slot uint32) string {
 	if slot&longMember != 0 {
 		return s.long[slot&^longMember]
 	}
-	n := int(s.texts[slot])
+	block, at := s.blocks[slot>>blockBits], slot&(blockSize-1)
+	n := int(block[at])
 	if n == 0 {
 		return ""
 	}
-	return unsafe.String(&s.texts[slot+1], n)
+	return unsafe.String(&block[at+1], n)
 }
 
 // put appends member's text and returns its slot.
@@ -64,12 +71,31 @@ func (s *setSegment) put(member string) uint32 {
 		s.long = append(s.long, string(append([]byte(nil), member...)))
 		return uint32(len(s.long)-1) | longMember
 	}
-	at := len(s.texts)
-	if need := at + 1 + len(member); need > cap(s.texts) {
-		s.texts = append(newTexts(need+need/4), s.texts...)
+	block := s.room(1 + len(member))
+	at := len(*block)
+	*block = append(append(*block, uint8(len(member))), member...)
+	s.size += 1 + len(member)
+	return uint32((len(s.blocks)-1)<<blockBits | at)
+}
+
+// room returns the last block, which has room for size more bytes.
+func (s *setSegment) room(size int) *[]byte {
+	last := len(s.blocks) - 1
+	if last < 0 {
+		s.blocks = append(s.blocks, newTexts(size))
+		return &s.blocks[0]
 	}
-	s.texts = append(append(s.texts, uint8(len(member))), member...)
-	return uint32(at)
+	block := &s.blocks[last]
+	need := len(*block) + size
+	switch {
+	case need <= cap(*block):
+	case last == 0 && need <= blockSize:
+		*block = append(newTexts(min(need+need/2, blockSize)), *block...)
+	default:
+		s.blocks = append(s.blocks, newTexts(min(max(s.size/4, minBlock), blockSize)))
+		block = &s.blocks[last+1]
+	}
+	return block
 }
 
 // newTexts is an empty buffer for n bytes or what its size class has.
@@ -129,7 +155,9 @@ func (t *setTable) addHashed(h uint64, member string) {
 	t.n++
 }
 
-func (s *setSegment) place(h uint64, member string) {
+func (s *setSegment) place(h uint64, member string) { s.placeSlot(h, s.put(member)) }
+
+func (s *setSegment) placeSlot(h uint64, slot uint32) {
 	n := len(s.groups)
 	at := home(h, s.depth, n)
 	for freeSlots(s.groups[at].ctrl) == 0 {
@@ -142,7 +170,7 @@ func (s *setSegment) place(h uint64, member string) {
 	if g.ctrl>>(8*i)&0xFF == ctrlEmpty {
 		s.used++
 	}
-	g.set(i, ctrlOf(h), s.put(member))
+	g.set(i, ctrlOf(h), slot)
 	s.live++
 }
 
@@ -178,7 +206,7 @@ func (t *setTable) remove(member string) bool {
 		*s = setSegment{depth: s.depth}
 	case len(s.groups) > 2 && s.live < len(s.groups)*groupSlots/4:
 		s.rebuild()
-	case 2*s.dead > len(s.texts) || 2*s.deadLong > len(s.long):
+	case s.wasteful():
 		s.compact()
 	}
 	return true
@@ -200,7 +228,7 @@ func (t *setTable) makeRoom(h uint64, s *setSegment) {
 	}
 	half := [2]*setSegment{{depth: s.depth + 1}, {depth: s.depth + 1}}
 	for _, seg := range half {
-		seg.reserve(s.live/2, (len(s.texts)-s.dead)/2)
+		seg.reserve(s.live/2, (s.size-s.dead)/2)
 	}
 	s.each(func(member string) bool {
 		nh := hashKey(member)
@@ -219,31 +247,48 @@ func (t *setTable) makeRoom(h uint64, s *setSegment) {
 }
 
 // reserve gives an empty segment room for n members and a quarter as many
-// more, and for texts of size bytes and an eighth more.
+// more, and for texts of size bytes.
 func (s *setSegment) reserve(n, size int) {
 	groups := (n+n/4)/groupKeys + 1
 	table := append([]slotGroup[uint32](nil), make([]slotGroup[uint32], groups)...)
 	*s = setSegment{groups: table[:cap(table)], depth: s.depth}
+	s.expect(size)
+}
+
+// expect makes the first block for texts of size bytes.
+func (s *setSegment) expect(size int) {
 	if size > 0 {
-		s.texts = newTexts(size + size/8)
+		s.blocks = [][]byte{newTexts(min(size+size/8, blockSize))}
 	}
 }
 
-// rebuild moves the members to a table of the right size for them.
+// rebuild moves the members to a table of the right size for them. The texts
+// stay where they are.
 func (s *setSegment) rebuild() {
 	old := *s
-	s.reserve(s.live, len(s.texts)-s.dead)
-	old.each(func(member string) bool {
-		s.place(hashKey(member), member)
-		return true
-	})
+	s.reserve(s.live, 0)
+	s.blocks, s.long, s.size, s.dead, s.deadLong = old.blocks, old.long, old.size, old.dead, old.deadLong
+	for i := range old.groups {
+		g := &old.groups[i]
+		for m := g.ctrl & highBits; m != 0; m &= m - 1 {
+			slot := g.slots[bits.TrailingZeros64(m)>>3]
+			s.placeSlot(hashKey(old.text(slot)), slot)
+		}
+	}
+	if s.wasteful() {
+		s.compact()
+	}
 }
+
+// wasteful reports whether more than half of the texts are those of removed
+// members.
+func (s *setSegment) wasteful() bool { return 2*s.dead > s.size || 2*s.deadLong > len(s.long) }
 
 // compact leaves the texts of removed members behind.
 func (s *setSegment) compact() {
 	old := *s
-	size := len(s.texts) - s.dead
-	s.texts, s.long, s.dead, s.deadLong = newTexts(size+size/8), nil, 0, 0
+	s.blocks, s.long, s.size, s.dead, s.deadLong = nil, nil, 0, 0, 0
+	s.expect(old.size - old.dead)
 	for i := range s.groups {
 		g := &s.groups[i]
 		for m := g.ctrl & highBits; m != 0; m &= m - 1 {
@@ -297,14 +342,17 @@ func (t *setTable) presize(n int) {
 }
 
 // clone is a table of the same members. The two share the texts there are
-// now: the clone's buffer has no room, so it moves to one of its own when it
-// grows, and what t adds lies behind the clone's end.
+// now: the clone's blocks have no room, so what it adds goes to one of its
+// own, and what t adds lies behind the clone's end.
 func (t *setTable) clone() *setTable {
 	c := &setTable{dir: make([]*setSegment, len(t.dir)), depth: t.depth, n: t.n}
 	for i := 0; i < len(t.dir); {
 		s := *t.dir[i]
 		s.groups, s.long = slices.Clone(s.groups), slices.Clone(s.long)
-		s.texts = slices.Clip(s.texts)
+		s.blocks = slices.Clone(s.blocks)
+		for at := range s.blocks {
+			s.blocks[at] = slices.Clip(s.blocks[at])
+		}
 		for range 1 << (t.depth - s.depth) {
 			c.dir[i] = &s
 			i++
