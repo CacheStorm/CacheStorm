@@ -27,7 +27,7 @@ func TestBufferedPrefixIsTheStartOfABufferedCommand(t *testing.T) {
 		}
 	}
 	for _, s := range []string{
-		"", "PING", "\r\n", "*x", "*\r", "*-1\r\n", "*0\r\n", "*33\r\n", "*1234567890", "*1\n", "*1\rx",
+		"", "PING", "\r\n", "*x", "*\r", "*-1\r\n", "*0\r\n", "*1025\r\n", "*1234567890", "*1\n", "*1\rx",
 		"*1\r\n+", "*1\r\n$x", "*1\r\n$-1", "*1\r\n$1\r\nab", "*1\r\n$1\r\na\rb", "*1\r\n$100\r\nx",
 	} {
 		if prefix(s) {

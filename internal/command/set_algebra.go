@@ -298,10 +298,11 @@ func readSets(op setAlgebra) func(*Context) error {
 		}
 		src.close()
 		ctx.Writer.WriteSetHeader(len(members))
+		items := ctx.Writer.Items()
 		for _, m := range members {
-			ctx.Writer.WriteBulkStringItem(m)
+			items.BulkString(m)
 		}
-		return ctx.Writer.Flush()
+		return items.Flush()
 	}
 }
 

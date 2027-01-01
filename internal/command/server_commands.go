@@ -472,10 +472,11 @@ func cmdKEYS(ctx *Context) error {
 	})
 	w := ctx.Writer
 	w.WriteArrayHeader(len(keys))
+	items := w.Items()
 	for _, k := range keys {
-		w.WriteBulkStringItem(k)
+		items.BulkString(k)
 	}
-	return w.Flush()
+	return items.Flush()
 }
 
 func cmdRANDOMKEY(ctx *Context) error {
@@ -635,10 +636,11 @@ func cmdSCAN(ctx *Context) error {
 	}
 	w := ctx.Writer
 	writeScanHead(w, next, len(kept))
+	items := w.Items()
 	for _, k := range kept {
-		w.WriteBulkStringItem(k)
+		items.BulkString(k)
 	}
-	return w.Flush()
+	return items.Flush()
 }
 
 // SCAN walks the keyspace shard by shard. The cursor's top bits name the

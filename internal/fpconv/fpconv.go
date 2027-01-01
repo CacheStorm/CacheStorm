@@ -70,9 +70,19 @@ func powerOfTen(k int) scaled {
 	return scaled{n.Uint64(), e}.normalized()
 }
 
-// powerFor is a power of ten that brings a number with the exponent e into
-// range, and which one it is.
-func powerFor(e int) (scaled, int) {
+// The exponents that a midpoint above a double has once it is normalized.
+const lowestExponent, highestExponent = -1137, 960
+
+// powerAt is for each of them, from the lowest, which of powers to use.
+var powerAt = func() (t [highestExponent - lowestExponent + 1]uint8) {
+	for i := range t {
+		t[i] = uint8(powerFor(lowestExponent + i))
+	}
+	return t
+}()
+
+// powerFor is which of powers brings a number with the exponent e into range.
+func powerFor(e int) int {
 	// A step is 26.6 bits and the range 28, so few steps from the estimate
 	// one fits.
 	i := int(float64(minExponent-e-64-powers[0].e) / (powerStep * math.Log2(10)))
@@ -83,7 +93,7 @@ func powerFor(e int) (scaled, int) {
 	for i < powerCount-1 && e+powers[i].e+64 < minExponent {
 		i++
 	}
-	return powers[i], firstPower + i*powerStep
+	return i
 }
 
 // shortest appends to buf the digits of a positive finite double, which is
@@ -108,7 +118,8 @@ func shortest(buf []byte, v float64) (digits []byte, exp int) {
 	}
 	below = scaled{below.f << (below.e - above.e), above.e}
 
-	ten, k := powerFor(above.e)
+	i := int(powerAt[above.e-lowestExponent])
+	ten, k := powers[i], firstPower+i*powerStep
 	w, high, low := x.normalized().times(ten), above.times(ten), below.times(ten)
 	// The products are off by up to one unit; stay inside.
 	high.f--
@@ -128,21 +139,10 @@ func cut(buf []byte, high scaled, slack, off uint64) (digits []byte, dropped int
 	start := len(buf)
 	buf = strconv.AppendUint(buf, whole, 10)
 	unit := uint64(1) << point
-	places := len(buf) - start
-	// Of the integral part, the fewest leading digits that do.
-	keep, scale := 0, uint64(1)
-	for range places - 1 {
-		scale *= 10
-	}
-	for keep < places {
-		digit := whole / scale
-		whole -= digit * scale
-		keep++
-		if rest := whole<<point + part; rest <= slack {
-			nearer(&buf[start+keep-1], rest, slack, off, scale*unit)
-			return buf[:start+keep], places - keep
+	if part <= slack {
+		if at, dropped, ok := cutWhole(buf[start:], whole, part, slack, off, point); ok {
+			return buf[:start+at], dropped
 		}
-		scale /= 10
 	}
 	for {
 		part, slack, off = part*10, slack*10, off*10
@@ -154,6 +154,25 @@ func cut(buf []byte, high scaled, slack, off uint64) (digits []byte, dropped int
 			return buf, dropped
 		}
 	}
+}
+
+// cutWhole is cut for the digits of the integral part: how many of them are
+// kept, when fewer than all or all without a fraction do.
+func cutWhole(digits []byte, whole, part, slack, off uint64, point uint) (keep, dropped int, ok bool) {
+	places, scale := len(digits), uint64(1)
+	for range places - 1 {
+		scale *= 10
+	}
+	for keep < places {
+		whole %= scale
+		keep++
+		if rest := whole<<point + part; rest <= slack {
+			nearer(&digits[keep-1], rest, slack, off, scale<<point)
+			return keep, places - keep, true
+		}
+		scale /= 10
+	}
+	return 0, 0, false
 }
 
 // nearer lowers a last digit worth unit, with rest left out after it, as
@@ -170,18 +189,22 @@ func nearer(digit *byte, rest, slack, off, unit uint64) {
 // number is at least 0.001 and below 10000; with an exponent otherwise.
 func Dtoa(f float64) string {
 	var space [40]byte
-	out := space[:0]
+	return string(AppendDtoa(space[:0], f))
+}
+
+// AppendDtoa appends what Dtoa returns.
+func AppendDtoa(out []byte, f float64) []byte {
 	if math.Signbit(f) {
 		out = append(out, '-')
 		f = -f
 	}
 	switch {
 	case f == 0:
-		return string(append(out, '0'))
+		return append(out, '0')
 	case math.IsInf(f, 0):
-		return string(append(out, "inf"...))
+		return append(out, "inf"...)
 	case math.IsNaN(f):
-		return string(append(out, "nan"...))
+		return append(out, "nan"...)
 	}
 	var room [24]byte
 	digits, exp := shortest(room[:0], f)
@@ -216,18 +239,24 @@ func Dtoa(f float64) string {
 		}
 		out = strconv.AppendInt(out, int64(leading), 10)
 	}
-	return string(out)
+	return out
 }
 
 // D2string writes a double as the double replies of Redis do: as Dtoa, but a
 // whole number up to 2^62 in full, and NaN without a sign.
 func D2string(f float64) string {
+	var space [40]byte
+	return string(AppendD2string(space[:0], f))
+}
+
+// AppendD2string appends what D2string returns.
+func AppendD2string(out []byte, f float64) []byte {
 	const limit = 1 << 62
 	if math.IsNaN(f) {
-		return "nan"
+		return append(out, "nan"...)
 	}
 	if f == math.Trunc(f) && f >= -limit && f <= limit && (f != 0 || !math.Signbit(f)) {
-		return strconv.FormatInt(int64(f), 10)
+		return strconv.AppendInt(out, int64(f), 10)
 	}
-	return Dtoa(f)
+	return AppendDtoa(out, f)
 }

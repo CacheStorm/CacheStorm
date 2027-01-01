@@ -355,20 +355,21 @@ func cmdMGET(ctx *Context) error {
 
 	w := ctx.Writer
 	w.WriteArrayHeader(ctx.ArgCount())
+	items := w.Items()
 	for i := 0; i < ctx.ArgCount(); i++ {
 		entry, exists := ctx.Store.GetBytes(ctx.Arg(i))
 		if !exists {
-			w.WriteNullItem()
+			items.Null()
 			continue
 		}
 		data, ok := stringValueOf(entry.Value())
 		if !ok {
-			w.WriteNullItem()
+			items.Null()
 			continue
 		}
-		w.WriteBulkItem(data)
+		items.Bulk(data)
 	}
-	return w.Flush()
+	return items.Flush()
 }
 
 func cmdINCR(ctx *Context) error {

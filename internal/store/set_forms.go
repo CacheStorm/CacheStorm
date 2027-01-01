@@ -328,6 +328,19 @@ func (v *SetValue) RangeTransient(fn func(member string) bool) {
 	}
 }
 
+// RangeIntegers calls fn for each member of a set kept as integers, and returns
+// false for any other. The caller holds the value's lock.
+func (v *SetValue) RangeIntegers(fn func(int64)) bool {
+	if v.table != nil || v.enc != setEncIntset {
+		return false
+	}
+	ints := intset(v.lp())
+	for i := range ints.Len() {
+		fn(ints.at(i))
+	}
+	return true
+}
+
 // All is Range as an iterator. The caller holds the value's lock and does not
 // change the set meanwhile.
 func (v *SetValue) All() iter.Seq[string] { return v.Range }

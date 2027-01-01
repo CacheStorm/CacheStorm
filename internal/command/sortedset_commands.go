@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cachestorm/cachestorm/internal/fpconv"
 	"github.com/cachestorm/cachestorm/internal/resp"
 	"github.com/cachestorm/cachestorm/internal/store"
 )
@@ -94,25 +95,7 @@ func formatScanScore(f float64) string {
 // formatZScore writes a score as replies have it: a whole number within half
 // the int64 range in full, others with the fewest digits that read back the
 // same.
-func formatZScore(f float64) string {
-	switch {
-	case math.IsNaN(f):
-		return "nan"
-	case math.IsInf(f, 1):
-		return "inf"
-	case math.IsInf(f, -1):
-		return "-inf"
-	case f == 0:
-		if math.Signbit(f) {
-			return "-0"
-		}
-		return "0"
-	}
-	if f >= -4.611686018427387904e18 && f <= 4.611686018427387904e18 && f == math.Trunc(f) {
-		return strconv.FormatInt(int64(f), 10)
-	}
-	return fpconvDtoa(f)
-}
+func formatZScore(f float64) string { return fpconv.D2string(f) }
 
 // cFloat is s as C's strtod reads it, made ready for Go's float parsers: a
 // hexadecimal float gets the binary exponent Go requires ("0x10" parses in C
@@ -232,32 +215,41 @@ func zScoreValue(score float64) *resp.Value {
 	return resp.DoubleValue(formatZScore(score))
 }
 
-// writeZEntries writes members, optionally with scores: a flat member,
-// score, ... array in RESP2 and [member, score] pairs in RESP3, as Redis
-// does, without a Value per member and score.
-func writeZEntries(ctx *Context, entries []store.SortedEntry, withScores bool) error {
-	w := ctx.Writer
-	switch {
-	case withScores && w.IsRESP3():
-		w.WriteArrayHeader(len(entries))
-		for _, e := range entries {
-			w.WriteArrayHeader(2)
-			w.WriteBulkStringItem(e.Member)
-			w.WriteDoubleItem(formatZScore(e.Score))
-		}
-	case withScores:
-		w.WriteArrayHeader(2 * len(entries))
-		for _, e := range entries {
-			w.WriteBulkStringItem(e.Member)
-			w.WriteDoubleItem(formatZScore(e.Score))
-		}
-	default:
-		w.WriteArrayHeader(len(entries))
-		for _, e := range entries {
-			w.WriteBulkStringItem(e.Member)
-		}
+// zEntryWriter writes members, optionally with scores: a flat member, score,
+// ... array in RESP2 and [member, score] pairs in RESP3, as Redis does.
+type zEntryWriter struct {
+	items             *resp.Items
+	withScores, pairs bool
+}
+
+// newZEntryWriter starts a reply of n members.
+func newZEntryWriter(w *resp.Writer, n int, withScores bool) zEntryWriter {
+	out := zEntryWriter{withScores: withScores, pairs: withScores && w.IsRESP3()}
+	if withScores && !out.pairs {
+		n *= 2
 	}
-	return w.Flush()
+	w.WriteArrayHeader(n)
+	out.items = w.Items()
+	return out
+}
+
+func (w *zEntryWriter) write(e store.SortedEntry) bool {
+	if w.pairs {
+		w.items.Array(2)
+	}
+	w.items.BulkString(e.Member)
+	if w.withScores {
+		w.items.Float(e.Score)
+	}
+	return true
+}
+
+func writeZEntries(ctx *Context, entries []store.SortedEntry, withScores bool) error {
+	out := newZEntryWriter(ctx.Writer, len(entries), withScores)
+	for _, e := range entries {
+		out.write(e)
+	}
+	return out.items.Flush()
 }
 
 // zEntriesReply renders members, optionally each followed by its score.
@@ -651,11 +643,12 @@ func cmdZSCAN(ctx *Context) error {
 			}
 		}
 		writeScanHead(w, 0, 2*len(entries))
+		items := w.Items()
 		for _, e := range entries {
-			w.WriteBulkStringItem(e.Member)
-			w.WriteBulkStringItem(format(e.Score))
+			items.BulkString(e.Member)
+			items.BulkString(format(e.Score))
 		}
-		return w.Flush()
+		return items.Flush()
 	}
 	members, next := collectionScanPage(zset, zset.Card(), cursor, opts.count, func(emit func(string)) {
 		for m := range zset.All() {
@@ -664,11 +657,12 @@ func cmdZSCAN(ctx *Context) error {
 	})
 	members = opts.matching(members)
 	writeScanHead(w, next, 2*len(members))
+	items := w.Items()
 	for _, m := range members {
-		w.WriteBulkStringItem(m)
-		w.WriteBulkStringItem(format(zset.Score(m)))
+		items.BulkString(m)
+		items.BulkString(format(zset.Score(m)))
 	}
-	return w.Flush()
+	return items.Flush()
 }
 
 // parsePositiveCount parses a pop count: a non-integer and a negative value both get the "must be positive"

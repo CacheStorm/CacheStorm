@@ -775,15 +775,28 @@ func (v *SortedSetValue) RangeByRank(lo, hi int, reverse bool) []SortedEntry {
 		return nil
 	}
 	out := make([]SortedEntry, 0, hi-lo+1)
-	from := lo
-	if reverse {
-		from = n - 1 - lo
-	}
-	v.walk(from, reverse, func(e SortedEntry) bool {
+	v.EachByRank(lo, hi, reverse, func(e SortedEntry) bool {
 		out = append(out, e)
-		return len(out) < hi-lo+1
+		return true
 	})
 	return out
+}
+
+// EachByRank calls fn with the members RangeByRank returns, until fn returns
+// false. None are there when lo is above hi.
+func (v *SortedSetValue) EachByRank(lo, hi int, reverse bool, fn func(SortedEntry) bool) {
+	left := hi - lo + 1
+	if left <= 0 {
+		return
+	}
+	from := lo
+	if reverse {
+		from = v.Card() - 1 - lo
+	}
+	v.walk(from, reverse, func(e SortedEntry) bool {
+		left--
+		return fn(e) && left > 0
+	})
 }
 
 // EachFromScore calls fn for the members with a score of at least from, in

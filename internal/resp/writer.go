@@ -19,6 +19,7 @@ type Writer struct {
 	// errors counts the error replies written, so a caller can tell whether
 	// a command answered with an error.
 	errors int64
+	items  Items
 }
 
 // maxHeader is the most bytes appendHeader appends: a type, 20 digits or a sign

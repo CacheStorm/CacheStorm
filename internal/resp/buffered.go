@@ -6,8 +6,16 @@ import (
 )
 
 // maxBufferedArgs bounds the arguments, the name included, of a command
-// ReadBufferedCommand reads; a longer one is left to ReadClientCommand.
-const maxBufferedArgs = 32
+// ReadBufferedCommand reads; a longer one is left to ReadClientCommand. Up to
+// fewArgs it has the room to note them at hand.
+const (
+	maxBufferedArgs = 1024
+	fewArgs         = 32
+)
+
+type argSpan struct{ from, to int }
+
+var manySpans = sync.Pool{New: func() any { return new([maxBufferedArgs]argSpan) }}
 
 // ReadBufferedCommand reads the next client command when all of it is in the
 // read buffer already, in one pass over the buffer. whole is false, and
@@ -30,7 +38,13 @@ func (r *Reader) ReadBufferedCommand() (name string, args [][]byte, whole bool) 
 	if !ok || count < 1 || count > maxBufferedArgs {
 		return "", nil, false
 	}
-	var spans [maxBufferedArgs]struct{ from, to int }
+	var few [fewArgs]argSpan
+	spans := few[:]
+	if count > fewArgs {
+		many := manySpans.Get().(*[maxBufferedArgs]argSpan)
+		defer manySpans.Put(many)
+		spans = many[:]
+	}
 	maxBulk := protoMaxBulkLen.Load()
 	for i := 0; i < count; i++ {
 		if pos >= len(buf) || buf[pos] != byte(TypeBulkString) {

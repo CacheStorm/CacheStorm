@@ -68,6 +68,28 @@ func newZStretch(by zOrder, reverse bool, from, to string) (zStretch, error) {
 
 // of returns the members of the stretch in z, which the caller has locked.
 func (s *zStretch) of(z *store.SortedSetValue) []store.SortedEntry {
+	if s.by == zByLex {
+		card := int64(z.Card())
+		if s.offset < 0 || s.offset >= card || s.count == 0 {
+			return nil
+		}
+		count := s.count
+		if count > card {
+			count = -1
+		}
+		return z.LexRange(s.lex.min.store(), s.lex.max.store(), s.reverse, int(s.offset), int(max(count, -1)))
+	}
+	first, last := s.ranks(z)
+	if first > last {
+		return nil
+	}
+	return z.RangeByRank(first, last, s.reverse)
+}
+
+// ranks is where in z, which the caller has locked, a stretch by rank or score
+// begins and ends, with reverse counted from the highest member. It has no
+// members when it begins after it ends.
+func (s *zStretch) ranks(z *store.SortedSetValue) (first, last int) {
 	card := int64(z.Card())
 	if s.by == zByRank {
 		start, stop := s.start, s.stop
@@ -79,21 +101,14 @@ func (s *zStretch) of(z *store.SortedSetValue) []store.SortedEntry {
 		}
 		stop = min(stop, card-1)
 		if start > stop {
-			return nil
+			return 0, -1
 		}
-		return z.RangeByRank(int(start), int(stop), s.reverse)
+		return int(start), int(stop)
 	}
 	if s.offset < 0 || s.offset >= card || s.count == 0 {
-		return nil
+		return 0, -1
 	}
-	if s.by == zByLex {
-		count := s.count
-		if count > card {
-			count = -1
-		}
-		return z.LexRange(s.lex.min.store(), s.lex.max.store(), s.reverse, int(s.offset), int(max(count, -1)))
-	}
-	first, last := z.ScoreRanks(s.scores.min, s.scores.minex, s.scores.max, s.scores.maxex)
+	first, last = z.ScoreRanks(s.scores.min, s.scores.minex, s.scores.max, s.scores.maxex)
 	if s.reverse {
 		first, last = int(card)-1-last, int(card)-1-first
 	}
@@ -101,10 +116,7 @@ func (s *zStretch) of(z *store.SortedSetValue) []store.SortedEntry {
 	if s.count > 0 && s.count <= int64(last-first) {
 		last = first + int(s.count) - 1
 	}
-	if first > last {
-		return nil
-	}
-	return z.RangeByRank(first, last, s.reverse)
+	return first, last
 }
 
 // zRangeForm is one of the commands that list a stretch. The older ones have
@@ -171,6 +183,15 @@ func (f zRangeForm) run(ctx *Context) error {
 	z, err := getSortedSet(ctx, string(args[0]))
 	if err != nil {
 		return ctx.WriteError(err)
+	}
+	if z != nil && !f.store && stretch.by != zByLex {
+		// Written as the set is walked, under its lock.
+		z.RLock()
+		defer z.RUnlock()
+		first, last := stretch.ranks(z)
+		out := newZEntryWriter(ctx.Writer, max(last-first+1, 0), withScores)
+		z.EachByRank(first, last, stretch.reverse, out.write)
+		return out.items.Flush()
 	}
 	var entries []store.SortedEntry
 	result := &store.SortedSetValue{}

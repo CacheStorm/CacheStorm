@@ -298,14 +298,15 @@ func cmdLRANGE(ctx *Context) error {
 	defer list.RUnlock()
 	w := ctx.Writer
 	w.WriteArrayHeader(stop - start + 1)
+	items := w.Items()
 	list.Range(start, false, func(i int, el []byte) bool {
 		if i > stop {
 			return false
 		}
-		w.WriteBulkItem(el)
+		items.Bulk(el)
 		return true
 	})
-	return w.Flush()
+	return items.Flush()
 }
 
 func cmdLINDEX(ctx *Context) error {

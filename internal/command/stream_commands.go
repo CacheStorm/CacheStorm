@@ -467,15 +467,17 @@ func xrangeGeneric(ctx *Context, rev bool) error {
 // writeStreamVisit writes an entry as [id, [field, value, ...]], formatting
 // the ID in buf.
 func writeStreamVisit(w *resp.Writer, e *store.StreamVisit, buf *[41]byte) {
-	w.WriteArrayHeader(2)
+	items := w.Items()
+	items.Array(2)
 	b := strconv.AppendUint(buf[:0], e.ID.Ms, 10)
 	b = append(b, '-')
-	w.WriteBulkItem(strconv.AppendUint(b, e.ID.Seq, 10))
-	w.WriteArrayHeader(2 * e.FieldCount())
+	items.Bulk(strconv.AppendUint(b, e.ID.Seq, 10))
+	items.Array(2 * e.FieldCount())
 	e.EachField(func(name, value []byte) {
-		w.WriteBulkItem(name)
-		w.WriteBulkItem(value)
+		items.Bulk(name)
+		items.Bulk(value)
 	})
+	items.End()
 }
 
 // xreadResult is one stream's part of an XREAD reply: the entries after gt,

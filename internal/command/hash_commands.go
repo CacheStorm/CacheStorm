@@ -162,12 +162,13 @@ func cmdHGETALL(ctx *Context) error {
 	defer hash.RUnlock()
 	w := ctx.Writer
 	w.WriteMapHeader(hash.Len())
+	items := w.Items()
 	hash.Range(func(field string, value []byte) bool {
-		w.WriteBulkStringItem(field)
-		w.WriteBulkItem(value)
+		items.BulkString(field)
+		items.Bulk(value)
 		return true
 	})
-	return w.Flush()
+	return items.Flush()
 }
 
 func cmdHDEL(ctx *Context) error {
@@ -280,11 +281,12 @@ func cmdHKEYS(ctx *Context) error {
 	defer hash.RUnlock()
 	w := ctx.Writer
 	w.WriteArrayHeader(hash.Len())
+	items := w.Items()
 	hash.Range(func(field string, _ []byte) bool {
-		w.WriteBulkStringItem(field)
+		items.BulkString(field)
 		return true
 	})
-	return w.Flush()
+	return items.Flush()
 }
 
 func cmdHVALS(ctx *Context) error {
@@ -305,11 +307,12 @@ func cmdHVALS(ctx *Context) error {
 	defer hash.RUnlock()
 	w := ctx.Writer
 	w.WriteArrayHeader(hash.Len())
+	items := w.Items()
 	hash.Range(func(_ string, value []byte) bool {
-		w.WriteBulkItem(value)
+		items.Bulk(value)
 		return true
 	})
-	return w.Flush()
+	return items.Flush()
 }
 
 var (
@@ -543,18 +546,19 @@ func cmdHSCAN(ctx *Context) error {
 	} else {
 		writeScanHead(w, next, 2*len(fields))
 	}
+	items := w.Items()
 	for i, f := range fields {
-		w.WriteBulkStringItem(f)
+		items.BulkString(f)
 		if opts.noValues {
 			continue
 		}
 		if values != nil {
-			w.WriteBulkItem(values[i])
+			items.Bulk(values[i])
 		} else {
-			w.WriteBulkItem(hash.Field(f))
+			items.Bulk(hash.Field(f))
 		}
 	}
-	return w.Flush()
+	return items.Flush()
 }
 
 func cmdHRANDFIELD(ctx *Context) error {
@@ -635,21 +639,22 @@ func cmdHRANDFIELD(ctx *Context) error {
 	} else {
 		w.WriteArrayHeader(len(picked))
 	}
+	items := w.Items()
 	for i, f := range picked {
 		if pairs {
 			// RESP3 replies with one [field, value] array per pick.
-			w.WriteArrayHeader(2)
+			items.Array(2)
 		}
-		w.WriteBulkStringItem(f)
+		items.BulkString(f)
 		switch {
 		case !withValues:
 		case values != nil:
-			w.WriteBulkItem(values[i])
+			items.Bulk(values[i])
 		default:
-			w.WriteBulkItem(hash.Field(f))
+			items.Bulk(hash.Field(f))
 		}
 	}
-	return w.Flush()
+	return items.Flush()
 }
 
 // cmdHGETDEL is Redis 8's HGETDEL key FIELDS numfields field ...: it

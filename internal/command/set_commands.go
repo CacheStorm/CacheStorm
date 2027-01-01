@@ -146,18 +146,22 @@ func cmdSMEMBERS(ctx *Context) error {
 	w := ctx.Writer
 	if now := setMemberClock(ctx); set.HasExpireSupport() {
 		w.WriteSetHeader(set.LiveCard(now))
+		items := w.Items()
 		set.RangeLive(now, func(m string) bool {
-			w.WriteBulkStringItem(m)
+			items.BulkString(m)
 			return true
 		})
-		return w.Flush()
+		return items.Flush()
 	}
 	w.WriteSetHeader(set.Card())
-	set.RangeTransient(func(m string) bool {
-		w.WriteBulkStringItem(m)
-		return true
-	})
-	return w.Flush()
+	items := w.Items()
+	if !set.RangeIntegers(items.BulkInt) {
+		set.RangeTransient(func(m string) bool {
+			items.BulkString(m)
+			return true
+		})
+	}
+	return items.Flush()
 }
 
 func cmdSISMEMBER(ctx *Context) error {
@@ -525,10 +529,11 @@ func cmdSSCAN(ctx *Context) error {
 			return true
 		})
 		writeScanHead(w, 0, len(members))
+		items := w.Items()
 		for _, m := range members {
-			w.WriteBulkStringItem(m)
+			items.BulkString(m)
 		}
-		return w.Flush()
+		return items.Flush()
 	} else if enc == "intset" || enc == "listpack" {
 		// A compact set is returned whole, in its order, as Redis does.
 		n := set.Card()
@@ -542,13 +547,14 @@ func cmdSSCAN(ctx *Context) error {
 			})
 		}
 		writeScanHead(w, 0, n)
+		items := w.Items()
 		set.RangeTransient(func(m string) bool {
 			if !opts.match || matchPattern(m, opts.pattern) {
-				w.WriteBulkStringItem(m)
+				items.BulkString(m)
 			}
 			return true
 		})
-		return w.Flush()
+		return items.Flush()
 	}
 	members, next := collectionScanPage(set, set.Card(), cursor, opts.count, func(emit func(string)) {
 		for m := range set.All() {
@@ -566,10 +572,11 @@ func cmdSSCAN(ctx *Context) error {
 	}
 	members = opts.matching(members)
 	writeScanHead(w, next, len(members))
+	items := w.Items()
 	for _, m := range members {
-		w.WriteBulkStringItem(m)
+		items.BulkString(m)
 	}
-	return w.Flush()
+	return items.Flush()
 }
 
 var errSetTooManyKeys = errors.New("ERR Number of keys can't be greater than number of args")
