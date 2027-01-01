@@ -196,6 +196,32 @@ func TestLoopKeepsAConnectionWithLargeCommands(t *testing.T) {
 	}
 }
 
+// A pipeline of more than the read buffer is soon read at once, and answered
+// at once, though each of its commands would fit the buffer.
+func TestLoopReadsALongPipelineAtOnce(t *testing.T) {
+	srv := loopServer(t, 1, "")
+	c := loopDial(t, srv)
+	c.do("+PONG\r\n", "PING")
+	conn := c.conn(srv)
+	batch := bytes.Repeat(encodeArgs("SET", "k", strings.Repeat("v", 1000)), 20)
+	for range 20 {
+		c.send(batch)
+		c.want(strings.Repeat("+OK\r\n", 20))
+	}
+	for range wideReads + 1 {
+		c.do("+PONG\r\n", "PING")
+	}
+	if err := srv.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if most := cap(conn.pend); most < 10 {
+		t.Errorf("at most %d commands were parsed at once", most)
+	}
+	if conn.wideLeft != 0 {
+		t.Errorf("small commands left the connection %d wide reads", conn.wideLeft)
+	}
+}
+
 func TestLoopDoesNotWaitForAClientThatDoesNotRead(t *testing.T) {
 	srv := loopServer(t, 1, "")
 	stuck, other := loopDial(t, srv), loopDial(t, srv)

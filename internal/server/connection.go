@@ -333,9 +333,9 @@ func (c *Connection) sendRepliesNow() {
 
 const (
 	// wideReadBuffer is the size of the read buffer that a connection of an
-	// event loop changes to when a command does not fit its own, and
-	// wideReads how often it then takes one of that size without another
-	// such command.
+	// event loop changes to when a command or what came at once does not
+	// fit its own, and wideReads how often it then takes one of that size
+	// without the same happening again.
 	wideReadBuffer = 64 << 10
 	wideReads      = 32
 )
@@ -716,7 +716,15 @@ func (c *Connection) nextCommand() (string, [][]byte, error) {
 	}
 	unauth := !c.authenticated && c.router.RequirePass() != ""
 	c.reader.SetUnauthenticated(unauth)
+	came := 0
+	if c.onLoop() {
+		came = c.bufReader.Buffered()
+	}
 	cmd, args, whole := c.reader.ReadBufferedCommand()
+	if whole && came >= c.readBufSize && came > 0 {
+		// A pipeline longer than the buffer: read at once from now on.
+		c.wideLeft = wideReads
+	}
 	for !whole && c.onLoop() {
 		need := c.reader.PrefixNeeds(max(wideReadBuffer, c.bufReader.Size()))
 		if need == 0 {
