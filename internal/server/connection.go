@@ -769,7 +769,7 @@ func (c *Connection) nextCommand() (string, [][]byte, error) {
 			break
 		}
 	}
-	if len(c.pend) > 0 || len(args) > 2 && c.traits(cmd).has(ntAllKeys) {
+	if len(c.pend) > 0 || len(args) > 2 && c.traits(cmd).has(ntAllKeys|ntKeyPairs) {
 		c.prefetch(cmd, args)
 	}
 	return cmd, args, nil
@@ -785,6 +785,11 @@ func (c *Connection) prefetch(cmd string, args [][]byte) {
 			n += copy(keys[n:], args[:min(len(args), 1)])
 		case t.has(ntAllKeys):
 			n += copy(keys[n:], args)
+		case t.has(ntKeyPairs):
+			for i := 0; i < len(args) && n < len(keys); i += 2 {
+				keys[n] = args[i]
+				n++
+			}
 		}
 	}
 	add(cmd, args)

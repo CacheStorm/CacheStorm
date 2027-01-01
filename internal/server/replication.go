@@ -8,7 +8,6 @@ import (
 	"net"
 	"runtime"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,22 +67,31 @@ func (h *gateHold) reset(g *writeGate, read, exclusive bool) {
 	*h = gateHold{g: g, read: read, exclusive: exclusive, spill: h.spill}
 }
 
-// keyStripes sets the hold's stripes to those of keys, read through key.
-func keyStripes[T any](h *gateHold, keys []T, key func(T) int) {
-	h.stripes = h.inline[:0]
-	if len(keys) > len(h.inline) {
-		h.stripes = h.spill[:0]
+// argStripes sets the hold's stripes to those of every step-th argument.
+func (h *gateHold) argStripes(args [][]byte, step int) {
+	var set stripeSet
+	for i := 0; i < len(args); i += step {
+		set.add(stripeOf(args[i]))
 	}
-	for _, k := range keys {
-		h.stripes = appendStripe(h.stripes, key(k))
-	}
-	if cap(h.stripes) > len(h.inline) {
-		h.spill = h.stripes[:0]
-	}
+	h.take(&set)
 }
 
-func argStripe(a []byte) int { return stripeOf(a) }
-func keyStripe(k string) int { return stripeOf(k) }
+func (h *gateHold) keyStripes(keys []string) {
+	var set stripeSet
+	for _, k := range keys {
+		set.add(stripeOf(k))
+	}
+	h.take(&set)
+}
+
+func (h *gateHold) take(set *stripeSet) {
+	if set.count() <= len(h.inline) {
+		h.stripes = set.appendTo(h.inline[:0])
+		return
+	}
+	h.spill = set.appendTo(h.spill[:0])
+	h.stripes = h.spill
+}
 
 // exclusiveWrites are writes that reach keys they do not name, or several
 // databases, so they take the whole gate.
@@ -145,13 +153,15 @@ func (g *writeGate) planWrite(h *gateHold, ctx *command.Context, t nameTraits) *
 	} else if key, ok := ctx.SoleFirstKey(); ok {
 		h.stripes = append(h.inline[:0], stripeOf(key))
 	} else if len(args) > 0 && command.AllArgsAreKeys(cmd, args) {
-		keyStripes(h, args, argStripe)
+		h.argStripes(args, 1)
+	} else if len(args) > 1 && len(args)%2 == 0 && command.PairsOfKeys(cmd) {
+		h.argStripes(args, 2)
 	} else {
 		keys := ctx.CommandKeys()
 		if len(keys) == 0 {
 			h.exclusive = true
 		} else {
-			keyStripes(h, keys, keyStripe)
+			h.keyStripes(keys)
 		}
 	}
 	return h
@@ -228,7 +238,8 @@ func (s *stripeSet) count() int {
 	return n
 }
 
-// appendTo appends the stripes in ascending order, the order they are locked in.
+// appendTo appends the stripes in ascending order, the order they are locked in
+// so that two multi-key writes do not wait for each other.
 func (s *stripeSet) appendTo(stripes []int) []int {
 	for i, w := range s {
 		for w != 0 {
@@ -265,9 +276,9 @@ func (g *writeGate) planRead(h *gateHold, ctx *command.Context) *gateHold {
 	if key, ok := ctx.SoleFirstKey(); ok {
 		h.stripes = append(h.inline[:0], stripeOf(key))
 	} else if command.AllArgsAreKeys(ctx.Command, ctx.Args) {
-		keyStripes(h, ctx.Args, argStripe)
+		h.argStripes(ctx.Args, 1)
 	} else {
-		keyStripes(h, ctx.CommandKeys(), keyStripe)
+		h.keyStripes(ctx.CommandKeys())
 	}
 	return h
 }
@@ -285,19 +296,6 @@ func (h *gateHold) covers(want *gateHold) bool {
 		}
 	}
 	return true
-}
-
-// appendStripe inserts stripe into the sorted, duplicate-free list. Locking
-// the stripes in ascending order keeps two multi-key writes from deadlocking.
-func appendStripe(stripes []int, stripe int) []int {
-	i := sort.SearchInts(stripes, stripe)
-	if i < len(stripes) && stripes[i] == stripe {
-		return stripes
-	}
-	stripes = append(stripes, 0)
-	copy(stripes[i+1:], stripes[i:])
-	stripes[i] = stripe
-	return stripes
 }
 
 // acquireKey takes the gate for a write of key alone.

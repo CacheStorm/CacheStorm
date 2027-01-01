@@ -441,6 +441,10 @@ func AllArgsAreKeys(cmd string, args [][]byte) bool {
 	return keyShapeOf(cmd) == keyShapeAll
 }
 
+// PairsOfKeys reports whether the arguments of cmd are keys each followed by a
+// value, as for MSET. It agrees with CommandKeys.
+func PairsOfKeys(cmd string) bool { return keyShapeOf(CanonicalName(cmd)) == keyShapeMSET }
+
 // SoleFirstKey returns the key of a command whose only key is its first
 // argument, as CommandKeys would return it, without making a string of it:
 // the write gate needs only its bytes. ok is false for every other command.

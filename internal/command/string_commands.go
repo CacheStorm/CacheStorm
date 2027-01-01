@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/cachestorm/cachestorm/internal/resp"
 	"github.com/cachestorm/cachestorm/internal/store"
@@ -328,21 +329,47 @@ func cmdEXISTS(ctx *Context) error {
 	return ctx.WriteInteger(count)
 }
 
+// stringPairs are the keys and values MSET and MSETNX are given, as views of the
+// arguments. They are good until release, while the command runs.
+type stringPairs struct{ list []store.StringPair }
+
+// maxPooledPairs is the longest list kept for the next command.
+const maxPooledPairs = 1024
+
+var stringPairLists = sync.Pool{New: func() any { return new(stringPairs) }}
+
+func (p *stringPairs) release() {
+	if cap(p.list) <= maxPooledPairs {
+		clear(p.list)
+		p.list = p.list[:0]
+		stringPairLists.Put(p)
+	}
+}
+
+func (ctx *Context) stringPairs() (*stringPairs, error) {
+	p := stringPairLists.Get().(*stringPairs)
+	for i := 0; i+1 < ctx.ArgCount(); i += 2 {
+		if len(ctx.Arg(i)) > store.MaxKeySize {
+			p.release()
+			return nil, store.ErrInvalidKey
+		}
+		p.list = append(p.list, store.StringPair{Key: viewString(ctx.Arg(i)), Data: ctx.Arg(i + 1)})
+	}
+	return p, nil
+}
+
 func cmdMSET(ctx *Context) error {
 	if ctx.ArgCount() < 2 || ctx.ArgCount()%2 != 0 {
 		return ctx.WriteError(arityError("mset"))
 	}
 
 	ctx.writeEffectsHandled = true
-	pairs := make([]store.StringPair, 0, ctx.ArgCount()/2)
-	for i := 0; i < ctx.ArgCount(); i += 2 {
-		key := ctx.ArgString(i)
-		if len(key) > store.MaxKeySize {
-			return ctx.WriteError(store.ErrInvalidKey)
-		}
-		pairs = append(pairs, store.StringPair{Key: key, Data: ctx.Arg(i + 1)})
+	pairs, err := ctx.stringPairs()
+	if err != nil {
+		return ctx.WriteError(err)
 	}
-	if _, err := ctx.Store.SetStringBatch(pairs, false); err != nil {
+	defer pairs.release()
+	if _, err := ctx.Store.SetStringBatch(pairs.list, false); err != nil {
 		return ctx.WriteError(err)
 	}
 	return ctx.WriteOK()
@@ -659,15 +686,12 @@ func cmdMSETNX(ctx *Context) error {
 	}
 
 	ctx.writeEffectsHandled = true
-	pairs := make([]store.StringPair, 0, ctx.ArgCount()/2)
-	for i := 0; i < ctx.ArgCount(); i += 2 {
-		key := ctx.ArgString(i)
-		if len(key) > store.MaxKeySize {
-			return ctx.WriteError(store.ErrInvalidKey)
-		}
-		pairs = append(pairs, store.StringPair{Key: key, Data: ctx.Arg(i + 1)})
+	pairs, err := ctx.stringPairs()
+	if err != nil {
+		return ctx.WriteError(err)
 	}
-	written, err := ctx.Store.SetStringBatch(pairs, true)
+	defer pairs.release()
+	written, err := ctx.Store.SetStringBatch(pairs.list, true)
 	if err != nil {
 		return ctx.WriteError(err)
 	}

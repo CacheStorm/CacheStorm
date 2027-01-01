@@ -9,7 +9,7 @@ import (
 
 // nameTraits are the per-name command properties the connection path asks
 // about on every command, gathered so one map lookup answers them all.
-type nameTraits uint8
+type nameTraits uint16
 
 const (
 	ntWrite nameTraits = 1 << iota
@@ -24,6 +24,8 @@ const (
 	ntSoleKey
 	// ntAllKeys marks a command whose arguments are all keys.
 	ntAllKeys
+	// ntKeyPairs marks a command whose arguments are keys and values in turn.
+	ntKeyPairs
 )
 
 var nameTraitTable = func() map[string]nameTraits {
@@ -45,6 +47,8 @@ var nameTraitTable = func() map[string]nameTraits {
 				m[name] |= ntSoleKey
 			} else if command.AllArgsAreKeys(name, nil) {
 				m[name] |= ntAllKeys
+			} else if command.PairsOfKeys(name) {
+				m[name] |= ntKeyPairs
 			}
 		}
 	}

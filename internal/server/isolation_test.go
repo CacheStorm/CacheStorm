@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cachestorm/cachestorm/internal/command"
 	"github.com/cachestorm/cachestorm/internal/config"
 )
 
@@ -199,13 +201,32 @@ func TestPipelinedRepliesArriveInOrder(t *testing.T) {
 	}
 }
 
-func TestAppendStripeKeepsSortedUnique(t *testing.T) {
-	var s []int
-	for _, x := range []int{7, 3, 7, 200, 0, 3} {
-		s = appendStripe(s, x)
-	}
-	if fmt.Sprint(s) != "[0 3 7 200]" {
-		t.Fatalf("stripes %v", s)
+// The stripes of a write come once each and in ascending order, and MSET has
+// those of its keys.
+func TestHoldHasTheStripesOfTheKeysInOrder(t *testing.T) {
+	g := &writeGate{}
+	var h gateHold
+	for _, n := range []int{1, 2, 4, 5, 40, 600} {
+		var keys []string
+		var pairs [][]byte
+		for i := range n {
+			key := "key:" + strconv.Itoa(i*i%(n+1))
+			keys = append(keys, key)
+			pairs = append(pairs, []byte(key), []byte("value"+strconv.Itoa(i)))
+		}
+		want := map[int]bool{}
+		for _, k := range keys {
+			want[stripeOf(k)] = true
+		}
+		g.planWrite(&h, &command.Context{Command: "MSET", Args: pairs}, nameTraitTable["MSET"])
+		if h.exclusive || len(h.stripes) != len(want) || !slices.IsSorted(h.stripes) {
+			t.Fatalf("%d keys: stripes %v", n, h.stripes)
+		}
+		for _, stripe := range h.stripes {
+			if !want[stripe] {
+				t.Fatalf("%d keys: stripe %d is of no key", n, stripe)
+			}
+		}
 	}
 }
 

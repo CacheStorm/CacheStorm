@@ -2,6 +2,8 @@ package store
 
 import (
 	"errors"
+	"math/rand/v2"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -169,4 +171,76 @@ func TestStringBatchEvictionRechecksNX(t *testing.T) {
 		t.Fatal("overwrote concurrent NX destination")
 	}
 	requireBatchAccountingX(t, s)
+}
+
+// A batch does what setting the pairs one after the other does, whatever their
+// number and however often a key is named.
+func TestStringBatchIsItsPairsInTurn(t *testing.T) {
+	r := rand.New(rand.NewPCG(5, 6))
+	s, want := NewStore(), map[string]string{}
+	s.ConfigureMemory(1<<30, EvictionNoEviction, 70, 90, 5)
+	for range 400 {
+		pairs := make([]StringPair, 1+r.IntN([]int{3, 9, 40, 2000}[r.IntN(4)]))
+		for i := range pairs {
+			key := "k" + strconv.Itoa(r.IntN(3000))
+			if r.IntN(20) == 0 {
+				key += strings.Repeat("-", 120)
+			}
+			data := []byte(strings.Repeat(strconv.Itoa(r.IntN(10)), []int{0, 5, 60, 64, 65, 300}[r.IntN(6)]))
+			pairs[i] = StringPair{key, data}
+		}
+		nx, xx := r.IntN(8) == 0, false
+		if !nx {
+			xx = r.IntN(8) == 0
+		}
+		stops := false
+		for _, p := range pairs {
+			_, there := want[p.Key]
+			stops = stops || nx && there || xx && !there
+		}
+		ok, err := s.SetStringBatchOpts(pairs, BatchSetOptions{NX: nx, XX: xx})
+		if err != nil || ok == stops {
+			t.Fatalf("batch of %d, NX %v, XX %v: %v %v", len(pairs), nx, xx, ok, err)
+		}
+		if ok {
+			for _, p := range pairs {
+				want[p.Key] = string(p.Data)
+			}
+		}
+		for _, p := range pairs {
+			for i := range p.Data {
+				p.Data[i] = '#'
+			}
+		}
+		if r.IntN(10) == 0 {
+			gone := "k" + strconv.Itoa(r.IntN(3000))
+			s.Delete(gone)
+			delete(want, gone)
+		}
+	}
+	for k, v := range want {
+		if e, ok := s.Get(k); !ok || e.Value().String() != v {
+			t.Fatalf("%q is not what was last set", k)
+		}
+	}
+	if int(s.KeyCount()) != len(want) {
+		t.Fatalf("%d keys, want %d", s.KeyCount(), len(want))
+	}
+	requireBatchAccountingX(t, s)
+}
+
+func TestStringBatchOfVeryManyPairs(t *testing.T) {
+	s := NewStore()
+	pairs := make([]StringPair, 70000)
+	for i := range pairs {
+		pairs[i] = StringPair{"k" + strconv.Itoa(i%69000), []byte(strconv.Itoa(i))}
+	}
+	if ok, err := s.SetStringBatch(pairs, false); !ok || err != nil || s.KeyCount() != 69000 {
+		t.Fatalf("%v %v, %d keys", ok, err, s.KeyCount())
+	}
+	for key, want := range map[string]string{"k0": "69000", "k999": "69999", "k1000": "1000"} {
+		if e, ok := s.Get(key); !ok || e.Value().String() != want {
+			t.Fatalf("%s is not %s", key, want)
+		}
+	}
 }

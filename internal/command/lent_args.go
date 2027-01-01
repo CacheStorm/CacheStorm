@@ -6,7 +6,7 @@ package command
 // handler added here may keep ArgString, a copy, but not Arg, nor what is
 // made of keyView.
 var lentArgs = map[string]bool{
-	"GET": true, "SET": true, "STRLEN": true, "MGET": true,
+	"GET": true, "SET": true, "STRLEN": true, "MGET": true, "MSET": true,
 	"INCR": true, "DECR": true, "INCRBY": true, "DECRBY": true,
 	"EXISTS": true, "DEL": true, "TYPE": true, "TTL": true, "PTTL": true, "EXPIRE": true,
 	"HGET": true, "HSET": true, "HMGET": true, "HGETALL": true, "HDEL": true, "HEXISTS": true, "HLEN": true, "HINCRBY": true,
