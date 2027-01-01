@@ -39,7 +39,7 @@ type orderChild struct {
 }
 
 const (
-	orderLeafMax   = 64
+	orderLeafMax   = 128
 	orderBranchMax = 32
 )
 
@@ -149,10 +149,10 @@ func (n *orderNode) clone() *orderNode {
 
 // compare tells where m sorts, seen from e.
 func (m *memberNode) compare(e *SortedEntry) int {
-	switch {
-	case m.score < e.Score:
+	switch score := m.score(); {
+	case score < e.Score:
 		return -1
-	case m.score > e.Score:
+	case score > e.Score:
 		return 1
 	}
 	return cmp.Compare(m.member(), e.Member)
@@ -342,20 +342,20 @@ func (t *orderTree) replace(s *memberStore, e SortedEntry, from, to memberRef) {
 	}
 }
 
-// rescore gives the node of ref another score and its place by it. Mostly it
+// rescore gives the node of ref another score, which fits it, and its place. Mostly it
 // stays between its neighbors.
 func (t *orderTree) rescore(s *memberStore, ref memberRef, score float64) {
 	node := s.at(ref)
 	e := node.entry()
 	gone := t.take(s, &e, &SortedEntry{Member: e.Member, Score: score})
-	node.score = score
+	node.setScore(score)
 	if gone {
 		t.insert(s, ref)
 	}
 }
 
 // change takes the refs of gone out, which are in the tree, adds those of
-// added, which are not, and gives those of scored the scores there. When these
+// added, which are not, and gives those of scored the scores there, which fit. When these
 // are many it makes the tree anew, and the nodes of gone are marked as lost.
 func (t *orderTree) change(s *memberStore, gone []memberRef, added, scored []orderItem) {
 	if (len(gone)+len(added)+len(scored))*8 < t.count {
@@ -371,15 +371,16 @@ func (t *orderTree) change(s *memberStore, gone []memberRef, added, scored []ord
 		return
 	}
 	for _, ref := range gone {
-		s.at(ref).score = lostScore
+		s.at(ref).setLost(true)
 	}
 	for _, it := range scored {
-		s.at(it.ref).score = lostScore
+		s.at(it.ref).setLost(true)
 	}
 	kept := t.root.refs(make([]memberRef, 0, t.count))
 	kept = slices.DeleteFunc(kept, func(ref memberRef) bool { return s.at(ref).lost() })
 	for _, it := range scored {
-		s.at(it.ref).score = it.score
+		s.at(it.ref).setLost(false)
+		s.at(it.ref).setScore(it.score)
 	}
 	added = append(added, scored...)
 	sortItems(s, added)
@@ -423,7 +424,7 @@ func (t *orderTree) countBefore(s *memberStore, before func(score float64, membe
 	}
 	return count + sort.Search(len(n.entries), func(i int) bool {
 		node := s.at(n.entries[i])
-		return !before(node.score, node.member())
+		return !before(node.score(), node.member())
 	})
 }
 

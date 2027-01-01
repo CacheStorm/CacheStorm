@@ -1,28 +1,108 @@
 package store
 
 import (
+	"encoding/binary"
 	"math"
 	"math/bits"
 	"slices"
 	"unsafe"
 )
 
-// memberNode is a member of a big sorted set with its score, which goes on with
-// the rest of the member.
-type memberNode struct {
-	score float64
-	text  nodeText
+// memberNode is a member of a big sorted set with its score: a head, the score
+// and the member. Of the score's 8 bytes those at its low end are left out that
+// are zero, as most are in whole numbers and the like: the head has in its low
+// bits which of scoreWidths is left. Then it has whether the node was removed
+// and the length of a short member; that of a longer one comes before it in 4
+// bytes.
+type memberNode struct{ head uint8 }
+
+const (
+	scoreKindBits = 2
+	scoreKinds    = 1<<scoreKindBits - 1
+	scoreWhole    = scoreKinds
+	memberLost    = 1 << scoreKindBits
+	memberLenAt   = scoreKindBits + 1
+	memberLong    = 1<<(8-memberLenAt) - 1
+)
+
+// scoreWidths are the bytes that are kept of a score: 4 for whole numbers up to
+// 2^21, 6 for those up to 2^37, such as a time in seconds, 7 for one in
+// milliseconds.
+var scoreWidths = [1 << scoreKindBits]uint8{4, 6, 7, 8}
+
+// scoreShifts are the bits that are left out.
+var scoreShifts = [1 << scoreKindBits]uint8{32, 16, 8, 0}
+
+// scoreKind is the narrowest kind for a score.
+func scoreKind(score float64) uint8 {
+	switch zeros := bits.TrailingZeros64(math.Float64bits(score)); {
+	case zeros >= 32:
+		return 0
+	case zeros >= 16:
+		return 1
+	case zeros >= 8:
+		return 2
+	}
+	return scoreWhole
 }
 
-func (m *memberNode) member() string { return m.text.string() }
+func (m *memberNode) kind() uint8 { return m.head & scoreKinds }
 
-func (m *memberNode) entry() SortedEntry { return SortedEntry{Member: m.member(), Score: m.score} }
+// scoreBytes are the 8 bytes from the score on. A node has as many.
+func (m *memberNode) scoreBytes() *[8]byte {
+	return (*[8]byte)(unsafe.Add(unsafe.Pointer(m), 1))
+}
 
-func (m *memberNode) words() int { return memberWords(len(m.member())) }
+func (m *memberNode) score() float64 {
+	return math.Float64frombits(binary.LittleEndian.Uint64(m.scoreBytes()[:]) << (scoreShifts[m.kind()] & 63))
+}
 
-const memberOffset = unsafe.Offsetof(memberNode{}.text)
+// fits tells whether the node has room for score.
+func (m *memberNode) fits(score float64) bool { return scoreKind(score) <= m.kind() }
 
-func memberWords(n int) int { return max(2, (int(memberOffset)+textSize(n)+7)/8) }
+// setScore gives the node a score that fits it. It writes no byte of the member,
+// which may be read at the same time.
+func (m *memberNode) setScore(score float64) {
+	b, kept := m.scoreBytes(), math.Float64bits(score)
+	switch m.kind() {
+	case 0:
+		binary.LittleEndian.PutUint32(b[:], uint32(kept>>32))
+	case 1:
+		binary.LittleEndian.PutUint32(b[:], uint32(kept>>16))
+		binary.LittleEndian.PutUint16(b[4:], uint16(kept>>48))
+	case 2:
+		binary.LittleEndian.PutUint32(b[:], uint32(kept>>8))
+		binary.LittleEndian.PutUint16(b[4:], uint16(kept>>40))
+		b[6] = byte(kept >> 56)
+	default:
+		binary.LittleEndian.PutUint64(b[:], kept)
+	}
+}
+
+func (m *memberNode) member() string {
+	n, text := int(m.head>>memberLenAt), unsafe.Add(unsafe.Pointer(m), 1+uintptr(scoreWidths[m.head&scoreKinds]))
+	if n == memberLong {
+		n = int(binary.LittleEndian.Uint32((*[4]byte)(text)[:]))
+		text = unsafe.Add(text, 4)
+	}
+	return unsafe.String((*byte)(text), n)
+}
+
+func (m *memberNode) entry() SortedEntry { return SortedEntry{Member: m.member(), Score: m.score()} }
+
+func (m *memberNode) words() int { return memberWords(len(m.member()), m.kind()) }
+
+// wordSize is the unit in which a memberStore counts.
+const wordSize = 4
+
+// memberWords is how much a member of n bytes takes with a score of kind.
+func memberWords(n int, kind uint8) int {
+	size := 1 + int(scoreWidths[kind]) + n
+	if n >= memberLong {
+		size += 4
+	}
+	return (max(size, 9) + wordSize - 1) / wordSize
+}
 
 // memberRef tells where in a memberStore a node is: its block and the word of
 // the block at which it begins. It is never zero, as there is no block 0.
@@ -32,7 +112,7 @@ const (
 	refWordBits = 13
 	// blockMax is the most words a block has, unless it is for one member.
 	blockMax = 1 << refWordBits
-	blockMin = 32
+	blockMin = 64
 	// A member of more words than soloMin has a block for itself. The others
 	// then fill at least half of theirs.
 	soloMin   = blockMax / 2
@@ -40,8 +120,8 @@ const (
 )
 
 // memberStore holds the nodes of a sorted set one behind the other in blocks
-// without pointers. A node stays where it is and its text does not change, so
-// a text read from it stays valid; its score may. What a removed node took is
+// without pointers. A node's text does not change, so a text read from it stays
+// valid, also when the node moves for a score it has no room for. What a removed node took is
 // not used again: a block is given up when half of it is lost, after what is
 // left has moved, which is up to the set, as it knows who has a reference.
 type memberStore struct {
@@ -56,17 +136,21 @@ type memberStore struct {
 }
 
 type memberBlock struct {
-	base             *uint64
+	base             *uint32
 	size, used, live uint32
 }
 
-// lostScore marks a node that was removed. No score is a NaN.
-var lostScore = math.Float64frombits(0x7FF8_0000_0000_DEAD)
+func (m *memberNode) lost() bool { return m.head&memberLost != 0 }
 
-func (m *memberNode) lost() bool { return m.score != m.score }
+func (m *memberNode) setLost(lost bool) {
+	m.head &^= memberLost
+	if lost {
+		m.head |= memberLost
+	}
+}
 
 func (b *memberBlock) at(word uint32) *memberNode {
-	return (*memberNode)(unsafe.Add(unsafe.Pointer(b.base), uintptr(word)*8))
+	return (*memberNode)(unsafe.Add(unsafe.Pointer(b.base), uintptr(word)*wordSize))
 }
 
 func (s *memberStore) at(ref memberRef) *memberNode {
@@ -75,7 +159,12 @@ func (s *memberStore) at(ref memberRef) *memberNode {
 
 // add stores a member, which begins or goes on with a block.
 func (s *memberStore) add(member string, score float64) memberRef {
-	words := memberWords(len(member))
+	return s.addAs(scoreKind(score), member, score)
+}
+
+// addAs is add with the kind of node, which score must fit.
+func (s *memberStore) addAs(kind uint8, member string, score float64) memberRef {
+	words := memberWords(len(member), kind)
 	at := s.tail
 	if words > soloMin {
 		at = s.newBlock(words)
@@ -91,13 +180,19 @@ func (s *memberStore) add(member string, score float64) memberRef {
 	b.live += uint32(words)
 	s.words += words
 	node := b.at(word)
-	node.score = score
-	putText(unsafe.Slice((*byte)(unsafe.Pointer(node)), words*8)[memberOffset:], member)
+	node.head = kind | uint8(min(len(member), memberLong))<<memberLenAt
+	node.setScore(score)
+	text := unsafe.Slice((*byte)(unsafe.Pointer(node)), words*wordSize)[1+scoreWidths[kind]:]
+	if len(member) >= memberLong {
+		binary.LittleEndian.PutUint32(text, uint32(len(member)))
+		text = text[4:]
+	}
+	copy(text, member)
 	return memberRef(at<<refWordBits | word)
 }
 
 func (s *memberStore) newBlock(words int) uint32 {
-	mem := slices.Grow([]uint64(nil), words)
+	mem := slices.Grow([]uint32(nil), words)
 	b := memberBlock{base: unsafe.SliceData(mem), size: uint32(cap(mem))}
 	if words <= blockMax {
 		b.size = min(b.size, blockMax)
@@ -112,7 +207,7 @@ func (s *memberStore) newBlock(words int) uint32 {
 		s.blocks = make([]memberBlock, 1, 4)
 	}
 	if len(s.blocks) == maxBlocks {
-		panic("store: a sorted set has more than 16 GB of members")
+		panic("store: a sorted set has more than 8 GB of members")
 	}
 	s.blocks = append(s.blocks, b)
 	return uint32(len(s.blocks) - 1)
@@ -123,7 +218,7 @@ func (s *memberStore) newBlock(words int) uint32 {
 func (s *memberStore) drop(ref memberRef) (block uint32, sparse bool) {
 	node := s.at(ref)
 	words := node.words()
-	node.score = lostScore
+	node.setLost(true)
 	block = uint32(ref) >> refWordBits
 	s.blocks[block].live -= uint32(words)
 	s.words -= words
@@ -159,7 +254,7 @@ func (s *memberStore) clone() memberStore {
 	for i := range c.blocks {
 		if b := &c.blocks[i]; b.base != nil {
 			// The room behind the last node stays there for the next ones.
-			mem := make([]uint64, b.size)
+			mem := make([]uint32, b.size)
 			copy(mem, unsafe.Slice(b.base, b.used))
 			b.base = unsafe.SliceData(mem)
 		}

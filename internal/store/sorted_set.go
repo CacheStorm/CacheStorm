@@ -61,6 +61,39 @@ func (r *rankedSet) enter(h uint64, member string, score float64) memberRef {
 	return ref
 }
 
+// fit returns ref, or where the member goes when its node has no room for score:
+// to one of that kind, if score fits it. The order is not told, and the old node
+// is left to the caller.
+func (r *rankedSet) fit(ref memberRef, kind uint8, score float64) memberRef {
+	node := r.nodes.at(ref)
+	if node.fits(score) {
+		return ref
+	}
+	member := node.member()
+	to := r.nodes.addAs(max(kind, scoreKind(score)), member, score)
+	*r.slot(hashKey(member), member) = to
+	return to
+}
+
+// rescore gives the member of ref another score. A node that moves for it gets
+// room for any, so a member moves once however often its score changes.
+func (r *rankedSet) rescore(ref memberRef, score float64) {
+	tail := r.nodes.tail
+	to := r.fit(ref, scoreWhole, score)
+	if to == ref {
+		r.order.rescore(&r.nodes, ref, score)
+		return
+	}
+	r.order.remove(&r.nodes, r.nodes.at(ref).entry())
+	r.order.insert(&r.nodes, to)
+	if block, sparse := r.nodes.drop(ref); sparse {
+		r.vacate(block)
+	}
+	if tail != r.nodes.tail {
+		r.vacate(tail)
+	}
+}
+
 // forget removes a member that is no longer in the order.
 func (r *rankedSet) forget(h uint64, member string, ref memberRef) {
 	r.table.remove(&r.nodes, h, member)
@@ -87,12 +120,16 @@ func (r *rankedSet) vacate(block uint32) {
 
 // change brings the order up to date with the table: the nodes of gone leave
 // it and then the store, those of added come in, and those of scored get the
-// scores there.
+// scores there, which fit them.
 func (r *rankedSet) change(gone []memberRef, added, scored []orderItem) {
 	r.order.change(&r.nodes, gone, added, scored)
 	for _, ref := range gone {
 		r.nodes.drop(ref)
 	}
+	r.vacateAll()
+}
+
+func (r *rankedSet) vacateAll() {
 	for block := range r.nodes.blocks {
 		r.vacate(uint32(block))
 	}
@@ -242,7 +279,7 @@ func NewSortedSetOf(entries []SortedEntry) *SortedSetValue {
 	v.ranked = &rankedSet{}
 	v.ranked.table.presize(len(entries))
 	for i := range entries {
-		v.ranked.nodes.ahead += memberWords(len(entries[i].Member))
+		v.ranked.nodes.ahead += memberWords(len(entries[i].Member), scoreKind(entries[i].Score))
 	}
 	items := make([]orderItem, len(entries))
 	for i, e := range entries {
@@ -271,14 +308,20 @@ func (v *SortedSetValue) Subset(entries []SortedEntry) *SortedSetValue {
 func (v *SortedSetValue) Rescored(score func(float64) float64) *SortedSetValue {
 	c := &SortedSetValue{ranked: &rankedSet{nodes: v.ranked.nodes.clone(), table: v.ranked.table.clone()}}
 	c.size.copy(&v.size)
-	nodes := &c.ranked.nodes
+	r := c.ranked
 	items := make([]orderItem, 0, v.Card())
 	for _, ref := range v.ranked.order.root.refs(make([]memberRef, 0, v.Card())) {
-		node := nodes.at(ref)
-		node.score = score(node.score)
-		items = append(items, orderItem{node.score, ref})
+		next := score(r.nodes.at(ref).score())
+		to := r.fit(ref, 0, next)
+		if to == ref {
+			r.nodes.at(ref).setScore(next)
+		} else {
+			r.nodes.drop(ref)
+		}
+		items = append(items, orderItem{next, to})
 	}
-	c.ranked.order = *newOrderTree(nodes, items)
+	r.order = *newOrderTree(&r.nodes, items)
+	r.vacateAll()
 	return c
 }
 
@@ -288,6 +331,7 @@ func (v *SortedSetValue) Rescored(score func(float64) float64) *SortedSetValue {
 func (v *SortedSetValue) MergedWith(others iter.Seq2[string, float64], add func(theirs, ours float64) float64) *SortedSetValue {
 	c := v.cloneLocked()
 	r := c.ranked
+	var gone []memberRef
 	var added, scored []orderItem
 	for member, score := range others {
 		h := hashKey(member)
@@ -297,13 +341,19 @@ func (v *SortedSetValue) MergedWith(others iter.Seq2[string, float64], add func(
 			c.size.add(zsetMemberSize(member))
 			continue
 		}
-		old := r.nodes.at(*slot).score
+		ref := *slot
+		old := r.nodes.at(ref).score()
 		score = add(score, old)
-		if math.Float64bits(score) != math.Float64bits(old) {
-			scored = append(scored, orderItem{score, *slot})
+		if math.Float64bits(score) == math.Float64bits(old) {
+			continue
+		}
+		if to := r.fit(ref, 0, score); to != ref {
+			gone, added = append(gone, ref), append(added, orderItem{score, to})
+		} else {
+			scored = append(scored, orderItem{score, ref})
 		}
 	}
-	r.change(nil, added, scored)
+	r.change(gone, added, scored)
 	return c
 }
 
@@ -415,7 +465,7 @@ func (v *SortedSetValue) All() iter.Seq2[string, float64] {
 		}
 		v.ranked.table.each(func(slot *memberRef) bool {
 			node := v.ranked.nodes.at(*slot)
-			return yield(node.member(), node.score)
+			return yield(node.member(), node.score())
 		})
 	}
 }
@@ -477,7 +527,7 @@ func (v *SortedSetValue) GetScore(member string) (float64, bool) {
 		return 0, false
 	}
 	if slot := v.ranked.slot(hashKey(member), member); slot != nil {
-		return v.ranked.nodes.at(*slot).score, true
+		return v.ranked.nodes.at(*slot).score(), true
 	}
 	return 0, false
 }
@@ -540,7 +590,7 @@ func (v *SortedSetValue) locate(member string) memberSpot {
 	at := memberSpot{ranked: true, hash: hashKey(member)}
 	if slot := v.ranked.slot(at.hash, member); slot != nil {
 		at.found, at.ref = true, *slot
-		at.score = v.ranked.nodes.at(at.ref).score
+		at.score = v.ranked.nodes.at(at.ref).score()
 	}
 	return at
 }
@@ -586,7 +636,7 @@ func (v *SortedSetValue) putAt(at memberSpot, member string, score float64) bool
 	} else {
 		r := v.ranked
 		if at.found {
-			r.order.rescore(&r.nodes, at.ref, score)
+			r.rescore(at.ref, score)
 			return false
 		}
 		tail := r.nodes.tail
@@ -605,7 +655,7 @@ func (v *SortedSetValue) toRanked() {
 	r := &rankedSet{}
 	r.table.presize(int(v.zn) + 1)
 	v.zlEach(func(_ int, e zlEntry) bool {
-		r.nodes.ahead += memberWords(e.me - e.ms)
+		r.nodes.ahead += memberWords(e.me-e.ms, scoreKind(v.zlScore(e)))
 		return true
 	})
 	r.nodes.ahead += r.nodes.ahead / 8

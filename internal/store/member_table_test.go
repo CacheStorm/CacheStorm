@@ -139,12 +139,12 @@ func TestMemberTableAgainstAMap(t *testing.T) {
 }
 
 func TestMemberNodeKeepsMembersOfAnyLength(t *testing.T) {
-	for _, n := range []int{0, 1, 7, 8, 15, 16, 253, 254, 255, 256, 257, 70000} {
+	for _, n := range []int{0, 1, 7, 8, 15, 16, 30, 31, 32, 253, 254, 255, 256, 257, 70000} {
 		member := strings.Repeat("\xffm", n/2+1)[:n]
 		var nodes memberStore
 		node := nodes.at(nodes.add(member, 1.5))
-		if node.member() != member || node.score != 1.5 {
-			t.Errorf("a member of %d bytes came back with %d, score %v", n, len(node.member()), node.score)
+		if node.member() != member || node.score() != 1.5 {
+			t.Errorf("a member of %d bytes came back with %d, score %v", n, len(node.member()), node.score())
 		}
 		z := NewSortedSet(0)
 		for i := range 200 {
@@ -188,6 +188,99 @@ func (r *rankedSet) check(t *testing.T) {
 	}
 }
 
+// anyScore returns scores of every width a node has for them.
+func anyScore(rng *rand.Rand) float64 {
+	switch rng.Intn(9) {
+	case 0:
+		return float64(1_700_000_000 + rng.Intn(1e8))
+	case 1:
+		return float64(1_700_000_000_000 + rng.Int63n(1e11))
+	case 2:
+		return rng.NormFloat64()
+	case 3:
+		return math.Inf(rng.Intn(2)*2 - 1)
+	case 4:
+		return []float64{math.MaxFloat64, math.SmallestNonzeroFloat64, 1 << 53, -1e300, 0.1, math.Copysign(0, -1)}[rng.Intn(6)]
+	}
+	return float64(rng.Intn(9)-4) / 2
+}
+
+func TestMemberNodeKeepsScores(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	for range 20000 {
+		for _, member := range []string{"", "abc", strings.Repeat("m", 40)} {
+			a, b := anyScore(rng), anyScore(rng)
+			var nodes memberStore
+			node := nodes.at(nodes.add(member, a))
+			if math.Float64bits(node.score()) != math.Float64bits(a) {
+				t.Fatalf("score %v came back as %v", a, node.score())
+			}
+			if node.fits(b) {
+				node.setScore(b)
+				a = b
+			}
+			if math.Float64bits(node.score()) != math.Float64bits(a) || node.member() != member || node.lost() {
+				t.Fatalf("score %v, member %q: %v, %q", a, member, node.score(), node.member())
+			}
+		}
+	}
+}
+
+// A set made of another with other scores has each member's own, whether or not
+// its node had room for it.
+func TestSortedSetResultsWithScoresOfAnyWidth(t *testing.T) {
+	rng := rand.New(rand.NewSource(2))
+	for round := range 60 {
+		n := 200 + rng.Intn(3000)
+		v, want := NewSortedSet(0), map[string]float64{}
+		for i := range n {
+			m := fmt.Sprint("m", i)
+			want[m] = anyScore(rng)
+			v.Put(m, want[m])
+		}
+		factor := []float64{1, 0.5, 0.1, 1 << 40}[round%4]
+		scaled := map[string]float64{}
+		for m, s := range want {
+			scaled[m] = s * factor
+		}
+		r := v.Rescored(func(s float64) float64 { return s * factor })
+		r.checkAgainst(t, "rescored", scaled)
+		others, merged := map[string]float64{}, maps.Clone(scaled)
+		for range []int{20, 2000}[round%2] {
+			m := fmt.Sprint("m", rng.Intn(2*n))
+			others[m] = anyScore(rng)
+		}
+		for m, s := range others {
+			if _, ok := scaled[m]; ok {
+				s = max(s, scaled[m])
+			}
+			merged[m] = s
+		}
+		r.MergedWith(maps.All(others), func(theirs, ours float64) float64 { return max(theirs, ours) }).checkAgainst(t, "merged", merged)
+		r.checkAgainst(t, "rescored, after a merge", scaled)
+		v.checkAgainst(t, "the first", want)
+	}
+}
+
+// A member's score may change often and widely: its node moves once at most.
+func TestSortedSetNodesMoveOnce(t *testing.T) {
+	v, want := NewSortedSet(0), map[string]float64{}
+	rng := rand.New(rand.NewSource(3))
+	for i := range 60000 {
+		m := fmt.Sprint("m", i%3000)
+		want[m] = anyScore(rng)
+		v.Put(m, want[m])
+	}
+	v.checkAgainst(t, "after many scores", want)
+	used := 0
+	for _, b := range v.ranked.nodes.blocks {
+		used += int(b.size) * wordSize
+	}
+	if most := 3000 * 2 * 24; used > most {
+		t.Errorf("3000 members take %d bytes of nodes, more than %d", used, most)
+	}
+}
+
 // Members read before a set changed stay as they were, through adds, removals
 // and new scores that make its store give blocks up.
 func TestSortedSetStoreGivesBlocksUp(t *testing.T) {
@@ -204,7 +297,7 @@ func TestSortedSetStoreGivesBlocksUp(t *testing.T) {
 				v.Remove(m)
 				delete(want, m)
 			} else if grow || rng.Intn(5) == 0 {
-				want[m] = float64(rng.Intn(9)) / 2
+				want[m] = anyScore(rng)
 				v.Put(m, want[m])
 			}
 			if step%997 == 0 {
