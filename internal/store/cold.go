@@ -25,7 +25,7 @@ import (
 const (
 	coldTypes = 17
 	coldHead  = 2
-	coldMax   = 512 - int(textKeyOffset) - coldHead
+	coldMax   = entryTailMax - coldHead
 	// coldJSONSize is the largest document whose text is worth a try.
 	coldJSONSize = 8 << 10
 )
@@ -240,7 +240,7 @@ func (e *Entry) coolable() (can bool) {
 
 func newColdEntry(from *Entry, kind coldKind, n int, data []byte) *Entry {
 	key := from.Key()
-	e := allocCold(len(key) + coldHead + len(data))
+	e := allocText(len(key) + coldHead + len(data))
 	buf := e.bytesAt(textKeyOffset, len(key)+coldHead+len(data))
 	copy(buf, key)
 	e.access.Store(uint64(len(key)) << keyLenShift)
@@ -253,35 +253,6 @@ func newColdEntry(from *Entry, kind coldKind, n int, data []byte) *Entry {
 	}
 	e.accounted.Store((heldByPointer<<6 | place + 1) << textShift)
 	return e
-}
-
-func allocCold(n int) *Entry {
-	if n <= inlineKeyMax+inlineTextMax {
-		return allocText(n)
-	}
-	switch (n + 31) / 32 {
-	case 6:
-		return &new(keyedText[[192]byte]).Entry
-	case 7:
-		return &new(keyedText[[224]byte]).Entry
-	case 8:
-		return &new(keyedText[[256]byte]).Entry
-	case 9:
-		return &new(keyedText[[288]byte]).Entry
-	case 10:
-		return &new(keyedText[[320]byte]).Entry
-	case 11:
-		return &new(keyedText[[352]byte]).Entry
-	case 12:
-		return &new(keyedText[[384]byte]).Entry
-	case 13:
-		return &new(keyedText[[416]byte]).Entry
-	case 14:
-		return &new(keyedText[[448]byte]).Entry
-	case 15:
-		return &new(keyedText[[480]byte]).Entry
-	}
-	panic("store: no cold entry of that size")
 }
 
 // exchangeLocked puts next, with the same key and elements, in the place of

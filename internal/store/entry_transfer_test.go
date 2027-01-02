@@ -48,7 +48,7 @@ func TestTransferCreditsRemovedSourceAndPreservesMetadata(t *testing.T) {
 		t.Fatalf("changed=%v error=%v", changed, err)
 	}
 	dest, ok := s.Get("b")
-	if !ok || s.Exists("a") || dest.Value() != source.Value() || dest.ExpiresAt.Load() != deadline || len(dest.TagList()) != 1 || dest.TagList()[0] != "tag" || s.MemUsage() != before || s.MemoryTracker().Usage() != before {
+	if !ok || s.Exists("a") || dest.Value().String() != source.Value().String() || dest.ExpiresAt.Load() != deadline || len(dest.TagList()) != 1 || dest.TagList()[0] != "tag" || s.MemUsage() != before || s.MemoryTracker().Usage() != before {
 		t.Fatal("net-zero move changed footprint or metadata")
 	}
 	if keys := s.GetTagIndex().GetKeys("tag"); len(keys) != 1 || keys[0] != "b" {

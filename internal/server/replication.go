@@ -152,10 +152,8 @@ func (g *writeGate) planWrite(h *gateHold, ctx *command.Context, t nameTraits) *
 		h.exclusive = true
 	} else if key, ok := ctx.SoleFirstKey(); ok {
 		h.stripes = append(h.inline[:0], stripeOf(key))
-	} else if len(args) > 0 && command.AllArgsAreKeys(cmd, args) {
-		h.argStripes(args, 1)
-	} else if len(args) > 1 && len(args)%2 == 0 && command.PairsOfKeys(cmd) {
-		h.argStripes(args, 2)
+	} else if step := t.keyStep(cmd); step > 0 && len(args) > 0 && len(args)%step == 0 {
+		h.argStripes(args, step)
 	} else {
 		keys := ctx.CommandKeys()
 		if len(keys) == 0 {
@@ -268,14 +266,14 @@ func globalRead(cmd string, args [][]byte) bool {
 }
 
 // planRead works out the hold a read of cmd needs, without locking.
-func (g *writeGate) planRead(h *gateHold, ctx *command.Context) *gateHold {
+func (g *writeGate) planRead(h *gateHold, ctx *command.Context, t nameTraits) *gateHold {
 	h.reset(g, true, globalRead(ctx.Command, ctx.Args))
 	if h.exclusive {
 		return h
 	}
 	if key, ok := ctx.SoleFirstKey(); ok {
 		h.stripes = append(h.inline[:0], stripeOf(key))
-	} else if command.AllArgsAreKeys(ctx.Command, ctx.Args) {
+	} else if t.keyStep(ctx.Command) == 1 {
 		h.argStripes(ctx.Args, 1)
 	} else {
 		h.keyStripes(ctx.CommandKeys())
@@ -716,7 +714,7 @@ func (s *Server) planGate(ctx *command.Context, t nameTraits, h *gateHold) *gate
 	if t.has(ntWrite|ntExclusive) || ctx.Command == "EXEC" || scriptPersisted(ctx.Command, ctx.Args) {
 		return s.gate.planWrite(h, ctx, t)
 	}
-	return s.gate.planRead(h, ctx)
+	return s.gate.planRead(h, ctx, t)
 }
 
 func hasLogicalWrites(cmds []command.ExecutedCommand) bool {

@@ -35,22 +35,22 @@ func PlanInteger(n int64) ValuePlan {
 	return ValuePlan{Size: CompactStringSize(len(strconv.AppendInt(text[:0], n, 10))), num: n, isNum: true}
 }
 
-// replaceText is SetText for the commonest case, a short text put in the place
-// of another whose key has no tags, when memory allows it. It reports whether
-// it did; if not, nothing has changed.
+// replaceText is SetText for the commonest case, a text put in the place of
+// another whose key has no tags, when memory allows it. It reports whether it
+// did; if not, nothing has changed.
 func (s *Store) replaceText(key string, text []byte, opts *SetOptions) bool {
-	if len(key) > inlineKeyMax || len(text) > inlineTextMax || opts.NX || opts.KeepTTL || opts.KeepTags ||
+	if len(key) > inlineKeyMax || opts.NX || opts.KeepTTL || opts.KeepTags ||
 		len(opts.Tags) > 0 || opts.TTL > 0 || opts.Replaced != nil {
 		return false
 	}
 	return s.swapText(key, opts.ExpireAtMS, func([]byte, []byte) ([]byte, bool) { return text, true })
 }
 
-// RewriteText puts what next makes of the short text at key in its place,
-// keeping the key's expiry. It reports whether it did. It leaves the key as it
-// is when next returns false or a longer text, and also when the key is absent,
-// has tags or holds anything else, or memory is short: ApplyValuePlan is for
-// those. next may append to buf.
+// RewriteText puts what next makes of the text at key in its place, keeping
+// the key's expiry. It reports whether it did. It leaves the key as it is when
+// next returns false, and also when the key is absent, has tags or holds
+// anything else, a raw string among them, or memory is short: ApplyValuePlan is
+// for those. next may append to buf.
 func (s *Store) RewriteText(key string, next func(old, buf []byte) ([]byte, bool)) bool {
 	return len(key) <= inlineKeyMax && s.swapText(key, keepsExpiry, next)
 }
@@ -67,7 +67,7 @@ func (s *Store) swapText(key string, expireAt int64, next func(old, buf []byte) 
 	if entry == nil {
 		return false
 	}
-	s.published(key, InlineString{entry})
+	s.published(key, entry.Value())
 	return true
 }
 
@@ -77,11 +77,15 @@ func (s *Store) swapTextLocked(shard *Shard, hash uint64, key string, expireAt i
 		return nil
 	}
 	previous := *slot
-	if !previous.holdsText() || len(previous.TagList()) > 0 || previous.IsExpired() {
+	if previous.Cold() || len(previous.TagList()) > 0 || previous.IsExpired() {
 		return nil
 	}
-	text, ok := next(InlineString{previous}.Bytes(), shard.scratch[:0])
-	if !ok || len(text) > inlineTextMax {
+	old, ok := previous.Value().(FrozenString)
+	if !ok {
+		return nil
+	}
+	text, ok := next(old.Bytes(), shard.scratch[:0])
+	if !ok {
 		return nil
 	}
 	delta := entryMetadataSize(nil) + int64(len(key)) + 16 + CompactStringSize(len(text)) - previous.charged()
@@ -89,7 +93,7 @@ func (s *Store) swapTextLocked(shard *Shard, hash uint64, key string, expireAt i
 	if reserved && !s.memTracker.TryReserve(delta) {
 		return nil
 	}
-	entry := newEntryText(key, text, StringEncAuto)
+	entry := newStringEntry(key, text)
 	entry.inheritAccess(previous)
 	if expireAt == keepsExpiry {
 		entry.ExpiresAt.Store(previous.ExpiresAt.Load())
@@ -335,7 +339,7 @@ func (s *Store) applyValuePlan(key string, options *SetOptions, snapshot *Entry,
 				value = NewCompactString(num, StringEncAuto)
 			}
 		} else if plan.isText {
-			if snapshot == nil && len(key) <= inlineKeyMax && len(plan.text) <= inlineTextMax {
+			if snapshot == nil && fitsEntry(len(key), len(plan.text)) {
 				entry = newEntryText(key, plan.text, StringEncAuto)
 				value = entry.Value()
 			} else {

@@ -247,12 +247,7 @@ func (s *Store) installBatch(plan *batchPlan, opts BatchSetOptions) int64 {
 			// A key that was added may have moved the others.
 			item.slot = shard.data.slot(item.hash, item.key)
 		}
-		var entry *Entry
-		if len(item.key) <= inlineKeyMax && len(item.text) <= inlineTextMax {
-			entry = newEntryText(item.key, item.text, StringEncAuto)
-		} else {
-			entry = newEntryHolding(item.key, NewCompactString(item.text, StringEncAuto))
-		}
+		entry := newStringEntry(item.key, item.text)
 		entry.setAccess(access)
 		item.created = true
 		if item.slot != nil {

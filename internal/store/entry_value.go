@@ -11,10 +11,15 @@ import (
 // (InlineString). heldByPointer in the high bits stands for any other value,
 // whose pointer follows the Entry (entryHolder) and whose type is the other
 // six bits: a place in valueTypes, 0 for no value and 1 to coldTypes for a
-// collection that lies in the entry (cold.go).
+// collection that lies in the entry (cold.go), longText and the two after it for
+// a text whose length is not in those bits.
 const (
 	heldByPointer = 3
 	valueTypeMask = 1<<6 - 1
+
+	longText = coldTypes + 1
+	// lastOwnPlace is the last place that is not for the type of a value.
+	lastOwnPlace = longText + uint64(StringEncNoInt)
 )
 
 // ifaceWords is how a Value lies in memory: the word that stands for its
@@ -38,7 +43,7 @@ func valueTypeIndex(typ unsafe.Pointer) uint64 {
 	}
 	for i := uintptr(typ) >> 4; ; i++ {
 		at := i & valueTypeMask
-		if at <= coldTypes {
+		if uint64(at) <= lastOwnPlace {
 			continue
 		}
 		switch unsafe.Pointer(valueTypes[at].Load()) {
@@ -54,7 +59,7 @@ func addValueType(typ unsafe.Pointer, at uintptr) uint64 {
 	valueTypesMu.Lock()
 	defer valueTypesMu.Unlock()
 	for range valueTypeMask + 1 {
-		if at > coldTypes {
+		if uint64(at) > lastOwnPlace {
 			p := unsafe.Pointer(valueTypes[at].Load())
 			if p == nil {
 				valueTypes[at].Store((*byte)(typ))
@@ -69,12 +74,22 @@ func addValueType(typ unsafe.Pointer, at uintptr) uint64 {
 	panic("store: too many types of values")
 }
 
-func (e *Entry) holdsText() bool { return e.accounted.Load()>>rawShift != heldByPointer }
+func (e *Entry) holdsText() bool { return isText(e.accounted.Load()) }
+
+func isText(accounted uint64) bool {
+	return accounted>>rawShift != heldByPointer || accounted>>textShift&valueTypeMask-longText <= lastOwnPlace-longText
+}
+
+// pointsAtValue reports whether e is an entryHolder.
+func (e *Entry) pointsAtValue() bool {
+	place := int(e.accounted.Load()>>textShift) - heldByPointer<<6
+	return place == 0 || place > int(lastOwnPlace)
+}
 
 // Value is what the entry holds.
 func (e *Entry) Value() Value {
 	word := e.accounted.Load()
-	if word>>rawShift != heldByPointer {
+	if isText(word) {
 		return InlineString{e}
 	}
 	if place, cold := e.coldPlace(); cold {
@@ -90,7 +105,7 @@ func (e *Entry) Value() Value {
 // heldPointer is where the value is that e only points at, or nil. It never
 // changes in an entry others see.
 func (e *Entry) heldPointer() unsafe.Pointer {
-	if e.holdsText() || e.Cold() {
+	if !e.pointsAtValue() {
 		return nil
 	}
 	return (*entryHolder)(unsafe.Pointer(e)).data

@@ -24,7 +24,7 @@ func TestEntryHoldsKeyAndValue(t *testing.T) {
 		nil,
 		&HashValue{}, &ListValue{}, &SetValue{}, NewSortedSet(0),
 		&StringValue{Data: []byte("raw"), Enc: StringEncRaw},
-		NewCompactString(bytes.Repeat([]byte("c"), 80), StringEncNoInt),
+		NewCompactString(bytes.Repeat([]byte("c"), entryTailMax+1), StringEncNoInt),
 		&firstTestValue{},
 		secondTestValue{a: 1, b: 2},
 	}

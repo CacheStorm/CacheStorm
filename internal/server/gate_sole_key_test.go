@@ -85,7 +85,7 @@ func TestGateHoldReusesItsSpillBuffer(t *testing.T) {
 		ctx.Args = append(ctx.Args, []byte(fmt.Sprint("key", i%30)))
 	}
 	var h gateHold
-	g.planRead(&h, ctx)
+	g.planRead(&h, ctx, traitsOfName(ctx.Command))
 	want := map[int]bool{}
 	for _, a := range ctx.Args {
 		want[stripeOf(a)] = true
@@ -98,12 +98,26 @@ func TestGateHoldReusesItsSpillBuffer(t *testing.T) {
 			t.Fatalf("stripe %d is no key's", s)
 		}
 	}
-	if allocs := testing.AllocsPerRun(50, func() { g.planRead(&h, ctx) }); allocs != 0 {
+	if allocs := testing.AllocsPerRun(50, func() { g.planRead(&h, ctx, traitsOfName(ctx.Command)) }); allocs != 0 {
 		t.Fatalf("planning again allocated %v times", allocs)
 	}
 	ctx.Args = ctx.Args[:2]
-	g.planRead(&h, ctx)
+	g.planRead(&h, ctx, traitsOfName(ctx.Command))
 	if len(h.stripes) > 2 || &h.stripes[:1][0] != &h.inline[0] {
 		t.Fatalf("two keys: stripes %v not inline", h.stripes)
+	}
+}
+
+func TestKeyStepAgreesWithTheShapesOfTheCommands(t *testing.T) {
+	for _, name := range append(command.PipelineCounted(), "MSET", "MSETNX", "DEL", "MGET", "GET", "EVAL", "SINTER", "NOSUCH") {
+		want := 0
+		if command.AllArgsAreKeys(name, nil) {
+			want = 1
+		} else if command.PairsOfKeys(name) {
+			want = 2
+		}
+		if got := traitsOfName(name).keyStep(name); got != want {
+			t.Errorf("%s: %d, want %d", name, got, want)
+		}
 	}
 }

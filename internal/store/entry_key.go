@@ -6,7 +6,7 @@ import (
 )
 
 // An entry in the keyspace holds its key and its value in one allocation.
-// A short string lies there itself (InlineString): the Entry, the key and
+// A string of up to some 450 bytes lies there itself (InlineString): the Entry, the key and
 // the text, 64 bytes for a key of 16 and a value of 16. Any other value is a
 // pointer behind the Entry, and the key follows that (entryHolder). A key
 // past inlineKeyMax is a string in its place. The key's length is in the top
@@ -47,8 +47,32 @@ type keyedHolder[T any] struct {
 }
 
 // allocText returns an empty entry with room for n bytes behind it, at most
-// inlineKeyMax + inlineTextMax.
+// entryTailMax. The sizes fill the allocator's classes.
 func allocText(n int) *Entry {
+	if n > 176 {
+		switch (n + 31) / 32 {
+		case 6:
+			return &new(keyedText[[192]byte]).Entry
+		case 7:
+			return &new(keyedText[[224]byte]).Entry
+		case 8:
+			return &new(keyedText[[256]byte]).Entry
+		case 9:
+			return &new(keyedText[[288]byte]).Entry
+		case 10:
+			return &new(keyedText[[320]byte]).Entry
+		case 11:
+			return &new(keyedText[[352]byte]).Entry
+		case 12:
+			return &new(keyedText[[384]byte]).Entry
+		case 13:
+			return &new(keyedText[[416]byte]).Entry
+		case 14:
+			return &new(keyedText[[448]byte]).Entry
+		case 15:
+			return &new(keyedText[[480]byte]).Entry
+		}
+	}
 	switch (n + 15) / 16 {
 	case 0:
 		return new(Entry)
@@ -104,10 +128,10 @@ func allocHolder(n int) *entryHolder {
 }
 
 func (e *Entry) keyOffset() uintptr {
-	if e.holdsText() || e.Cold() {
-		return textKeyOffset
+	if e.pointsAtValue() {
+		return holderKeyOffset
 	}
-	return holderKeyOffset
+	return textKeyOffset
 }
 
 func (e *Entry) bytesAt(at uintptr, n int) []byte {
@@ -122,7 +146,7 @@ func newEntryHolding(key string, value Value) *Entry {
 		e.access.Store(longKey << keyLenShift)
 		return &e.Entry
 	}
-	text, enc, inline := inlineText(value)
+	text, enc, inline := inlineText(len(key), value)
 	if inline {
 		return newEntryText(key, text, enc)
 	}
@@ -135,19 +159,34 @@ func newEntryHolding(key string, value Value) *Entry {
 	return e
 }
 
-// newEntryText is newEntryHolding of a string of at most inlineTextMax bytes
-// under a key of at most inlineKeyMax.
+// newEntryText is newEntryHolding of a string that fitsEntry.
 func newEntryText(key string, text []byte, enc StringEncoding) *Entry {
-	e := allocText(len(key) + len(text))
+	at, head := textKeyOffset+uintptr(len(key)), 0
+	if len(text) > inlineTextMax {
+		head = longTextHead
+	}
+	e := allocText(len(key) + head + len(text))
 	if len(key) > 0 {
 		copy(e.bytesAt(textKeyOffset, len(key)), key)
 	}
 	e.access.Store(uint64(len(key)) << keyLenShift)
+	if head > 0 {
+		b := e.bytesAt(at, head)
+		b[0], b[1] = byte(len(text)), byte(len(text)>>8)
+	}
 	if len(text) > 0 {
-		copy(e.bytesAt(textKeyOffset+uintptr(len(key)), len(text)), text)
+		copy(e.bytesAt(at+uintptr(head), len(text)), text)
 	}
 	e.accounted.Store(textHead(len(text), enc))
 	return e
+}
+
+// newStringEntry is newEntryHolding of a string with these bytes.
+func newStringEntry(key string, text []byte) *Entry {
+	if fitsEntry(len(key), len(text)) {
+		return newEntryText(key, text, StringEncAuto)
+	}
+	return newEntryHolding(key, NewCompactString(text, StringEncAuto))
 }
 
 // newEntryFor is NewEntry of an entry to be installed under key.

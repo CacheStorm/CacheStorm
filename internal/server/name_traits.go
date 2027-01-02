@@ -85,3 +85,22 @@ func (c *Connection) traits(name string) nameTraits {
 }
 
 func (t nameTraits) has(bit nameTraits) bool { return t&bit != 0 }
+
+// keyStep is 1 for a command whose arguments are all keys, 2 for one whose
+// arguments are keys and values in turn, and 0 for any other. t are the traits
+// of name, which are silent about the commands a pipeline does not count.
+func (t nameTraits) keyStep(name string) int {
+	switch {
+	case t.has(ntAllKeys):
+		return 1
+	case t.has(ntKeyPairs):
+		return 2
+	case t.has(ntSoleKey | ntTallied):
+		return 0
+	case command.AllArgsAreKeys(name, nil):
+		return 1
+	case command.PairsOfKeys(name):
+		return 2
+	}
+	return 0
+}

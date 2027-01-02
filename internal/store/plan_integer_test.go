@@ -69,9 +69,9 @@ func TestPlanIntegerMatchesStoredString(t *testing.T) {
 	}
 }
 
-func TestShortTextsReplaceEachOtherAsTheFullPathDoes(t *testing.T) {
+func TestTextsReplaceEachOtherAsTheFullPathDoes(t *testing.T) {
 	fast, full := NewStore(), NewStore()
-	for i, text := range []string{"1", "abc", "", "12345678901234567890", strings.Repeat("x", 60), "7"} {
+	for i, text := range []string{"1", "abc", "", "12345678901234567890", strings.Repeat("x", 60), strings.Repeat("y", 64), strings.Repeat("z", 1024), strings.Repeat("z", 5000), strings.Repeat("y", 300), "7"} {
 		opts := SetOptions{}
 		if i%2 == 1 {
 			opts.ExpireAtMS = 4102444800000
@@ -112,8 +112,8 @@ func TestShortTextsReplaceEachOtherAsTheFullPathDoes(t *testing.T) {
 	if err := fast.Set("l", &ListValue{}, SetOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if fast.replaceText("l", []byte("1"), &SetOptions{}) || fast.replaceText("tagged", []byte(strings.Repeat("x", 500)), &SetOptions{}) {
-		t.Fatal("replaced what is no short text")
+	if fast.replaceText("l", []byte("1"), &SetOptions{}) || fast.replaceText("new", []byte("1"), &SetOptions{}) {
+		t.Fatal("replaced what is no text")
 	}
 }
 
